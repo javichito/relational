@@ -2,8 +2,8 @@ import net from 'net';
 import parseSql from './parser/index.js';
 import executeSql, { ValidationError, DivisionByZeroError } from './execution-engine/index.js';
 
-const port = 3003;
-const host = "127.0.0.1";
+const port = process.env.PORT || 3003;
+const host = process.env.HOST || "127.0.0.1";
 
 const server = net.createServer((socket) => {
     const client = `${socket.remoteAddress}:${socket.remotePort}`;
