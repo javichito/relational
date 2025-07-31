@@ -4,11 +4,14 @@ import executeSql, { ValidationError, DivisionByZeroError } from './execution-en
 
 const port = process.env.PORT || 3003;
 const host = process.env.HOST || "127.0.0.1";
+const socketTimeout = process.env.SOCKET_TIMEOUT_MS || 30000;
 
 const server = net.createServer((socket) => {
     const client = `${socket.remoteAddress}:${socket.remotePort}`;
     console.log(`Client connected: ${client}`);
     let message = '';
+
+    socket.setTimeout(socketTimeout);
 
     socket.on('data', (data) => {
         message += data.toString().trim();
@@ -54,6 +57,11 @@ const server = net.createServer((socket) => {
     socket.on('error', (error) => {
         console.error(`Socket error for client ${client}: ${error.message}`);
         message = '';
+    });
+
+    socket.on('timeout', () => {
+        console.error(`Client ${client} timed out after ${socketTimeout} ms`);
+        socket.end();
     });
 });
 

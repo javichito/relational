@@ -21,7 +21,16 @@ Javascript implementation of an in-memory relational database. This project has 
 * server
   *  TCP server that parses the incoming text, executes it and returns the response as a JSON document
 
+## Configuration
+
+The server can be configured via the following environment variables:
+
+| Variable | Default | Description |
+| - | - | - |
+| HOST | 127.0.0.1 | Server hostname |
+| PORT | 3003 | Server port |
+| SOCKET_TIMEOUT_MS | 30000 | Time in milliseconds that the socket can be inactive before getting closed |
+
 ## Testing
 
 Tested with https://github.com/technicaldeft/rgsql
-
