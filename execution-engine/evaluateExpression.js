@@ -1,0 +1,198 @@
+import { TOKEN_TYPES } from "../parser/index.js";
+import findTable from "./findTable.js";
+import ValidationError from "./errors/ValidationError.js";
+import DivisionByZeroError from "./errors/DivisionByZeroError.js";
+
+const evaluateExpression = (tables, expression, row, tableColumns = [], selectExpressions = [], fromClause = null, isOrderBy = false) => {
+    if (expression.type === 'LITERAL') {
+        return expression.value;
+    }
+
+    if (expression.type === 'VALUE_DEFINITION') {
+        return expression.value;
+    }
+
+    if (expression.type === 'IDENTIFIER') {
+        const aliasExpression = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === expression.value.toLowerCase());
+        if (isOrderBy && aliasExpression) {
+            return evaluateExpression(tables, aliasExpression.expression, row, tableColumns, selectExpressions, fromClause, false);
+        }
+
+        const matchingColumns = tableColumns.filter(col => col.name.toLowerCase() === expression.value.toLowerCase());
+        if (matchingColumns.length > 1) {
+            throw new ValidationError(`Column reference '${expression.value}' is ambiguous`);
+        }
+
+        const columnIndex = tableColumns.findIndex(col => col.name.toLowerCase() === expression.value.toLowerCase());
+
+        if (columnIndex === -1) {
+            if (aliasExpression) {
+                return evaluateExpression(tables, aliasExpression.expression, row, tableColumns, [], fromClause, false);
+            }
+            throw new ValidationError(`Unknown column: ${expression.value}`);
+        }
+
+        if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
+            const tableInfo = tableColumns[columnIndex];
+            const rowKey = tableInfo.tableAlias || tableInfo.tableName;
+            const tableData = tables.get(tableInfo.tableName);
+            const originalColumnIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === expression.value.toLowerCase());
+            return row[rowKey][originalColumnIndex];
+        }
+
+        return row[columnIndex];
+    }
+
+    if (expression.type === 'SCOPED_IDENTIFIER') {
+        const table = findTable(fromClause.from, expression.table);
+
+        if (!table) {
+            throw new ValidationError(`Unknown table: ${expression.table}`);
+        }
+
+        const tableData = tables.get(table.tableName);
+        const columnIndex = tableData.columns.findIndex(col => col.name.toLowerCase() === expression.attribute.toLowerCase());
+
+        if (columnIndex === -1) {
+            throw new ValidationError(`Unknown column: ${expression.attribute}`);
+        }
+
+        const rowKey = table.alias || table.tableName;
+        if (row[rowKey]) {
+            return row[rowKey][columnIndex];
+        }
+
+        if (fromClause.from.type === 'TABLE_REFERENCE') {
+            return row[columnIndex];
+        }
+
+        throw new ValidationError(`Could not find column ${expression.attribute} in table ${expression.table}`);
+    }
+
+    if (expression.type === 'UNARY_EXPRESSION') {
+        const right = evaluateExpression(tables, expression.right, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+
+        if (expression.operator === TOKEN_TYPES.MINUS) {
+            if (typeof right !== 'number') {
+                throw new ValidationError(`Invalid operand type for unary minus: ${typeof right}`);
+            }
+            return -right;
+        }
+
+        if (expression.operator === 'NOT') {
+            if (typeof right !== 'boolean' && right !== null) {
+                throw new ValidationError(`Invalid operand type for NOT: ${typeof right}`);
+            }
+            if (right === null) return null;
+            return !right;
+        }
+    }
+
+    if (expression.type === 'BINARY_EXPRESSION') {
+        const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        const right = evaluateExpression(tables, expression.right, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+
+        const isNumericOperation = [
+            TOKEN_TYPES.PLUS,
+            TOKEN_TYPES.MINUS,
+            TOKEN_TYPES.ASTERISK,
+            TOKEN_TYPES.SLASH,
+        ].includes(expression.operator);
+
+        const isRelationalOperation = [
+            TOKEN_TYPES.LESS_THAN,
+            TOKEN_TYPES.LESS_THAN_OR_EQUAL,
+            TOKEN_TYPES.MORE_THAN,
+            TOKEN_TYPES.GREATER_THAN_OR_EQUAL,
+        ].includes(expression.operator);
+
+        const isEqualityOperation = [
+            TOKEN_TYPES.EQUAL,
+            TOKEN_TYPES.NOT_EQUAL,
+        ].includes(expression.operator);
+
+        const isLogicalOperation = [
+            'AND',
+            'OR',
+        ].includes(expression.operator);
+
+        if (isNumericOperation) {
+            if ((typeof left !== 'number' && left !== null) || (typeof right !== 'number' && right !== null)) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers.`);
+            }
+        } else if (isRelationalOperation) {
+            if (!((((typeof left === 'number' || left === null) && (typeof right === 'number' || right === null))
+                    || ((typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null))))) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers or both must be booleans.`);
+            }
+        } else if (isLogicalOperation) {
+            if ((typeof left !== 'boolean' && left !== null) || (typeof right !== 'boolean' && right !== null)) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be booleans.`);
+            }
+        } else if (isEqualityOperation) {
+            if (left !== null && right !== null && typeof left !== typeof right) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be of the same type.`);
+            }
+        }
+
+        if (expression.operator === TOKEN_TYPES.SLASH && typeof right === 'number' && right === 0) {
+            throw new DivisionByZeroError();
+        }
+
+        switch (expression.operator) {
+            case TOKEN_TYPES.PLUS:
+                return (left === null || right === null) ? null : left + right;
+            case TOKEN_TYPES.MINUS:
+                return (left === null || right === null) ? null : left - right;
+            case TOKEN_TYPES.ASTERISK:
+                return (left === null || right === null) ? null : left * right;
+            case TOKEN_TYPES.SLASH:
+                return (left === null || right === null) ? null :  Math.trunc(left / right);
+            case 'AND':
+                if (left === false || right === false) return false;
+                if (left === null || right === null) return null;
+                return left && right;
+            case 'OR':
+                if (left === true || right === true) return true;
+                if (left === null || right === null) return null;
+                return left || right;
+            case TOKEN_TYPES.LESS_THAN:
+                return (left === null || right === null) ? null : left < right;
+            case TOKEN_TYPES.LESS_THAN_OR_EQUAL:
+                return (left === null || right === null) ? null : left <= right;
+            case TOKEN_TYPES.MORE_THAN:
+                return (left === null || right === null) ? null : left > right;
+            case TOKEN_TYPES.GREATER_THAN_OR_EQUAL:
+                return (left === null || right === null) ? null : left >= right;
+            case TOKEN_TYPES.EQUAL:
+                return (left === null || right === null) ? null : left === right;
+            case TOKEN_TYPES.NOT_EQUAL:
+                return (left === null || right === null) ? null : left !== right;
+        }
+    }
+
+    if (expression.type === 'FUNCTION_CALL') {
+        const args = expression.arguments.map(arg => evaluateExpression(tables, arg, row, tableColumns, selectExpressions, fromClause, isOrderBy));
+        switch (expression.functionName) {
+            case 'ABS':
+                if (args.length > 1) {
+                    throw new ValidationError(`Too many arguments for ABS, expected 1 but got ${args.length}`);
+                } else if (typeof args[0] !== 'number' && args[0] !== null) {
+                    throw new ValidationError(`Invalid argument type for ABS: ${typeof args[0]}. Must be a number.`);
+                }
+                return args[0] === null ? null : Math.abs(args[0]);
+            case 'MOD':
+                if ((typeof args[0] !== 'number' && args[0] !== null)
+                    || (typeof args[1] !== 'number' && args[1] !== null)) {
+                    throw new ValidationError(`Invalid argument types for MOD: ${typeof args[0]} and ${typeof args[1]}. Both must be numbers.`);
+                }
+                return (args[0] === null || args[1] === null) ? null : args[0] % args[1];
+            default:
+                throw new Error(`Unknown function: ${expression.functionName}`);
+        }
+    }
+
+    throw new Error(`Unknown expression type: ${expression.type}`);
+}
+
+export default evaluateExpression;

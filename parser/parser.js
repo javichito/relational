@@ -1,0 +1,573 @@
+import { TOKEN_TYPES } from "./token.js";
+
+export default class Parser {
+    constructor(lexer) {
+        this.lexer = lexer;
+        this.currentToken = lexer.getNextToken();
+    }
+
+    eat(tokenType) {
+        if (this.currentToken.type === tokenType) {
+            this.currentToken = this.lexer.getNextToken();
+        } else {
+            throw new Error(`Parser error: Expected token type ${tokenType}, but got ${this.currentToken.type} with value ${this.currentToken.value}`);
+        }
+    }
+
+    parseSelectStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD);
+
+        // Supports selecting no values
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+            return {
+                type: 'SELECT_STATEMENT',
+                expressions: []
+            };
+        }
+
+        const expressions = this.parseSelectList();
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM') {
+            expressions.push(this.parseFromClause());
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WHERE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            expressions.push({
+                type: 'WHERE_CLAUSE',
+                expression: this.parseExpression()
+            });
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ORDER') {
+            expressions.push(this.parseOrderByClause());
+        }
+
+        if (
+            this.currentToken.type === TOKEN_TYPES.KEYWORD
+                && (this.currentToken.value === 'LIMIT' || this.currentToken.value === 'OFFSET')
+        ) {
+            expressions.push(this.parseLimitClause());
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'SELECT_STATEMENT',
+            expressions
+        };
+    }
+
+    parseLimitClause() {
+        let limit = { type: 'LITERAL', value: null, dataType: 'NULL' };
+        let offset = { type: 'LITERAL', value: 0, dataType: 'NUMBER' };
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'LIMIT') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT LIMIT
+            limit = this.parseExpression();
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'OFFSET') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT OFFSET
+            offset = this.parseExpression();
+        }
+
+        return {
+            type: 'LIMIT_CLAUSE',
+            limit,
+            offset
+        };
+    }
+
+    parseFromClause() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT FROM
+
+        let from = this.parseFromTable();
+
+        while (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['INNER', 'LEFT', 'RIGHT', 'FULL', 'JOIN'].includes(this.currentToken.value)) {
+            from = this.parseJoinClause(from);
+        }
+
+        return {
+            type: 'FROM_CLAUSE',
+            from
+        };
+    }
+
+    parseJoinClause(left) {
+        let joinType;
+
+        if (this.currentToken.value === 'JOIN') {
+            joinType = 'INNER';
+        } else {
+            joinType = this.currentToken.value;
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.value === 'OUTER') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+            }
+        }
+
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT JOIN
+
+        const right = this.parseFromTable();
+        let condition = null;
+
+        if (this.currentToken.value === 'ON') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            condition = {
+                type: 'ON_CONDITION',
+                expression: this.parseExpression()
+            };
+        } else if (this.currentToken.value === 'USING') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const columns = [];
+            columns.push(this.currentToken.value);
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                columns.push(this.currentToken.value);
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            condition = {
+                type: 'USING_CONDITION',
+                columns
+            };
+        } else if (this.currentToken.value === 'NATURAL') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            condition = {
+                type: 'NATURAL_CONDITION'
+            };
+        } else {
+            throw new Error('Parser error: JOIN condition (ON, USING, or NATURAL) expected.');
+        }
+
+        return {
+            type: 'JOIN_CLAUSE',
+            joinType,
+            left,
+            right,
+            condition
+        };
+    }
+
+    parseFromTable() {
+        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+            const tableName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            let alias = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                alias = this.currentToken.value;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+                alias = this.currentToken.value;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            }
+            return {
+                type: 'TABLE_REFERENCE',
+                tableName,
+                alias
+            };
+        } else if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const from = this.parseFromClause();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return from;
+        } else {
+            throw new Error('Parser error: Table name or subquery expected in FROM clause.');
+        }
+    }
+
+    parseOrderByClause() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT ORDER
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT BY
+
+        const orderByExpressions = [];
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
+            throw new Error(`Parser error: expression expected before ${this.currentToken.value}`);
+        }
+        let expression = this.parseExpression();
+        let order = 'ASC';
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
+            order = this.currentToken.value;
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+        orderByExpressions.push({ expression, order });
+
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
+                throw new Error(`Parser error: expression expected before ${this.currentToken.value}`);
+            }
+
+            expression = this.parseExpression();
+            order = 'ASC'; // Default to ASC
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
+                order = this.currentToken.value;
+                this.eat(TOKEN_TYPES.KEYWORD);
+            }
+            orderByExpressions.push({ expression, order });
+        }
+
+        return {
+            type: 'ORDER_BY_CLAUSE',
+            orderByExpressions
+        };
+    }
+
+    // Grammar rule: expression_list -> expression (AS expression identifier) (COMMA expression)*
+    parseSelectList() {
+        const expressions = [this.parseSelectExpression()];
+
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            expressions.push(this.parseSelectExpression());
+        }
+
+        return expressions;
+    }
+
+    parseSelectExpression() {
+        const expression = this.parseExpression();
+        let alias = null;
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const aliasToken = this.currentToken;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            alias = aliasToken.value;
+        }
+
+        return {
+            type: 'SELECT_EXPRESSION',
+            expression,
+            ...(alias && {
+                alias: {
+                    type: 'IDENTIFIER',
+                    value: alias
+                }
+            })
+        };
+    }
+
+    parseExpression() {
+        let node = this.parseTerm();
+
+        while ([TOKEN_TYPES.PLUS, TOKEN_TYPES.MINUS, TOKEN_TYPES.KEYWORD, TOKEN_TYPES.LESS_THAN, TOKEN_TYPES.MORE_THAN, TOKEN_TYPES.LESS_THAN_OR_EQUAL, TOKEN_TYPES.GREATER_THAN_OR_EQUAL, TOKEN_TYPES.EQUAL, TOKEN_TYPES.NOT_EQUAL].includes(this.currentToken.type)) {
+            const token = this.currentToken;
+            if (token.type === TOKEN_TYPES.PLUS) {
+                this.eat(TOKEN_TYPES.PLUS);
+            } else if (token.type === TOKEN_TYPES.MINUS) {
+                this.eat(TOKEN_TYPES.MINUS);
+            } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'AND') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+            } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'OR') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+            } else if (token.type === TOKEN_TYPES.LESS_THAN) {
+                this.eat(TOKEN_TYPES.LESS_THAN);
+            } else if (token.type === TOKEN_TYPES.MORE_THAN) {
+                this.eat(TOKEN_TYPES.MORE_THAN);
+            } else if (token.type === TOKEN_TYPES.LESS_THAN_OR_EQUAL) {
+                this.eat(TOKEN_TYPES.LESS_THAN_OR_EQUAL);
+            } else if (token.type === TOKEN_TYPES.GREATER_THAN_OR_EQUAL) {
+                this.eat(TOKEN_TYPES.GREATER_THAN_OR_EQUAL);
+            } else if (token.type === TOKEN_TYPES.EQUAL) {
+                this.eat(TOKEN_TYPES.EQUAL);
+            } else if (token.type === TOKEN_TYPES.NOT_EQUAL) {
+                this.eat(TOKEN_TYPES.NOT_EQUAL);
+            } else {
+                break;
+            }
+
+            node = {
+                type: 'BINARY_EXPRESSION',
+                left: node,
+                operator: token.type === TOKEN_TYPES.KEYWORD ? token.value : token.type,
+                right: this.parseTerm()
+            };
+        }
+
+        return node;
+    }
+
+    // Grammar rule: term -> factor ((MUL | DIV) factor)*
+    parseTerm() {
+        let node = this.parseFactor();
+
+        while ([TOKEN_TYPES.ASTERISK, TOKEN_TYPES.SLASH].includes(this.currentToken.type)) {
+            const token = this.currentToken;
+            if (token.type === TOKEN_TYPES.ASTERISK) {
+                this.eat(TOKEN_TYPES.ASTERISK);
+            } else if (token.type === TOKEN_TYPES.SLASH) {
+                this.eat(TOKEN_TYPES.SLASH);
+            }
+
+            node = {
+                type: 'BINARY_EXPRESSION',
+                left: node,
+                operator: token.type,
+                right: this.parseFactor()
+            };
+        }
+
+        return node;
+    }
+
+    parseFactor() {
+        const token = this.currentToken;
+
+        if (token.type === TOKEN_TYPES.MINUS) {
+            this.eat(TOKEN_TYPES.MINUS);
+            return {
+                type: 'UNARY_EXPRESSION',
+                operator: token.type,
+                right: this.parseFactor()
+            };
+        }
+
+        if (token.type === TOKEN_TYPES.KEYWORD && token.value.toUpperCase() === 'NOT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return {
+                type: 'UNARY_EXPRESSION',
+                operator: token.value,
+                right: this.parseFactor()
+            };
+        }
+
+        if (token.type === TOKEN_TYPES.NUMBER) {
+            this.eat(TOKEN_TYPES.NUMBER);
+            return { type: 'LITERAL', value: token.value, dataType: 'NUMBER' };
+        } else if (token.type === TOKEN_TYPES.STRING) {
+            this.eat(TOKEN_TYPES.STRING);
+            return { type: 'LITERAL', value: token.value, dataType: 'STRING' };
+        } else if (token.type === TOKEN_TYPES.BOOLEAN) {
+            this.eat(TOKEN_TYPES.BOOLEAN);
+            return { type: 'LITERAL', value: token.value, dataType: 'BOOLEAN' };
+        } else if (token.type === TOKEN_TYPES.NULL) {
+            this.eat(TOKEN_TYPES.NULL);
+            return { type: 'LITERAL', value: null, dataType: 'NULL' };
+        } else if (token.type === TOKEN_TYPES.IDENTIFIER || token.type === TOKEN_TYPES.KEYWORD) { // Handle IDENTIFIERs and other KEYWORDs
+            const identifierOrFunctionName = token.value;
+            this.eat(token.type); // Consume the IDENTIFIER or KEYWORD
+
+            if (this.currentToken.type === TOKEN_TYPES.DOT) {
+                this.eat(TOKEN_TYPES.DOT);
+                const attribute = this.currentToken.value;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+                return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute };
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                // It's a function call
+                return this.parseFunctionCall(identifierOrFunctionName); // Pass the function name
+            } else {
+                // It's just an identifier
+                return { type: 'IDENTIFIER', value: identifierOrFunctionName };
+            }
+        } else if (token.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const node = this.parseExpression();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return node;
+        } else {
+            throw new Error(`Parser error: Unexpected token type ${token.type}`);
+        }
+    }
+
+    // Modify parseFunctionCall to accept the function name
+    parseFunctionCall(functionName) {
+        // functionName is already consumed
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        const args = [];
+        if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) { // Handle no arguments
+            args.push(this.parseExpression());
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                args.push(this.parseExpression());
+            }
+        }
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+        return {
+            type: 'FUNCTION_CALL',
+            functionName,
+            arguments: args
+        };
+    }
+
+    parseCreateStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT CREATE
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
+            return this.parseCreateTableStatement();
+        }
+
+        throw new Error(`Expected 'TABLE' but got ${this.currentToken.value}`);
+    }
+
+    parseCreateTableStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
+        const tableName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+
+        const columns = new Set();
+        const expressions = [];
+
+        let columnName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+        let columnType = this.currentToken.value;
+        this.eat(TOKEN_TYPES.KEYWORD);
+        columns.add(columnName);
+        expressions.push({
+            type: 'COLUMN_DEFINITION',
+            name: columnName,
+            dataType: columnType
+        });
+
+
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            columnName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            columnType = this.currentToken.value;
+            this.eat(TOKEN_TYPES.KEYWORD);
+
+            if (columns.has(columnName)) {
+                throw new Error('validation_error');
+            }
+            columns.add(columnName);
+            expressions.push({
+                type: 'COLUMN_DEFINITION',
+                name: columnName,
+                dataType: columnType
+            });
+        }
+
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'CREATE_TABLE_EXPRESSION',
+            expressions,
+            tableName
+        };
+    }
+
+    parseDropStatement() {
+        const expressions = [];
+        this.eat(TOKEN_TYPES.KEYWORD);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                this.eat(TOKEN_TYPES.KEYWORD);
+                expressions.push({
+                    type: 'IF_DEFINITION',
+                });
+            }
+
+            const tableName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'DROP_TABLE_EXPRESSION',
+                expressions,
+                tableName
+            };
+        }
+
+        throw new Error(`Expected 'TABLE' but got ${this.currentToken.value}`);
+    }
+
+    parseInsertStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD);// EAT INSERT
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INTO') {
+            return this.parseInsertIntoStatement();
+        }
+
+        throw new Error(`Expected 'INTO' but got ${this.currentToken.value}`);
+    }
+
+    // INSERT INTO identifier VALUES(1), (2)?;
+    parseInsertIntoStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD);// EAT INTO
+        const tableName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+        this.eat(TOKEN_TYPES.KEYWORD);// EAT VALUES
+
+        const expressions = [this.parseInsertIntoRowDefinition()];
+
+        while(this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            expressions.push(this.parseInsertIntoRowDefinition());
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'INSERT_INTO_EXPRESSION',
+            expressions,
+            tableName
+        };
+    }
+
+    // (1, '2', 4/2, ?)
+    parseInsertIntoRowDefinition() {
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        const rowExpressions = [this.parseExpression()];
+
+        while(this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            rowExpressions.push(this.parseExpression());
+        }
+
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+        return {
+            type: 'ROW_DEFINITION',
+            expressions: rowExpressions
+        };
+    }
+
+    parse() {
+        let ast = null;
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+            ast = this.parseSelectStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CREATE') {
+            ast = this.parseCreateStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DROP') {
+            ast = this.parseDropStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INSERT') {
+            ast = this.parseInsertStatement();
+        } else {
+            throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
+        }
+
+        if (this.currentToken.type !== TOKEN_TYPES.EOF) {
+            throw new Error(`Parser error: Unexpected token '${this.currentToken.value}' (${this.currentToken.type}) after end of statement. Expected EOF.`);
+        }
+
+        return ast;
+    }
+}

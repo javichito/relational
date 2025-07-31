@@ -1,0 +1,8 @@
+{
+    "name": "relational",
+    "description": "Relational database implementation in Javascript",
+    "type": "module",
+    "keywords": ["database", "sql", "relational"],
+    "license": "MIT",
+    "exports": "./index.js"
+}
