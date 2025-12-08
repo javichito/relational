@@ -2,7 +2,14 @@
     "name": "relational",
     "description": "Relational database implementation in Javascript",
     "type": "module",
-    "keywords": ["database", "sql", "relational"],
+    "keywords": [
+        "database",
+        "sql",
+        "relational"
+    ],
     "license": "MIT",
-    "exports": "./index.js"
+    "exports": "./index.js",
+    "engines": {
+        "node": ">=24.11.1"
+    }
 }
