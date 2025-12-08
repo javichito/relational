@@ -32,15 +32,17 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`Unknown column: ${expression.value}`);
         }
 
+        const effectiveRow = row.isGroup ? row.rows[0] : row;
+
         if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
             const tableInfo = tableColumns[columnIndex];
             const rowKey = tableInfo.tableAlias || tableInfo.tableName;
             const tableData = tables.get(tableInfo.tableName);
             const originalColumnIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === expression.value.toLowerCase());
-            return row[rowKey][originalColumnIndex];
+            return effectiveRow[rowKey][originalColumnIndex];
         }
 
-        return row[columnIndex];
+        return effectiveRow[columnIndex];
     }
 
     if (expression.type === 'SCOPED_IDENTIFIER') {
@@ -58,12 +60,14 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
 
         const rowKey = table.alias || table.tableName;
-        if (row[rowKey]) {
-            return row[rowKey][columnIndex];
+        const effectiveRow = row.isGroup ? row.rows[0] : row;
+
+        if (effectiveRow[rowKey]) {
+            return effectiveRow[rowKey][columnIndex];
         }
 
         if (fromClause.from.type === 'TABLE_REFERENCE') {
-            return row[columnIndex];
+            return effectiveRow[columnIndex];
         }
 
         throw new ValidationError(`Could not find column ${expression.attribute} in table ${expression.table}`);
@@ -122,7 +126,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             }
         } else if (isRelationalOperation) {
             if (!((((typeof left === 'number' || left === null) && (typeof right === 'number' || right === null))
-                    || ((typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null))))) {
+                || ((typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null))))) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers or both must be booleans.`);
             }
         } else if (isLogicalOperation) {
@@ -147,7 +151,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             case TOKEN_TYPES.ASTERISK:
                 return (left === null || right === null) ? null : left * right;
             case TOKEN_TYPES.SLASH:
-                return (left === null || right === null) ? null :  Math.trunc(left / right);
+                return (left === null || right === null) ? null : Math.trunc(left / right);
             case 'AND':
                 if (left === false || right === false) return false;
                 if (left === null || right === null) return null;
@@ -172,6 +176,64 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
     }
 
     if (expression.type === 'FUNCTION_CALL') {
+        if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(expression.functionName)) {
+            if (!row.isGroup) {
+                throw new ValidationError(`Aggregate function ${expression.functionName} must be used with GROUP BY or in an aggregate query.`);
+            }
+
+            const rows = row.rows;
+
+            if (expression.functionName === 'COUNT') {
+                if (expression.arguments.length === 0) { // COUNT() - syntactically invalid usually, but...
+                    throw new ValidationError('COUNT requires an argument');
+                }
+                if (expression.arguments[0].type === 'ASTERISK') {
+                    return rows.length;
+                }
+                // COUNT(expression) - count non-null values
+                const values = rows.map(r => evaluateExpression(tables, expression.arguments[0], r, tableColumns, selectExpressions, fromClause, isOrderBy));
+                return values.filter(v => v !== null).length;
+            }
+
+            if (rows.length === 0) return null; // Standard SQL behavior for empty set (except COUNT, handled above)
+            // Though if rows.length is 0, COUNT(*)=0 handled above.
+            // If we have strict empty group handling (e.g. empty table with no group by), index.js logic handles the "empty row" case?
+
+            const values = rows.map(r => evaluateExpression(tables, expression.arguments[0], r, tableColumns, selectExpressions, fromClause, isOrderBy));
+            const validValues = values.filter(v => v !== null);
+
+            if (expression.functionName === 'SUM') {
+                if (validValues.length === 0) return null;
+                if (validValues.some(v => typeof v !== 'number')) throw new ValidationError('SUM requires numeric values');
+                return validValues.reduce((a, b) => a + b, 0);
+            }
+
+            if (expression.functionName === 'AVG') {
+                if (validValues.length === 0) return null;
+                if (validValues.some(v => typeof v !== 'number')) throw new ValidationError('AVG requires numeric values');
+                return Math.trunc(validValues.reduce((a, b) => a + b, 0) / validValues.length);
+            }
+
+            if (expression.functionName === 'MIN') {
+                if (validValues.length === 0) return null;
+                // Supports numbers and strings/booleans?
+                let min = validValues[0];
+                for (let i = 1; i < validValues.length; i++) {
+                    if (validValues[i] < min) min = validValues[i];
+                }
+                return min;
+            }
+
+            if (expression.functionName === 'MAX') {
+                if (validValues.length === 0) return null;
+                let max = validValues[0];
+                for (let i = 1; i < validValues.length; i++) {
+                    if (validValues[i] > max) max = validValues[i];
+                }
+                return max;
+            }
+        }
+
         const args = expression.arguments.map(arg => evaluateExpression(tables, arg, row, tableColumns, selectExpressions, fromClause, isOrderBy));
         switch (expression.functionName) {
             case 'ABS':

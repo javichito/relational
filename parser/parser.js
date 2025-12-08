@@ -38,6 +38,15 @@ export default class Parser {
                 type: 'WHERE_CLAUSE',
                 expression: this.parseExpression()
             });
+
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'GROUP') {
+            expressions.push(this.parseGroupByClause());
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'HAVING') {
+            expressions.push(this.parseHavingClause());
         }
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ORDER') {
@@ -46,7 +55,7 @@ export default class Parser {
 
         if (
             this.currentToken.type === TOKEN_TYPES.KEYWORD
-                && (this.currentToken.value === 'LIMIT' || this.currentToken.value === 'OFFSET')
+            && (this.currentToken.value === 'LIMIT' || this.currentToken.value === 'OFFSET')
         ) {
             expressions.push(this.parseLimitClause());
         }
@@ -152,6 +161,32 @@ export default class Parser {
             left,
             right,
             condition
+        };
+    }
+
+    parseGroupByClause() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT GROUP
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT BY
+
+        const groupByExpressions = [this.parseExpression()];
+
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            groupByExpressions.push(this.parseExpression());
+        }
+
+        return {
+            type: 'GROUP_BY_CLAUSE',
+            groupByExpressions
+        };
+    }
+
+    parseHavingClause() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT HAVING
+        const expression = this.parseExpression();
+        return {
+            type: 'HAVING_CLAUSE',
+            expression
         };
     }
 
@@ -388,10 +423,15 @@ export default class Parser {
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
         const args = [];
         if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) { // Handle no arguments
-            args.push(this.parseExpression());
-            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
-                this.eat(TOKEN_TYPES.COMMA);
+            if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
+                this.eat(TOKEN_TYPES.ASTERISK);
+                args.push({ type: 'ASTERISK', value: '*' });
+            } else {
                 args.push(this.parseExpression());
+                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    args.push(this.parseExpression());
+                }
             }
         }
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
@@ -515,7 +555,7 @@ export default class Parser {
 
         const expressions = [this.parseInsertIntoRowDefinition()];
 
-        while(this.currentToken.type === TOKEN_TYPES.COMMA) {
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
             expressions.push(this.parseInsertIntoRowDefinition());
         }
@@ -536,7 +576,7 @@ export default class Parser {
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
         const rowExpressions = [this.parseExpression()];
 
-        while(this.currentToken.type === TOKEN_TYPES.COMMA) {
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
             rowExpressions.push(this.parseExpression());
         }

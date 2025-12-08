@@ -1,11 +1,28 @@
 import processFromClause from './processFromClause.js';
 import evaluateExpression from './evaluateExpression.js';
+import processGroupBy from './processGroupBy.js';
+import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 
 const tables = new Map();
 
-export {ValidationError, DivisionByZeroError };
+const hasAggregates = (node) => {
+    if (!node) return false;
+    if (Array.isArray(node)) return node.some(hasAggregates);
+    if (node.type === 'FUNCTION_CALL' && ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(node.functionName)) {
+        return true;
+    }
+    if (node.expression) return hasAggregates(node.expression);
+    if (node.expressions) return hasAggregates(node.expressions);
+    if (node.expressions) return hasAggregates(node.expressions); // handles nested lists if any
+    if (node.left) if (hasAggregates(node.left)) return true;
+    if (node.right) if (hasAggregates(node.right)) return true;
+    if (node.arguments) return hasAggregates(node.arguments);
+    return false;
+};
+
+export { ValidationError, DivisionByZeroError };
 
 export default (ast) => {
     if (ast.type === 'CREATE_TABLE_EXPRESSION') {
@@ -85,12 +102,24 @@ export default (ast) => {
 
             // Validate SELECT expressions against table schema even if table is empty
             if (rows.length === 0) {
-                const dummyRow = {};
-                columns.forEach(c => {
-                    const tableName = c.tableAlias || c.tableName;
-                    if (!dummyRow[tableName]) dummyRow[tableName] = [];
-                    dummyRow[tableName].push(null);
-                });
+                let dummyRow;
+                if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
+                    dummyRow = {};
+                    columns.forEach(c => {
+                        const tableName = c.tableAlias || c.tableName;
+                        if (!dummyRow[tableName]) dummyRow[tableName] = [];
+                        dummyRow[tableName].push(null);
+                    });
+                } else {
+                    dummyRow = columns.map(() => null);
+                }
+
+                const groupByClause = ast.expressions.find(exp => exp.type === 'GROUP_BY_CLAUSE');
+
+                if (groupByClause || hasAggregates(selectExpressions)) {
+                    dummyRow = { isGroup: true, rows: [dummyRow] };
+                }
+
                 for (const selectExp of selectExpressions) {
                     evaluateExpression(tables, selectExp.expression, dummyRow, columns, selectExpressions, fromClause);
                 }
@@ -122,6 +151,99 @@ export default (ast) => {
             });
 
             const orderByClause = ast.expressions.find(exp => exp.type === 'ORDER_BY_CLAUSE');
+            const groupByClause = ast.expressions.find(exp => exp.type === 'GROUP_BY_CLAUSE');
+            const havingClause = ast.expressions.find(exp => exp.type === 'HAVING_CLAUSE');
+            const selectHasAggregates = hasAggregates(selectExpressions);
+
+            if (groupByClause || selectHasAggregates) { // Strict validation if grouping or aggregation is present
+                const groupByExpressions = groupByClause ? groupByClause.groupByExpressions : [];
+
+                // Validate SELECT expressions
+                for (const selectExp of selectExpressions) {
+                    if (!isValidGroupByReference(selectExp.expression, groupByExpressions, columns)) {
+                        // We need a better error message, but getting the name is hard without reconstruction
+                        throw new ValidationError(`Expression not in GROUP BY key`);
+                    }
+                }
+
+                // Validate HAVING clause
+                if (havingClause) {
+                    if (!isValidGroupByReference(havingClause.expression, groupByExpressions, columns)) {
+                        throw new ValidationError(`HAVING clause expression not in GROUP BY key`);
+                    }
+                }
+
+                // Validate ORDER BY clause
+                if (orderByClause) {
+                    for (const orderByExp of orderByClause.orderByExpressions) {
+                        let exprToCheck = orderByExp.expression;
+
+                        // Resolve alias if identifier
+                        if (exprToCheck.type === 'IDENTIFIER') {
+                            const aliasMatch = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === exprToCheck.value.toLowerCase());
+                            if (aliasMatch) {
+                                exprToCheck = aliasMatch.expression;
+                            }
+                        }
+
+                        if (!isValidGroupByReference(exprToCheck, groupByExpressions, columns)) {
+                            throw new ValidationError(`ORDER BY expression not in GROUP BY key`);
+                        }
+                    }
+                }
+            }
+
+            // Validate GROUP BY clause expression against table schema even if table is empty
+            if (groupByClause && rows.length === 0) {
+                const dummyRow = {};
+                columns.forEach(c => {
+                    const tableName = c.tableAlias || c.tableName;
+                    if (!dummyRow[tableName]) dummyRow[tableName] = [];
+                    dummyRow[tableName].push(null);
+                });
+                for (const groupByExp of groupByClause.groupByExpressions) {
+                    evaluateExpression(tables, groupByExp, dummyRow, columns, selectExpressions, fromClause);
+                }
+            }
+
+            // Validate HAVING clause expression against table schema even if table is empty
+            if (havingClause && rows.length === 0) {
+                const dummyRow = { isGroup: true, rows: [] }; // Mock group
+                // We need to populate dummy rows inside so aggregates don't fail or return null effectively
+                // Actually evaluateExpression on aggregates usually runs on rows.
+                // But here we just want to validation column names.
+                // The evaluateExpression for aggregates might fail if we pass empty rows?
+                // Let's create a dummy row structure that mimics a group.
+                // But wait, aggregates inside HAVING need to be validated too.
+                // If we pass a dummy row to evaluateExpression, it validates columns.
+
+                const innerDummyRow = {};
+                columns.forEach(c => {
+                    const tableName = c.tableAlias || c.tableName;
+                    if (!innerDummyRow[tableName]) innerDummyRow[tableName] = [];
+                    innerDummyRow[tableName].push(null);
+                });
+                dummyRow.rows = [innerDummyRow];
+
+                const result = evaluateExpression(tables, havingClause.expression, dummyRow, columns, [], fromClause);
+                if (typeof result !== 'boolean' && result !== null) {
+                    throw new ValidationError(`HAVING clause must evaluate to a boolean, but got ${typeof result}`);
+                }
+            }
+
+            if (groupByClause || selectHasAggregates || (havingClause && hasAggregates(havingClause.expression))) {
+                filteredRows = processGroupBy(filteredRows, groupByClause, tables, columns, selectExpressions, fromClause);
+
+                if (havingClause) {
+                    filteredRows = filteredRows.filter(group => {
+                        const result = evaluateExpression(tables, havingClause.expression, group, columns, [], fromClause);
+                        if (typeof result !== 'boolean' && result !== null) {
+                            throw new ValidationError(`HAVING clause must evaluate to a boolean, but got ${typeof result}`);
+                        }
+                        return result === true;
+                    });
+                }
+            }
 
             // Validate ORDER BY clause expression against table schema even if table is empty
             if (orderByClause && rows.length === 0) {
@@ -178,6 +300,10 @@ export default (ast) => {
 
                 if (limitClause.offset.type === 'LITERAL' && !['NUMBER', 'NULL'].includes(limitClause.offset.dataType)) {
                     throw new ValidationError(`Expected a number or null but got a ${limitClause.offset.dataType}`);
+                }
+
+                if (hasAggregates(limitClause.limit) || hasAggregates(limitClause.offset)) {
+                    throw new ValidationError('Aggregate function cannot be used in LIMIT/OFFSET');
                 }
 
                 if (filteredRows.length) {

@@ -56,7 +56,7 @@ export default class Lexer {
     keywordOrBooleanOrIdentifier() {
         let value = '';
 
-        while(this.currentChar && /[a-zA-Z0-9_]/.test(this.currentChar)) {
+        while (this.currentChar && /[a-zA-Z0-9_]/.test(this.currentChar)) {
             value += this.currentChar;
             this.advance();
         }
@@ -97,6 +97,8 @@ export default class Lexer {
             'ON',
             'USING',
             'NATURAL',
+            'GROUP',
+            'HAVING',
         ]);
 
         if (keywordSet.has(upperValue)) {
@@ -115,7 +117,7 @@ export default class Lexer {
     }
 
     getNextToken() {
-        while(this.position < this.input.length) {
+        while (this.position < this.input.length) {
             this.skipWhitespace();
             this.currentChar = this.input[this.position];
 
@@ -124,7 +126,7 @@ export default class Lexer {
             }
 
             if (/\d/.test(this.currentChar)
-                || (this.currentChar === '-' && /\d/.test(this.input[this.position+1]))) {
+                || (this.currentChar === '-' && /\d/.test(this.input[this.position + 1]))) {
                 return this.number();
             }
 
@@ -156,7 +158,7 @@ export default class Lexer {
                 return this.boolean();
             }
 
-            if(/[a-zA-Z0-9_]/.test(this.currentChar)) {
+            if (/[a-zA-Z0-9_]/.test(this.currentChar)) {
                 return this.keywordOrBooleanOrIdentifier();
             }
 
@@ -181,11 +183,11 @@ export default class Lexer {
             }
 
             if (this.currentChar === '<') {
-                if (this.input[this.position+1] === '>') {
+                if (this.input[this.position + 1] === '>') {
                     this.advance();
                     this.advance();
                     return new Token(TOKEN_TYPES.NOT_EQUAL, '<>');
-                } else if (this.input[this.position+1] === '=') {
+                } else if (this.input[this.position + 1] === '=') {
                     this.advance();
                     this.advance();
                     return new Token(TOKEN_TYPES.LESS_THAN_OR_EQUAL, '<=');
@@ -195,7 +197,7 @@ export default class Lexer {
             }
 
             if (this.currentChar === '>') {
-                if (this.input[this.position+1] === '=') {
+                if (this.input[this.position + 1] === '=') {
                     this.advance();
                     this.advance();
                     return new Token(TOKEN_TYPES.GREATER_THAN_OR_EQUAL, '>=');
