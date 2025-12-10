@@ -40,12 +40,13 @@ export default class Lexer {
 
     string() {
         let value = '';
+        const quoteType = this.currentChar;
         this.advance();// Consume the opening quote
-        while (this.currentChar && this.currentChar !== '"') {
+        while (this.currentChar && this.currentChar !== quoteType) {
             value += this.currentChar;
             this.advance();
         }
-        if (this.currentChar === '"') {
+        if (this.currentChar === quoteType) {
             this.advance(); // Consume the closing quote
         } else {
             throw new Error("Unterminated string literal");
@@ -97,8 +98,10 @@ export default class Lexer {
             'ON',
             'USING',
             'NATURAL',
+            'STRING',
             'GROUP',
             'HAVING',
+            'CHECKPOINT',
         ]);
 
         if (keywordSet.has(upperValue)) {
@@ -151,6 +154,10 @@ export default class Lexer {
             }
 
             if (this.currentChar === '"') {
+                return this.string();
+            }
+
+            if (this.currentChar === "'") {
                 return this.string();
             }
 

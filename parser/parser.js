@@ -600,6 +600,12 @@ export default class Parser {
             ast = this.parseDropStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INSERT') {
             ast = this.parseInsertStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CHECKPOINT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            ast = { type: 'CHECKPOINT_STATEMENT' };
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }

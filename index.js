@@ -13,7 +13,7 @@ const server = net.createServer((socket) => {
 
     socket.setTimeout(socketTimeout);
 
-    socket.on('data', (data) => {
+    socket.on('data', async (data) => {
         message += data.toString().trim();
         console.log(`Received from client ${client}: ${message}`);
 
@@ -29,8 +29,8 @@ const server = net.createServer((socket) => {
                     depth: null
                 });
 
-                response = executeSql(ast);
-            } catch(e) {
+                response = await executeSql(ast);
+            } catch (e) {
                 console.error(e);
                 let errorType = 'parsing_error';
                 if (e instanceof DivisionByZeroError) {

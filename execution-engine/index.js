@@ -24,23 +24,71 @@ const hasAggregates = (node) => {
 
 export { ValidationError, DivisionByZeroError };
 
-export default (ast) => {
-    if (ast.type === 'CREATE_TABLE_EXPRESSION') {
+import path from 'path';
+import { fileURLToPath } from 'url';
+import WalManager from '../storage/WalManager.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const absoluteDataPath = path.join(__dirname, '..', 'data');
+const wal = new WalManager(absoluteDataPath);
+
+// Replay WAL on startup
+await wal.replay((entry) => {
+    try {
+        if (entry.type === 'CREATE_TABLE') {
+            tables.set(
+                entry.tableName,
+                {
+                    columns: entry.columns,
+                    values: []
+                }
+            );
+        } else if (entry.type === 'DROP_TABLE') {
+            tables.delete(entry.tableName);
+        } else if (entry.type === 'INSERT') {
+            const table = tables.get(entry.tableName);
+            if (table) {
+                table.values.push(...entry.rows);
+            }
+        }
+    } catch (e) {
+        console.error('Error replaying WAL entry:', e);
+    }
+});
+
+export default async (ast) => {
+    if (ast.type === 'CHECKPOINT_STATEMENT') {
+        await wal.checkpoint(tables);
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
         if (tables.has(ast.tableName)) {
             throw new ValidationError(`Table ${ast.tableName} already exists`);
         }
 
+        const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
+
+        // Log to WAL first
+        await wal.log({
+            type: 'CREATE_TABLE',
+            tableName: ast.tableName,
+            columns: columns
+        });
+
         tables.set(
             ast.tableName,
             {
-                columns: ast.expressions
-                    .filter(exp => exp.type === 'COLUMN_DEFINITION'),
+                columns: columns,
                 values: []
             }
         );
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         if (tables.has(ast.tableName)) {
+            // Log to WAL first
+            await wal.log({
+                type: 'DROP_TABLE',
+                tableName: ast.tableName
+            });
             tables.delete(ast.tableName);
         } else {
             if (!ast.expressions.find(e => e.type === 'IF_DEFINITION')) {
@@ -84,6 +132,13 @@ export default (ast) => {
                         throw new ValidationError(`Cannot insert ${valueType} into STRING column ${table.columns[i].name}`);
                     }
                 }
+            });
+
+            // Log to WAL first
+            await wal.log({
+                type: 'INSERT',
+                tableName: ast.tableName,
+                rows: rows
             });
 
             table.values.push(...rows);
