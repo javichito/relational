@@ -11,5 +11,13 @@
     "exports": "./index.js",
     "engines": {
         "node": ">=24.11.1"
+    },
+    "scripts": {
+        "lint": "eslint ."
+    },
+    "devDependencies": {
+        "@eslint/js": "^9.39.1",
+        "eslint": "^9.39.1",
+        "globals": "^16.5.0"
     }
 }

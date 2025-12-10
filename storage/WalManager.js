@@ -117,6 +117,7 @@ export default class WalManager {
             (async () => {
                 try {
                     for (const table of snapshotData) {
+                        // eslint-disable-next-line no-await-in-loop
                         await write({
                             type: 'CREATE_TABLE',
                             tableName: table.tableName,
@@ -127,6 +128,7 @@ export default class WalManager {
                         const CHUNK_SIZE = 1000;
                         for (let i = 0; i < table.values.length; i += CHUNK_SIZE) {
                             const chunk = table.values.slice(i, i + CHUNK_SIZE);
+                            // eslint-disable-next-line no-await-in-loop
                             await write({
                                 type: 'INSERT',
                                 tableName: table.tableName,

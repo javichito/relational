@@ -7,7 +7,7 @@ const processFromClause = (fromClause, tables) => {
         const tableName = fromClause.from.tableName;
 
         if (!tables.has(tableName)) {
-            throw new ValidationError(`Table ${tableName} doesn\'t exist`);
+            throw new ValidationError(`Table ${tableName} doesn't exist`);
         }
 
         const table = tables.get(tableName);

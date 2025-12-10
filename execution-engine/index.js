@@ -92,7 +92,7 @@ export default async (ast) => {
             tables.delete(ast.tableName);
         } else {
             if (!ast.expressions.find(e => e.type === 'IF_DEFINITION')) {
-                throw new ValidationError(`Table ${ast.tableName} doesn\'t exist`);
+                throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
             }
         }
         return `{"status":"ok"}\0`;
@@ -143,7 +143,7 @@ export default async (ast) => {
 
             table.values.push(...rows);
         } else {
-            throw new ValidationError(`Table ${ast.tableName} doesn\'t exist`);
+            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
         }
 
         return `{"status":"ok"}\0`;
