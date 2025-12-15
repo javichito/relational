@@ -52,10 +52,28 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`Unknown table: ${expression.table}`);
         }
 
-        const tableData = tables.get(table.tableName);
-        const columnIndex = tableData.columns.findIndex(col => col.name.toLowerCase() === expression.attribute.toLowerCase());
+        // Look up the column in the provided tableColumns (which has correct metadata)
+        const tableKey = table.alias || table.tableName;
+        const matchingColumns = tableColumns.filter(col =>
+            col.name.toLowerCase() === expression.attribute.toLowerCase() &&
+            (col.tableAlias ? col.tableAlias === tableKey : col.tableName === tableKey)
+        );
 
-        if (columnIndex === -1) {
+        if (matchingColumns.length === 0) {
+            throw new ValidationError(`Unknown column: ${expression.attribute}`);
+        }
+
+        if (matchingColumns.length > 1) {
+            throw new ValidationError(`Column reference '${expression.attribute}' is ambiguous`);
+        }
+
+        // Get the actual table data to find the column's index WITHIN that table
+        const tableData = tables.get(table.tableName);
+        const columnIndexInTable = tableData.columns.findIndex(col =>
+            col.name.toLowerCase() === expression.attribute.toLowerCase()
+        );
+
+        if (columnIndexInTable === -1) {
             throw new ValidationError(`Unknown column: ${expression.attribute}`);
         }
 
@@ -63,11 +81,12 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const effectiveRow = row.isGroup ? row.rows[0] : row;
 
         if (effectiveRow[rowKey]) {
-            return effectiveRow[rowKey][columnIndex];
+            // Use the table-relative column index, not the global combined columns index
+            return effectiveRow[rowKey][columnIndexInTable];
         }
 
         if (fromClause.from.type === 'TABLE_REFERENCE') {
-            return effectiveRow[columnIndex];
+            return effectiveRow[columnIndexInTable];
         }
 
         throw new ValidationError(`Could not find column ${expression.attribute} in table ${expression.table}`);

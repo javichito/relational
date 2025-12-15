@@ -102,6 +102,12 @@ export default class Lexer {
             'GROUP',
             'HAVING',
             'CHECKPOINT',
+            'UPDATE',
+            'SET',
+            'DEFAULT',
+            'RETURNING',
+            'OLD',
+            'NEW',
         ]);
 
         if (keywordSet.has(upperValue)) {

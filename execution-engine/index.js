@@ -50,6 +50,15 @@ await wal.replay((entry) => {
             if (table) {
                 table.values.push(...entry.rows);
             }
+        } else if (entry.type === 'UPDATE') {
+            const table = tables.get(entry.tableName);
+            if (table) {
+                for (const update of entry.updates) {
+                    if (update.index >= 0 && update.index < table.values.length) {
+                        table.values[update.index] = update.row;
+                    }
+                }
+            }
         }
     } catch (e) {
         console.error('Error replaying WAL entry:', e);
@@ -144,6 +153,197 @@ export default async (ast) => {
             table.values.push(...rows);
         } else {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        }
+
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'UPDATE_STATEMENT') {
+        const tableName = ast.table.tableName;
+        if (!tables.has(tableName)) {
+            throw new ValidationError(`Table ${tableName} doesn't exist`);
+        }
+        const table = tables.get(tableName);
+        const tableAlias = ast.table.alias || tableName;
+
+        // 1. Prepare FROM context if exists
+        let fromData = { rows: [], columns: [] };
+        if (ast.from) {
+            fromData = processFromClause(ast.from, tables);
+        }
+
+        const updates = [];
+        const returningRows = [];
+        const returningCols = [];
+
+        // 2. Iterate over target table rows
+        for (let i = 0; i < table.values.length; i++) {
+            const row = table.values[i];
+
+            // 3. Build context for WHERE clause
+            // If FROM is present, we try to match the row with FROM data
+            // Standard SQL: The target table row acts as part of the join
+            // Implementation: We iterate FROM data to find a match that satisfies WHERE
+            // If no FROM, we just have one context (the row itself)
+
+            let shouldUpdate = false;
+            let contextRow = null;
+            let evaluationFromClause = null; // Will be set based on whether FROM exists
+            // contextRow is the combined row used for SET and WHERE evaluation
+            // For simple update: { [alias]: row }
+            // For JOIN update: { [alias]: row, ...fromRow }
+
+            if (ast.from) {
+                // Process FROM clause to get joined data
+                const fromData = processFromClause(ast.from, tables);
+
+                // Create a synthetic fromClause for evaluateExpression that includes both tables
+                // This allows scoped identifiers like t1.id and t2.user_id to be resolved
+                evaluationFromClause = {
+                    from: {
+                        type: 'JOIN_CLAUSE',
+                        joinType: 'INNER JOIN',
+                        left: { type: 'TABLE_REFERENCE', tableName, alias: ast.table.alias },
+                        right: ast.from.from,
+                        condition: null
+                    }
+                };
+
+                // 3. Iterate target rows and join with FROM data
+                for (const joinRow of fromData.rows) {
+                    // Get the FROM table's alias or name for the row key
+                    const fromTableKey = ast.from.from.alias || ast.from.from.tableName;
+                    const combinedRow = {
+                        [tableAlias]: row,
+                        [fromTableKey]: joinRow  // Wrap the joinRow with its table key
+                    };
+
+                    // Filter columns + FROM columns
+                    const combinedColumns = [
+                        ...table.columns.map(c => ({ ...c, tableName, tableAlias })),
+                        ...fromData.columns
+                    ];
+
+                    if (ast.where) {
+                        const conditionResult = evaluateExpression(tables, ast.where.expression, combinedRow, combinedColumns, [], evaluationFromClause);
+                        if (conditionResult) {
+                            shouldUpdate = true;
+                            contextRow = combinedRow;
+                            break; // Update based on first match? (Postgres behavior usually non-deterministic if multiple matches, update once)
+                        }
+                    } else {
+                        // No WHERE, but FROM implies cross product?
+                        // Usually UPDATE t1 FROM t2 sets t1 based on t2.
+                        // If no WHERE, it updates t1 with first row of t2?
+                        shouldUpdate = true;
+                        contextRow = combinedRow;
+                        break;
+                    }
+                }
+            } else {
+                // No FROM clause - pass row directly as array
+                const combinedColumns = table.columns.map(c => ({ ...c, tableName, tableAlias }));
+                // Create a minimal fromClause for error messages
+                evaluationFromClause = {
+                    from: { type: 'TABLE_REFERENCE', tableName, alias: ast.table.alias }
+                };
+
+                if (ast.where) {
+                    // Pass row directly (it's an array), not wrapped in table scope
+                    const conditionResult = evaluateExpression(tables, ast.where.expression, row, combinedColumns, [], evaluationFromClause);
+                    if (conditionResult) {
+                        shouldUpdate = true;
+                        contextRow = row; // Store the row directly
+                    }
+                } else {
+                    shouldUpdate = true;
+                    contextRow = row;
+                }
+            }
+
+            if (shouldUpdate) {
+                // 4. Calculate new values
+                const newRow = [...row]; // Clone the array properly
+
+                // Context for SET evaluation
+                // We need columns from target table + FROM table
+                let combinedColumns = table.columns.map(c => ({ ...c, tableName, tableAlias }));
+                if (ast.from) {
+                    combinedColumns = [...combinedColumns, ...fromData.columns];
+                }
+
+                for (const update of ast.updates) {
+                    const colName = update.column;
+                    const colIndex = table.columns.findIndex(c => c.name === colName);
+                    if (colIndex === -1) {
+                        throw new ValidationError(`Column ${colName} does not exist in table ${tableName}`);
+                    }
+                    const colDef = table.columns[colIndex];
+
+                    let newValue;
+                    if (update.value.type === 'DEFAULT') {
+                        newValue = null; // Basic DEFAULT support
+                    } else {
+                        newValue = evaluateExpression(tables, update.value, contextRow, combinedColumns, [], evaluationFromClause);
+                    }
+
+                    // Simple type check (can be expanded)
+                    if (colDef.dataType === 'INTEGER' && typeof newValue !== 'number' && newValue !== null) {
+                        // Attempt parse or throw? strict for now
+                        throw new ValidationError(`Invalid type for ${colName}`);
+                    }
+
+                    newRow[colIndex] = newValue; // Update by index, not by name
+                }
+
+                updates.push({ index: i, row: newRow });
+
+                if (ast.returning) {
+                    // Support RETURNING - use same row context as SET evaluation
+                    // For UPDATE without FROM: newRow is array, pass directly
+                    // For UPDATE with FROM: need wrapped context
+                    const returnRowContext = ast.from ? { [tableAlias]: newRow } : newRow;
+                    const row = [];
+
+                    ast.returning.forEach(exp => {
+                        const val = evaluateExpression(tables, exp.expression, returnRowContext, combinedColumns, [], evaluationFromClause);
+                        const name = exp.alias ? exp.alias.value : (exp.expression.type === 'IDENTIFIER' ? exp.expression.value : '?column?');
+
+                        returningCols.push(name);
+
+                        if (exp.expression.type === 'ASTERISK') {
+                            table.columns.forEach((_col, idx) => {
+                                row.push(newRow[idx]);
+                            });
+                        } else {
+                            row.push(val);
+                        }
+                    });
+
+                    returningRows.push(row);
+                }
+            }
+        }
+
+        if (updates.length > 0) {
+            // 5. WAL Log
+            await wal.log({
+                type: 'UPDATE',
+                tableName: tableName,
+                updates: updates
+            });
+
+            // 6. Apply to memory
+            for (const update of updates) {
+                table.values[update.index] = update.row;
+            }
+        }
+
+        if (ast.returning) {
+            const response = {
+                status: 'ok',
+                rows: returningRows,
+                column_names: returningCols
+            };
+            return `${JSON.stringify(response)}\0`;
         }
 
         return `{"status":"ok"}\0`;
@@ -395,7 +595,7 @@ export default async (ast) => {
                     if (!Array.isArray(row)) {
                         row = [row];
                     }
-                    return '[' + row.map(value => value ?? 'null').join(', ') + ']'
+                    return '[' + row.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(value)).join(', ') + ']'
                 })
                 .join(', ');
 
@@ -406,7 +606,7 @@ export default async (ast) => {
                 .filter(exp => exp.alias)
                 .map(exp => `"${exp.alias.value}"`);
             const columnNamesStr = columnNames.join(', ');
-            const result = values.map(value => value === null ? 'null' : value).join(', ');
+            const result = values.map(value => value === null ? 'null' : JSON.stringify(value)).join(', ');
 
             return `{"status":"ok","rows":[[${result}]],"column_names":[${columnNamesStr}]}\0`;
         }
