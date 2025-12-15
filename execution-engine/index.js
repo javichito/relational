@@ -305,9 +305,11 @@ export default async (ast) => {
 
                     ast.returning.forEach(exp => {
                         const val = evaluateExpression(tables, exp.expression, returnRowContext, combinedColumns, [], evaluationFromClause);
-                        const name = exp.alias ? exp.alias.value : (exp.expression.type === 'IDENTIFIER' ? exp.expression.value : '?column?');
 
-                        returningCols.push(name);
+                        if (i === 0) {
+                            const name = exp.alias ? exp.alias.value : (exp.expression.type === 'IDENTIFIER' ? exp.expression.value : '?column?');
+                            returningCols.push(name);
+                        }
 
                         if (exp.expression.type === 'ASTERISK') {
                             table.columns.forEach((_col, idx) => {
