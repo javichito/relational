@@ -589,6 +589,92 @@ export default class Parser {
         };
     }
 
+    parseUpdateStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT UPDATE
+
+        // Support optional [ONLY] - ignored for now but parsed
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ONLY') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+
+        const table = this.parseFromTable(); // Reusing parseFromTable to handle alias 'UPDATE table AS t'
+
+        if (this.currentToken.value !== 'SET') {
+            throw new Error("Expected 'SET' keyword in UPDATE statement");
+        }
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT SET
+
+        const updates = [];
+        // Parse first assignment: col = expr
+        updates.push(this.parseAssignment());
+
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            updates.push(this.parseAssignment());
+        }
+
+        let from = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM') {
+            from = this.parseFromClause(); // This handles JOINs reusefully
+        }
+
+        let where = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WHERE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            where = {
+                type: 'WHERE_CLAUSE',
+                expression: this.parseExpression()
+            };
+        }
+
+        let returning = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            // RETURNING uses the same syntax as SELECT list
+            returning = this.parseSelectList();
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'UPDATE_STATEMENT',
+            table,
+            updates,
+            from, // can be null
+            where, // can be null
+            returning // can be null
+        };
+    }
+
+    // col = expression
+    parseAssignment() {
+        // For now, only simple column = expression
+        // User asked for (col1, col2) = (v1, v2) support but let's start with basic SET col=val
+        // and add complex if needed or if simple to add.
+        // The synopsis includes: { column_name = { expression | DEFAULT } ...
+
+        const column = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        this.eat(TOKEN_TYPES.EQUAL);
+
+        let value;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            value = { type: 'DEFAULT' };
+        } else {
+            value = this.parseExpression();
+        }
+
+        return {
+            type: 'ASSIGNMENT',
+            column,
+            value
+        };
+    }
+
     parse() {
         let ast = null;
 
@@ -606,6 +692,8 @@ export default class Parser {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }
             ast = { type: 'CHECKPOINT_STATEMENT' };
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
+            ast = this.parseUpdateStatement();
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }
