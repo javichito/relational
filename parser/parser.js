@@ -271,6 +271,14 @@ export default class Parser {
     }
 
     parseSelectExpression() {
+        if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
+            this.eat(TOKEN_TYPES.ASTERISK);
+            return {
+                type: 'SELECT_EXPRESSION',
+                expression: { type: 'ASTERISK', value: '*' }
+            };
+        }
+
         const expression = this.parseExpression();
         let alias = null;
 
@@ -648,6 +656,39 @@ export default class Parser {
         };
     }
 
+    parseBeginStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT BEGIN
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'WORK' || this.currentToken.value === 'TRANSACTION')) {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'BEGIN_TRANSACTION' };
+    }
+
+    parseCommitStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT COMMIT
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'WORK' || this.currentToken.value === 'TRANSACTION')) {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'COMMIT_TRANSACTION' };
+    }
+
+    parseRollbackStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT ROLLBACK
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'WORK' || this.currentToken.value === 'TRANSACTION')) {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'ROLLBACK_TRANSACTION' };
+    }
+
     // col = expression
     parseAssignment() {
         // For now, only simple column = expression
@@ -694,6 +735,12 @@ export default class Parser {
             ast = { type: 'CHECKPOINT_STATEMENT' };
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
             ast = this.parseUpdateStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'BEGIN') {
+            ast = this.parseBeginStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'COMMIT') {
+            ast = this.parseCommitStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ROLLBACK') {
+            ast = this.parseRollbackStatement();
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }

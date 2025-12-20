@@ -32,41 +32,118 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const absoluteDataPath = path.join(__dirname, '..', 'data');
 const wal = new WalManager(absoluteDataPath);
 
-// Replay WAL on startup
-await wal.replay((entry) => {
-    try {
-        if (entry.type === 'CREATE_TABLE') {
-            tables.set(
-                entry.tableName,
-                {
-                    columns: entry.columns,
-                    values: []
-                }
-            );
-        } else if (entry.type === 'DROP_TABLE') {
-            tables.delete(entry.tableName);
-        } else if (entry.type === 'INSERT') {
-            const table = tables.get(entry.tableName);
-            if (table) {
-                table.values.push(...entry.rows);
+const applyWalEntry = (entry) => {
+    if (entry.type === 'TRANSACTION') {
+        for (const write of entry.writes) {
+            applyWalEntry(write);
+        }
+        return;
+    }
+
+    if (entry.type === 'CREATE_TABLE') {
+        tables.set(
+            entry.tableName,
+            {
+                columns: entry.columns,
+                values: []
             }
-        } else if (entry.type === 'UPDATE') {
-            const table = tables.get(entry.tableName);
-            if (table) {
-                for (const update of entry.updates) {
-                    if (update.index >= 0 && update.index < table.values.length) {
-                        table.values[update.index] = update.row;
-                    }
+        );
+    } else if (entry.type === 'DROP_TABLE') {
+        tables.delete(entry.tableName);
+    } else if (entry.type === 'INSERT') {
+        const table = tables.get(entry.tableName);
+        if (table) {
+            table.values.push(...entry.rows);
+        }
+    } else if (entry.type === 'UPDATE') {
+        const table = tables.get(entry.tableName);
+        if (table) {
+            for (const update of entry.updates) {
+                if (update.index >= 0 && update.index < table.values.length) {
+                    table.values[update.index] = update.row;
                 }
             }
         }
+    }
+};
+
+// Replay WAL on startup
+await wal.replay((entry) => {
+    try {
+        applyWalEntry(entry);
     } catch (e) {
         console.error('Error replaying WAL entry:', e);
     }
 });
 
-export default async (ast) => {
-    if (ast.type === 'CHECKPOINT_STATEMENT') {
+import Mutex from '../utils/Mutex.js';
+const commitMutex = new Mutex();
+
+export default async (ast, session = null) => {
+    if (session && session.transaction && ['CREATE_TABLE_EXPRESSION', 'DROP_TABLE_EXPRESSION', 'CHECKPOINT_STATEMENT'].includes(ast.type)) {
+        throw new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
+    }
+
+    if (ast.type === 'BEGIN_TRANSACTION') {
+        if (session && session.transaction) {
+            throw new ValidationError('Transaction already in progress');
+        }
+        if (session) {
+            session.transaction = { writes: [] };
+        }
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'COMMIT_TRANSACTION') {
+        if (!session || !session.transaction) {
+            throw new ValidationError('No active transaction');
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            // OCC Validation
+            for (const write of session.transaction.writes) {
+                if (write.type === 'UPDATE') {
+                    const table = tables.get(write.tableName);
+                    if (!table) throw new ValidationError(`Table ${write.tableName} dropped during transaction`); // Should not happen if DDL locked out
+
+                    for (const update of write.updates) {
+                        const currentRow = table.values[update.index];
+                        if (currentRow !== update.oldRow) {
+                            session.transaction = null; // Abort
+                            throw new ValidationError('Serialization Error: Concurrent update detected');
+                        }
+                    }
+                }
+            }
+
+            // Persist to WAL
+            if (session.transaction.writes.length > 0) {
+                await wal.log({
+                    type: 'TRANSACTION',
+                    writes: session.transaction.writes
+                });
+            }
+
+            // Apply to Memory
+            for (const write of session.transaction.writes) {
+                const table = tables.get(write.tableName);
+                if (write.type === 'INSERT') {
+                    table.values.push(...write.rows);
+                } else if (write.type === 'UPDATE') {
+                    for (const update of write.updates) {
+                        table.values[update.index] = update.row;
+                    }
+                }
+            }
+
+            session.transaction = null;
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'ROLLBACK_TRANSACTION') {
+        if (!session || !session.transaction) {
+            throw new ValidationError('No active transaction');
+        }
+        session.transaction = null;
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'CHECKPOINT_STATEMENT') {
         await wal.checkpoint(tables);
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
@@ -143,14 +220,22 @@ export default async (ast) => {
                 }
             });
 
-            // Log to WAL first
-            await wal.log({
-                type: 'INSERT',
-                tableName: ast.tableName,
-                rows: rows
-            });
+            if (session && session.transaction) {
+                session.transaction.writes.push({
+                    type: 'INSERT',
+                    tableName: ast.tableName,
+                    rows: rows
+                });
+            } else {
+                // Log to WAL first
+                await wal.log({
+                    type: 'INSERT',
+                    tableName: ast.tableName,
+                    rows: rows
+                });
 
-            table.values.push(...rows);
+                table.values.push(...rows);
+            }
         } else {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
         }
@@ -294,7 +379,7 @@ export default async (ast) => {
                     newRow[colIndex] = newValue; // Update by index, not by name
                 }
 
-                updates.push({ index: i, row: newRow });
+                updates.push({ index: i, row: newRow, oldRow: row });
 
                 if (ast.returning) {
                     // Support RETURNING - use same row context as SET evaluation
@@ -326,16 +411,24 @@ export default async (ast) => {
         }
 
         if (updates.length > 0) {
-            // 5. WAL Log
-            await wal.log({
-                type: 'UPDATE',
-                tableName: tableName,
-                updates: updates
-            });
+            if (session && session.transaction) {
+                session.transaction.writes.push({
+                    type: 'UPDATE',
+                    tableName: tableName,
+                    updates: updates
+                });
+            } else {
+                // 5. WAL Log
+                await wal.log({
+                    type: 'UPDATE',
+                    tableName: tableName,
+                    updates: updates
+                });
 
-            // 6. Apply to memory
-            for (const update of updates) {
-                table.values[update.index] = update.row;
+                // 6. Apply to memory
+                for (const update of updates) {
+                    table.values[update.index] = update.row;
+                }
             }
         }
 
@@ -355,7 +448,24 @@ export default async (ast) => {
         if (fromClause) {
             const { columns, rows } = processFromClause(fromClause, tables);
 
-            const selectExpressions = ast.expressions.filter(exp => exp.type === 'SELECT_EXPRESSION');
+            const rawSelectExpressions = ast.expressions.filter(exp => exp.type === 'SELECT_EXPRESSION');
+            const selectExpressions = [];
+            for (const exp of rawSelectExpressions) {
+                if (exp.expression.type === 'ASTERISK') {
+                    columns.forEach(col => {
+                        selectExpressions.push({
+                            type: 'SELECT_EXPRESSION',
+                            expression: {
+                                type: 'SCOPED_IDENTIFIER',
+                                table: col.tableAlias || col.tableName,
+                                attribute: col.name
+                            }
+                        });
+                    });
+                } else {
+                    selectExpressions.push(exp);
+                }
+            }
 
             // Validate SELECT expressions against table schema even if table is empty
             if (rows.length === 0) {
