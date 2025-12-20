@@ -29,7 +29,11 @@ const server = net.createServer((socket) => {
                     depth: null
                 });
 
-                response = await executeSql(ast);
+                if (!socket.session) {
+                    socket.session = { transaction: null };
+                }
+
+                response = await executeSql(ast, socket.session);
             } catch (e) {
                 console.error(e);
                 let errorType = 'parsing_error';

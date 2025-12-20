@@ -108,6 +108,11 @@ export default class Lexer {
             'RETURNING',
             'OLD',
             'NEW',
+            'BEGIN',
+            'COMMIT',
+            'ROLLBACK',
+            'WORK',
+            'TRANSACTION',
         ]);
 
         if (keywordSet.has(upperValue)) {
