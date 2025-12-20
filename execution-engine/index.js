@@ -125,6 +125,10 @@ export default async (ast, session = null) => {
             // Apply to Memory
             for (const write of session.transaction.writes) {
                 const table = tables.get(write.tableName);
+                if (!table) {
+                    throw new ValidationError(`Critical Error: Table ${write.tableName} missing during commit application`);
+                }
+
                 if (write.type === 'INSERT') {
                     table.values.push(...write.rows);
                 } else if (write.type === 'UPDATE') {
