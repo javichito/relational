@@ -13,11 +13,13 @@
         "node": ">=24.11.1"
     },
     "scripts": {
-        "lint": "eslint ."
+        "lint": "eslint .",
+        "tests": "NODE_OPTIONS=--experimental-vm-modules jest --runInBand"
     },
     "devDependencies": {
         "@eslint/js": "^9.39.1",
         "eslint": "^9.39.1",
-        "globals": "^16.5.0"
+        "globals": "^16.5.0",
+        "jest": "^30.0.0"
     }
 }
