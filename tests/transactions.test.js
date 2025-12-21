@@ -1,96 +1,10 @@
-import { spawn } from 'child_process';
-import net from 'net';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { jest } from '@jest/globals';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SERVER_PATH = path.resolve(__dirname, '../index.js');
-const NODE_PATH = process.execPath;
-const PORT = 3003;
-const DATA_DIR = path.join(__dirname, '../data');
-
-// Persistent Client
-class Client {
-    constructor() {
-        this.socket = new net.Socket();
-        this.buffer = '';
-    }
-
-    connect() {
-        return new Promise((resolve, reject) => {
-            this.socket.connect(PORT, '127.0.0.1', () => resolve());
-            this.socket.on('error', (err) => {
-                // reject(err); // Don't reject on error listener immediately if we want to handle it in query? 
-                // Actually for connect() we should reject.
-            });
-            this.socket.on('data', (data) => {
-                this.buffer += data.toString();
-                if (this.buffer.endsWith('\0')) {
-                    const response = this.buffer.slice(0, -1);
-                    this.buffer = '';
-                    if (this.resolve) {
-                        const res = this.resolve;
-                        this.resolve = null;
-                        res(JSON.parse(response));
-                    }
-                }
-            });
-        });
-    }
-
-    query(sql) {
-        return new Promise((resolve, reject) => {
-            this.resolve = resolve;
-            this.socket.write(sql + '\0', (err) => {
-                if (err) reject(err);
-            });
-        });
-    }
-
-    close() {
-        this.socket.destroy();
-    }
-}
-
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+import { startServer, stopServer, Client } from './testUtils.js';
 
 describe('Transactions', () => {
     let server;
 
     beforeAll(async () => {
-        // Cleanup
-        if (fs.existsSync(DATA_DIR)) fs.rmSync(DATA_DIR, { recursive: true, force: true });
-
-        // Start Server
-        server = spawn(NODE_PATH, [SERVER_PATH], {
-            env: { ...process.env, PORT: PORT.toString() },
-            stdio: ['ignore', 'pipe', 'pipe']
-        });
-
-        server.stdout.on('data', d => { }); // consume stdout
-        server.stderr.on('data', d => console.error(`[SERVER ERR] ${d.toString().trim()}`));
-
-        // Wait for server to be ready
-        let connected = false;
-        for (let i = 0; i < 20; i++) {
-            try {
-                const sock = new net.Socket();
-                await new Promise((resolve, reject) => {
-                    sock.connect(PORT, '127.0.0.1', () => {
-                        sock.end();
-                        resolve();
-                    });
-                    sock.on('error', reject);
-                });
-                connected = true;
-                break;
-            } catch (e) {
-                await sleep(200);
-            }
-        }
-        if (!connected) throw new Error("Server failed to start");
+        server = await startServer(true); // true = clean data dir
 
         // Initial setup
         const client = new Client();
@@ -102,8 +16,7 @@ describe('Transactions', () => {
     }, 10000);
 
     afterAll(() => {
-        if (server) server.kill();
-        // if (fs.existsSync(DATA_DIR)) fs.rmSync(DATA_DIR, { recursive: true, force: true });
+        stopServer(server);
     });
 
     test('Rollback should revert changes', async () => {
