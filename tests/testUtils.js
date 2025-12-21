@@ -19,9 +19,10 @@ export class Client {
     }
 
     connect() {
-        return new Promise((resolve, _reject) => {
+        return new Promise((resolve, reject) => {
             this.socket.connect(PORT, '127.0.0.1', () => resolve());
-            this.socket.on('error', (_err) => {
+            this.socket.on('error', (err) => {
+                reject(err);
             });
             this.socket.on('data', (data) => {
                 this.buffer += data.toString();
