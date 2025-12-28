@@ -4,6 +4,8 @@ import processGroupBy from './processGroupBy.js';
 import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
+import { LSMTree } from '../storage/lsm/LSMTree.js';
+import { randomUUID } from 'crypto';
 
 const tables = new Map();
 
@@ -15,7 +17,6 @@ const hasAggregates = (node) => {
     }
     if (node.expression) return hasAggregates(node.expression);
     if (node.expressions) return hasAggregates(node.expressions);
-    if (node.expressions) return hasAggregates(node.expressions); // handles nested lists if any
     if (node.left) if (hasAggregates(node.left)) return true;
     if (node.right) if (hasAggregates(node.right)) return true;
     if (node.arguments) return hasAggregates(node.arguments);
@@ -26,55 +27,31 @@ export { ValidationError, DivisionByZeroError };
 
 import path from 'path';
 import { fileURLToPath } from 'url';
-import WalManager from '../storage/WalManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const absoluteDataPath = path.join(__dirname, '..', 'data');
-const wal = new WalManager(absoluteDataPath);
 
-const applyWalEntry = (entry) => {
-    if (entry.type === 'TRANSACTION') {
-        for (const write of entry.writes) {
-            applyWalEntry(write);
-        }
-        return;
-    }
+// Initialize LSM Tree
+const lsm = new LSMTree(absoluteDataPath);
+await lsm.open();
 
-    if (entry.type === 'CREATE_TABLE') {
-        tables.set(
-            entry.tableName,
-            {
-                columns: entry.columns,
-                values: []
-            }
-        );
-    } else if (entry.type === 'DROP_TABLE') {
-        tables.delete(entry.tableName);
-    } else if (entry.type === 'INSERT') {
-        const table = tables.get(entry.tableName);
-        if (table) {
-            table.values.push(...entry.rows);
-        }
-    } else if (entry.type === 'UPDATE') {
-        const table = tables.get(entry.tableName);
-        if (table) {
-            for (const update of entry.updates) {
-                if (update.index >= 0 && update.index < table.values.length) {
-                    table.values[update.index] = update.row;
-                }
-            }
-        }
-    }
-};
-
-// Replay WAL on startup
-await wal.replay((entry) => {
+// Load Schemas from LSM on startup
+{
     try {
-        applyWalEntry(entry);
+        for await (const entry of lsm.scan('schema:', 'schema:~')) {
+            const tableName = entry.key.split(':')[1];
+            if (entry.value && entry.value.columns) {
+                tables.set(tableName, {
+                    columns: entry.value.columns,
+                });
+            } else {
+                console.error(`Warning: Schema for ${tableName} is malformed`, entry.value);
+            }
+        }
     } catch (e) {
-        console.error('Error replaying WAL entry:', e);
+        console.error("Error loading schemas:", e);
     }
-});
+}
 
 import Mutex from '../utils/Mutex.js';
 const commitMutex = new Mutex();
@@ -83,6 +60,8 @@ export default async (ast, session = null) => {
     if (session && session.transaction && ['CREATE_TABLE_EXPRESSION', 'DROP_TABLE_EXPRESSION', 'CHECKPOINT_STATEMENT'].includes(ast.type)) {
         throw new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
     }
+
+
 
     if (ast.type === 'BEGIN_TRANSACTION') {
         if (session && session.transaction) {
@@ -98,46 +77,30 @@ export default async (ast, session = null) => {
         }
 
         return await commitMutex.runExclusive(async () => {
-            // OCC Validation
+            const entries = [];
             for (const write of session.transaction.writes) {
-                if (write.type === 'UPDATE') {
-                    const table = tables.get(write.tableName);
-                    if (!table) throw new ValidationError(`Table ${write.tableName} dropped during transaction`); // Should not happen if DDL locked out
-
-                    for (const update of write.updates) {
-                        const currentRow = table.values[update.index];
-                        if (currentRow !== update.oldRow) {
-                            session.transaction = null; // Abort
-                            throw new ValidationError('Serialization Error: Concurrent update detected');
-                        }
-                    }
-                }
-            }
-
-            // Persist to WAL
-            if (session.transaction.writes.length > 0) {
-                await wal.log({
-                    type: 'TRANSACTION',
-                    writes: session.transaction.writes
-                });
-            }
-
-            // Apply to Memory
-            for (const write of session.transaction.writes) {
-                const table = tables.get(write.tableName);
-                if (!table) {
-                    throw new ValidationError(`Critical Error: Table ${write.tableName} missing during commit application`);
-                }
-
                 if (write.type === 'INSERT') {
-                    table.values.push(...write.rows);
+                    for (const row of write.rows) {
+                        const key = `row:${write.tableName}:${randomUUID()}`;
+                        entries.push({ type: 'put', key, value: row });
+                    }
                 } else if (write.type === 'UPDATE') {
                     for (const update of write.updates) {
-                        table.values[update.index] = update.row;
+                        // OCC Validation
+                        // eslint-disable-next-line no-await-in-loop
+                        const currentVal = await lsm.get(update.key);
+                        // JSON stringify comparison
+                        if (JSON.stringify(currentVal) !== JSON.stringify(update.oldRow)) {
+                            session.transaction = null;
+                            throw new ValidationError('Serialization Error: Concurrent update detected');
+                        }
+                        entries.push({ type: 'put', key: update.key, value: update.row });
                     }
                 }
             }
-
+            if (entries.length > 0) {
+                await lsm.batch(entries);
+            }
             session.transaction = null;
             return `{"status":"ok"}\0`;
         });
@@ -148,37 +111,25 @@ export default async (ast, session = null) => {
         session.transaction = null;
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CHECKPOINT_STATEMENT') {
-        await wal.checkpoint(tables);
+        await lsm.checkpoint();
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
         if (tables.has(ast.tableName)) {
             throw new ValidationError(`Table ${ast.tableName} already exists`);
         }
-
         const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
-
-        // Log to WAL first
-        await wal.log({
-            type: 'CREATE_TABLE',
-            tableName: ast.tableName,
-            columns: columns
-        });
-
-        tables.set(
-            ast.tableName,
-            {
-                columns: columns,
-                values: []
-            }
-        );
+        await lsm.put(`schema:${ast.tableName}`, { columns });
+        tables.set(ast.tableName, { columns: columns });
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         if (tables.has(ast.tableName)) {
-            // Log to WAL first
-            await wal.log({
-                type: 'DROP_TABLE',
-                tableName: ast.tableName
-            });
+            await lsm.delete(`schema:${ast.tableName}`);
+            const keysToDelete = [];
+            for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
+                keysToDelete.push(entry.key);
+            }
+            const deleteEntries = keysToDelete.map(k => ({ type: 'del', key: k }));
+            if (deleteEntries.length > 0) await lsm.batch(deleteEntries);
             tables.delete(ast.tableName);
         } else {
             if (!ast.expressions.find(e => e.type === 'IF_DEFINITION')) {
@@ -189,6 +140,7 @@ export default async (ast, session = null) => {
     } else if (ast.type === 'INSERT_INTO_EXPRESSION') {
         if (tables.has(ast.tableName)) {
             const table = tables.get(ast.tableName);
+
             const rows = ast.expressions
                 .filter(exp => exp.type === 'ROW_DEFINITION')
                 .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [])));
@@ -225,25 +177,23 @@ export default async (ast, session = null) => {
             });
 
             if (session && session.transaction) {
+                // Ensure rows are cloned if needed, but they are primitive values usually
                 session.transaction.writes.push({
                     type: 'INSERT',
                     tableName: ast.tableName,
                     rows: rows
                 });
             } else {
-                // Log to WAL first
-                await wal.log({
-                    type: 'INSERT',
-                    tableName: ast.tableName,
-                    rows: rows
-                });
-
-                table.values.push(...rows);
+                const entries = rows.map(r => ({
+                    type: 'put',
+                    key: `row:${ast.tableName}:${randomUUID()}`,
+                    value: r
+                }));
+                await lsm.batch(entries);
             }
         } else {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
         }
-
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'UPDATE_STATEMENT') {
         const tableName = ast.table.tableName;
@@ -253,39 +203,33 @@ export default async (ast, session = null) => {
         const table = tables.get(tableName);
         const tableAlias = ast.table.alias || tableName;
 
-        // 1. Prepare FROM context if exists
         let fromData = { rows: [], columns: [] };
         if (ast.from) {
-            fromData = processFromClause(ast.from, tables);
+            fromData = await processFromClause(ast.from, tables, lsm);
+        }
+
+        const targetRows = [];
+
+        for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
+            targetRows.push(entry);
         }
 
         const updates = [];
         const returningRows = [];
         const returningCols = [];
 
-        // 2. Iterate over target table rows
-        for (let i = 0; i < table.values.length; i++) {
-            const row = table.values[i];
-
-            // 3. Build context for WHERE clause
-            // If FROM is present, we try to match the row with FROM data
-            // Standard SQL: The target table row acts as part of the join
-            // Implementation: We iterate FROM data to find a match that satisfies WHERE
-            // If no FROM, we just have one context (the row itself)
+        for (let i = 0; i < targetRows.length; i++) {
+            const entry = targetRows[i];
+            const row = entry.value;
+            const key = entry.key;
 
             let shouldUpdate = false;
             let contextRow = null;
-            let evaluationFromClause = null; // Will be set based on whether FROM exists
-            // contextRow is the combined row used for SET and WHERE evaluation
-            // For simple update: { [alias]: row }
-            // For JOIN update: { [alias]: row, ...fromRow }
+            let evaluationFromClause = null;
 
             if (ast.from) {
-                // Process FROM clause to get joined data
-                const fromData = processFromClause(ast.from, tables);
-
-                // Create a synthetic fromClause for evaluateExpression that includes both tables
-                // This allows scoped identifiers like t1.id and t2.user_id to be resolved
+                // eslint-disable-next-line no-await-in-loop
+                const fromData = await processFromClause(ast.from, tables, lsm);
                 evaluationFromClause = {
                     from: {
                         type: 'JOIN_CLAUSE',
@@ -296,16 +240,13 @@ export default async (ast, session = null) => {
                     }
                 };
 
-                // 3. Iterate target rows and join with FROM data
                 for (const joinRow of fromData.rows) {
-                    // Get the FROM table's alias or name for the row key
                     const fromTableKey = ast.from.from.alias || ast.from.from.tableName;
                     const combinedRow = {
                         [tableAlias]: row,
-                        [fromTableKey]: joinRow  // Wrap the joinRow with its table key
+                        [fromTableKey]: joinRow
                     };
 
-                    // Filter columns + FROM columns
                     const combinedColumns = [
                         ...table.columns.map(c => ({ ...c, tableName, tableAlias })),
                         ...fromData.columns
@@ -316,31 +257,25 @@ export default async (ast, session = null) => {
                         if (conditionResult) {
                             shouldUpdate = true;
                             contextRow = combinedRow;
-                            break; // Update based on first match? (Postgres behavior usually non-deterministic if multiple matches, update once)
+                            break;
                         }
                     } else {
-                        // No WHERE, but FROM implies cross product?
-                        // Usually UPDATE t1 FROM t2 sets t1 based on t2.
-                        // If no WHERE, it updates t1 with first row of t2?
                         shouldUpdate = true;
                         contextRow = combinedRow;
                         break;
                     }
                 }
             } else {
-                // No FROM clause - pass row directly as array
                 const combinedColumns = table.columns.map(c => ({ ...c, tableName, tableAlias }));
-                // Create a minimal fromClause for error messages
                 evaluationFromClause = {
                     from: { type: 'TABLE_REFERENCE', tableName, alias: ast.table.alias }
                 };
 
                 if (ast.where) {
-                    // Pass row directly (it's an array), not wrapped in table scope
                     const conditionResult = evaluateExpression(tables, ast.where.expression, row, combinedColumns, [], evaluationFromClause);
                     if (conditionResult) {
                         shouldUpdate = true;
-                        contextRow = row; // Store the row directly
+                        contextRow = row;
                     }
                 } else {
                     shouldUpdate = true;
@@ -349,11 +284,7 @@ export default async (ast, session = null) => {
             }
 
             if (shouldUpdate) {
-                // 4. Calculate new values
-                const newRow = [...row]; // Clone the array properly
-
-                // Context for SET evaluation
-                // We need columns from target table + FROM table
+                const newRow = [...row];
                 let combinedColumns = table.columns.map(c => ({ ...c, tableName, tableAlias }));
                 if (ast.from) {
                     combinedColumns = [...combinedColumns, ...fromData.columns];
@@ -369,37 +300,30 @@ export default async (ast, session = null) => {
 
                     let newValue;
                     if (update.value.type === 'DEFAULT') {
-                        newValue = null; // Basic DEFAULT support
+                        newValue = null;
                     } else {
                         newValue = evaluateExpression(tables, update.value, contextRow, combinedColumns, [], evaluationFromClause);
                     }
 
-                    // Simple type check (can be expanded)
                     if (colDef.dataType === 'INTEGER' && typeof newValue !== 'number' && newValue !== null) {
-                        // Attempt parse or throw? strict for now
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
 
-                    newRow[colIndex] = newValue; // Update by index, not by name
+                    newRow[colIndex] = newValue;
                 }
 
-                updates.push({ index: i, row: newRow, oldRow: row });
+                updates.push({ key: key, row: newRow, oldRow: row });
 
                 if (ast.returning) {
-                    // Support RETURNING - use same row context as SET evaluation
-                    // For UPDATE without FROM: newRow is array, pass directly
-                    // For UPDATE with FROM: need wrapped context
                     const returnRowContext = ast.from ? { [tableAlias]: newRow } : newRow;
                     const row = [];
 
                     ast.returning.forEach(exp => {
                         const val = evaluateExpression(tables, exp.expression, returnRowContext, combinedColumns, [], evaluationFromClause);
-
                         if (i === 0) {
                             const name = exp.alias ? exp.alias.value : (exp.expression.type === 'IDENTIFIER' ? exp.expression.value : '?column?');
-                            returningCols.push(name);
+                            if (!returningCols.includes(name) && returningCols.length < ast.returning.length) returningCols.push(name);
                         }
-
                         if (exp.expression.type === 'ASTERISK') {
                             table.columns.forEach((_col, idx) => {
                                 row.push(newRow[idx]);
@@ -408,7 +332,6 @@ export default async (ast, session = null) => {
                             row.push(val);
                         }
                     });
-
                     returningRows.push(row);
                 }
             }
@@ -422,17 +345,8 @@ export default async (ast, session = null) => {
                     updates: updates
                 });
             } else {
-                // 5. WAL Log
-                await wal.log({
-                    type: 'UPDATE',
-                    tableName: tableName,
-                    updates: updates
-                });
-
-                // 6. Apply to memory
-                for (const update of updates) {
-                    table.values[update.index] = update.row;
-                }
+                const entries = updates.map(u => ({ type: 'put', key: u.key, value: u.row }));
+                await lsm.batch(entries);
             }
         }
 
@@ -450,7 +364,7 @@ export default async (ast, session = null) => {
         const fromClause = ast.expressions.find(exp => exp.type === 'FROM_CLAUSE');
 
         if (fromClause) {
-            const { columns, rows } = processFromClause(fromClause, tables);
+            const { columns, rows } = await processFromClause(fromClause, tables, lsm);
 
             const rawSelectExpressions = ast.expressions.filter(exp => exp.type === 'SELECT_EXPRESSION');
             const selectExpressions = [];
@@ -471,7 +385,6 @@ export default async (ast, session = null) => {
                 }
             }
 
-            // Validate SELECT expressions against table schema even if table is empty
             if (rows.length === 0) {
                 let dummyRow;
                 if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
@@ -497,7 +410,6 @@ export default async (ast, session = null) => {
             }
             const whereClause = ast.expressions.find(exp => exp.type === 'WHERE_CLAUSE');
 
-            // Validate WHERE clause expression against table schema even if table is empty
             if (whereClause && rows.length === 0) {
                 const dummyRow = {};
                 columns.forEach(c => {
@@ -506,7 +418,6 @@ export default async (ast, session = null) => {
                     dummyRow[tableName].push(null);
                 });
                 const conditionResult = evaluateExpression(tables, whereClause.expression, dummyRow, columns, [], fromClause);
-
                 if (typeof conditionResult !== 'boolean' && conditionResult !== null) {
                     throw new ValidationError(`WHERE clause must evaluate to a boolean, but got ${typeof conditionResult}`);
                 }
@@ -526,37 +437,30 @@ export default async (ast, session = null) => {
             const havingClause = ast.expressions.find(exp => exp.type === 'HAVING_CLAUSE');
             const selectHasAggregates = hasAggregates(selectExpressions);
 
-            if (groupByClause || selectHasAggregates) { // Strict validation if grouping or aggregation is present
+            if (groupByClause || selectHasAggregates) {
                 const groupByExpressions = groupByClause ? groupByClause.groupByExpressions : [];
 
-                // Validate SELECT expressions
                 for (const selectExp of selectExpressions) {
                     if (!isValidGroupByReference(selectExp.expression, groupByExpressions, columns)) {
-                        // We need a better error message, but getting the name is hard without reconstruction
                         throw new ValidationError(`Expression not in GROUP BY key`);
                     }
                 }
 
-                // Validate HAVING clause
                 if (havingClause) {
                     if (!isValidGroupByReference(havingClause.expression, groupByExpressions, columns)) {
                         throw new ValidationError(`HAVING clause expression not in GROUP BY key`);
                     }
                 }
 
-                // Validate ORDER BY clause
                 if (orderByClause) {
                     for (const orderByExp of orderByClause.orderByExpressions) {
                         let exprToCheck = orderByExp.expression;
-
-                        // Resolve alias if identifier
                         if (exprToCheck.type === 'IDENTIFIER') {
                             const aliasMatch = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === exprToCheck.value.toLowerCase());
                             if (aliasMatch) {
                                 exprToCheck = aliasMatch.expression;
                             }
                         }
-
                         if (!isValidGroupByReference(exprToCheck, groupByExpressions, columns)) {
                             throw new ValidationError(`ORDER BY expression not in GROUP BY key`);
                         }
@@ -564,47 +468,27 @@ export default async (ast, session = null) => {
                 }
             }
 
-            // Validate GROUP BY clause expression against table schema even if table is empty
-            if (groupByClause && rows.length === 0) {
-                const dummyRow = {};
-                columns.forEach(c => {
-                    const tableName = c.tableAlias || c.tableName;
-                    if (!dummyRow[tableName]) dummyRow[tableName] = [];
-                    dummyRow[tableName].push(null);
-                });
-                for (const groupByExp of groupByClause.groupByExpressions) {
-                    evaluateExpression(tables, groupByExp, dummyRow, columns, selectExpressions, fromClause);
-                }
-            }
-
-            // Validate HAVING clause expression against table schema even if table is empty
-            if (havingClause && rows.length === 0) {
-                const dummyRow = { isGroup: true, rows: [] }; // Mock group
-                // We need to populate dummy rows inside so aggregates don't fail or return null effectively
-                // Actually evaluateExpression on aggregates usually runs on rows.
-                // But here we just want to validation column names.
-                // The evaluateExpression for aggregates might fail if we pass empty rows?
-                // Let's create a dummy row structure that mimics a group.
-                // But wait, aggregates inside HAVING need to be validated too.
-                // If we pass a dummy row to evaluateExpression, it validates columns.
-
-                const innerDummyRow = {};
-                columns.forEach(c => {
-                    const tableName = c.tableAlias || c.tableName;
-                    if (!innerDummyRow[tableName]) innerDummyRow[tableName] = [];
-                    innerDummyRow[tableName].push(null);
-                });
-                dummyRow.rows = [innerDummyRow];
-
-                const result = evaluateExpression(tables, havingClause.expression, dummyRow, columns, [], fromClause);
-                if (typeof result !== 'boolean' && result !== null) {
-                    throw new ValidationError(`HAVING clause must evaluate to a boolean, but got ${typeof result}`);
+            // General Validation for ORDER BY (even without GROUP BY)
+            if (orderByClause) {
+                for (const orderByExp of orderByClause.orderByExpressions) {
+                    let exprToCheck = orderByExp.expression;
+                    if (exprToCheck.type === 'IDENTIFIER') {
+                        const aliasMatch = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === exprToCheck.value.toLowerCase());
+                        if (aliasMatch) {
+                            exprToCheck = aliasMatch.expression; // It's valid if it matches an alias
+                        } else {
+                            // Check if it matches a column in 'columns'
+                            const colMatch = columns.some(c => c.name === exprToCheck.value);
+                            if (!colMatch) {
+                                throw new ValidationError(`ORDER BY column '${exprToCheck.value}' does not exist`);
+                            }
+                        }
+                    }
                 }
             }
 
             if (groupByClause || selectHasAggregates || (havingClause && hasAggregates(havingClause.expression))) {
                 filteredRows = processGroupBy(filteredRows, groupByClause, tables, columns, selectExpressions, fromClause);
-
                 if (havingClause) {
                     filteredRows = filteredRows.filter(group => {
                         const result = evaluateExpression(tables, havingClause.expression, group, columns, [], fromClause);
@@ -613,19 +497,6 @@ export default async (ast, session = null) => {
                         }
                         return result === true;
                     });
-                }
-            }
-
-            // Validate ORDER BY clause expression against table schema even if table is empty
-            if (orderByClause && rows.length === 0) {
-                const dummyRow = {};
-                columns.forEach(c => {
-                    const tableName = c.tableAlias || c.tableName;
-                    if (!dummyRow[tableName]) dummyRow[tableName] = [];
-                    dummyRow[tableName].push(null);
-                });
-                for (const orderByExp of orderByClause.orderByExpressions) {
-                    evaluateExpression(tables, orderByExp.expression, dummyRow, columns, [], fromClause);
                 }
             }
 
@@ -700,7 +571,7 @@ export default async (ast, session = null) => {
                     } else if (exp.expression.type === 'IDENTIFIER') {
                         return exp.expression.value;
                     } else {
-                        return ''; // For literals or other expressions without a clear name
+                        return '';
                     }
                 });
             const columnNamesStr = columnNamesToReturn

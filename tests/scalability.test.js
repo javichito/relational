@@ -1,5 +1,5 @@
 import fs from 'fs';
-import path from 'path';
+
 import { startServer, stopServer, runQuery, sleep, DATA_DIR } from './testUtils.js';
 
 describe('Scalability', () => {
@@ -35,8 +35,10 @@ describe('Scalability', () => {
         const cpRes = JSON.parse(cpResStr);
         expect(cpRes.status).toBe('ok');
 
-        const snapshotPath = path.join(DATA_DIR, 'snapshot.wal');
-        expect(fs.existsSync(snapshotPath)).toBe(true);
+        // Check for .sst files instead of snapshot.wal
+        const files = fs.readdirSync(DATA_DIR);
+        const sstFiles = files.filter(f => f.endsWith('.sst'));
+        expect(sstFiles.length).toBeGreaterThan(0);
 
         // 4. Restart and Verify
         stopServer(server);

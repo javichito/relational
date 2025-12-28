@@ -13,7 +13,7 @@ describe('Checkpoint', () => {
         stopServer(server);
     });
 
-    test('Checkpoint should truncate WAL and create Snapshot', async () => {
+    test('Checkpoint should truncate WAL and create SSTable', async () => {
         // 1. Setup
         server = await startServer(true);
 
@@ -23,7 +23,7 @@ describe('Checkpoint', () => {
             await runQuery(`INSERT INTO checkpoint_test VALUES (${i});`);
         }
 
-        const walPath = path.join(DATA_DIR, 'relational.wal');
+        const walPath = path.join(DATA_DIR, 'memtable.log');
         // Ensure WAL exists and has size
         expect(fs.existsSync(walPath)).toBe(true);
         const walSizeBefore = fs.statSync(walPath).size;
@@ -35,23 +35,25 @@ describe('Checkpoint', () => {
 
         // 4. Verify Files
         const walSizeAfter = fs.statSync(walPath).size;
-        // WAL should be smaller (ideally 0 or just header)
-        // Original manual check: walSizeAfter < walSizeBefore
+        // WAL should be truncated (smaller)
         expect(walSizeAfter).toBeLessThan(walSizeBefore);
 
-        const snapshotPath = path.join(DATA_DIR, 'snapshot.wal');
-        expect(fs.existsSync(snapshotPath)).toBe(true);
+        // SSTable should allow recovery
+        // Check for .sst files
+        const files = fs.readdirSync(DATA_DIR);
+        const sstFiles = files.filter(f => f.endsWith('.sst'));
+        expect(sstFiles.length).toBeGreaterThan(0);
 
         // 5. Restart and Verify Recovery
         stopServer(server);
         server = null;
-        await sleep(500); // Wait for process exit
+        await sleep(500);
 
         server = await startServer(false);
 
         const allRowsStr = await runQuery("SELECT * FROM checkpoint_test;");
         const allRows = JSON.parse(allRowsStr);
-        expect(allRows.rows.length).toBe(10);
+        expect(allRows.rows.length).toBe(10); // 10 rows
 
     }, 20000);
 });

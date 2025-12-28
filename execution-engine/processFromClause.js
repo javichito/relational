@@ -2,7 +2,7 @@ import getExpressionDataType from "./getExpressionDataType.js";
 import ValidationError from "./errors/ValidationError.js";
 import evaluateExpression from "./evaluateExpression.js";
 
-const processFromClause = (fromClause, tables) => {
+const processFromClause = async (fromClause, tables, lsm) => {
     if (fromClause.from.type === 'TABLE_REFERENCE') {
         const tableName = fromClause.from.tableName;
 
@@ -12,9 +12,23 @@ const processFromClause = (fromClause, tables) => {
 
         const table = tables.get(tableName);
         const tableAlias = fromClause.from.alias;
+
+        // Fetch rows from LSM
+        const rows = [];
+        // Scan range: row:<tableName>:<min> to row:<tableName>:<max>
+        // We use '~' as a high character for range end
+        try {
+            for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
+                rows.push(entry.value);
+            }
+        } catch (e) {
+            console.error(`Error scanning table ${tableName}:`, e);
+            throw e;
+        }
+
         return {
             columns: table.columns.map(c => ({ ...c, tableName, tableAlias })),
-            rows: table.values
+            rows: rows
         };
     }
 
@@ -26,8 +40,8 @@ const processFromClause = (fromClause, tables) => {
             throw new ValidationError(`Table name '${fromClause.from.right.tableName}' specified more than once`);
         }
 
-        const leftData = processFromClause({ from: fromClause.from.left }, tables);
-        const rightData = processFromClause({ from: fromClause.from.right }, tables);
+        const leftData = await processFromClause({ from: fromClause.from.left }, tables, lsm);
+        const rightData = await processFromClause({ from: fromClause.from.right }, tables, lsm);
 
         const joinedRows = [];
         const joinedColumns = [...leftData.columns, ...rightData.columns];
