@@ -124,7 +124,13 @@ export class SSTable {
             pos += valLen;
 
             let value = null;
-            try { value = JSON.parse(valStr); } catch { /* ignore invalid JSON */ }
+            try {
+                value = JSON.parse(valStr);
+            } catch (e) {
+                console.error(`CRITICAL: Failed to parse value in SSTable ${this.filePath} at pos ${pos}. Data corruption possible.`, e);
+                // In production, we might want to throw or mark this key as corrupted
+                // value remains null
+            }
 
             entries.push({ key, value });
         }

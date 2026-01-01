@@ -135,8 +135,9 @@ export class LSMTree {
         const output = path.join(this.directory, filename);
 
         import('worker_threads').then(({ Worker }) => {
-            // Use absolute path to ensure worker is found regardless of cwd
-            const workerPath = path.resolve(process.cwd(), 'storage/lsm/compactionWorker.js');
+            // Robust path resolution relative to this file
+            const __dirname = path.dirname(new URL(import.meta.url).pathname);
+            const workerPath = path.join(__dirname, 'compactionWorker.js');
             const worker = new Worker(workerPath);
             this.activeWorker = worker;
 
@@ -198,8 +199,9 @@ export class LSMTree {
             const output = path.join(this.directory, filename);
 
             import('worker_threads').then(({ Worker }) => {
-                // Use absolute path
-                const workerPath = path.resolve(process.cwd(), 'storage/lsm/compactionWorker.js');
+                // Robust path resolution relative to this file
+                const __dirname = path.dirname(new URL(import.meta.url).pathname);
+                const workerPath = path.join(__dirname, 'compactionWorker.js');
                 const worker = new Worker(workerPath);
                 this.activeWorker = worker;
 
