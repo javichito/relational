@@ -1,9 +1,15 @@
+import { streamFilter, streamTake, streamSkip, materialize } from './iteratorUtils.js';
+import validateNoNestedAggregates from "./validateAggregates.js";
+import getExpressionDataType from './getExpressionDataType.js';
+
 import processFromClause from './processFromClause.js';
 import evaluateExpression from './evaluateExpression.js';
 import processGroupBy from './processGroupBy.js';
 import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
+
+
 import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { randomUUID } from 'crypto';
 
@@ -124,12 +130,20 @@ export default async (ast, session = null) => {
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         if (tables.has(ast.tableName)) {
             await lsm.delete(`schema:${ast.tableName}`);
-            const keysToDelete = [];
+
+            // Stream deletes
+            let deleteBatch = [];
+            const BATCH_SIZE = 1000;
+
             for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
-                keysToDelete.push(entry.key);
+                deleteBatch.push({ type: 'del', key: entry.key });
+                if (deleteBatch.length >= BATCH_SIZE) {
+                    await lsm.batch(deleteBatch);
+                    deleteBatch = [];
+                }
             }
-            const deleteEntries = keysToDelete.map(k => ({ type: 'del', key: k }));
-            if (deleteEntries.length > 0) await lsm.batch(deleteEntries);
+            if (deleteBatch.length > 0) await lsm.batch(deleteBatch);
+
             tables.delete(ast.tableName);
         } else {
             if (!ast.expressions.find(e => e.type === 'IF_DEFINITION')) {
@@ -203,23 +217,23 @@ export default async (ast, session = null) => {
         const table = tables.get(tableName);
         const tableAlias = ast.table.alias || tableName;
 
-        let fromData = { rows: [], columns: [] };
+        // Optimization: Process FROM clause ONCE
+        let fromData = { rows: [], columns: [] }; // Legacy empty fallback
+        let fromRows = [];
         if (ast.from) {
             fromData = await processFromClause(ast.from, tables, lsm);
-        }
-
-        const targetRows = [];
-
-        for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
-            targetRows.push(entry);
+            // Materialize FROM clause for nested loop
+            fromRows = await materialize(fromData.iterator);
         }
 
         const updates = [];
         const returningRows = [];
         const returningCols = [];
+        const BATCH_SIZE = 1000;
+        let batchEntries = [];
 
-        for (let i = 0; i < targetRows.length; i++) {
-            const entry = targetRows[i];
+        // Stream rows instead of loading all to memory
+        for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
             const row = entry.value;
             const key = entry.key;
 
@@ -228,8 +242,6 @@ export default async (ast, session = null) => {
             let evaluationFromClause = null;
 
             if (ast.from) {
-                // eslint-disable-next-line no-await-in-loop
-                const fromData = await processFromClause(ast.from, tables, lsm);
                 evaluationFromClause = {
                     from: {
                         type: 'JOIN_CLAUSE',
@@ -240,7 +252,7 @@ export default async (ast, session = null) => {
                     }
                 };
 
-                for (const joinRow of fromData.rows) {
+                for (const joinRow of fromRows) {
                     const fromTableKey = ast.from.from.alias || ast.from.from.tableName;
                     const combinedRow = {
                         [tableAlias]: row,
@@ -308,47 +320,69 @@ export default async (ast, session = null) => {
                     if (colDef.dataType === 'INTEGER' && typeof newValue !== 'number' && newValue !== null) {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
+                    if (colDef.dataType === 'BOOLEAN' && typeof newValue !== 'boolean' && newValue !== null) {
+                        throw new ValidationError(`Invalid type for ${colName}`);
+                    }
+                    if (colDef.dataType === 'STRING' && typeof newValue !== 'string' && newValue !== null) {
+                        throw new ValidationError(`Invalid type for ${colName}`);
+                    }
 
                     newRow[colIndex] = newValue;
                 }
 
-                updates.push({ key: key, row: newRow, oldRow: row });
+                const updateEntry = { key: key, row: newRow, oldRow: row };
 
                 if (ast.returning) {
                     const returnRowContext = ast.from ? { [tableAlias]: newRow } : newRow;
-                    const row = [];
+                    const retRow = [];
 
-                    ast.returning.forEach(exp => {
+                    ast.returning.forEach((exp) => {
                         const val = evaluateExpression(tables, exp.expression, returnRowContext, combinedColumns, [], evaluationFromClause);
-                        if (i === 0) {
-                            const name = exp.alias ? exp.alias.value : (exp.expression.type === 'IDENTIFIER' ? exp.expression.value : '?column?');
-                            if (!returningCols.includes(name) && returningCols.length < ast.returning.length) returningCols.push(name);
+
+                        const name = exp.alias ? exp.alias.value : (exp.expression.type === 'IDENTIFIER' ? exp.expression.value : '?column?');
+                        if (!returningCols.includes(name) && returningCols.length < ast.returning.length) {
+                            returningCols.push(name);
                         }
+
                         if (exp.expression.type === 'ASTERISK') {
                             table.columns.forEach((_col, idx) => {
-                                row.push(newRow[idx]);
+                                retRow.push(newRow[idx]);
                             });
                         } else {
-                            row.push(val);
+                            retRow.push(val);
                         }
                     });
-                    returningRows.push(row);
+                    returningRows.push(retRow);
+                }
+
+                if (session && session.transaction) {
+                    // In transaction, we must buffer updates for commit time validation
+                    updates.push(updateEntry);
+                } else {
+                    // Auto-commit mode: Batch execute immediately to save memory
+                    batchEntries.push({ type: 'put', key: updateEntry.key, value: updateEntry.row });
+                    if (batchEntries.length >= BATCH_SIZE) {
+                        await lsm.batch(batchEntries);
+                        batchEntries = [];
+                    }
                 }
             }
         }
 
-        if (updates.length > 0) {
-            if (session && session.transaction) {
-                session.transaction.writes.push({
-                    type: 'UPDATE',
-                    tableName: tableName,
-                    updates: updates
-                });
-            } else {
-                const entries = updates.map(u => ({ type: 'put', key: u.key, value: u.row }));
-                await lsm.batch(entries);
-            }
+        // Flush remaining batches (Non-Transaction)
+        if (batchEntries.length > 0) {
+            await lsm.batch(batchEntries);
         }
+
+        // Handle Transaction buffering
+        if (session && session.transaction && updates.length > 0) {
+            session.transaction.writes.push({
+                type: 'UPDATE',
+                tableName: tableName,
+                updates: updates
+            });
+        }
+
 
         if (ast.returning) {
             const response = {
@@ -364,7 +398,7 @@ export default async (ast, session = null) => {
         const fromClause = ast.expressions.find(exp => exp.type === 'FROM_CLAUSE');
 
         if (fromClause) {
-            const { columns, rows } = await processFromClause(fromClause, tables, lsm);
+            const { columns, iterator } = await processFromClause(fromClause, tables, lsm);
 
             const rawSelectExpressions = ast.expressions.filter(exp => exp.type === 'SELECT_EXPRESSION');
             const selectExpressions = [];
@@ -385,153 +419,265 @@ export default async (ast, session = null) => {
                 }
             }
 
-            if (rows.length === 0) {
-                let dummyRow;
-                if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
-                    dummyRow = {};
-                    columns.forEach(c => {
-                        const tableName = c.tableAlias || c.tableName;
-                        if (!dummyRow[tableName]) dummyRow[tableName] = [];
-                        dummyRow[tableName].push(null);
-                    });
-                } else {
-                    dummyRow = columns.map(() => null);
-                }
+            // --- STREAMING PIPELINE ---------------------------
 
-                const groupByClause = ast.expressions.find(exp => exp.type === 'GROUP_BY_CLAUSE');
+            let pipeline = iterator;
 
-                if (groupByClause || hasAggregates(selectExpressions)) {
-                    dummyRow = { isGroup: true, rows: [dummyRow] };
-                }
-
-                for (const selectExp of selectExpressions) {
-                    evaluateExpression(tables, selectExp.expression, dummyRow, columns, selectExpressions, fromClause);
-                }
-            }
             const whereClause = ast.expressions.find(exp => exp.type === 'WHERE_CLAUSE');
+            if (whereClause) {
+                if (hasAggregates(whereClause.expression)) {
+                    throw new ValidationError('Aggregate functions cannot be used in WHERE clause. Use HAVING instead.');
+                }
 
-            if (whereClause && rows.length === 0) {
-                const dummyRow = {};
-                columns.forEach(c => {
-                    const tableName = c.tableAlias || c.tableName;
-                    if (!dummyRow[tableName]) dummyRow[tableName] = [];
-                    dummyRow[tableName].push(null);
-                });
-                const conditionResult = evaluateExpression(tables, whereClause.expression, dummyRow, columns, [], fromClause);
-                if (typeof conditionResult !== 'boolean' && conditionResult !== null) {
-                    throw new ValidationError(`WHERE clause must evaluate to a boolean, but got ${typeof conditionResult}`);
+                // WHERE cannot see SELECT aliases
+                const conditionType = getExpressionDataType(whereClause.expression, columns, fromClause, [], tables);
+                if (conditionType !== 'BOOLEAN' && conditionType !== 'NULL') {
+                    throw new ValidationError(`WHERE clause must evaluate to a boolean, but got ${conditionType}`);
                 }
             }
 
-            let filteredRows = rows.filter(row => {
-                if (!whereClause) return true;
-                const conditionResult = evaluateExpression(tables, whereClause.expression, row, columns, [], fromClause);
-                if (typeof conditionResult !== 'boolean' && conditionResult !== null) {
-                    throw new ValidationError(`WHERE clause must evaluate to a boolean, but got ${typeof conditionResult}`);
+            if (fromClause) {
+                selectExpressions.forEach(se => {
+                    getExpressionDataType(se.expression, columns, fromClause, [], tables);
+                });
+            }
+
+            const groupByClause = ast.expressions.find(exp => exp.type === 'GROUP_BY_CLAUSE');
+            if (groupByClause) {
+                groupByClause.groupByExpressions.forEach(exp => {
+                    getExpressionDataType(exp, columns, fromClause, [], tables);
+                });
+
+                selectExpressions.forEach(se => {
+                    if (!isValidGroupByReference(se.expression, groupByClause.groupByExpressions, columns)) {
+                        let invalidCol = "Expression";
+                        if (se.expression.type === 'IDENTIFIER') invalidCol = `Column '${se.expression.value}'`;
+                        throw new ValidationError(`${invalidCol} must be in GROUP BY clause or be used in an aggregate function`);
+                    }
+                });
+            }
+
+            selectExpressions.forEach(se => {
+                try {
+                    validateNoNestedAggregates(se.expression);
+                } catch (e) {
+                    throw new ValidationError(e.message);
                 }
-                return conditionResult;
             });
 
-            const orderByClause = ast.expressions.find(exp => exp.type === 'ORDER_BY_CLAUSE');
-            const groupByClause = ast.expressions.find(exp => exp.type === 'GROUP_BY_CLAUSE');
             const havingClause = ast.expressions.find(exp => exp.type === 'HAVING_CLAUSE');
-            const selectHasAggregates = hasAggregates(selectExpressions);
-
-            if (groupByClause || selectHasAggregates) {
-                const groupByExpressions = groupByClause ? groupByClause.groupByExpressions : [];
-
-                for (const selectExp of selectExpressions) {
-                    if (!isValidGroupByReference(selectExp.expression, groupByExpressions, columns)) {
-                        throw new ValidationError(`Expression not in GROUP BY key`);
-                    }
+            if (havingClause) {
+                try {
+                    validateNoNestedAggregates(havingClause.expression);
+                } catch (e) {
+                    throw new ValidationError(e.message);
                 }
 
-                if (havingClause) {
-                    if (!isValidGroupByReference(havingClause.expression, groupByExpressions, columns)) {
+                // HAVING cannot see SELECT aliases (strict SQL scoping)
+                const havingType = getExpressionDataType(havingClause.expression, columns, fromClause, [], tables);
+                if (havingType !== 'BOOLEAN' && havingType !== 'NULL') {
+                    throw new ValidationError(`HAVING clause must evaluate to a boolean, but got ${havingType}`);
+                }
+
+                if (groupByClause) {
+                    if (!isValidGroupByReference(havingClause.expression, groupByClause.groupByExpressions, columns)) {
                         throw new ValidationError(`HAVING clause expression not in GROUP BY key`);
                     }
+                } else {
+                    // HAVING without GROUP BY requires aggregates (implicit single group)
+                    if (!isValidGroupByReference(havingClause.expression, [], columns)) {
+                        throw new ValidationError(`HAVING clause with no GROUP BY must utilize aggregate functions`);
+                    }
                 }
+            }
 
-                if (orderByClause) {
-                    for (const orderByExp of orderByClause.orderByExpressions) {
-                        let exprToCheck = orderByExp.expression;
+            const orderByClause = ast.expressions.find(exp => exp.type === 'ORDER_BY_CLAUSE');
+            if (orderByClause) {
+                orderByClause.orderByExpressions.forEach(od => {
+                    try { validateNoNestedAggregates(od.expression); }
+                    catch (e) { throw new ValidationError(e.message); }
+
+                    if (groupByClause) {
+                        // ORDER BY can reference SELECT aliases
+                        let exprToCheck = od.expression;
                         if (exprToCheck.type === 'IDENTIFIER') {
                             const aliasMatch = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === exprToCheck.value.toLowerCase());
                             if (aliasMatch) {
                                 exprToCheck = aliasMatch.expression;
                             }
                         }
-                        if (!isValidGroupByReference(exprToCheck, groupByExpressions, columns)) {
+
+                        if (!isValidGroupByReference(exprToCheck, groupByClause.groupByExpressions, columns)) {
                             throw new ValidationError(`ORDER BY expression not in GROUP BY key`);
                         }
                     }
-                }
+                });
             }
 
-            // General Validation for ORDER BY (even without GROUP BY)
-            if (orderByClause) {
-                for (const orderByExp of orderByClause.orderByExpressions) {
-                    let exprToCheck = orderByExp.expression;
-                    if (exprToCheck.type === 'IDENTIFIER') {
-                        const aliasMatch = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === exprToCheck.value.toLowerCase());
-                        if (aliasMatch) {
-                            exprToCheck = aliasMatch.expression; // It's valid if it matches an alias
+            if (whereClause) {
+                pipeline = streamFilter(pipeline, async (row) => {
+                    const conditionResult = evaluateExpression(tables, whereClause.expression, row, columns, [], fromClause);
+                    if (typeof conditionResult !== 'boolean' && conditionResult !== null) {
+                        throw new ValidationError(`WHERE clause must evaluate to a boolean, but got ${typeof conditionResult}`);
+                    }
+                    return conditionResult === true;
+                });
+            }
+
+            // orderByClause already declared above
+            // havingClause already declared above
+            const selectHasAggregates = hasAggregates(selectExpressions);
+
+            let finalRows = [];
+            let skipFinalLimit = false;
+
+            // BLOCKING OPERATION CHECK
+            if (orderByClause || groupByClause || selectHasAggregates || (havingClause && hasAggregates(havingClause.expression))) {
+                // We MUST materialize to sort/group
+                const rows = await materialize(pipeline);
+
+                if (rows.length === 0) {
+                    // Special handling for aggregation on empty set
+                    if (groupByClause || selectHasAggregates || (havingClause && hasAggregates(havingClause.expression))) {
+                        let dummyRow;
+                        if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
+                            dummyRow = {};
+                            columns.forEach(c => {
+                                const tableName = c.tableAlias || c.tableName;
+                                if (!dummyRow[tableName]) dummyRow[tableName] = [];
+                                dummyRow[tableName].push(null);
+                            });
                         } else {
-                            // Check if it matches a column in 'columns'
-                            const colMatch = columns.some(c => c.name === exprToCheck.value);
-                            if (!colMatch) {
-                                throw new ValidationError(`ORDER BY column '${exprToCheck.value}' does not exist`);
+                            dummyRow = columns.map(() => null);
+                        }
+                        // processGroupBy expects an array of rows, even if empty, for aggregate initialization
+                        // If no GROUP BY, it's a single aggregate row for the whole empty set
+                        finalRows = processGroupBy([], groupByClause, tables, columns, selectExpressions, fromClause);
+
+                        if (havingClause) {
+                            finalRows = finalRows.filter(group => {
+                                const result = evaluateExpression(tables, havingClause.expression, group, columns, [], fromClause);
+                                if (typeof result !== 'boolean' && result !== null) { throw new ValidationError('HAVING must be boolean'); }
+                                return result === true;
+                            });
+                        }
+                    }
+                } else {
+                    if (groupByClause || selectHasAggregates || (havingClause && hasAggregates(havingClause.expression))) {
+                        const groupByExpressions = groupByClause ? groupByClause.groupByExpressions : [];
+
+                        for (const selectExp of selectExpressions) {
+                            if (!isValidGroupByReference(selectExp.expression, groupByExpressions, columns)) {
+                                throw new ValidationError(`Expression not in GROUP BY key`);
+                            }
+                        }
+
+                        if (havingClause) {
+                            if (!isValidGroupByReference(havingClause.expression, groupByExpressions, columns)) {
+                                throw new ValidationError(`HAVING clause expression not in GROUP BY key`);
+                            }
+                        }
+
+                        if (orderByClause) {
+                            for (const orderByExp of orderByClause.orderByExpressions) {
+                                let exprToCheck = orderByExp.expression;
+                                if (exprToCheck.type === 'IDENTIFIER') {
+                                    const aliasMatch = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === exprToCheck.value.toLowerCase());
+                                    if (aliasMatch) {
+                                        exprToCheck = aliasMatch.expression;
+                                    }
+                                }
+                                if (!isValidGroupByReference(exprToCheck, groupByExpressions, columns)) {
+                                    throw new ValidationError(`ORDER BY expression not in GROUP BY key`);
+                                }
+                            }
+                        }
+
+                        // Process GroupBy
+                        let groupedRows = processGroupBy(rows, groupByClause, tables, columns, selectExpressions, fromClause);
+
+                        // Process Having
+                        if (havingClause) {
+                            groupedRows = groupedRows.filter(group => {
+                                const result = evaluateExpression(tables, havingClause.expression, group, columns, [], fromClause);
+                                if (typeof result !== 'boolean' && result !== null) { throw new ValidationError('HAVING must be boolean'); }
+                                return result === true;
+                            });
+                        }
+
+                        finalRows = groupedRows;
+                    } else {
+                        finalRows = rows;
+                    }
+                }
+
+                // General Validation for ORDER BY (even without GROUP BY)
+                if (orderByClause) {
+                    for (const orderByExp of orderByClause.orderByExpressions) {
+                        let exprToCheck = orderByExp.expression;
+                        if (exprToCheck.type === 'IDENTIFIER') {
+                            const aliasMatch = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === exprToCheck.value.toLowerCase());
+                            if (aliasMatch) {
+                                exprToCheck = aliasMatch.expression; // It's valid if it matches an alias
+                            } else {
+                                // Check if it matches a column in 'columns'
+                                const colMatch = columns.some(c => c.name === exprToCheck.value);
+                                if (!colMatch) {
+                                    throw new ValidationError(`ORDER BY column '${exprToCheck.value}' does not exist`);
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if (groupByClause || selectHasAggregates || (havingClause && hasAggregates(havingClause.expression))) {
-                filteredRows = processGroupBy(filteredRows, groupByClause, tables, columns, selectExpressions, fromClause);
-                if (havingClause) {
-                    filteredRows = filteredRows.filter(group => {
-                        const result = evaluateExpression(tables, havingClause.expression, group, columns, [], fromClause);
-                        if (typeof result !== 'boolean' && result !== null) {
-                            throw new ValidationError(`HAVING clause must evaluate to a boolean, but got ${typeof result}`);
+                // Apply Order By
+                if (orderByClause) {
+                    finalRows.sort((rowA, rowB) => {
+                        for (const orderByExp of orderByClause.orderByExpressions) {
+                            const valueA = evaluateExpression(tables, orderByExp.expression, rowA, columns, selectExpressions, fromClause, true);
+                            const valueB = evaluateExpression(tables, orderByExp.expression, rowB, columns, selectExpressions, fromClause, true);
+                            // ... simple sort logic ...
+                            let comparison = 0;
+                            if (valueA === null && valueB !== null) comparison = 1;
+                            else if (valueA !== null && valueB === null) comparison = -1;
+                            else if (valueA < valueB) comparison = -1;
+                            else if (valueA > valueB) comparison = 1;
+
+                            if (orderByExp.order === 'DESC') comparison *= -1;
+                            if (comparison !== 0) return comparison;
                         }
-                        return result === true;
+                        return 0;
                     });
                 }
-            }
+            } else {
+                // PURE STREAMING PATH
+                const limitClause = ast.expressions.find(exp => exp.type === 'LIMIT_CLAUSE');
+                if (limitClause) {
+                    try {
+                        const offset = evaluateExpression(tables, limitClause.offset, null, columns, selectExpressions, fromClause) ?? 0;
+                        const limit = evaluateExpression(tables, limitClause.limit, null, columns, selectExpressions, fromClause);
 
-            if (orderByClause) {
-                filteredRows.sort((rowA, rowB) => {
-                    for (const orderByExp of orderByClause.orderByExpressions) {
-                        const valueA = evaluateExpression(tables, orderByExp.expression, rowA, columns, selectExpressions, fromClause, true);
-                        const valueB = evaluateExpression(tables, orderByExp.expression, rowB, columns, selectExpressions, fromClause, true);
+                        if (typeof offset === 'number' && (limit === null || typeof limit === 'number')) {
+                            if (offset < 0) throw new ValidationError('OFFSET must be non-negative');
+                            if (limit !== null && limit < 0) throw new ValidationError('LIMIT must be non-negative');
 
-                        let comparison = 0;
-                        if (valueA === null && valueB !== null) {
-                            comparison = 1;
-                        } else if (valueA !== null && valueB === null) {
-                            comparison = -1;
-                        } else if (valueA < valueB) {
-                            comparison = -1;
-                        } else if (valueA > valueB) {
-                            comparison = 1;
+                            if (offset > 0) pipeline = streamSkip(pipeline, offset);
+                            if (limit !== null) pipeline = streamTake(pipeline, limit);
+                            skipFinalLimit = true;
                         }
-
-                        if (orderByExp.order === 'DESC') {
-                            comparison *= -1;
-                        }
-
-                        if (comparison !== 0) {
-                            return comparison;
-                        }
+                    } catch (e) {
+                        if (e instanceof ValidationError) throw e;
+                        // Fallback to blocking limit only if evaluation failed due to missing context (e.g. correlated)
                     }
-                    return 0;
-                });
+                }
+
+                // Materialize at the end for response (for now)
+                finalRows = await materialize(pipeline);
             }
 
+            // Apply LIMIT / OFFSET
             const limitClause = ast.expressions.find(exp => exp.type === 'LIMIT_CLAUSE');
-
-            if (limitClause) {
+            if (limitClause && !skipFinalLimit) {
                 if (limitClause.limit.type === 'IDENTIFIER' || limitClause.offset.type === 'IDENTIFIER') {
                     throw new ValidationError('Expected a number or null but got an IDENTIFIER');
                 }
@@ -548,19 +694,23 @@ export default async (ast, session = null) => {
                     throw new ValidationError('Aggregate function cannot be used in LIMIT/OFFSET');
                 }
 
-                if (filteredRows.length) {
-                    const offset = evaluateExpression(tables, limitClause.offset, filteredRows[0], columns, selectExpressions, fromClause) ?? 0;
-                    const limit = evaluateExpression(tables, limitClause.limit, filteredRows[0], columns, selectExpressions, fromClause);
+                // Evaluate limit/offset. Requires a 'context' row? Usually constants.
+                // Legacy used filteredRows[0].
+                const ctx = finalRows.length > 0 ? finalRows[0] : null;
 
-                    filteredRows = filteredRows.slice(offset, limit !== null ? (offset + limit) : undefined);
-                }
+                const offset = evaluateExpression(tables, limitClause.offset, ctx, columns, selectExpressions, fromClause) ?? 0;
+                const limit = evaluateExpression(tables, limitClause.limit, ctx, columns, selectExpressions, fromClause);
+
+                finalRows = finalRows.slice(offset, limit !== null ? offset + limit : undefined);
             }
 
-            const evaluatedRows = filteredRows.map(row => {
+            // Final Projection
+            const evaluatedRows = finalRows.map(row => {
                 return selectExpressions
                     .map(exp => evaluateExpression(tables, exp.expression, row, columns, selectExpressions, fromClause));
             });
 
+            // ... Format Output ...
             const columnNamesToReturn = ast.expressions
                 .filter(exp => exp.type === 'SELECT_EXPRESSION')
                 .map(exp => {
@@ -574,20 +724,17 @@ export default async (ast, session = null) => {
                         return '';
                     }
                 });
-            const columnNamesStr = columnNamesToReturn
-                .map(column => `"${column}"`)
-                .join(', ');
+            const columnNamesStr = columnNamesToReturn.map(column => `"${column}"`).join(', ');
             const result = evaluatedRows
                 .map(row => {
-                    if (!Array.isArray(row)) {
-                        row = [row];
-                    }
+                    if (!Array.isArray(row)) row = [row];
                     return '[' + row.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(value)).join(', ') + ']'
                 })
                 .join(', ');
 
             return `{"status":"ok","rows":[${result}],"column_names":[${columnNamesStr}]}\0`;
         } else {
+            // NO FROM CLAUSE (SELECT 1)
             const values = ast.expressions.map(selectExpression => evaluateExpression(tables, selectExpression.expression));
             const columnNames = ast.expressions
                 .filter(exp => exp.alias)
