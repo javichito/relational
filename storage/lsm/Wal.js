@@ -163,7 +163,9 @@ export class Wal {
                     if (entryType === 0) {
                         try {
                             value = JSON.parse(buffer.subarray(tempOffset + 9 + keyLen, tempOffset + 9 + keyLen + valLen).toString());
-                        } catch { valid = false; break; }
+                        } catch (e) {
+                            throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Failed to parse value in batch for key '${key}' at offset ${tempOffset} despite valid CRC. Error: ${e.message}`);
+                        }
                     }
 
                     batchEntries.push({ type: entryType === 0 ? 'put' : 'del', key, value });
@@ -211,7 +213,9 @@ export class Wal {
                 if (type === 0) {
                     try {
                         value = JSON.parse(buffer.subarray(offset + 9 + keyLen, offset + 9 + keyLen + valLen).toString());
-                    } catch { /* ignore invalid JSON */ }
+                    } catch (e) {
+                        throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Failed to parse value for key '${key}' at offset ${offset} despite valid CRC. This indicates logic corruption. Error: ${e.message}`);
+                    }
                 }
 
                 callback({ type: type === 0 ? 'put' : 'del', key, value });
@@ -222,14 +226,14 @@ export class Wal {
 
     async truncate() {
         if (this.fd) {
-            await new Promise(r => fs.ftruncate(this.fd, 0, r));
-            await new Promise(r => fs.fsync(this.fd, r));
+            await new Promise((resolve, reject) => fs.ftruncate(this.fd, 0, (err) => (err ? reject(err) : resolve())));
+            await new Promise((resolve, reject) => fs.fsync(this.fd, (err) => (err ? reject(err) : resolve())));
         }
     }
 
     async close() {
         if (this.fd) {
-            await new Promise(r => fs.close(this.fd, r));
+            await new Promise((resolve, reject) => fs.close(this.fd, (err) => (err ? reject(err) : resolve())));
             this.fd = null;
         }
     }
