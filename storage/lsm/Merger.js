@@ -37,7 +37,7 @@ export class Merger {
             }
 
             // Yield if not deleted
-            if (value && value._type !== 'DEL') {
+            if (value !== undefined && value !== null && value._type !== 'DEL') {
                 yield { key: minKey, value };
             }
         }

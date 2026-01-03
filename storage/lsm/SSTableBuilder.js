@@ -38,7 +38,7 @@ export class SSTableBuilder {
             bloom.add(entry.key);
 
             // Calculate size overhead
-            const entrySize = 4 + 4 + Buffer.byteLength(entry.key) + (entry.value ? Buffer.byteLength(JSON.stringify(entry.value)) : 0);
+            const entrySize = 4 + 4 + Buffer.byteLength(entry.key) + (entry.value !== undefined && entry.value !== null ? Buffer.byteLength(JSON.stringify(entry.value)) : 0);
 
             currentBlock.push(entry);
             currentBlockSize += entrySize;
@@ -93,7 +93,7 @@ export class SSTableBuilder {
             const keyBuf = Buffer.from(entry.key);
             // Handle logical updates vs deletes. Value might be object or { _type: 'DEL' }
             let valStr = '';
-            if (entry.value) {
+            if (entry.value !== undefined && entry.value !== null) {
                 valStr = JSON.stringify(entry.value);
             }
             const valBuf = Buffer.from(valStr);

@@ -57,7 +57,7 @@ export class LSMTree {
     async get(key) {
         // 1. Check MemTable
         const memVal = this.memtable.get(key);
-        if (memVal) {
+        if (memVal !== undefined && memVal !== null) {
             if (memVal._type === 'DEL') return null;
             return memVal;
         }
@@ -66,7 +66,7 @@ export class LSMTree {
         for (const sst of this.sstables) {
             // eslint-disable-next-line no-await-in-loop
             const val = await sst.get(key);
-            if (val) {
+            if (val !== undefined && val !== null) {
                 if (val._type === 'DEL') return null;
                 return val;
             }
@@ -178,6 +178,9 @@ export class LSMTree {
             });
 
             worker.postMessage({ files, output });
+        }).catch((err) => {
+            console.error("Failed to start compaction worker:", err);
+            this.compacting = false;
         });
     }
 

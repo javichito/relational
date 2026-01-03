@@ -84,4 +84,26 @@ describe('LSM Tree Unit Tests', () => {
         expect(results[1]).toEqual({ key: 'b', value: 2 }); // Should see updated value
         expect(results[2]).toEqual({ key: 'c', value: 3 });
     });
+
+    test('Falsy values (0, false, "")', async () => {
+        const falsyValues = [
+            { key: 'zero', value: 0 },
+            { key: 'false', value: false },
+            { key: 'emptyString', value: "" }
+        ];
+
+        // MemTable retrieval
+        for (const { key, value } of falsyValues) {
+            await lsm.put(key, value);
+            const res = await lsm.get(key);
+            expect(res).toBe(value);
+        }
+
+        // SSTable retrieval
+        await lsm.checkpoint();
+        for (const { key, value } of falsyValues) {
+            const res = await lsm.get(key);
+            expect(res).toBe(value);
+        }
+    });
 });

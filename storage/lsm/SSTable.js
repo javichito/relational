@@ -17,11 +17,18 @@ export class SSTable {
         // Read Footer (Last 24 bytes)
         const stats = await new Promise((resolve, reject) => fs.fstat(this.fd, (err, s) => err ? reject(err) : resolve(s)));
         const fileSize = stats.size;
-        const footerBuf = Buffer.alloc(24);
+        if (fileSize < 24) {
+            throw new Error(`SSTable too small/corrupt: ${this.filePath}`);
+        }
 
-        await new Promise((resolve, reject) => {
-            fs.read(this.fd, footerBuf, 0, 24, fileSize - 24, (err) => err ? reject(err) : resolve());
+        const footerBuf = Buffer.alloc(24);
+        const footerRead = await new Promise((resolve, reject) => {
+            fs.read(this.fd, footerBuf, 0, 24, fileSize - 24, (err, n) => err ? reject(err) : resolve(n));
         });
+
+        if (footerRead !== 24) {
+            throw new Error(`Failed to read SSTable footer: ${this.filePath}`);
+        }
 
         const indexOffset = Number(footerBuf.readBigUInt64BE(0));
         const bloomOffset = Number(footerBuf.readBigUInt64BE(8));
@@ -166,7 +173,9 @@ export class SSTable {
 
     async close() {
         if (this.fd) {
-            await new Promise(r => fs.close(this.fd, r));
+            await new Promise((resolve, reject) => {
+                fs.close(this.fd, (err) => (err ? reject(err) : resolve()));
+            });
             this.fd = null;
         }
     }

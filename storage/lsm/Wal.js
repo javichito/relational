@@ -126,7 +126,9 @@ export class Wal {
                 else resolve();
             });
         });
-        await new Promise((resolve) => fs.fsync(this.fd, resolve));
+        await new Promise((resolve, reject) => {
+            fs.fsync(this.fd, (err) => (err ? reject(err) : resolve()));
+        });
     }
 
     async replay(callback) {

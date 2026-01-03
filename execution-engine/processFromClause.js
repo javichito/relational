@@ -45,7 +45,7 @@ const processFromClause = async (fromClause, tables, lsm) => {
         const joinedColumns = [...leftData.columns, ...rightData.columns];
 
         // Static Type Validation for ON condition
-        if (fromClause.from.condition.type === 'ON_CONDITION') {
+        if (fromClause.from.condition && fromClause.from.condition.type === 'ON_CONDITION') {
             const conditionType = getExpressionDataType(
                 fromClause.from.condition.expression,
                 joinedColumns,

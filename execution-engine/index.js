@@ -67,8 +67,6 @@ export default async (ast, session = null) => {
         throw new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
     }
 
-
-
     if (ast.type === 'BEGIN_TRANSACTION') {
         if (session && session.transaction) {
             throw new ValidationError('Transaction already in progress');
@@ -131,10 +129,8 @@ export default async (ast, session = null) => {
         if (tables.has(ast.tableName)) {
             await lsm.delete(`schema:${ast.tableName}`);
 
-            // Stream deletes
             let deleteBatch = [];
             const BATCH_SIZE = 1000;
-
             for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
                 deleteBatch.push({ type: 'del', key: entry.key });
                 if (deleteBatch.length >= BATCH_SIZE) {
@@ -330,7 +326,17 @@ export default async (ast, session = null) => {
                     newRow[colIndex] = newValue;
                 }
 
-                const updateEntry = { key: key, row: newRow, oldRow: row };
+                if (session && session.transaction) {
+                    // In transaction, we must buffer updates for commit time validation
+                    updates.push({ key: key, row: newRow, oldRow: row });
+                } else {
+                    // Auto-commit mode: Batch execute immediately to save memory
+                    batchEntries.push({ type: 'put', key: key, value: newRow });
+                    if (batchEntries.length >= BATCH_SIZE) {
+                        await lsm.batch(batchEntries);
+                        batchEntries = [];
+                    }
+                }
 
                 if (ast.returning) {
                     const returnRowContext = ast.from ? { [tableAlias]: newRow } : newRow;
@@ -353,18 +359,6 @@ export default async (ast, session = null) => {
                         }
                     });
                     returningRows.push(retRow);
-                }
-
-                if (session && session.transaction) {
-                    // In transaction, we must buffer updates for commit time validation
-                    updates.push(updateEntry);
-                } else {
-                    // Auto-commit mode: Batch execute immediately to save memory
-                    batchEntries.push({ type: 'put', key: updateEntry.key, value: updateEntry.row });
-                    if (batchEntries.length >= BATCH_SIZE) {
-                        await lsm.batch(batchEntries);
-                        batchEntries = [];
-                    }
                 }
             }
         }
