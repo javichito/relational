@@ -106,4 +106,44 @@ describe('LSM Tree Unit Tests', () => {
             expect(res).toBe(value);
         }
     });
+
+    test('Concurrent Writes during Flush (Race Condition Fix)', async () => {
+        // Import SSTableBuilder to mock it
+        const { SSTableBuilder } = await import('../storage/lsm/SSTableBuilder.js');
+        const originalBuild = SSTableBuilder.build;
+
+        try {
+            // Mock build to take time
+            SSTableBuilder.build = async (iter, path) => {
+                await new Promise(resolve => setTimeout(resolve, 100)); // 100ms delay
+                return originalBuild.call(SSTableBuilder, iter, path);
+            };
+
+            // 1. Put some data
+            await lsm.put('k1', 'v1');
+
+            // 2. Trigger flush explicitly (mocking MemTable size threshold logic or just calling checkFlush via checkpoint)
+            // We use checkpoint which forces flush, but we want to simulate the "async background flush" logic.
+            // We can trick checkFlush by setting memtable size.
+            lsm.memtable.size = 10 * 1024 * 1024; // Force threshold check to pass
+
+            // Start flush - this will hang for 100ms due to mock
+            const flushPromise = lsm.checkFlush();
+
+            // 3. Immediately write new data while flush is pending
+            const writePromise = lsm.put('concurrentKey', 'concurrentValue');
+
+            // 4. Wait for both
+            await Promise.all([flushPromise, writePromise]);
+
+            // 5. Verify data
+            // If race condition exists: 'concurrentKey' might be lost if memtable.clear() wiped it
+            const val = await lsm.get('concurrentKey');
+            expect(val).toBe('concurrentValue');
+
+        } finally {
+            // Restore mock
+            SSTableBuilder.build = originalBuild;
+        }
+    });
 });

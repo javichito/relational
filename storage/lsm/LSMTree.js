@@ -16,6 +16,7 @@ export class LSMTree {
         this.compacting = false;
         this.activeWorker = null;
         this.nextSstId = 1;
+        this.flushPromise = null;
     }
 
     async open() {
@@ -45,11 +46,13 @@ export class LSMTree {
     }
 
     async put(key, value) {
+        if (this.flushPromise) await this.flushPromise;
         await this.memtable.put(key, value);
         await this.checkFlush();
     }
 
     async delete(key) {
+        if (this.flushPromise) await this.flushPromise;
         await this.memtable.delete(key);
         await this.checkFlush();
     }
@@ -77,29 +80,24 @@ export class LSMTree {
     async checkFlush() {
         if (this.memtable.size >= MEMTABLE_THRESHOLD && !this.flushing) {
             this.flushing = true;
-            try {
+
+            this.flushPromise = (async () => {
                 const id = this.nextSstId++;
                 const filename = String(id).padStart(6, '0') + '.sst';
                 const sstPath = path.join(this.directory, filename);
 
-                // Flush
-                // Note: In real system, we swap MemTable with Immutable, then flush background.
-                // Keeping it simple: Flush blocks writes momentarily (or just await it).
-                // The task says "production ready", so blocking is bad. 
-                // But JS is single threaded. Await here yields to event loop but subsequent 'put' calls would await on same checkFlush or proceed?
-                // For safety in this environment, I'll await the flush fully.
-
                 await SSTableBuilder.build(this.memtable.iterator(), sstPath);
+                await this.memtable.clear();
 
-                // Switch
-                await this.memtable.clear(); // Clears WAL too.
-
-                // Open new SST
                 const sst = new SSTable(sstPath);
                 await sst.open();
-                this.sstables.unshift(sst); // Newest first
+                this.sstables.unshift(sst);
+            })();
 
+            try {
+                await this.flushPromise;
             } finally {
+                this.flushPromise = null;
                 this.flushing = false;
                 // Trigger background compaction if needed
                 this.triggerCompaction();
@@ -272,6 +270,7 @@ export class LSMTree {
     }
 
     async batch(entries) {
+        if (this.flushPromise) await this.flushPromise;
         // entries: { type: 'put'|'del', key, value }[]
         await this.memtable.batchPut(entries);
         await this.checkFlush();
