@@ -38,9 +38,7 @@ export class MemTable {
     }
 
     get(key) {
-        const val = this.skiplist.get(key);
-        if (val !== undefined && val !== null && val._type === 'DEL') return null;
-        return val;
+        return this.skiplist.get(key);
     }
 
     iterator(startKey, endKey) {

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { MemTable } from './MemTable.js';
 import { SSTableBuilder } from './SSTableBuilder.js';
 import { SSTable } from './SSTable.js';
@@ -60,8 +61,9 @@ export class LSMTree {
     async get(key) {
         // 1. Check MemTable
         const memVal = this.memtable.get(key);
-        if (memVal !== undefined && memVal !== null) {
-            if (memVal._type === 'DEL') return null;
+        if (memVal !== undefined) {
+            // Found in memory (value or tombstone)
+            if (memVal && memVal._type === 'DEL') return null;
             return memVal;
         }
 
@@ -74,6 +76,7 @@ export class LSMTree {
                 return val;
             }
         }
+
         return null;
     }
 
@@ -133,8 +136,8 @@ export class LSMTree {
         const output = path.join(this.directory, filename);
 
         import('worker_threads').then(({ Worker }) => {
-            // Robust path resolution relative to this file
-            const __dirname = path.dirname(new URL(import.meta.url).pathname);
+            // Robust path resolution relative to this file (cross-platform)
+            const __dirname = path.dirname(fileURLToPath(import.meta.url));
             const workerPath = path.join(__dirname, 'compactionWorker.js');
             const worker = new Worker(workerPath);
             this.activeWorker = worker;
@@ -201,7 +204,7 @@ export class LSMTree {
 
             import('worker_threads').then(({ Worker }) => {
                 // Robust path resolution relative to this file
-                const __dirname = path.dirname(new URL(import.meta.url).pathname);
+                const __dirname = path.dirname(fileURLToPath(import.meta.url));
                 const workerPath = path.join(__dirname, 'compactionWorker.js');
                 const worker = new Worker(workerPath);
                 this.activeWorker = worker;

@@ -1,5 +1,10 @@
 import fs from 'fs';
 import { BloomFilter } from './BloomFilter.js';
+/**
+ * @typedef {Object} Entry
+ * @property {string} key
+ * @property {any} value
+ */
 
 const BLOCK_SIZE = 16384;
 
@@ -73,11 +78,20 @@ export class SSTableBuilder {
         footer.writeBigUInt64BE(BigInt(bloomOffset), 8);
         footer.writeBigUInt64BE(0x1234567890ABCDEfn, 16); // Magic
 
+
+        // buffered in the kernel's page cache
         await new Promise((resolve, reject) => {
             fs.write(fd, footer, 0, footer.length, fileOffset, (err) => err ? reject(err) : resolve());
         });
 
-        await new Promise(r => fs.close(fd, r));
+        // flushes the file's data to disk
+        await new Promise((resolve, reject) => {
+            fs.fsync(fd, (err) => (err ? reject(err) : resolve()));
+        });
+
+        await new Promise((resolve, reject) => {
+            fs.close(fd, (err) => (err ? reject(err) : resolve()));
+        });
     }
 
     static serializeBlock(entries) {

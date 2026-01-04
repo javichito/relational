@@ -73,7 +73,7 @@ export class SkipList {
         if (x && x.key === key) {
             return x.value;
         }
-        return null;
+        return undefined;
     }
 
     // Iterator to scan range [startKey, endKey)
