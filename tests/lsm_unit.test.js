@@ -178,4 +178,64 @@ describe('LSM Tree Unit Tests', () => {
             SSTableBuilder.build = originalBuild;
         }
     });
+
+
+    test('Explicit Null Value', async () => {
+        await lsm.put('nullKey', null);
+
+        // MemTable check
+        expect(await lsm.get('nullKey')).toBeNull();
+
+        // SSTable check
+        await lsm.checkpoint();
+        expect(await lsm.get('nullKey')).toBeNull();
+    });
+
+    test('Merger Shadowing Logic', async () => {
+        // L2: key=v1
+        await lsm.put('key', 'v1');
+        await lsm.checkpoint();
+
+        // L1: key=v2
+        await lsm.put('key', 'v2');
+        await lsm.checkpoint();
+
+        // L0: key=v3
+        await lsm.put('key', 'v3');
+        expect(await lsm.get('key')).toBe('v3');
+
+        // MemTable Delete
+        await lsm.delete('key');
+        expect(await lsm.get('key')).toBeNull();
+
+        // Flush delete to L0
+        await lsm.checkpoint();
+        expect(await lsm.get('key')).toBeNull();
+    });
+
+    test('SSTable Corruption Handling', async () => {
+        // Write a valid SSTable
+        await lsm.put('valid', 'data');
+        await lsm.checkpoint();
+        await lsm.close();
+
+        // Corrupt the file
+        const files = fs.readdirSync(TEST_DIR).filter(f => f.endsWith('.sst'));
+        const sstPath = path.join(TEST_DIR, files[0]);
+        const content = fs.readFileSync(sstPath);
+
+        // Find "data" and break the JSON safely using Buffer
+        const idx = content.indexOf('"data"');
+        if (idx !== -1) {
+            content.write('{data}', idx); // Invalid JSON (missing quotes around keys if object, or just invalid)
+        }
+        fs.writeFileSync(sstPath, content);
+
+        // Reopen and attempt read
+        lsm = new LSMTree(TEST_DIR);
+        await lsm.open();
+
+        // Should throw on read, NOT return null
+        await expect(lsm.get('valid')).rejects.toThrow(/Failed to parse value/);
+    });
 });
