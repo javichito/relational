@@ -146,4 +146,36 @@ describe('LSM Tree Unit Tests', () => {
             SSTableBuilder.build = originalBuild;
         }
     });
+
+
+    test('Concurrent Writes during Checkpoint (Race Condition Fix)', async () => {
+        const { SSTableBuilder } = await import('../storage/lsm/SSTableBuilder.js');
+        const originalBuild = SSTableBuilder.build;
+
+        try {
+            // Mock build to take time
+            SSTableBuilder.build = async (iter, path) => {
+                await new Promise(resolve => setTimeout(resolve, 100));
+                return originalBuild.call(SSTableBuilder, iter, path);
+            };
+
+            await lsm.put('k1', 'v1');
+
+            // Start checkpoint
+            const checkpointPromise = lsm.checkpoint();
+
+            // Concurrent write - without fix this might write to memtable appearing "post-flush" to us,
+            // but "pre-clear" to the checkpoint logic if checkpoint didn't serialize.
+            // With fix, this should block until checkpoint finishes.
+            await lsm.put('concurrentKey', 'concurrentValue');
+
+            await checkpointPromise;
+
+            const val = await lsm.get('concurrentKey');
+            expect(val).toBe('concurrentValue');
+
+        } finally {
+            SSTableBuilder.build = originalBuild;
+        }
+    });
 });

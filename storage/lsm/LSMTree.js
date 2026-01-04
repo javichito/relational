@@ -109,16 +109,32 @@ export class LSMTree {
     }
 
     async checkpoint() {
-        // Force flush
+        // If already flushing, just wait for it
+        if (this.flushPromise) {
+            await this.flushPromise;
+            return;
+        }
+
+        // Force flush if memtable has data
         if (this.memtable.size > 0) {
-            const id = this.nextSstId++;
-            const filename = String(id).padStart(6, '0') + '.sst';
-            const sstPath = path.join(this.directory, filename);
-            await SSTableBuilder.build(this.memtable.iterator(), sstPath);
-            await this.memtable.clear();
-            const sst = new SSTable(sstPath);
-            await sst.open();
-            this.sstables.unshift(sst);
+            this.flushing = true;
+            this.flushPromise = (async () => {
+                const id = this.nextSstId++;
+                const filename = String(id).padStart(6, '0') + '.sst';
+                const sstPath = path.join(this.directory, filename);
+                await SSTableBuilder.build(this.memtable.iterator(), sstPath);
+                await this.memtable.clear();
+                const sst = new SSTable(sstPath);
+                await sst.open();
+                this.sstables.unshift(sst);
+            })();
+
+            try {
+                await this.flushPromise;
+            } finally {
+                this.flushPromise = null;
+                this.flushing = false;
+            }
         }
     }
 
