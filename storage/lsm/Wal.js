@@ -1,4 +1,4 @@
-import fs from 'fs';
+import fs from 'node:fs/promises';
 import path from 'path';
 
 // Simple CRC32 implementation
@@ -23,22 +23,13 @@ export class Wal {
     constructor(directory) {
         this.directory = directory;
         this.path = path.join(directory, 'memtable.log');
+        /** @type {fs.FileHandle|null} */
         this.fd = null;
     }
 
     async open() {
-        if (!fs.existsSync(this.directory)) {
-            fs.mkdirSync(this.directory, { recursive: true });
-        }
-        await new Promise((resolve, reject) => {
-            fs.open(this.path, 'a+', (err, fd) => {
-                if (err) reject(err);
-                else {
-                    this.fd = fd;
-                    resolve();
-                }
-            });
-        });
+        await fs.mkdir(this.directory, { recursive: true });
+        this.fd = await fs.open(this.path, 'a+');
     }
 
     // Entry: { type: 'put'|'del', key: string, value: any }
@@ -120,120 +111,168 @@ export class Wal {
     }
 
     async _write(buf) {
-        await new Promise((resolve, reject) => {
-            fs.write(this.fd, buf, 0, buf.length, null, (err) => {
-                if (err) reject(err);
-                else resolve();
-            });
-        });
-        await new Promise((resolve, reject) => {
-            fs.fsync(this.fd, (err) => (err ? reject(err) : resolve()));
-        });
+        // Write to internal buffer
+        await this.fd.write(buf);
+        // FORCE SYNC TO DISK for ACID compliance
+        await this.fd.sync();
     }
 
     async replay(callback) {
-        if (!fs.existsSync(this.path)) return;
+        let handle = null;
+        try {
+            handle = await fs.open(this.path, 'r+');
+        } catch (e) {
+            if (e.code === 'ENOENT') return; // File doesn't exist, nothing to replay
+            throw e;
+        }
 
-        const buffer = fs.readFileSync(this.path);
-        let offset = 0;
+        try {
+            const CHUNK_SIZE = 64 * 1024; // 64KB chunks
+            const readBuf = Buffer.alloc(CHUNK_SIZE);
+            let buffer = Buffer.alloc(0);
+            let offset = 0; // Logical offset in file for error reporting
 
-        while (offset < buffer.length) {
-            const type = buffer.readUInt8(offset);
+            while (true) {
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead } = await handle.read(readBuf, 0, CHUNK_SIZE, null); // null position -> current
+                if (bytesRead === 0) break;
 
-            if (type === 2) { // BATCH
-                if (offset + 5 > buffer.length) break;
-                const count = buffer.readUInt32BE(offset + 1);
+                // Append new data to holding buffer
+                buffer = Buffer.concat([buffer, readBuf.subarray(0, bytesRead)]);
 
-                // Parse entries eagerly to calculate total size and verify CRC
-                let tempOffset = offset + 5;
-                const batchEntries = [];
-                let valid = true;
+                // Try to parse as many records as possible
+                while (buffer.length > 0) {
+                    const type = buffer.readUInt8(0);
+                    let consumed = 0;
 
-                for (let i = 0; i < count; i++) {
-                    if (tempOffset + 9 > buffer.length) { valid = false; break; }
-                    const entryType = buffer.readUInt8(tempOffset);
-                    const keyLen = buffer.readUInt32BE(tempOffset + 1);
-                    const valLen = buffer.readUInt32BE(tempOffset + 5);
+                    if (type === 2) { // BATCH
+                        if (buffer.length < 5) break; // Need more data for header
+                        const count = buffer.readUInt32BE(1);
 
-                    const entryLen = 1 + 8 + keyLen + valLen; // Type(1) + Len(8) + Data
-                    if (tempOffset + entryLen > buffer.length) { valid = false; break; }
+                        // To validate batch, we must parse it fully. 
+                        // Scan ahead to find total length
+                        let tempOffset = 5;
+                        let valid = true;
 
-                    const key = buffer.subarray(tempOffset + 9, tempOffset + 9 + keyLen).toString();
-                    let value = null;
-                    if (entryType === 0) {
-                        try {
-                            value = JSON.parse(buffer.subarray(tempOffset + 9 + keyLen, tempOffset + 9 + keyLen + valLen).toString());
-                        } catch (e) {
-                            throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Failed to parse value in batch for key '${key}' at offset ${tempOffset} despite valid CRC. Error: ${e.message}`);
+                        // We need to calculate expected length to see if we have full batch in buffer
+                        // This requires "dry run" parsing of entries
+                        for (let i = 0; i < count; i++) {
+                            if (buffer.length < tempOffset + 9) { valid = false; break; }
+                            const keyLen = buffer.readUInt32BE(tempOffset + 1);
+                            const valLen = buffer.readUInt32BE(tempOffset + 5);
+                            const entryLen = 1 + 8 + keyLen + valLen;
+
+                            if (buffer.length < tempOffset + entryLen) { valid = false; break; }
+                            tempOffset += entryLen;
                         }
+
+                        if (!valid) break; // Need more data
+
+                        // Check CRC
+                        const totalBatchLen = tempOffset + 4; // Payload + CRC
+                        if (buffer.length < totalBatchLen) break;
+
+                        const dataBuf = buffer.subarray(0, totalBatchLen - 4);
+                        const storedCrc = buffer.readUInt32BE(totalBatchLen - 4);
+
+                        if (crc32(dataBuf) !== storedCrc) {
+                            console.error(`WAL Corruption (Batch) detected at offset ${offset}. Truncating remainder.`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.truncate(offset);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.sync();
+                            return;
+                        }
+
+                        // Apply batch
+                        let entryOffset = 5;
+                        for (let i = 0; i < count; i++) {
+                            const entryType = buffer.readUInt8(entryOffset);
+                            const keyLen = buffer.readUInt32BE(entryOffset + 1);
+                            const valLen = buffer.readUInt32BE(entryOffset + 5);
+                            const key = buffer.subarray(entryOffset + 9, entryOffset + 9 + keyLen).toString();
+
+                            let value = null;
+                            if (entryType === 0) {
+                                try {
+                                    const valStr = buffer.subarray(entryOffset + 9 + keyLen, entryOffset + 9 + keyLen + valLen).toString();
+                                    value = JSON.parse(valStr);
+                                } catch (parseError) {
+                                    throw new Error(`CRITICAL WAL INTEGRITY FAILURE: JSON parse error in valid-CRC batch at ${offset}. Error: ${parseError.message}`);
+                                }
+                            }
+                            callback({ type: entryType === 0 ? 'put' : 'del', key, value });
+                            entryOffset += 1 + 8 + keyLen + valLen;
+                        }
+
+                        consumed = totalBatchLen;
+
+                    } else { // SINGLE ENTRY
+                        if (buffer.length < 9) break; // Need header
+                        const keyLen = buffer.readUInt32BE(1);
+                        const valLen = buffer.readUInt32BE(5);
+                        const totalRecordLen = 9 + keyLen + valLen + 4;
+
+                        if (buffer.length < totalRecordLen) break; // Need more data
+
+                        const dataBuf = buffer.subarray(0, totalRecordLen - 4);
+                        const storedCrc = buffer.readUInt32BE(totalRecordLen - 4);
+
+                        if (crc32(dataBuf) !== storedCrc) {
+                            console.error(`WAL Corruption (Single) detected at offset ${offset}. Truncating remainder.`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.truncate(offset);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.sync();
+                            return;
+                        }
+
+                        const key = buffer.subarray(9, 9 + keyLen).toString();
+                        let value = null;
+                        if (type === 0) {
+                            const valStr = buffer.subarray(9 + keyLen, 9 + keyLen + valLen).toString();
+                            try {
+                                value = JSON.parse(valStr);
+                            } catch (parseError) {
+                                throw new Error(`CRITICAL WAL INTEGRITY FAILURE: JSON parse error in valid-CRC record at ${offset}. Error: ${parseError.message}`);
+                            }
+                        }
+
+                        callback({ type: type === 0 ? 'put' : 'del', key, value });
+                        consumed = totalRecordLen;
                     }
 
-                    batchEntries.push({ type: entryType === 0 ? 'put' : 'del', key, value });
-                    tempOffset += entryLen;
+                    // Advance buffer
+                    buffer = buffer.subarray(consumed);
+                    offset += consumed;
                 }
-
-                if (!valid) break; // Incomplete batch
-
-                // Verify CRC
-                const totalBatchLen = tempOffset - offset + 4; // Payload + CRC
-                if (offset + totalBatchLen > buffer.length) break;
-
-                const dataBuf = buffer.subarray(offset, offset + totalBatchLen - 4);
-                const storedCrc = buffer.readUInt32BE(offset + totalBatchLen - 4);
-
-                if (crc32(dataBuf) !== storedCrc) {
-                    console.error("WAL Corruption (Batch) detected at offset", offset);
-                    break;
-                }
-
-                // Apply batch
-                for (const en of batchEntries) callback(en);
-
-                offset += totalBatchLen;
-
-            } else { // SINGLE ENTRY
-                if (offset + 9 > buffer.length) break;
-
-                const keyLen = buffer.readUInt32BE(offset + 1);
-                const valLen = buffer.readUInt32BE(offset + 5);
-                const totalRecordLen = 9 + keyLen + valLen + 4; // +CRC
-
-                if (offset + totalRecordLen > buffer.length) break;
-
-                const dataBuf = buffer.subarray(offset, offset + 9 + keyLen + valLen);
-                const storedCrc = buffer.readUInt32BE(offset + 9 + keyLen + valLen);
-
-                if (crc32(dataBuf) !== storedCrc) {
-                    console.error("WAL Corruption (Single) detected at offset", offset);
-                    break;
-                }
-
-                const key = buffer.subarray(offset + 9, offset + 9 + keyLen).toString();
-                let value = null;
-                if (type === 0) {
-                    try {
-                        value = JSON.parse(buffer.subarray(offset + 9 + keyLen, offset + 9 + keyLen + valLen).toString());
-                    } catch (e) {
-                        throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Failed to parse value for key '${key}' at offset ${offset} despite valid CRC. This indicates logic corruption. Error: ${e.message}`);
-                    }
-                }
-
-                callback({ type: type === 0 ? 'put' : 'del', key, value });
-                offset += totalRecordLen;
             }
+
+            // If buffer is not empty here, we have incomplete data at EOF (corrupt tail or partial write)
+            if (buffer.length > 0) {
+                console.warn(`WAL Warning: ${buffer.length} bytes of incomplete data at end of file. Truncating.`);
+                await handle.truncate(offset);
+                await handle.sync();
+            }
+
+        } finally {
+            if (handle) await handle.close();
         }
     }
 
     async truncate() {
         if (this.fd) {
-            await new Promise((resolve, reject) => fs.ftruncate(this.fd, 0, (err) => (err ? reject(err) : resolve())));
-            await new Promise((resolve, reject) => fs.fsync(this.fd, (err) => (err ? reject(err) : resolve())));
+            await this.fd.truncate(0);
+            await this.fd.sync();
+            // Reopen to reset offset
+            await this.fd.close();
+            this.fd = await fs.open(this.path, 'a+');
         }
     }
 
     async close() {
         if (this.fd) {
-            await new Promise((resolve, reject) => fs.close(this.fd, (err) => (err ? reject(err) : resolve())));
+            await this.fd.close();
             this.fd = null;
         }
     }
