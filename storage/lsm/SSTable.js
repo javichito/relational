@@ -1,30 +1,27 @@
-import fs from 'fs';
+import fs from 'node:fs/promises';
 import { BloomFilter } from './BloomFilter.js';
 
 export class SSTable {
     constructor(filePath) {
         this.filePath = filePath;
+        /** @type {fs.FileHandle|null} */
         this.fd = null;
         this.index = []; // { key: string, offset: number, length: number }
         this.bloom = null;
     }
 
     async open() {
-        this.fd = await new Promise((resolve, reject) => {
-            fs.open(this.filePath, 'r', (err, fd) => err ? reject(err) : resolve(fd));
-        });
+        this.fd = await fs.open(this.filePath, 'r');
 
         // Read Footer (Last 24 bytes)
-        const stats = await new Promise((resolve, reject) => fs.fstat(this.fd, (err, s) => err ? reject(err) : resolve(s)));
+        const stats = await this.fd.stat();
         const fileSize = stats.size;
         if (fileSize < 24) {
             throw new Error(`SSTable too small/corrupt: ${this.filePath}`);
         }
 
         const footerBuf = Buffer.alloc(24);
-        const footerRead = await new Promise((resolve, reject) => {
-            fs.read(this.fd, footerBuf, 0, 24, fileSize - 24, (err, n) => err ? reject(err) : resolve(n));
-        });
+        const { bytesRead: footerRead } = await this.fd.read(footerBuf, 0, 24, fileSize - 24);
 
         if (footerRead !== 24) {
             throw new Error(`Failed to read SSTable footer: ${this.filePath}`);
@@ -41,17 +38,13 @@ export class SSTable {
         // Read Index
         const indexLen = bloomOffset - indexOffset;
         const indexBuf = Buffer.alloc(indexLen);
-        await new Promise((resolve, reject) => {
-            fs.read(this.fd, indexBuf, 0, indexLen, indexOffset, (err) => err ? reject(err) : resolve());
-        });
+        await this.fd.read(indexBuf, 0, indexLen, indexOffset);
         this.index = SSTable.deserializeIndex(indexBuf);
 
         // Read Bloom
         const bloomLen = fileSize - 24 - bloomOffset;
         const bloomBuf = Buffer.alloc(bloomLen);
-        await new Promise((resolve, reject) => {
-            fs.read(this.fd, bloomBuf, 0, bloomLen, bloomOffset, (err) => err ? reject(err) : resolve());
-        });
+        await this.fd.read(bloomBuf, 0, bloomLen, bloomOffset);
         this.bloom = BloomFilter.deserialize(bloomBuf);
     }
 
@@ -109,9 +102,7 @@ export class SSTable {
 
     async readBlock(offset, length) {
         const buffer = Buffer.alloc(length);
-        const bytesRead = await new Promise((resolve, reject) => {
-            fs.read(this.fd, buffer, 0, length, offset, (err, n) => err ? reject(err) : resolve(n));
-        });
+        const { bytesRead } = await this.fd.read(buffer, 0, length, offset);
 
         // Parse block
         const entries = [];
@@ -171,9 +162,7 @@ export class SSTable {
 
     async close() {
         if (this.fd) {
-            await new Promise((resolve, reject) => {
-                fs.close(this.fd, (err) => (err ? reject(err) : resolve()));
-            });
+            await this.fd.close();
             this.fd = null;
         }
     }
