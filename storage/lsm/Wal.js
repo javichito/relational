@@ -120,7 +120,7 @@ export class Wal {
     async replay(callback) {
         let handle = null;
         try {
-            handle = await fs.open(this.path, 'r');
+            handle = await fs.open(this.path, 'r+');
         } catch (e) {
             if (e.code === 'ENOENT') return; // File doesn't exist, nothing to replay
             throw e;
@@ -177,8 +177,10 @@ export class Wal {
 
                         if (crc32(dataBuf) !== storedCrc) {
                             console.error(`WAL Corruption (Batch) detected at offset ${offset}. Truncating remainder.`);
-                            // In case of corruption, we stop replaying to avoid effectively applying garbage
-                            // We consume the buffer to break the loop
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.truncate(offset);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.sync();
                             return;
                         }
 
@@ -218,6 +220,10 @@ export class Wal {
 
                         if (crc32(dataBuf) !== storedCrc) {
                             console.error(`WAL Corruption (Single) detected at offset ${offset}. Truncating remainder.`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.truncate(offset);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.sync();
                             return;
                         }
 
@@ -244,7 +250,9 @@ export class Wal {
 
             // If buffer is not empty here, we have incomplete data at EOF (corrupt tail or partial write)
             if (buffer.length > 0) {
-                console.warn(`WAL Warning: ${buffer.length} bytes of incomplete data at end of file. Ignoring.`);
+                console.warn(`WAL Warning: ${buffer.length} bytes of incomplete data at end of file. Truncating.`);
+                await handle.truncate(offset);
+                await handle.sync();
             }
 
         } finally {
@@ -256,6 +264,9 @@ export class Wal {
         if (this.fd) {
             await this.fd.truncate(0);
             await this.fd.sync();
+            // Reopen to reset offset
+            await this.fd.close();
+            this.fd = await fs.open(this.path, 'a+');
         }
     }
 
