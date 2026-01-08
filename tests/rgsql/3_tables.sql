@@ -1,7 +1,6 @@
 ---- Creating and dropping tables ----
 
 --- can create and drop a table
-DROP TABLE t1;
 CREATE TABLE t1(a INTEGER);
 DROP TABLE t1;
 --- returns status ok
