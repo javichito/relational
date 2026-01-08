@@ -1,4 +1,4 @@
-import { streamFilter, streamTake, streamSkip, materialize } from './iteratorUtils.js';
+import { streamFilter, streamTake, streamSkip } from './iteratorUtils.js';
 import validateNoNestedAggregates from "./validateAggregates.js";
 import getExpressionDataType from './getExpressionDataType.js';
 
@@ -219,7 +219,7 @@ export default async (ast, session = null) => {
         if (ast.from) {
             fromData = await processFromClause(ast.from, tables, lsm);
             // Materialize FROM clause for nested loop
-            fromRows = await materialize(fromData.iterator);
+            fromRows = await Array.fromAsync(fromData.iterator);
         }
 
         const updates = [];
@@ -528,7 +528,7 @@ export default async (ast, session = null) => {
             // BLOCKING OPERATION CHECK
             if (orderByClause || groupByClause || selectHasAggregates || (havingClause && hasAggregates(havingClause.expression))) {
                 // We MUST materialize to sort/group
-                const rows = await materialize(pipeline);
+                const rows = await Array.fromAsync(pipeline);
 
                 if (rows.length === 0) {
                     // Special handling for aggregation on empty set
@@ -666,7 +666,7 @@ export default async (ast, session = null) => {
                 }
 
                 // Materialize at the end for response (for now)
-                finalRows = await materialize(pipeline);
+                finalRows = await Array.fromAsync(pipeline);
             }
 
             // Apply LIMIT / OFFSET
