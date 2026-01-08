@@ -14,7 +14,7 @@ jobs:
           node-version: '24.11.1'
 
       - name: Run SQL Tests
-        uses: javichito/rgsql-relational@f3039baf26f94f517d5bb8237a9712076f6e50b8
+        uses: javichito/rgsql-relational@8b6c7f8cfda32159fb4c76d4dcf2275b2db1a6e5
         with:
           test-dir: tests/rgsql
           server-command: node index.js
