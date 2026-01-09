@@ -113,6 +113,8 @@ export default class Lexer {
             'ROLLBACK',
             'WORK',
             'TRANSACTION',
+            'DELETE',
+            'USING',
         ]);
 
         if (keywordSet.has(upperValue)) {

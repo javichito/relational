@@ -100,6 +100,17 @@ export default async (ast, session = null) => {
                         }
                         entries.push({ type: 'put', key: update.key, value: update.row });
                     }
+                } else if (write.type === 'DELETE') {
+                    for (const del of write.deletes) {
+                        // OCC Validation: ensure row hasn't changed since we read it
+                        // eslint-disable-next-line no-await-in-loop
+                        const currentVal = await lsm.get(del.key);
+                        if (JSON.stringify(currentVal) !== JSON.stringify(del.oldRow)) {
+                            session.transaction = null;
+                            throw new ValidationError('Serialization Error: Concurrent modification detected');
+                        }
+                        entries.push({ type: 'del', key: del.key });
+                    }
                 }
             }
             if (entries.length > 0) {
@@ -377,6 +388,159 @@ export default async (ast, session = null) => {
             });
         }
 
+
+        if (ast.returning) {
+            const response = {
+                status: 'ok',
+                rows: returningRows,
+                column_names: returningCols
+            };
+            return `${JSON.stringify(response)}\0`;
+        }
+
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'DELETE_STATEMENT') {
+        const tableName = ast.table.tableName;
+        if (!tables.has(tableName)) {
+            throw new ValidationError(`Table ${tableName} doesn't exist`);
+        }
+        const table = tables.get(tableName);
+        const tableAlias = ast.table.alias || tableName;
+
+        // Process USING clause for cross-table references
+        let usingData = { rows: [], columns: [] };
+        let usingRows = [];
+        if (ast.using) {
+            const usingTableName = ast.using.tableName;
+            if (!tables.has(usingTableName)) {
+                throw new ValidationError(`Table ${usingTableName} in USING clause doesn't exist`);
+            }
+            usingData = await processFromClause({ type: 'FROM_CLAUSE', from: ast.using }, tables, lsm);
+            usingRows = await Array.fromAsync(usingData.iterator);
+        }
+
+        const deletes = [];
+        const returningRows = [];
+        const returningCols = [];
+        const BATCH_SIZE = 1000;
+        let batchEntries = [];
+
+        for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
+            const row = entry.value;
+            const key = entry.key;
+
+            let shouldDelete = false;
+            let contextRow = null;
+            let evaluationFromClause = null;
+
+            if (ast.using) {
+                evaluationFromClause = {
+                    from: {
+                        type: 'JOIN_CLAUSE',
+                        joinType: 'INNER JOIN',
+                        left: { type: 'TABLE_REFERENCE', tableName, alias: ast.table.alias },
+                        right: ast.using,
+                        condition: null
+                    }
+                };
+
+                for (const usingRow of usingRows) {
+                    const usingTableKey = ast.using.alias || ast.using.tableName;
+                    const combinedRow = {
+                        [tableAlias]: row,
+                        [usingTableKey]: usingRow
+                    };
+
+                    const combinedColumns = [
+                        ...table.columns.map(c => ({ ...c, tableName, tableAlias })),
+                        ...usingData.columns
+                    ];
+
+                    if (ast.where) {
+                        const conditionResult = evaluateExpression(tables, ast.where.expression, combinedRow, combinedColumns, [], evaluationFromClause);
+                        if (conditionResult) {
+                            shouldDelete = true;
+                            contextRow = combinedRow;
+                            break;
+                        }
+                    } else {
+                        shouldDelete = true;
+                        contextRow = combinedRow;
+                        break;
+                    }
+                }
+            } else {
+                const combinedColumns = table.columns.map(c => ({ ...c, tableName, tableAlias }));
+                evaluationFromClause = {
+                    from: { type: 'TABLE_REFERENCE', tableName, alias: ast.table.alias }
+                };
+
+                if (ast.where) {
+                    const conditionResult = evaluateExpression(tables, ast.where.expression, row, combinedColumns, [], evaluationFromClause);
+                    if (conditionResult) {
+                        shouldDelete = true;
+                        contextRow = row;
+                    }
+                } else {
+                    shouldDelete = true;
+                    contextRow = row;
+                }
+            }
+
+            if (shouldDelete) {
+                if (session && session.transaction) {
+                    // Buffer deletes for commit-time OCC validation
+                    deletes.push({ key: key, oldRow: row });
+                } else {
+                    batchEntries.push({ type: 'del', key: key });
+                    if (batchEntries.length >= BATCH_SIZE) {
+                        await lsm.batch(batchEntries);
+                        batchEntries = [];
+                    }
+                }
+
+                if (ast.returning) {
+                    let combinedColumns = table.columns.map(c => ({ ...c, tableName, tableAlias }));
+                    if (ast.using) {
+                        combinedColumns = [...combinedColumns, ...usingData.columns];
+                    }
+                    const returnRowContext = ast.using ? contextRow : row;
+                    const retRow = [];
+
+                    ast.returning.forEach((exp) => {
+                        const val = evaluateExpression(tables, exp.expression, returnRowContext, combinedColumns, [], evaluationFromClause);
+
+                        const name = exp.alias ? exp.alias.value : (exp.expression.type === 'IDENTIFIER' ? exp.expression.value : '?column?');
+                        if (!returningCols.includes(name) && returningCols.length < ast.returning.length) {
+                            returningCols.push(name);
+                        }
+
+                        if (exp.expression.type === 'ASTERISK') {
+                            table.columns.forEach((_col, idx) => {
+                                retRow.push(row[idx]);
+                            });
+                        } else {
+                            retRow.push(val);
+                        }
+                    });
+                    returningRows.push(retRow);
+                }
+            }
+        }
+
+        // Flush remaining batches (Non-Transaction)
+        if (batchEntries.length > 0) {
+            await lsm.batch(batchEntries);
+        }
+
+        // Handle Transaction buffering
+        if (session && session.transaction && deletes.length > 0) {
+            session.transaction.writes.push({
+                type: 'DELETE',
+                tableName: tableName,
+                deletes: deletes
+            });
+        }
 
         if (ast.returning) {
             const response = {

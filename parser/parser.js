@@ -689,6 +689,56 @@ export default class Parser {
         return { type: 'ROLLBACK_TRANSACTION' };
     }
 
+    /**
+     * Parses DELETE statement per PostgreSQL spec.
+     * Syntax: DELETE FROM [ONLY] table [[AS] alias] [USING from_item] [WHERE condition] [RETURNING ...]
+     * @returns {Object} AST node for DELETE_STATEMENT
+     */
+    parseDeleteStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT DELETE
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT FROM
+
+        // Support optional [ONLY] - ignored for now but parsed
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ONLY') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+
+        const table = this.parseFromTable();
+
+        let using = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'USING') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT USING
+            using = this.parseFromTable();
+        }
+
+        let where = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WHERE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            where = {
+                type: 'WHERE_CLAUSE',
+                expression: this.parseExpression()
+            };
+        }
+
+        let returning = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            returning = this.parseSelectList();
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'DELETE_STATEMENT',
+            table,
+            using,
+            where,
+            returning
+        };
+    }
+
     // col = expression
     parseAssignment() {
         // For now, only simple column = expression
@@ -741,6 +791,8 @@ export default class Parser {
             ast = this.parseCommitStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ROLLBACK') {
             ast = this.parseRollbackStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
+            ast = this.parseDeleteStatement();
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }
