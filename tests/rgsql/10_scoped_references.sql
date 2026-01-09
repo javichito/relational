@@ -107,3 +107,9 @@ SELECT t1.*, 999 AS extra FROM t1;
 1, 2, 999
 --- with columns:
 a, b, extra
+
+--- returns a validation error when table.* references a non-existent table
+CREATE TABLE t1(a INTEGER);
+SELECT nonexistent.* FROM t1;
+--- returns error:
+validation_error
