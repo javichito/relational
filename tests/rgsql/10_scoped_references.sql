@@ -76,3 +76,34 @@ SELECT -a AS a FROM t1 ORDER BY t1.a;
 --- returns in order:
 -1
 -2
+
+
+---- Qualified wildcards (table.*) ----
+
+--- can select all columns from a table using table.*
+CREATE TABLE t1(a INTEGER, b INTEGER);
+INSERT INTO t1 VALUES (1, 2), (3, 4);
+SELECT t1.* FROM t1;
+--- returns:
+1, 2
+3, 4
+--- with columns:
+a, b
+
+--- can use table.* with aliased table
+CREATE TABLE t1(x INTEGER, y INTEGER);
+INSERT INTO t1 VALUES (10, 20);
+SELECT src.* FROM t1 AS src;
+--- returns:
+10, 20
+--- with columns:
+x, y
+
+--- can mix table.* with explicit columns
+CREATE TABLE t1(a INTEGER, b INTEGER);
+INSERT INTO t1 VALUES (1, 2);
+SELECT t1.*, 999 AS extra FROM t1;
+--- returns:
+1, 2, 999
+--- with columns:
+a, b, extra

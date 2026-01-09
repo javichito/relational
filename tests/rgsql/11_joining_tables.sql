@@ -341,3 +341,61 @@ SELECT a, b FROM t1 FULL OUTER JOIN t2 ON FALSE;
 1, NULL
 NULL, 3
 
+
+---- SELECT * with JOINs ----
+
+--- can use SELECT * to get all columns from joined tables
+CREATE TABLE t1(a INTEGER, b INTEGER);
+CREATE TABLE t2(c INTEGER, d INTEGER);
+INSERT INTO t1 VALUES (1, 2);
+INSERT INTO t2 VALUES (1, 3);
+SELECT * FROM t1 INNER JOIN t2 ON t1.a = t2.c;
+--- returns:
+1, 2, 1, 3
+--- with columns:
+a, b, c, d
+
+--- can use table.* to get columns from only one table in a join
+CREATE TABLE t1(a INTEGER, b INTEGER);
+CREATE TABLE t2(c INTEGER, d INTEGER);
+INSERT INTO t1 VALUES (1, 2);
+INSERT INTO t2 VALUES (1, 3);
+SELECT t1.* FROM t1 INNER JOIN t2 ON t1.a = t2.c;
+--- returns:
+1, 2
+--- with columns:
+a, b
+
+--- can use table.* from the right table in a join
+CREATE TABLE t1(a INTEGER);
+CREATE TABLE t2(b INTEGER, c INTEGER);
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 VALUES (1, 99);
+SELECT t2.* FROM t1 INNER JOIN t2 ON t1.a = t2.b;
+--- returns:
+1, 99
+--- with columns:
+b, c
+
+--- can mix table.* with explicit columns in a join
+CREATE TABLE t1(a INTEGER);
+CREATE TABLE t2(b INTEGER, c INTEGER);
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 VALUES (1, 100);
+SELECT t1.*, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.b;
+--- returns:
+1, 100
+--- with columns:
+a, c
+
+--- can use SELECT * with LEFT OUTER JOIN
+CREATE TABLE t1(a INTEGER);
+CREATE TABLE t2(b INTEGER, c INTEGER);
+INSERT INTO t1 VALUES (1), (2);
+INSERT INTO t2 VALUES (1, 10);
+SELECT * FROM t1 LEFT OUTER JOIN t2 ON t1.a = t2.b;
+--- returns:
+1, 1, 10
+2, NULL, NULL
+--- with columns:
+a, b, c
