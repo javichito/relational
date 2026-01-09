@@ -99,6 +99,43 @@ SELECT a, b FROM t2;
 TRUE, FALSE
 
 
+---- Selecting all columns with * ----
+
+--- can select all columns using *
+CREATE TABLE t1(id INTEGER, name STRING);
+INSERT INTO t1 VALUES(1, 'Alice');
+SELECT * FROM t1;
+--- returns:
+1, 'Alice'
+--- with columns:
+id, name
+
+--- returns correct column names for SELECT * with multiple columns
+CREATE TABLE t1(a INTEGER, b INTEGER, c INTEGER);
+INSERT INTO t1 VALUES(1, 2, 3);
+SELECT * FROM t1;
+--- returns:
+1, 2, 3
+--- with columns:
+a, b, c
+
+--- can mix SELECT * with explicit columns
+CREATE TABLE t1(a INTEGER, b INTEGER);
+INSERT INTO t1 VALUES(1, 2);
+SELECT *, 100 AS extra FROM t1;
+--- returns:
+1, 2, 100
+--- with columns:
+a, b, extra
+
+--- returns correct column names for SELECT * with no rows
+CREATE TABLE t1(x INTEGER, y INTEGER);
+SELECT * FROM t1;
+--- returns no rows
+--- with columns:
+x, y
+
+
 ---- Inserting rows ----
 
 --- can insert multiple rows

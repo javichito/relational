@@ -280,6 +280,15 @@ export default class Parser {
         }
 
         const expression = this.parseExpression();
+
+        // Handle table.* qualified wildcard syntax
+        if (expression.type === 'SCOPED_IDENTIFIER' && expression.attribute === '*') {
+            return {
+                type: 'SELECT_EXPRESSION',
+                expression: { type: 'QUALIFIED_ASTERISK', table: expression.table }
+            };
+        }
+
         let alias = null;
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
@@ -403,6 +412,11 @@ export default class Parser {
 
             if (this.currentToken.type === TOKEN_TYPES.DOT) {
                 this.eat(TOKEN_TYPES.DOT);
+                // Support table.* qualified wildcard syntax
+                if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
+                    this.eat(TOKEN_TYPES.ASTERISK);
+                    return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute: '*' };
+                }
                 const attribute = this.currentToken.value;
                 this.eat(TOKEN_TYPES.IDENTIFIER);
                 return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute };

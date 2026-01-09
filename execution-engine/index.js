@@ -562,7 +562,28 @@ export default async (ast, session = null) => {
             const selectExpressions = [];
             for (const exp of rawSelectExpressions) {
                 if (exp.expression.type === 'ASTERISK') {
+                    // Expand * to all columns from all tables
                     columns.forEach(col => {
+                        selectExpressions.push({
+                            type: 'SELECT_EXPRESSION',
+                            expression: {
+                                type: 'SCOPED_IDENTIFIER',
+                                table: col.tableAlias || col.tableName,
+                                attribute: col.name
+                            }
+                        });
+                    });
+                } else if (exp.expression.type === 'QUALIFIED_ASTERISK') {
+                    // Expand table.* to only that table's columns
+                    const targetTable = exp.expression.table.toLowerCase();
+                    const matchingCols = columns.filter(col => (col.tableAlias || col.tableName).toLowerCase() === targetTable);
+
+                    // Validate that the table exists in the FROM clause (matches PostgreSQL behavior)
+                    if (matchingCols.length === 0) {
+                        throw new ValidationError(`missing FROM-clause entry for table '${exp.expression.table}'`);
+                    }
+
+                    matchingCols.forEach(col => {
                         selectExpressions.push({
                             type: 'SELECT_EXPRESSION',
                             expression: {
@@ -868,9 +889,8 @@ export default async (ast, session = null) => {
                     .map(exp => evaluateExpression(tables, exp.expression, row, columns, selectExpressions, fromClause));
             });
 
-            // ... Format Output ...
-            const columnNamesToReturn = ast.expressions
-                .filter(exp => exp.type === 'SELECT_EXPRESSION')
+            // Use expanded selectExpressions for column names (handles * expansion)
+            const columnNamesToReturn = selectExpressions
                 .map(exp => {
                     if (exp.alias) {
                         return exp.alias.value;
