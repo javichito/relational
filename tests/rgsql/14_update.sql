@@ -98,3 +98,22 @@ UPDATE t1 SET val = val + 1 RETURNING val;
 21
 --- with columns:
 val
+
+
+---- UPDATE with NUMERIC ----
+
+--- can update NUMERIC column with decimal value
+CREATE TABLE t1(id INTEGER, price NUMERIC);
+INSERT INTO t1 VALUES(1, 10.00);
+UPDATE t1 SET price = 15.99 WHERE id = 1;
+SELECT price FROM t1;
+--- returns:
+15.99
+
+--- can update NUMERIC column with expression
+CREATE TABLE t1(id INTEGER, price NUMERIC);
+INSERT INTO t1 VALUES(1, 10.00);
+UPDATE t1 SET price = price * 1.1 WHERE id = 1;
+SELECT price FROM t1;
+--- returns:
+11

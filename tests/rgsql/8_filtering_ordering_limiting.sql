@@ -179,6 +179,35 @@ SELECT a FROM t1 ORDER BY x;
 validation_error
 
 
+---- Filtering and Ordering with NUMERIC ----
+
+--- can filter NUMERIC column in WHERE clause
+CREATE TABLE t1(id INTEGER, price NUMERIC);
+INSERT INTO t1 VALUES(1, 5.0), (2, 10.0), (3, 15.0);
+SELECT id FROM t1 WHERE price > 7.5;
+--- returns:
+2
+3
+
+--- can ORDER BY NUMERIC column ascending
+CREATE TABLE t1(val NUMERIC);
+INSERT INTO t1 VALUES(3.14), (1.41), (2.71);
+SELECT val FROM t1 ORDER BY val;
+--- returns in order:
+1.41
+2.71
+3.14
+
+--- can ORDER BY NUMERIC column descending
+CREATE TABLE t1(val NUMERIC);
+INSERT INTO t1 VALUES(3.14), (1.41), (2.71);
+SELECT val FROM t1 ORDER BY val DESC;
+--- returns in order:
+3.14
+2.71
+1.41
+
+
 ---- Limiting rows with limit ----
 
 --- shows all rows when limit is greater than number of rows

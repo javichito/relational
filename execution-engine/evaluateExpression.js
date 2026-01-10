@@ -2,9 +2,55 @@ import { TOKEN_TYPES } from "../parser/index.js";
 import findTable from "./findTable.js";
 import ValidationError from "./errors/ValidationError.js";
 import DivisionByZeroError from "./errors/DivisionByZeroError.js";
+import { Decimal, isDecimal, isNumeric, compareValues } from "./ValueUtils.js";
+
+/**
+ * Converts a value to Decimal if needed for arithmetic.
+ * @param {*} val - The value to convert.
+ * @returns {Decimal|*} Decimal instance or original value.
+ */
+const toDecimal = (val) => {
+    if (val === null) return null;
+    if (isDecimal(val)) return val;
+    if (typeof val === 'number' || typeof val === 'string') return new Decimal(val);
+    return val;
+};
+
+/**
+ * Performs arithmetic operation using Decimal if either operand requires it.
+ * @param {*} left - Left operand.
+ * @param {*} right - Right operand.
+ * @param {string} op - Operation: '+', '-', '*', '/'
+ * @returns {Decimal|number|null} Result of operation.
+ */
+const doArithmetic = (left, right, op) => {
+    if (left === null || right === null) return null;
+    const useDecimal = isDecimal(left) || isDecimal(right) || typeof left === 'string' || typeof right === 'string';
+    if (useDecimal) {
+        const l = toDecimal(left);
+        const r = toDecimal(right);
+        switch (op) {
+            case '+': return l.plus(r);
+            case '-': return l.minus(r);
+            case '*': return l.times(r);
+            case '/': return l.div(r);
+        }
+    }
+    // Pure integer arithmetic: keep Math.trunc for division
+    switch (op) {
+        case '+': return left + right;
+        case '-': return left - right;
+        case '*': return left * right;
+        case '/': return Math.trunc(left / right);
+    }
+};
 
 const evaluateExpression = (tables, expression, row, tableColumns = [], selectExpressions = [], fromClause = null, isOrderBy = false) => {
     if (expression.type === 'LITERAL') {
+        // For NUMERIC literals (parsed as string to preserve precision), convert to Decimal
+        if (expression.dataType === 'NUMERIC' && typeof expression.value === 'string') {
+            return new Decimal(expression.value);
+        }
         return expression.value;
     }
 
@@ -96,9 +142,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const right = evaluateExpression(tables, expression.right, row, tableColumns, selectExpressions, fromClause, isOrderBy);
 
         if (expression.operator === TOKEN_TYPES.MINUS) {
-            if (typeof right !== 'number') {
+            if (!isNumeric(right) && right !== null) {
                 throw new ValidationError(`Invalid operand type for unary minus: ${typeof right}`);
             }
+            if (right === null) return null;
+            if (isDecimal(right)) return right.negated();
             return -right;
         }
 
@@ -140,12 +188,12 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         ].includes(expression.operator);
 
         if (isNumericOperation) {
-            if ((typeof left !== 'number' && left !== null) || (typeof right !== 'number' && right !== null)) {
+            if ((!isNumeric(left) && left !== null) || (!isNumeric(right) && right !== null)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers.`);
             }
         } else if (isRelationalOperation) {
-            if (!((((typeof left === 'number' || left === null) && (typeof right === 'number' || right === null))
-                || ((typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null))))) {
+            if (!(((isNumeric(left) || left === null) && (isNumeric(right) || right === null))
+                || ((typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null)))) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers or both must be booleans.`);
             }
         } else if (isLogicalOperation) {
@@ -153,24 +201,39 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be booleans.`);
             }
         } else if (isEqualityOperation) {
-            if (left !== null && right !== null && typeof left !== typeof right) {
-                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be of the same type.`);
+            // Allow comparison between different numeric types (int vs Decimal)
+            // But both must be numeric, or both must be same non-numeric type
+            const leftIsNumeric = isNumeric(left);
+            const rightIsNumeric = isNumeric(right);
+            if (left !== null && right !== null) {
+                // If one is numeric and the other is not, error
+                if (leftIsNumeric !== rightIsNumeric) {
+                    throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be of the same type.`);
+                }
+                // If both non-numeric, check they're the same type
+                if (!leftIsNumeric && !rightIsNumeric && typeof left !== typeof right) {
+                    throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be of the same type.`);
+                }
             }
         }
 
-        if (expression.operator === TOKEN_TYPES.SLASH && typeof right === 'number' && right === 0) {
-            throw new DivisionByZeroError();
+        // Check division by zero for both number and Decimal
+        if (expression.operator === TOKEN_TYPES.SLASH) {
+            const rightIsZero = isDecimal(right) ? right.isZero() : right === 0;
+            if (isNumeric(right) && rightIsZero) {
+                throw new DivisionByZeroError();
+            }
         }
 
         switch (expression.operator) {
             case TOKEN_TYPES.PLUS:
-                return (left === null || right === null) ? null : left + right;
+                return doArithmetic(left, right, '+');
             case TOKEN_TYPES.MINUS:
-                return (left === null || right === null) ? null : left - right;
+                return doArithmetic(left, right, '-');
             case TOKEN_TYPES.ASTERISK:
-                return (left === null || right === null) ? null : left * right;
+                return doArithmetic(left, right, '*');
             case TOKEN_TYPES.SLASH:
-                return (left === null || right === null) ? null : Math.trunc(left / right);
+                return doArithmetic(left, right, '/');
             case 'AND':
                 if (left === false || right === false) return false;
                 if (left === null || right === null) return null;
@@ -179,18 +242,48 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 if (left === true || right === true) return true;
                 if (left === null || right === null) return null;
                 return left || right;
-            case TOKEN_TYPES.LESS_THAN:
-                return (left === null || right === null) ? null : left < right;
-            case TOKEN_TYPES.LESS_THAN_OR_EQUAL:
-                return (left === null || right === null) ? null : left <= right;
-            case TOKEN_TYPES.MORE_THAN:
-                return (left === null || right === null) ? null : left > right;
-            case TOKEN_TYPES.GREATER_THAN_OR_EQUAL:
-                return (left === null || right === null) ? null : left >= right;
-            case TOKEN_TYPES.EQUAL:
-                return (left === null || right === null) ? null : left === right;
-            case TOKEN_TYPES.NOT_EQUAL:
-                return (left === null || right === null) ? null : left !== right;
+            case TOKEN_TYPES.LESS_THAN: {
+                if (left === null || right === null) return null;
+                if (isDecimal(left) || isDecimal(right)) {
+                    return toDecimal(left).lt(toDecimal(right));
+                }
+                return left < right;
+            }
+            case TOKEN_TYPES.LESS_THAN_OR_EQUAL: {
+                if (left === null || right === null) return null;
+                if (isDecimal(left) || isDecimal(right)) {
+                    return toDecimal(left).lte(toDecimal(right));
+                }
+                return left <= right;
+            }
+            case TOKEN_TYPES.MORE_THAN: {
+                if (left === null || right === null) return null;
+                if (isDecimal(left) || isDecimal(right)) {
+                    return toDecimal(left).gt(toDecimal(right));
+                }
+                return left > right;
+            }
+            case TOKEN_TYPES.GREATER_THAN_OR_EQUAL: {
+                if (left === null || right === null) return null;
+                if (isDecimal(left) || isDecimal(right)) {
+                    return toDecimal(left).gte(toDecimal(right));
+                }
+                return left >= right;
+            }
+            case TOKEN_TYPES.EQUAL: {
+                if (left === null || right === null) return null;
+                if (isDecimal(left) || isDecimal(right)) {
+                    return toDecimal(left).eq(toDecimal(right));
+                }
+                return left === right;
+            }
+            case TOKEN_TYPES.NOT_EQUAL: {
+                if (left === null || right === null) return null;
+                if (isDecimal(left) || isDecimal(right)) {
+                    return !toDecimal(left).eq(toDecimal(right));
+                }
+                return left !== right;
+            }
         }
     }
 
@@ -223,22 +316,24 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
             if (expression.functionName === 'SUM') {
                 if (validValues.length === 0) return null;
-                if (validValues.some(v => typeof v !== 'number')) throw new ValidationError('SUM requires numeric values');
-                return validValues.reduce((a, b) => a + b, 0);
+                if (validValues.some(v => !isNumeric(v))) throw new ValidationError('SUM requires numeric values');
+                // Use Decimal arithmetic for precision
+                return validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
             }
 
             if (expression.functionName === 'AVG') {
                 if (validValues.length === 0) return null;
-                if (validValues.some(v => typeof v !== 'number')) throw new ValidationError('AVG requires numeric values');
-                return Math.trunc(validValues.reduce((a, b) => a + b, 0) / validValues.length);
+                if (validValues.some(v => !isNumeric(v))) throw new ValidationError('AVG requires numeric values');
+                // Use Decimal arithmetic for precision, then divide
+                const sum = validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
+                return sum.dividedBy(validValues.length);
             }
 
             if (expression.functionName === 'MIN') {
                 if (validValues.length === 0) return null;
-                // Supports numbers and strings/booleans?
                 let min = validValues[0];
                 for (let i = 1; i < validValues.length; i++) {
-                    if (validValues[i] < min) min = validValues[i];
+                    if (compareValues(validValues[i], min) < 0) min = validValues[i];
                 }
                 return min;
             }
@@ -247,7 +342,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 if (validValues.length === 0) return null;
                 let max = validValues[0];
                 for (let i = 1; i < validValues.length; i++) {
-                    if (validValues[i] > max) max = validValues[i];
+                    if (compareValues(validValues[i], max) > 0) max = validValues[i];
                 }
                 return max;
             }
@@ -258,16 +353,27 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             case 'ABS':
                 if (args.length > 1) {
                     throw new ValidationError(`Too many arguments for ABS, expected 1 but got ${args.length}`);
-                } else if (typeof args[0] !== 'number' && args[0] !== null) {
-                    throw new ValidationError(`Invalid argument type for ABS: ${typeof args[0]}. Must be a number.`);
+                } else if (!isNumeric(args[0]) && args[0] !== null) {
+                    throw new ValidationError(`Invalid argument type for ABS: ${typeof args[0]}. Must be numeric.`);
                 }
-                return args[0] === null ? null : Math.abs(args[0]);
+                if (args[0] === null) return null;
+                return isDecimal(args[0]) ? args[0].abs() : Math.abs(args[0]);
             case 'MOD':
-                if ((typeof args[0] !== 'number' && args[0] !== null)
-                    || (typeof args[1] !== 'number' && args[1] !== null)) {
-                    throw new ValidationError(`Invalid argument types for MOD: ${typeof args[0]} and ${typeof args[1]}. Both must be numbers.`);
+                if (args.length !== 2) {
+                    throw new ValidationError(`Invalid number of arguments for MOD, expected 2 but got ${args.length}`);
                 }
-                return (args[0] === null || args[1] === null) ? null : args[0] % args[1];
+                if (!isNumeric(args[0]) && args[0] !== null || !isNumeric(args[1]) && args[1] !== null) {
+                    throw new ValidationError(`Invalid argument types for MOD: ${typeof args[0]} and ${typeof args[1]}. Both must be numeric.`);
+                }
+                if (args[0] === null || args[1] === null) return null;
+                if (isDecimal(args[0]) || isDecimal(args[1])) {
+                    const decA = toDecimal(args[0]);
+                    const decB = toDecimal(args[1]);
+                    if (decB.isZero()) throw new DivisionByZeroError();
+                    return decA.mod(decB);
+                }
+                if (args[1] === 0) throw new DivisionByZeroError();
+                return args[0] % args[1];
             default:
                 throw new Error(`Unknown function: ${expression.functionName}`);
         }

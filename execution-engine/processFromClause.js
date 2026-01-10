@@ -1,6 +1,7 @@
 import ValidationError from "./errors/ValidationError.js";
 import getExpressionDataType from "./getExpressionDataType.js";
 import evaluateExpression from "./evaluateExpression.js";
+import { fromStorageRow } from "./ValueUtils.js";
 
 const processFromClause = async (fromClause, tables, lsm) => {
     if (fromClause.from.type === 'TABLE_REFERENCE') {
@@ -17,7 +18,7 @@ const processFromClause = async (fromClause, tables, lsm) => {
         const iterator = (async function* () {
             try {
                 for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
-                    yield entry.value;
+                    yield fromStorageRow(entry.value);
                 }
             } catch (e) {
                 console.error(`Error scanning table ${tableName}:`, e);

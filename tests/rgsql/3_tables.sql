@@ -160,3 +160,18 @@ parsing_error
 INSERT INTO t1 (b, a) VALUES (2, 1;
 --- returns error:
 parsing_error
+
+
+---- NUMERIC and DECIMAL type columns ----
+
+--- can create table with NUMERIC column
+CREATE TABLE t1(price NUMERIC);
+--- returns status ok
+
+--- can create table with DECIMAL column (synonym for NUMERIC)
+CREATE TABLE t1(amount DECIMAL);
+--- returns status ok
+
+--- can create table with mixed types including NUMERIC
+CREATE TABLE t1(id INTEGER, price NUMERIC, name STRING);
+--- returns status ok

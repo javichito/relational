@@ -8,6 +8,7 @@ import processGroupBy from './processGroupBy.js';
 import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
+import { isDecimal, toStorageRow, fromStorageRow, isNumeric, toOutputValue, getValueType, compareValues } from './ValueUtils.js';
 
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
@@ -86,7 +87,8 @@ export default async (ast, session = null) => {
                 if (write.type === 'INSERT') {
                     for (const row of write.rows) {
                         const key = `row:${write.tableName}:${randomUUID()}`;
-                        entries.push({ type: 'put', key, value: row });
+                        // Serialize Decimal values for storage
+                        entries.push({ type: 'put', key, value: toStorageRow(row) });
                     }
                 } else if (write.type === 'UPDATE') {
                     for (const update of write.updates) {
@@ -175,7 +177,9 @@ export default async (ast, session = null) => {
                     const columnType = table.columns[i].dataType;
                     const value = row[i];
                     let valueType;
-                    if (typeof value === 'number') {
+                    if (isDecimal(value)) {
+                        valueType = 'NUMERIC';
+                    } else if (typeof value === 'number') {
                         valueType = 'INTEGER';
                     } else if (typeof value === 'boolean') {
                         valueType = 'BOOLEAN';
@@ -194,6 +198,10 @@ export default async (ast, session = null) => {
                     if (columnType === 'STRING' && (valueType !== 'STRING' && valueType !== 'NULL')) {
                         throw new ValidationError(`Cannot insert ${valueType} into STRING column ${table.columns[i].name}`);
                     }
+                    // NUMERIC and DECIMAL columns accept both integer and decimal values
+                    if ((columnType === 'NUMERIC' || columnType === 'DECIMAL') && !isNumeric(value) && valueType !== 'NULL') {
+                        throw new ValidationError(`Cannot insert ${valueType} into ${columnType} column ${table.columns[i].name}`);
+                    }
                 }
             });
 
@@ -205,10 +213,11 @@ export default async (ast, session = null) => {
                     rows: rows
                 });
             } else {
+                // Serialize Decimal values for storage
                 const entries = rows.map(r => ({
                     type: 'put',
                     key: `row:${ast.tableName}:${randomUUID()}`,
-                    value: r
+                    value: toStorageRow(r)
                 }));
                 await lsm.batch(entries);
             }
@@ -241,7 +250,7 @@ export default async (ast, session = null) => {
 
         // Stream rows instead of loading all to memory
         for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
-            const row = entry.value;
+            const row = fromStorageRow(entry.value);
             const key = entry.key;
 
             let shouldUpdate = false;
@@ -333,6 +342,9 @@ export default async (ast, session = null) => {
                     if (colDef.dataType === 'STRING' && typeof newValue !== 'string' && newValue !== null) {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
+                    if ((colDef.dataType === 'NUMERIC' || colDef.dataType === 'DECIMAL') && !isNumeric(newValue) && newValue !== null) {
+                        throw new ValidationError(`Invalid type for ${colName}`);
+                    }
 
                     newRow[colIndex] = newValue;
                 }
@@ -342,7 +354,7 @@ export default async (ast, session = null) => {
                     updates.push({ key: key, row: newRow, oldRow: row });
                 } else {
                     // Auto-commit mode: Batch execute immediately to save memory
-                    batchEntries.push({ type: 'put', key: key, value: newRow });
+                    batchEntries.push({ type: 'put', key: key, value: toStorageRow(newRow) });
                     if (batchEntries.length >= BATCH_SIZE) {
                         await lsm.batch(batchEntries);
                         batchEntries = [];
@@ -426,7 +438,7 @@ export default async (ast, session = null) => {
         let batchEntries = [];
 
         for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
-            const row = entry.value;
+            const row = fromStorageRow(entry.value);
             const key = entry.key;
 
             let shouldDelete = false;
@@ -815,12 +827,11 @@ export default async (ast, session = null) => {
                         for (const orderByExp of orderByClause.orderByExpressions) {
                             const valueA = evaluateExpression(tables, orderByExp.expression, rowA, columns, selectExpressions, fromClause, true);
                             const valueB = evaluateExpression(tables, orderByExp.expression, rowB, columns, selectExpressions, fromClause, true);
-                            // ... simple sort logic ...
+                            // Use compareValues for Decimal-aware comparison
                             let comparison = 0;
                             if (valueA === null && valueB !== null) comparison = 1;
                             else if (valueA !== null && valueB === null) comparison = -1;
-                            else if (valueA < valueB) comparison = -1;
-                            else if (valueA > valueB) comparison = 1;
+                            else comparison = compareValues(valueA, valueB);
 
                             if (orderByExp.order === 'DESC') comparison *= -1;
                             if (comparison !== 0) return comparison;
@@ -906,11 +917,17 @@ export default async (ast, session = null) => {
             const result = evaluatedRows
                 .map(row => {
                     if (!Array.isArray(row)) row = [row];
-                    return '[' + row.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(value)).join(', ') + ']'
+                    return '[' + row.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))).join(', ') + ']'
                 })
                 .join(', ');
 
-            return `{"status":"ok","rows":[${result}],"column_names":[${columnNamesStr}]}\0`;
+            // Determine column types from first row's values (or empty if no rows)
+            const columnTypes = evaluatedRows.length > 0
+                ? evaluatedRows[0].map(val => getValueType(val))
+                : selectExpressions.map(() => 'UNKNOWN');
+            const columnTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
+
+            return `{"status":"ok","rows":[${result}],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;
         } else {
             // NO FROM CLAUSE (SELECT 1)
             const values = ast.expressions.map(selectExpression => evaluateExpression(tables, selectExpression.expression));
@@ -918,9 +935,13 @@ export default async (ast, session = null) => {
                 .filter(exp => exp.alias)
                 .map(exp => `"${exp.alias.value}"`);
             const columnNamesStr = columnNames.join(', ');
-            const result = values.map(value => value === null ? 'null' : JSON.stringify(value)).join(', ');
+            const result = values.map(value => value === null ? 'null' : JSON.stringify(toOutputValue(value))).join(', ');
 
-            return `{"status":"ok","rows":[[${result}]],"column_names":[${columnNamesStr}]}\0`;
+            // Determine column types from evaluated values
+            const columnTypes = values.map(val => getValueType(val));
+            const columnTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
+
+            return `{"status":"ok","rows":[[${result}]],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;
         }
     }
 }

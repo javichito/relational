@@ -182,23 +182,56 @@ SELECT COUNT(a), b FROM t1;
 validation_error
 
 
+
+---- Aggregate functions with NUMERIC ----
+
+--- SUM works with NUMERIC column
+CREATE TABLE t1(val NUMERIC);
+INSERT INTO t1 VALUES(1.5), (2.5), (3.0);
+SELECT SUM(val) FROM t1;
+--- returns:
+7
+
+--- AVG works with NUMERIC column
+CREATE TABLE t1(val NUMERIC);
+INSERT INTO t1 VALUES(10.0), (20.0), (30.0);
+SELECT AVG(val) FROM t1;
+--- returns:
+20
+
+
+---- MIN and MAX aggregates ----
+
+--- MIN works with NUMERIC column
+CREATE TABLE t1(val NUMERIC);
+INSERT INTO t1 VALUES(3.14), (1.41), (2.71);
+SELECT MIN(val) FROM t1;
+--- returns:
+1.41
+
+--- MAX works with NUMERIC column
+CREATE TABLE t1(val NUMERIC);
+INSERT INTO t1 VALUES(3.14), (1.41), (2.71);
+SELECT MAX(val) FROM t1;
+--- returns:
+3.14
+
+
 ---- Putting it all together ----
 
 --- running a complex query
-DROP TABLE IF EXISTS items;
-DROP TABLE IF EXISTS order_lines;
-CREATE TABLE items(item_no INTEGER, price INTEGER);
-INSERT INTO items VALUES (1, 100), (2, 200), (3, 300);
-CREATE TABLE order_lines(order_no INTEGER, item_no INTEGER, quantity INTEGER, dispatched BOOLEAN, year INTEGER);
-INSERT INTO order_lines VALUES
+CREATE TABLE t1(item_no INTEGER, price INTEGER);
+INSERT INTO t1 VALUES (1, 100), (2, 200), (3, 300);
+CREATE TABLE t2(order_no INTEGER, item_no INTEGER, quantity INTEGER, dispatched BOOLEAN, year INTEGER);
+INSERT INTO t2 VALUES
     (1, 1, 1, true, 2020), (1, 2, 1, true, 2020), 
     (2, 3, 20, false, 2022), 
     (3, 1, 3, true, 2020), (3, 2, 1, true, 2020), (3, 3, 1, true, 2020),
     (4, 2, 1, true, 2021), (4, 3, 4, true, 2021),
     (5, 2, 10, true, 2019);
-SELECT order_no, SUM(price * quantity) AS total_price, SUM(quantity) AS total_items FROM order_lines
-    INNER JOIN items ON order_lines.item_no = items.item_no
-    WHERE order_lines.dispatched AND (year >= 2020)
+SELECT order_no, SUM(price * quantity) AS total_price, SUM(quantity) AS total_items FROM t2
+    INNER JOIN t1 ON t2.item_no = t1.item_no
+    WHERE t2.dispatched AND (year >= 2020)
     GROUP BY order_no
     ORDER BY total_price DESC
     LIMIT 2;
