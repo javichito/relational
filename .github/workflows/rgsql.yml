@@ -15,7 +15,7 @@ jobs:
           cache: 'npm'
 
       - name: Run SQL Tests
-        uses: javichito/rgsql-relational@v1.1.0
+        uses: javichito/rgsql-relational@v1.1.1
         with:
           test-dir: tests/rgsql
           server-command: node index.js
