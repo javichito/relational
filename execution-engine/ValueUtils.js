@@ -1,5 +1,7 @@
 import Decimal from 'decimal.js';
 
+Decimal.set({ toExpNeg: -1000, toExpPos: 1000 });
+
 /**
  * Checks if a value is a Decimal instance.
  * @param {*} val - The value to check.

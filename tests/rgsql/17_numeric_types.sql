@@ -1,7 +1,5 @@
 ---- NUMERIC/DECIMAL Type Support: Precision and Edge Cases ----
 
----- Arbitrary Precision Literals ----
-
 --- can handle very large decimal
 SELECT 999999999999999999.123456789;
 --- returns:
@@ -11,9 +9,6 @@ SELECT 999999999999999999.123456789;
 SELECT 0.000000000000000001;
 --- returns:
 0.000000000000000001
-
-
----- Arithmetic Precision ----
 
 --- large number arithmetic preserves precision
 SELECT 123456789012345678.9 + 0.1;
@@ -30,9 +25,6 @@ SELECT 1.0 / 3.0;
 --- returns:
 0.33333333333333333333
 
-
----- Storage Precision and Round-trip ----
-
 --- precision preserved after INSERT and SELECT
 CREATE TABLE t1(val NUMERIC);
 INSERT INTO t1 VALUES(123456789.123456789);
@@ -47,12 +39,14 @@ SELECT val FROM t1;
 --- returns:
 0.000000000000000001
 
-
----- Negative Values in Storage ----
-
 --- can store and retrieve negative decimals
 CREATE TABLE t1(val NUMERIC);
 INSERT INTO t1 VALUES(-987654321.123456789);
 SELECT val FROM t1;
 --- returns:
 -987654321.123456789
+
+--- ensures very small values are returned as expanded strings
+SELECT 0.000000000000000000000000000001;
+--- returns:
+0.000000000000000000000000000001
