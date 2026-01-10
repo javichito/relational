@@ -8,7 +8,7 @@ import processGroupBy from './processGroupBy.js';
 import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
-import { isDecimal, toStorageRow, fromStorageRow, isNumeric, toOutputValue, getValueType, compareValues } from './ValueUtils.js';
+import { toStorageRow, fromStorageRow, isNumeric, toOutputValue, getValueType, compareValues } from './ValueUtils.js';
 
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
@@ -176,18 +176,7 @@ export default async (ast, session = null) => {
                 for (let i = 0; i < row.length; i++) {
                     const columnType = table.columns[i].dataType;
                     const value = row[i];
-                    let valueType;
-                    if (isDecimal(value)) {
-                        valueType = 'NUMERIC';
-                    } else if (typeof value === 'number') {
-                        valueType = 'INTEGER';
-                    } else if (typeof value === 'boolean') {
-                        valueType = 'BOOLEAN';
-                    } else if (typeof value === 'string') {
-                        valueType = 'STRING';
-                    } else if (value === null) {
-                        valueType = 'NULL';
-                    }
+                    const valueType = getValueType(value);
 
                     if (columnType === 'INTEGER' && (valueType !== 'INTEGER' && valueType !== 'NULL')) {
                         throw new ValidationError(`Cannot insert ${valueType} into INTEGER column ${table.columns[i].name}`);
@@ -333,16 +322,17 @@ export default async (ast, session = null) => {
                         newValue = evaluateExpression(tables, update.value, contextRow, combinedColumns, [], evaluationFromClause);
                     }
 
-                    if (colDef.dataType === 'INTEGER' && typeof newValue !== 'number' && newValue !== null) {
+                    const valueType = getValueType(newValue);
+                    if (colDef.dataType === 'INTEGER' && valueType !== 'INTEGER' && valueType !== 'NULL') {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
-                    if (colDef.dataType === 'BOOLEAN' && typeof newValue !== 'boolean' && newValue !== null) {
+                    if (colDef.dataType === 'BOOLEAN' && valueType !== 'BOOLEAN' && valueType !== 'NULL') {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
-                    if (colDef.dataType === 'STRING' && typeof newValue !== 'string' && newValue !== null) {
+                    if (colDef.dataType === 'STRING' && valueType !== 'STRING' && valueType !== 'NULL') {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
-                    if ((colDef.dataType === 'NUMERIC' || colDef.dataType === 'DECIMAL') && !isNumeric(newValue) && newValue !== null) {
+                    if ((colDef.dataType === 'NUMERIC' || colDef.dataType === 'DECIMAL') && !isNumeric(newValue) && valueType !== 'NULL') {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
 
@@ -921,10 +911,8 @@ export default async (ast, session = null) => {
                 })
                 .join(', ');
 
-            // Determine column types from first row's values (or empty if no rows)
-            const columnTypes = evaluatedRows.length > 0
-                ? evaluatedRows[0].map(val => getValueType(val))
-                : selectExpressions.map(() => 'UNKNOWN');
+            // Determine column types from the select expressions for accuracy (PostgreSQL style)
+            const columnTypes = selectExpressions.map(se => getExpressionDataType(se.expression, columns, fromClause, selectExpressions, tables));
             const columnTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
 
             return `{"status":"ok","rows":[${result}],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;
@@ -937,8 +925,8 @@ export default async (ast, session = null) => {
             const columnNamesStr = columnNames.join(', ');
             const result = values.map(value => value === null ? 'null' : JSON.stringify(toOutputValue(value))).join(', ');
 
-            // Determine column types from evaluated values
-            const columnTypes = values.map(val => getValueType(val));
+            // Determine column types from the select expressions for accuracy
+            const columnTypes = ast.expressions.map(se => getExpressionDataType(se.expression, [], null, ast.expressions, tables));
             const columnTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
 
             return `{"status":"ok","rows":[[${result}]],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;

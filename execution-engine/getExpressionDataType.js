@@ -5,25 +5,29 @@ import findTable from "./findTable.js";
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
     if (expression.type === 'LITERAL') {
-        return expression.dataType;
+        const type = expression.dataType;
+        return type === 'NUMBER' ? 'INTEGER' : type;
     }
 
     if (expression.type === 'IDENTIFIER') {
-        const aliasExpression = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === expression.value.toLowerCase());
-        if (aliasExpression) {
-            return getExpressionDataType(aliasExpression.expression, tableColumns, fromClause, selectExpressions, tables);
-        }
-
+        // Prioritize table columns over aliases (standard SQL behavior)
         const matchingColumns = tableColumns.filter(col => col.name.toLowerCase() === expression.value.toLowerCase());
         if (matchingColumns.length > 1) {
             throw new ValidationError(`Column reference '${expression.value}' is ambiguous`);
         }
 
-        const column = matchingColumns[0];
-        if (!column) {
-            throw new ValidationError(`Unknown column: ${expression.value}`);
+        if (matchingColumns.length === 1) {
+            return matchingColumns[0].dataType;
         }
-        return column.dataType;
+
+        // If not a column, check if it's an alias
+        const aliasExpression = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === expression.value.toLowerCase());
+        if (aliasExpression) {
+            // Prevent circular alias resolution by passing empty selectExpressions
+            return getExpressionDataType(aliasExpression.expression, tableColumns, fromClause, [], tables);
+        }
+
+        throw new ValidationError(`Unknown column: ${expression.value}`);
     }
 
     if (expression.type === 'SCOPED_IDENTIFIER') {
@@ -120,8 +124,8 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
 
     if (expression.type === 'FUNCTION_CALL') {
         if (expression.functionName === 'COUNT') return 'INTEGER';
-        if (expression.functionName === 'AVG') return 'NUMERIC';
-        if (expression.functionName === 'SUM' || expression.functionName === 'MIN' || expression.functionName === 'MAX' || expression.functionName === 'ABS') {
+        if (expression.functionName === 'AVG' || expression.functionName === 'SUM') return 'NUMERIC';
+        if (expression.functionName === 'MIN' || expression.functionName === 'MAX' || expression.functionName === 'ABS') {
             return getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables);
         }
         if (expression.functionName === 'MOD') {

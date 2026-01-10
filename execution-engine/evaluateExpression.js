@@ -242,47 +242,23 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 if (left === true || right === true) return true;
                 if (left === null || right === null) return null;
                 return left || right;
-            case TOKEN_TYPES.LESS_THAN: {
-                if (left === null || right === null) return null;
-                if (isDecimal(left) || isDecimal(right)) {
-                    return toDecimal(left).lt(toDecimal(right));
-                }
-                return left < right;
-            }
-            case TOKEN_TYPES.LESS_THAN_OR_EQUAL: {
-                if (left === null || right === null) return null;
-                if (isDecimal(left) || isDecimal(right)) {
-                    return toDecimal(left).lte(toDecimal(right));
-                }
-                return left <= right;
-            }
-            case TOKEN_TYPES.MORE_THAN: {
-                if (left === null || right === null) return null;
-                if (isDecimal(left) || isDecimal(right)) {
-                    return toDecimal(left).gt(toDecimal(right));
-                }
-                return left > right;
-            }
-            case TOKEN_TYPES.GREATER_THAN_OR_EQUAL: {
-                if (left === null || right === null) return null;
-                if (isDecimal(left) || isDecimal(right)) {
-                    return toDecimal(left).gte(toDecimal(right));
-                }
-                return left >= right;
-            }
-            case TOKEN_TYPES.EQUAL: {
-                if (left === null || right === null) return null;
-                if (isDecimal(left) || isDecimal(right)) {
-                    return toDecimal(left).eq(toDecimal(right));
-                }
-                return left === right;
-            }
+            case TOKEN_TYPES.LESS_THAN:
+            case TOKEN_TYPES.LESS_THAN_OR_EQUAL:
+            case TOKEN_TYPES.MORE_THAN:
+            case TOKEN_TYPES.GREATER_THAN_OR_EQUAL:
+            case TOKEN_TYPES.EQUAL:
             case TOKEN_TYPES.NOT_EQUAL: {
                 if (left === null || right === null) return null;
-                if (isDecimal(left) || isDecimal(right)) {
-                    return !toDecimal(left).eq(toDecimal(right));
+                const cmp = compareValues(left, right);
+                switch (expression.operator) {
+                    case TOKEN_TYPES.LESS_THAN: return cmp < 0;
+                    case TOKEN_TYPES.LESS_THAN_OR_EQUAL: return cmp <= 0;
+                    case TOKEN_TYPES.MORE_THAN: return cmp > 0;
+                    case TOKEN_TYPES.GREATER_THAN_OR_EQUAL: return cmp >= 0;
+                    case TOKEN_TYPES.EQUAL: return cmp === 0;
+                    case TOKEN_TYPES.NOT_EQUAL: return cmp !== 0;
                 }
-                return left !== right;
+                break;
             }
         }
     }
