@@ -24,6 +24,7 @@ export default class Lexer {
 
     number() {
         let value = '';
+        let hasDecimal = false;
 
         if (this.currentChar === '-') {
             value += this.currentChar;
@@ -35,6 +36,21 @@ export default class Lexer {
             this.advance();
         }
 
+        // Handle decimal point for NUMERIC types
+        if (this.currentChar === '.' && /\d/.test(this.input[this.position + 1])) {
+            hasDecimal = true;
+            value += this.currentChar;
+            this.advance();
+            while (this.currentChar && /\d/.test(this.currentChar)) {
+                value += this.currentChar;
+                this.advance();
+            }
+        }
+
+        // Keep decimal as string to preserve arbitrary precision for ValueUtils.js
+        if (hasDecimal) {
+            return new Token(TOKEN_TYPES.NUMBER, value);
+        }
         return new Token(TOKEN_TYPES.NUMBER, parseInt(value, 10));
     }
 
@@ -115,6 +131,8 @@ export default class Lexer {
             'TRANSACTION',
             'DELETE',
             'USING',
+            'NUMERIC',
+            'DECIMAL',
         ]);
 
         if (keywordSet.has(upperValue)) {

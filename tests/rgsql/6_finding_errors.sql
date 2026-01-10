@@ -156,6 +156,18 @@ validation_error
 SELECT a FROM t1;
 --- returns no rows
 
+--- returns a validation error when saving a string into a NUMERIC column
+CREATE TABLE t1(price NUMERIC);
+INSERT INTO t1 VALUES('not a number');
+--- returns error:
+validation_error
+
+--- returns a validation error when saving a boolean in a NUMERIC column
+CREATE TABLE t1(price NUMERIC);
+INSERT INTO t1 VALUES(TRUE);
+--- returns error:
+validation_error
+
 ---- Dividing by 0 ----
 
 --- returns an error when dividing by zero
@@ -183,4 +195,16 @@ division_by_zero_error
 
 SELECT a FROM t1;
 --- returns no rows
+
+---- NUMERIC error conditions ----
+
+--- division by zero with NUMERIC
+SELECT 1.0 / 0;
+--- returns error:
+division_by_zero_error
+
+--- MOD by zero with NUMERIC
+SELECT MOD(5.5, 0);
+--- returns error:
+division_by_zero_error
 

@@ -399,3 +399,16 @@ SELECT * FROM t1 LEFT OUTER JOIN t2 ON t1.a = t2.b;
 2, NULL, NULL
 --- with columns:
 a, b, c
+
+
+---- JOINs with NUMERIC ----
+
+--- can JOIN on NUMERIC columns
+CREATE TABLE t1(id INTEGER, price NUMERIC);
+CREATE TABLE t2(price NUMERIC, name STRING);
+INSERT INTO t1 VALUES(1, 9.99), (2, 19.99);
+INSERT INTO t2 VALUES(9.99, 'cheap'), (19.99, 'expensive');
+SELECT t1.id, t2.name FROM t1 INNER JOIN t2 ON t1.price = t2.price ORDER BY t1.id;
+--- returns in order:
+1, 'cheap'
+2, 'expensive'

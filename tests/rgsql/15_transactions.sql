@@ -32,3 +32,14 @@ SELECT id, val FROM t1;
 2, 300
 --- with columns:
 id, val
+
+
+--- Update + Commit with NUMERIC (Regression)
+CREATE TABLE t1 (val NUMERIC);
+INSERT INTO t1 VALUES (123.456);
+BEGIN;
+UPDATE t1 SET val = 654.321;
+COMMIT;
+SELECT val FROM t1;
+--- returns:
+654.321

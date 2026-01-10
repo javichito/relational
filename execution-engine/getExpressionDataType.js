@@ -5,25 +5,29 @@ import findTable from "./findTable.js";
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
     if (expression.type === 'LITERAL') {
-        return expression.dataType;
+        const type = expression.dataType;
+        return type === 'NUMBER' ? 'INTEGER' : type;
     }
 
     if (expression.type === 'IDENTIFIER') {
-        const aliasExpression = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === expression.value.toLowerCase());
-        if (aliasExpression) {
-            return getExpressionDataType(aliasExpression.expression, tableColumns, fromClause, selectExpressions, tables);
-        }
-
+        // Prioritize table columns over aliases (standard SQL behavior)
         const matchingColumns = tableColumns.filter(col => col.name.toLowerCase() === expression.value.toLowerCase());
         if (matchingColumns.length > 1) {
             throw new ValidationError(`Column reference '${expression.value}' is ambiguous`);
         }
 
-        const column = matchingColumns[0];
-        if (!column) {
-            throw new ValidationError(`Unknown column: ${expression.value}`);
+        if (matchingColumns.length === 1) {
+            return matchingColumns[0].dataType;
         }
-        return column.dataType;
+
+        // If not a column, check if it's an alias
+        const aliasExpression = selectExpressions.find(se => se.alias && se.alias.value.toLowerCase() === expression.value.toLowerCase());
+        if (aliasExpression) {
+            // Prevent circular alias resolution by passing empty selectExpressions
+            return getExpressionDataType(aliasExpression.expression, tableColumns, fromClause, [], tables);
+        }
+
+        throw new ValidationError(`Unknown column: ${expression.value}`);
     }
 
     if (expression.type === 'SCOPED_IDENTIFIER') {
@@ -44,10 +48,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
     if (expression.type === 'UNARY_EXPRESSION') {
         const rightType = getExpressionDataType(expression.right, tableColumns, fromClause, selectExpressions, tables);
         if (expression.operator === TOKEN_TYPES.MINUS) {
-            if (rightType !== 'INTEGER' && rightType !== 'NUMBER' && rightType !== 'NULL') {
+            if (!['INTEGER', 'NUMBER', 'NUMERIC', 'DECIMAL', 'NULL'].includes(rightType)) {
                 throw new ValidationError(`Invalid operand type for unary minus: ${rightType}`);
             }
-            return 'INTEGER';
+            return rightType === 'NUMERIC' || rightType === 'DECIMAL' ? 'NUMERIC' : 'INTEGER';
         }
         if (expression.operator === 'NOT') {
             if (rightType !== 'BOOLEAN' && rightType !== 'NULL') {
@@ -85,14 +89,19 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             'OR',
         ].includes(expression.operator);
 
+        const NUMERIC_TYPES = ['INTEGER', 'NUMBER', 'NUMERIC', 'DECIMAL', 'NULL'];
         if (isNumericOperation) {
-            if ((!['INTEGER', 'NUMBER', 'NULL'].includes(leftType)) || (!['INTEGER', 'NUMBER', 'NULL'].includes(rightType))) {
+            if (!NUMERIC_TYPES.includes(leftType) || !NUMERIC_TYPES.includes(rightType)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers.`);
+            }
+            // Type widening: if either operand is NUMERIC/DECIMAL, result is NUMERIC
+            if (leftType === 'NUMERIC' || leftType === 'DECIMAL' || rightType === 'NUMERIC' || rightType === 'DECIMAL') {
+                return 'NUMERIC';
             }
             return 'INTEGER';
         } else if (isRelationalOperation) {
-            if (!(((['INTEGER', 'NUMBER', 'NULL'].includes(leftType)) && (['INTEGER', 'NUMBER', 'NULL'].includes(rightType)))
-                    || ((['BOOLEAN', 'NULL'].includes(leftType)) && (['BOOLEAN', 'NULL'].includes(rightType))))) {
+            if (!((NUMERIC_TYPES.includes(leftType) && NUMERIC_TYPES.includes(rightType))
+                || ((['BOOLEAN', 'NULL'].includes(leftType)) && (['BOOLEAN', 'NULL'].includes(rightType))))) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers or both must be booleans.`);
             }
             return 'BOOLEAN';
@@ -102,8 +111,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'BOOLEAN';
         } else if (isEqualityOperation) {
-            const normLeftType = leftType === 'NUMBER' ? 'INTEGER' : leftType;
-            const normRightType = rightType === 'NUMBER' ? 'INTEGER' : rightType;
+            // Normalize all numeric types for comparison
+            const normalizeType = (t) => ['NUMBER', 'INTEGER', 'NUMERIC', 'DECIMAL'].includes(t) ? 'NUMERIC' : t;
+            const normLeftType = normalizeType(leftType);
+            const normRightType = normalizeType(rightType);
             if (normLeftType !== 'NULL' && normRightType !== 'NULL' && normLeftType !== normRightType) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be of the same type.`);
             }
@@ -112,7 +123,19 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
     }
 
     if (expression.type === 'FUNCTION_CALL') {
-        // For now, we don't have functions that return non-numeric types, so we can assume this is safe
+        if (expression.functionName === 'COUNT') return 'INTEGER';
+        if (expression.functionName === 'AVG' || expression.functionName === 'SUM') return 'NUMERIC';
+        if (expression.functionName === 'MIN' || expression.functionName === 'MAX' || expression.functionName === 'ABS') {
+            return getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables);
+        }
+        if (expression.functionName === 'MOD') {
+            const leftType = getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables);
+            const rightType = getExpressionDataType(expression.arguments[1], tableColumns, fromClause, selectExpressions, tables);
+            if (leftType === 'NUMERIC' || leftType === 'DECIMAL' || rightType === 'NUMERIC' || rightType === 'DECIMAL') {
+                return 'NUMERIC';
+            }
+            return 'INTEGER';
+        }
         return 'INTEGER';
     }
 

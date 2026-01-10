@@ -272,3 +272,56 @@ parsing_error
 SELECT *(1, 2);
 --- returns error:
 parsing_error
+
+
+---- NUMERIC expressions ----
+
+--- exact decimal addition returns correct value
+SELECT 0.1 + 0.2;
+--- returns:
+0.3
+
+--- exact decimal subtraction returns correct value
+SELECT 1.0 - 0.9;
+--- returns:
+0.1
+
+--- exact decimal multiplication returns correct value
+SELECT 0.1 * 0.1;
+--- returns:
+0.01
+
+--- exact decimal division returns correct value
+SELECT 1.0 / 4.0;
+--- returns:
+0.25
+
+--- exact division by fractional decimal
+SELECT 1 / 0.5;
+--- returns:
+2
+
+--- can negate a decimal value
+SELECT -(3.14);
+--- returns:
+-3.14
+
+--- mixed type arithmetic
+SELECT 1 + 0.5;
+--- returns:
+1.5
+
+--- mixed type comparison
+SELECT 2 = 2.0;
+--- returns:
+TRUE
+
+--- ABS with NUMERIC
+SELECT ABS(-1.5);
+--- returns:
+1.5
+
+--- MOD with NUMERIC
+SELECT MOD(5.5, 2);
+--- returns:
+1.5

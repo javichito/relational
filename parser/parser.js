@@ -396,7 +396,9 @@ export default class Parser {
 
         if (token.type === TOKEN_TYPES.NUMBER) {
             this.eat(TOKEN_TYPES.NUMBER);
-            return { type: 'LITERAL', value: token.value, dataType: 'NUMBER' };
+            // Lexer returns string for decimals to preserve precision, integer for whole numbers
+            const isDecimal = typeof token.value === 'string';
+            return { type: 'LITERAL', value: token.value, dataType: isDecimal ? 'NUMERIC' : 'NUMBER' };
         } else if (token.type === TOKEN_TYPES.STRING) {
             this.eat(TOKEN_TYPES.STRING);
             return { type: 'LITERAL', value: token.value, dataType: 'STRING' };

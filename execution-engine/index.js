@@ -8,6 +8,7 @@ import processGroupBy from './processGroupBy.js';
 import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
+import { toStorageRow, fromStorageRow, isNumeric, toOutputValue, getValueType, compareValues } from './ValueUtils.js';
 
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
@@ -86,26 +87,27 @@ export default async (ast, session = null) => {
                 if (write.type === 'INSERT') {
                     for (const row of write.rows) {
                         const key = `row:${write.tableName}:${randomUUID()}`;
-                        entries.push({ type: 'put', key, value: row });
+                        // Serialize Decimal values for storage
+                        entries.push({ type: 'put', key, value: toStorageRow(row) });
                     }
                 } else if (write.type === 'UPDATE') {
                     for (const update of write.updates) {
                         // OCC Validation
                         // eslint-disable-next-line no-await-in-loop
                         const currentVal = await lsm.get(update.key);
-                        // JSON stringify comparison
-                        if (JSON.stringify(currentVal) !== JSON.stringify(update.oldRow)) {
+                        // JSON stringify comparison after serialization
+                        if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(update.oldRow))) {
                             session.transaction = null;
                             throw new ValidationError('Serialization Error: Concurrent update detected');
                         }
-                        entries.push({ type: 'put', key: update.key, value: update.row });
+                        entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
                     }
                 } else if (write.type === 'DELETE') {
                     for (const del of write.deletes) {
                         // OCC Validation: ensure row hasn't changed since we read it
                         // eslint-disable-next-line no-await-in-loop
                         const currentVal = await lsm.get(del.key);
-                        if (JSON.stringify(currentVal) !== JSON.stringify(del.oldRow)) {
+                        if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(del.oldRow))) {
                             session.transaction = null;
                             throw new ValidationError('Serialization Error: Concurrent modification detected');
                         }
@@ -174,16 +176,7 @@ export default async (ast, session = null) => {
                 for (let i = 0; i < row.length; i++) {
                     const columnType = table.columns[i].dataType;
                     const value = row[i];
-                    let valueType;
-                    if (typeof value === 'number') {
-                        valueType = 'INTEGER';
-                    } else if (typeof value === 'boolean') {
-                        valueType = 'BOOLEAN';
-                    } else if (typeof value === 'string') {
-                        valueType = 'STRING';
-                    } else if (value === null) {
-                        valueType = 'NULL';
-                    }
+                    const valueType = getValueType(value);
 
                     if (columnType === 'INTEGER' && (valueType !== 'INTEGER' && valueType !== 'NULL')) {
                         throw new ValidationError(`Cannot insert ${valueType} into INTEGER column ${table.columns[i].name}`);
@@ -193,6 +186,10 @@ export default async (ast, session = null) => {
                     }
                     if (columnType === 'STRING' && (valueType !== 'STRING' && valueType !== 'NULL')) {
                         throw new ValidationError(`Cannot insert ${valueType} into STRING column ${table.columns[i].name}`);
+                    }
+                    // NUMERIC and DECIMAL columns accept both integer and decimal values
+                    if ((columnType === 'NUMERIC' || columnType === 'DECIMAL') && !isNumeric(value) && valueType !== 'NULL') {
+                        throw new ValidationError(`Cannot insert ${valueType} into ${columnType} column ${table.columns[i].name}`);
                     }
                 }
             });
@@ -205,10 +202,11 @@ export default async (ast, session = null) => {
                     rows: rows
                 });
             } else {
+                // Serialize Decimal values for storage
                 const entries = rows.map(r => ({
                     type: 'put',
                     key: `row:${ast.tableName}:${randomUUID()}`,
-                    value: r
+                    value: toStorageRow(r)
                 }));
                 await lsm.batch(entries);
             }
@@ -241,7 +239,7 @@ export default async (ast, session = null) => {
 
         // Stream rows instead of loading all to memory
         for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
-            const row = entry.value;
+            const row = fromStorageRow(entry.value);
             const key = entry.key;
 
             let shouldUpdate = false;
@@ -324,13 +322,17 @@ export default async (ast, session = null) => {
                         newValue = evaluateExpression(tables, update.value, contextRow, combinedColumns, [], evaluationFromClause);
                     }
 
-                    if (colDef.dataType === 'INTEGER' && typeof newValue !== 'number' && newValue !== null) {
+                    const valueType = getValueType(newValue);
+                    if (colDef.dataType === 'INTEGER' && valueType !== 'INTEGER' && valueType !== 'NULL') {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
-                    if (colDef.dataType === 'BOOLEAN' && typeof newValue !== 'boolean' && newValue !== null) {
+                    if (colDef.dataType === 'BOOLEAN' && valueType !== 'BOOLEAN' && valueType !== 'NULL') {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
-                    if (colDef.dataType === 'STRING' && typeof newValue !== 'string' && newValue !== null) {
+                    if (colDef.dataType === 'STRING' && valueType !== 'STRING' && valueType !== 'NULL') {
+                        throw new ValidationError(`Invalid type for ${colName}`);
+                    }
+                    if ((colDef.dataType === 'NUMERIC' || colDef.dataType === 'DECIMAL') && !isNumeric(newValue) && valueType !== 'NULL') {
                         throw new ValidationError(`Invalid type for ${colName}`);
                     }
 
@@ -342,7 +344,7 @@ export default async (ast, session = null) => {
                     updates.push({ key: key, row: newRow, oldRow: row });
                 } else {
                     // Auto-commit mode: Batch execute immediately to save memory
-                    batchEntries.push({ type: 'put', key: key, value: newRow });
+                    batchEntries.push({ type: 'put', key: key, value: toStorageRow(newRow) });
                     if (batchEntries.length >= BATCH_SIZE) {
                         await lsm.batch(batchEntries);
                         batchEntries = [];
@@ -426,7 +428,7 @@ export default async (ast, session = null) => {
         let batchEntries = [];
 
         for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
-            const row = entry.value;
+            const row = fromStorageRow(entry.value);
             const key = entry.key;
 
             let shouldDelete = false;
@@ -815,12 +817,11 @@ export default async (ast, session = null) => {
                         for (const orderByExp of orderByClause.orderByExpressions) {
                             const valueA = evaluateExpression(tables, orderByExp.expression, rowA, columns, selectExpressions, fromClause, true);
                             const valueB = evaluateExpression(tables, orderByExp.expression, rowB, columns, selectExpressions, fromClause, true);
-                            // ... simple sort logic ...
+                            // Use compareValues for Decimal-aware comparison
                             let comparison = 0;
                             if (valueA === null && valueB !== null) comparison = 1;
                             else if (valueA !== null && valueB === null) comparison = -1;
-                            else if (valueA < valueB) comparison = -1;
-                            else if (valueA > valueB) comparison = 1;
+                            else comparison = compareValues(valueA, valueB);
 
                             if (orderByExp.order === 'DESC') comparison *= -1;
                             if (comparison !== 0) return comparison;
@@ -906,11 +907,15 @@ export default async (ast, session = null) => {
             const result = evaluatedRows
                 .map(row => {
                     if (!Array.isArray(row)) row = [row];
-                    return '[' + row.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(value)).join(', ') + ']'
+                    return '[' + row.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))).join(', ') + ']'
                 })
                 .join(', ');
 
-            return `{"status":"ok","rows":[${result}],"column_names":[${columnNamesStr}]}\0`;
+            // Determine column types from the select expressions for accuracy (PostgreSQL style)
+            const columnTypes = selectExpressions.map(se => getExpressionDataType(se.expression, columns, fromClause, selectExpressions, tables));
+            const columnTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
+
+            return `{"status":"ok","rows":[${result}],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;
         } else {
             // NO FROM CLAUSE (SELECT 1)
             const values = ast.expressions.map(selectExpression => evaluateExpression(tables, selectExpression.expression));
@@ -918,9 +923,13 @@ export default async (ast, session = null) => {
                 .filter(exp => exp.alias)
                 .map(exp => `"${exp.alias.value}"`);
             const columnNamesStr = columnNames.join(', ');
-            const result = values.map(value => value === null ? 'null' : JSON.stringify(value)).join(', ');
+            const result = values.map(value => value === null ? 'null' : JSON.stringify(toOutputValue(value))).join(', ');
 
-            return `{"status":"ok","rows":[[${result}]],"column_names":[${columnNamesStr}]}\0`;
+            // Determine column types from the select expressions for accuracy
+            const columnTypes = ast.expressions.map(se => getExpressionDataType(se.expression, [], null, ast.expressions, tables));
+            const columnTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
+
+            return `{"status":"ok","rows":[[${result}]],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;
         }
     }
 }
