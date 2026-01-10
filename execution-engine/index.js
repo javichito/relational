@@ -95,19 +95,19 @@ export default async (ast, session = null) => {
                         // OCC Validation
                         // eslint-disable-next-line no-await-in-loop
                         const currentVal = await lsm.get(update.key);
-                        // JSON stringify comparison
-                        if (JSON.stringify(currentVal) !== JSON.stringify(update.oldRow)) {
+                        // JSON stringify comparison after serialization
+                        if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(update.oldRow))) {
                             session.transaction = null;
                             throw new ValidationError('Serialization Error: Concurrent update detected');
                         }
-                        entries.push({ type: 'put', key: update.key, value: update.row });
+                        entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
                     }
                 } else if (write.type === 'DELETE') {
                     for (const del of write.deletes) {
                         // OCC Validation: ensure row hasn't changed since we read it
                         // eslint-disable-next-line no-await-in-loop
                         const currentVal = await lsm.get(del.key);
-                        if (JSON.stringify(currentVal) !== JSON.stringify(del.oldRow)) {
+                        if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(del.oldRow))) {
                             session.transaction = null;
                             throw new ValidationError('Serialization Error: Concurrent modification detected');
                         }
