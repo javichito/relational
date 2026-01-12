@@ -490,6 +490,11 @@ export default class Parser {
         this.eat(TOKEN_TYPES.IDENTIFIER);
         let columnType = this.currentToken.value;
         this.eat(TOKEN_TYPES.KEYWORD);
+        // Handle DOUBLE PRECISION as compound type
+        if (columnType === 'DOUBLE' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRECISION') {
+            columnType = 'DOUBLE PRECISION';
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
         columns.add(columnName);
         expressions.push({
             type: 'COLUMN_DEFINITION',
@@ -504,6 +509,11 @@ export default class Parser {
             this.eat(TOKEN_TYPES.IDENTIFIER);
             columnType = this.currentToken.value;
             this.eat(TOKEN_TYPES.KEYWORD);
+            // Handle DOUBLE PRECISION as compound type
+            if (columnType === 'DOUBLE' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRECISION') {
+                columnType = 'DOUBLE PRECISION';
+                this.eat(TOKEN_TYPES.KEYWORD);
+            }
 
             if (columns.has(columnName)) {
                 throw new Error('validation_error');

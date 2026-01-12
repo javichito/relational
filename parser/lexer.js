@@ -25,6 +25,7 @@ export default class Lexer {
     number() {
         let value = '';
         let hasDecimal = false;
+        let hasExponent = false;
 
         if (this.currentChar === '-') {
             value += this.currentChar;
@@ -47,11 +48,36 @@ export default class Lexer {
             }
         }
 
-        // Keep decimal as string to preserve arbitrary precision for ValueUtils.js
-        if (hasDecimal) {
+        // Handle scientific notation (e.g., 3.4e38, 1.5E-10)
+        if (this.currentChar && /[eE]/.test(this.currentChar)) {
+            hasExponent = true;
+            value += this.currentChar;
+            this.advance();
+            // Handle optional sign after exponent
+            if (this.currentChar && /[+-]/.test(this.currentChar)) {
+                value += this.currentChar;
+                this.advance();
+            }
+            while (this.currentChar && /\d/.test(this.currentChar)) {
+                value += this.currentChar;
+                this.advance();
+            }
+        }
+
+        // Scientific notation and decimals are returned as strings for proper handling
+        if (hasDecimal || hasExponent) {
             return new Token(TOKEN_TYPES.NUMBER, value);
         }
-        return new Token(TOKEN_TYPES.NUMBER, parseInt(value, 10));
+
+        // For plain integers, check if they fit in safe integer range
+        // If not, return as BigInt to preserve precision
+        const num = Number(value);
+        if (Number.isSafeInteger(num)) {
+            return new Token(TOKEN_TYPES.NUMBER, num);
+        } else {
+            // It's a large integer, use BigInt
+            return new Token(TOKEN_TYPES.NUMBER, BigInt(value));
+        }
     }
 
     string() {
@@ -133,6 +159,12 @@ export default class Lexer {
             'USING',
             'NUMERIC',
             'DECIMAL',
+            'SMALLINT',
+            'INT',
+            'BIGINT',
+            'REAL',
+            'DOUBLE',
+            'PRECISION',
         ]);
 
         if (keywordSet.has(upperValue)) {

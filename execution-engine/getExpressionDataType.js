@@ -5,6 +5,8 @@ import findTable from "./findTable.js";
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
     if (expression.type === 'LITERAL') {
+        const val = expression.value;
+        if (typeof val === 'bigint') return 'BIGINT';
         const type = expression.dataType;
         return type === 'NUMBER' ? 'INTEGER' : type;
     }
@@ -48,10 +50,12 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
     if (expression.type === 'UNARY_EXPRESSION') {
         const rightType = getExpressionDataType(expression.right, tableColumns, fromClause, selectExpressions, tables);
         if (expression.operator === TOKEN_TYPES.MINUS) {
-            if (!['INTEGER', 'NUMBER', 'NUMERIC', 'DECIMAL', 'NULL'].includes(rightType)) {
+            if (!['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMBER', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION', 'NULL'].includes(rightType)) {
                 throw new ValidationError(`Invalid operand type for unary minus: ${rightType}`);
             }
-            return rightType === 'NUMERIC' || rightType === 'DECIMAL' ? 'NUMERIC' : 'INTEGER';
+            if (rightType === 'NUMERIC' || rightType === 'DECIMAL') return 'NUMERIC';
+            if (rightType === 'BIGINT') return 'BIGINT';
+            return 'INTEGER';
         }
         if (expression.operator === 'NOT') {
             if (rightType !== 'BOOLEAN' && rightType !== 'NULL') {
@@ -89,7 +93,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             'OR',
         ].includes(expression.operator);
 
-        const NUMERIC_TYPES = ['INTEGER', 'NUMBER', 'NUMERIC', 'DECIMAL', 'NULL'];
+        const NUMERIC_TYPES = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMBER', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION', 'NULL'];
         if (isNumericOperation) {
             if (!NUMERIC_TYPES.includes(leftType) || !NUMERIC_TYPES.includes(rightType)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers.`);
@@ -112,7 +116,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             return 'BOOLEAN';
         } else if (isEqualityOperation) {
             // Normalize all numeric types for comparison
-            const normalizeType = (t) => ['NUMBER', 'INTEGER', 'NUMERIC', 'DECIMAL'].includes(t) ? 'NUMERIC' : t;
+            const normalizeType = (t) => ['NUMBER', 'INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION'].includes(t) ? 'NUMERIC' : t;
             const normLeftType = normalizeType(leftType);
             const normRightType = normalizeType(rightType);
             if (normLeftType !== 'NULL' && normRightType !== 'NULL' && normLeftType !== normRightType) {
