@@ -30,6 +30,18 @@ INSERT INTO t1 VALUES(-3.5e38);
 --- returns error:
 validation_error
 
+--- REAL rejects Infinity (1e400)
+CREATE TABLE t1(val REAL);
+INSERT INTO t1 VALUES(1e400);
+--- returns error:
+validation_error
+
+--- DOUBLE PRECISION rejects Infinity (1e400)
+CREATE TABLE t1(val DOUBLE PRECISION);
+INSERT INTO t1 VALUES(1e400);
+--- returns error:
+validation_error
+
 --- REAL precision: coerced to 32-bit (loses precision beyond ~7 digits)
 CREATE TABLE t1(val REAL);
 INSERT INTO t1 VALUES(1.23456789);
@@ -57,8 +69,8 @@ INSERT INTO t1 VALUES(-1.79e308);
 --- DOUBLE PRECISION overflow: value too large (becomes Infinity)
 CREATE TABLE t1(val DOUBLE PRECISION);
 INSERT INTO t1 VALUES(1.8e308);
---- returns status ok
---- Note: JS allows Infinity for numbers, PostgreSQL also supports 'Infinity'::float8, so this is valid behavior in our implementation (native JS semantics)
+--- returns error:
+validation_error
 
 --- DOUBLE PRECISION precision: very small number
 CREATE TABLE t1(val DOUBLE PRECISION);

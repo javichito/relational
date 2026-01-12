@@ -226,8 +226,8 @@ export default async (ast, session = null) => {
                         }
                         if (valueType !== 'NULL') {
                             const floatVal = toFloat32(value);
-                            // Check for overflow (value becomes Infinity)
-                            if (!Number.isFinite(floatVal) && Number.isFinite(toFloat(value))) {
+                            // Check for overflow (value becomes Infinity) or non-finite inputs
+                            if (!Number.isFinite(floatVal)) {
                                 throw new ValidationError(`Value is out of range for REAL (±3.4e38)`);
                             }
                             row[i] = floatVal;
@@ -237,7 +237,11 @@ export default async (ast, session = null) => {
                         if (!isNumeric(value) && valueType !== 'NULL') {
                             throw new ValidationError(`Cannot insert ${valueType} into DOUBLE PRECISION column ${table.columns[i].name}`);
                         }
-                        row[i] = toFloat(value);
+                        const floatVal = toFloat(value);
+                        if (valueType !== 'NULL' && !Number.isFinite(floatVal)) {
+                            throw new ValidationError(`Value is out of range for DOUBLE PRECISION`);
+                        }
+                        row[i] = floatVal;
                     }
                 }
             });
@@ -418,7 +422,7 @@ export default async (ast, session = null) => {
                         }
                         if (valueType !== 'NULL') {
                             const floatVal = toFloat32(newValue);
-                            if (!Number.isFinite(floatVal) && Number.isFinite(toFloat(newValue))) {
+                            if (!Number.isFinite(floatVal)) {
                                 throw new ValidationError(`Value is out of range for REAL (±3.4e38)`);
                             }
                             newValue = floatVal;
@@ -428,7 +432,11 @@ export default async (ast, session = null) => {
                         if (!isNumeric(newValue) && valueType !== 'NULL') {
                             throw new ValidationError(`Invalid type for ${colName}`);
                         }
-                        newValue = toFloat(newValue);
+                        const floatVal = toFloat(newValue);
+                        if (valueType !== 'NULL' && !Number.isFinite(floatVal)) {
+                            throw new ValidationError(`Value is out of range for DOUBLE PRECISION`);
+                        }
+                        newValue = floatVal;
                     }
 
                     newRow[colIndex] = newValue;

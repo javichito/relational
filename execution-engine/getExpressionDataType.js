@@ -5,6 +5,8 @@ import findTable from "./findTable.js";
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
     if (expression.type === 'LITERAL') {
+        const val = expression.value;
+        if (typeof val === 'bigint') return 'BIGINT';
         const type = expression.dataType;
         return type === 'NUMBER' ? 'INTEGER' : type;
     }
@@ -51,7 +53,9 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             if (!['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMBER', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION', 'NULL'].includes(rightType)) {
                 throw new ValidationError(`Invalid operand type for unary minus: ${rightType}`);
             }
-            return rightType === 'NUMERIC' || rightType === 'DECIMAL' ? 'NUMERIC' : 'INTEGER';
+            if (rightType === 'NUMERIC' || rightType === 'DECIMAL') return 'NUMERIC';
+            if (rightType === 'BIGINT') return 'BIGINT';
+            return 'INTEGER';
         }
         if (expression.operator === 'NOT') {
             if (rightType !== 'BOOLEAN' && rightType !== 'NULL') {
