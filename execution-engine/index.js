@@ -8,7 +8,7 @@ import processGroupBy from './processGroupBy.js';
 import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
-import { toStorageRow, fromStorageRow, isNumeric, toOutputValue, getValueType, compareValues } from './ValueUtils.js';
+import { toStorageRow, fromStorageRow, isNumeric, isInteger, toOutputValue, getValueType, compareValues, toFloat, toFloat32, toBigInt } from './ValueUtils.js';
 
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
@@ -178,18 +178,66 @@ export default async (ast, session = null) => {
                     const value = row[i];
                     const valueType = getValueType(value);
 
-                    if (columnType === 'INTEGER' && (valueType !== 'INTEGER' && valueType !== 'NULL')) {
-                        throw new ValidationError(`Cannot insert ${valueType} into INTEGER column ${table.columns[i].name}`);
-                    }
-                    if (columnType === 'BOOLEAN' && (valueType !== 'BOOLEAN' && valueType !== 'NULL')) {
-                        throw new ValidationError(`Cannot insert ${valueType} into BOOLEAN column ${table.columns[i].name}`);
-                    }
-                    if (columnType === 'STRING' && (valueType !== 'STRING' && valueType !== 'NULL')) {
-                        throw new ValidationError(`Cannot insert ${valueType} into STRING column ${table.columns[i].name}`);
-                    }
-                    // NUMERIC and DECIMAL columns accept both integer and decimal values
-                    if ((columnType === 'NUMERIC' || columnType === 'DECIMAL') && !isNumeric(value) && valueType !== 'NULL') {
-                        throw new ValidationError(`Cannot insert ${valueType} into ${columnType} column ${table.columns[i].name}`);
+                    // Integer types with range validation
+                    if (columnType === 'INTEGER' || columnType === 'INT') {
+                        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into INTEGER column ${table.columns[i].name}`);
+                        }
+                        if (valueType === 'INTEGER' && (value < -2147483648 || value > 2147483647)) {
+                            throw new ValidationError(`Value ${value} is out of range for INTEGER (-2147483648 to 2147483647)`);
+                        }
+                    } else if (columnType === 'SMALLINT') {
+                        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into SMALLINT column ${table.columns[i].name}`);
+                        }
+                        if (valueType === 'INTEGER' && (value < -32768 || value > 32767)) {
+                            throw new ValidationError(`Value ${value} is out of range for SMALLINT (-32768 to 32767)`);
+                        }
+                    } else if (columnType === 'BIGINT') {
+                        // BIGINT accepts both INTEGER and BIGINT values
+                        if (!isInteger(value) && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into BIGINT column ${table.columns[i].name}`);
+                        }
+                        // Coerce to BigInt for proper 8-byte integer storage
+                        if (valueType !== 'NULL') {
+                            const bigVal = toBigInt(value);
+                            if (bigVal < -9223372036854775808n || bigVal > 9223372036854775807n) {
+                                throw new ValidationError(`Value ${value} is out of range for BIGINT`);
+                            }
+                            row[i] = bigVal;
+                        }
+                    } else if (columnType === 'BOOLEAN') {
+                        if (valueType !== 'BOOLEAN' && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into BOOLEAN column ${table.columns[i].name}`);
+                        }
+                    } else if (columnType === 'STRING') {
+                        if (valueType !== 'STRING' && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into STRING column ${table.columns[i].name}`);
+                        }
+                    } else if (columnType === 'NUMERIC' || columnType === 'DECIMAL') {
+                        // NUMERIC and DECIMAL columns accept both integer and decimal values
+                        if (!isNumeric(value) && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into ${columnType} column ${table.columns[i].name}`);
+                        }
+                    } else if (columnType === 'REAL') {
+                        // REAL: 4-byte float with overflow detection
+                        if (!isNumeric(value) && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into REAL column ${table.columns[i].name}`);
+                        }
+                        if (valueType !== 'NULL') {
+                            const floatVal = toFloat32(value);
+                            // Check for overflow (value becomes Infinity)
+                            if (!Number.isFinite(floatVal) && Number.isFinite(toFloat(value))) {
+                                throw new ValidationError(`Value is out of range for REAL (±3.4e38)`);
+                            }
+                            row[i] = floatVal;
+                        }
+                    } else if (columnType === 'DOUBLE PRECISION') {
+                        // DOUBLE PRECISION: 8-byte float (native JS number)
+                        if (!isNumeric(value) && valueType !== 'NULL') {
+                            throw new ValidationError(`Cannot insert ${valueType} into DOUBLE PRECISION column ${table.columns[i].name}`);
+                        }
+                        row[i] = toFloat(value);
                     }
                 }
             });
@@ -323,17 +371,64 @@ export default async (ast, session = null) => {
                     }
 
                     const valueType = getValueType(newValue);
-                    if (colDef.dataType === 'INTEGER' && valueType !== 'INTEGER' && valueType !== 'NULL') {
-                        throw new ValidationError(`Invalid type for ${colName}`);
-                    }
-                    if (colDef.dataType === 'BOOLEAN' && valueType !== 'BOOLEAN' && valueType !== 'NULL') {
-                        throw new ValidationError(`Invalid type for ${colName}`);
-                    }
-                    if (colDef.dataType === 'STRING' && valueType !== 'STRING' && valueType !== 'NULL') {
-                        throw new ValidationError(`Invalid type for ${colName}`);
-                    }
-                    if ((colDef.dataType === 'NUMERIC' || colDef.dataType === 'DECIMAL') && !isNumeric(newValue) && valueType !== 'NULL') {
-                        throw new ValidationError(`Invalid type for ${colName}`);
+                    // Integer types with range validation
+                    if (colDef.dataType === 'INTEGER' || colDef.dataType === 'INT') {
+                        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                        if (valueType === 'INTEGER' && (newValue < -2147483648 || newValue > 2147483647)) {
+                            throw new ValidationError(`Value ${newValue} is out of range for INTEGER (-2147483648 to 2147483647)`);
+                        }
+                    } else if (colDef.dataType === 'SMALLINT') {
+                        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                        if (valueType === 'INTEGER' && (newValue < -32768 || newValue > 32767)) {
+                            throw new ValidationError(`Value ${newValue} is out of range for SMALLINT (-32768 to 32767)`);
+                        }
+                    } else if (colDef.dataType === 'BIGINT') {
+                        // BIGINT accepts both INTEGER and BIGINT values
+                        if (!isInteger(newValue) && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                        // Coerce to BigInt for proper 8-byte integer storage
+                        if (valueType !== 'NULL') {
+                            const bigVal = toBigInt(newValue);
+                            if (bigVal < -9223372036854775808n || bigVal > 9223372036854775807n) {
+                                throw new ValidationError(`Value ${newValue} is out of range for BIGINT`);
+                            }
+                            newValue = bigVal;
+                        }
+                    } else if (colDef.dataType === 'BOOLEAN') {
+                        if (valueType !== 'BOOLEAN' && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                    } else if (colDef.dataType === 'STRING') {
+                        if (valueType !== 'STRING' && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                    } else if (colDef.dataType === 'NUMERIC' || colDef.dataType === 'DECIMAL') {
+                        if (!isNumeric(newValue) && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                    } else if (colDef.dataType === 'REAL') {
+                        // REAL: 4-byte float with overflow detection
+                        if (!isNumeric(newValue) && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                        if (valueType !== 'NULL') {
+                            const floatVal = toFloat32(newValue);
+                            if (!Number.isFinite(floatVal) && Number.isFinite(toFloat(newValue))) {
+                                throw new ValidationError(`Value is out of range for REAL (±3.4e38)`);
+                            }
+                            newValue = floatVal;
+                        }
+                    } else if (colDef.dataType === 'DOUBLE PRECISION') {
+                        // DOUBLE PRECISION: 8-byte float (native JS number)
+                        if (!isNumeric(newValue) && valueType !== 'NULL') {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                        newValue = toFloat(newValue);
                     }
 
                     newRow[colIndex] = newValue;
