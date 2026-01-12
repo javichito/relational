@@ -29,6 +29,7 @@ SELECT b < f FROM t1;
 TRUE
 
 --- BigInt vs Float Ordering (100n > 99.5)
+CREATE TABLE t1(b BIGINT, f REAL);
 INSERT INTO t1 VALUES(100, 99.5);
 SELECT b > f FROM t1 WHERE f < 100;
 --- returns:
