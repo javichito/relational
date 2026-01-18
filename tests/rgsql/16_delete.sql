@@ -1,7 +1,7 @@
 ---- Delete ----
 
 --- can delete a single row with WHERE clause
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER);
 INSERT INTO t1 VALUES (1, 'Alice', 30);
 INSERT INTO t1 VALUES (2, 'Bob', 25);
 INSERT INTO t1 VALUES (3, 'Charlie', 35);
@@ -14,7 +14,7 @@ SELECT id, name, age FROM t1 ORDER BY id ASC;
 id, name, age
 
 --- can delete multiple rows with WHERE clause
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER);
 INSERT INTO t1 VALUES (1, 'Alice', 30);
 INSERT INTO t1 VALUES (2, 'Bob', 25);
 INSERT INTO t1 VALUES (3, 'Charlie', 35);
@@ -28,7 +28,7 @@ SELECT id, name, age FROM t1 ORDER BY id ASC;
 id, name, age
 
 --- can delete all rows without WHERE clause
-CREATE TABLE t1 (id INTEGER, name STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT);
 INSERT INTO t1 VALUES (1, 'Alice');
 INSERT INTO t1 VALUES (2, 'Bob');
 DELETE FROM t1;
@@ -51,7 +51,7 @@ SELECT id, value FROM t1 ORDER BY id ASC;
 id, value
 
 --- can delete with USING clause for cross-table join
-CREATE TABLE t1 (id INTEGER, name STRING, status INTEGER);
+CREATE TABLE t1 (id INTEGER, name TEXT, status INTEGER);
 INSERT INTO t1 VALUES (1, 'Alice', 1);
 INSERT INTO t1 VALUES (2, 'Bob', 2);
 INSERT INTO t1 VALUES (3, 'Charlie', 1);
@@ -66,7 +66,7 @@ SELECT id, name FROM t1 ORDER BY id ASC;
 id, name
 
 --- can use RETURNING clause
-CREATE TABLE t1 (id INTEGER, name STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT);
 INSERT INTO t1 VALUES (1, 'Alice');
 INSERT INTO t1 VALUES (2, 'Bob');
 DELETE FROM t1 WHERE id = 1 RETURNING id, name;
@@ -86,7 +86,7 @@ DELETE FROM t1 WHERE id = 2 RETURNING id, value * 2 AS doubled_value;
 id, doubled_value
 
 --- returns no rows when delete matches nothing
-CREATE TABLE t1 (id INTEGER, name STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT);
 INSERT INTO t1 VALUES (1, 'Alice');
 DELETE FROM t1 WHERE id = 999;
 SELECT id, name FROM t1;
@@ -96,7 +96,7 @@ SELECT id, name FROM t1;
 id, name
 
 --- can delete within a transaction
-CREATE TABLE t1 (id INTEGER, name STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT);
 INSERT INTO t1 VALUES (1, 'Alice');
 INSERT INTO t1 VALUES (2, 'Bob');
 BEGIN;
@@ -109,7 +109,7 @@ SELECT id, name FROM t1;
 id, name
 
 --- can rollback delete within a transaction
-CREATE TABLE t1 (id INTEGER, name STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT);
 INSERT INTO t1 VALUES (1, 'Alice');
 INSERT INTO t1 VALUES (2, 'Bob');
 BEGIN;
@@ -138,7 +138,7 @@ DELETE FROM nonexistent_table WHERE id = 1;
 validation_error
 
 --- error when using non-existent table in USING clause
-CREATE TABLE t1 (id INTEGER, name STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT);
 INSERT INTO t1 VALUES (1, 'Alice');
 DELETE FROM t1 USING nonexistent_table WHERE t1.id = nonexistent_table.id;
 --- returns error:

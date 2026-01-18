@@ -15,7 +15,7 @@ describe('Scalability', () => {
         server = await startServer(true);
 
         // 2. Insert Data
-        await runQuery("CREATE TABLE scale_test(id INTEGER, data STRING);");
+        await runQuery("CREATE TABLE scale_test(id INTEGER, data TEXT);");
 
         const batchSize = 100;
         const totalRows = 5000;

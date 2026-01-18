@@ -1,7 +1,7 @@
 ---- Update ----
 
 --- can update a single column with WHERE clause
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (1, 'Alice', 30, 'alice@example.com');
 INSERT INTO t1 VALUES (2, 'Bob', 25, 'bob@example.com');
 UPDATE t1 SET age = 31 WHERE id = 1;
@@ -12,7 +12,7 @@ SELECT id, name, age, email FROM t1 WHERE id = 1;
 id, name, age, email
 
 --- can update multiple columns with WHERE clause
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (2, 'Bob', 25, 'bob@example.com');
 UPDATE t1 SET age = 26, name = 'Robert' WHERE id = 2;
 SELECT id, name, age, email FROM t1 WHERE id = 2;
@@ -22,7 +22,7 @@ SELECT id, name, age, email FROM t1 WHERE id = 2;
 id, name, age, email
 
 --- can update with expression
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (3, 'Charlie', 35, 'charlie@example.com');
 UPDATE t1 SET age = age + 1 WHERE id = 3;
 SELECT id, age FROM t1 WHERE id = 3;
@@ -32,7 +32,7 @@ SELECT id, age FROM t1 WHERE id = 3;
 id, age
 
 --- can update all rows without WHERE clause
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (1, 'Alice', 30, 'alice@example.com');
 INSERT INTO t1 VALUES (2, 'Bob', 25, 'bob@example.com');
 INSERT INTO t1 VALUES (3, 'Charlie', 35, 'charlie@example.com');
@@ -46,7 +46,7 @@ SELECT email FROM t1 ORDER BY id ASC;
 email
 
 --- can update with FROM clause join
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (1, 'Alice', 31, 'alice@example.com');
 INSERT INTO t1 VALUES (2, 'Robert', 26, 'bob@example.com');
 INSERT INTO t1 VALUES (3, 'Charlie', 36, 'charlie@example.com');
@@ -63,7 +63,7 @@ SELECT id, age FROM t1 ORDER BY id ASC;
 id, age
 
 --- can use RETURNING clause
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (1, 'Alice', 131, 'updated@example.com');
 UPDATE t1 SET name = 'Alice_Ret' WHERE id = 1 RETURNING id, name;
 --- returns:
@@ -72,7 +72,7 @@ UPDATE t1 SET name = 'Alice_Ret' WHERE id = 1 RETURNING id, name;
 id, name
 
 --- can use RETURNING with expressions and aliases
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (2, 'Robert', 26, 'updated@example.com');
 UPDATE t1 SET age = age + 1 WHERE id = 2 RETURNING id, age AS new_age, name;
 --- returns:
@@ -81,7 +81,7 @@ UPDATE t1 SET age = age + 1 WHERE id = 2 RETURNING id, age AS new_age, name;
 id, new_age, name
 
 --- returns no rows when update matches nothing
-CREATE TABLE t1 (id INTEGER, name STRING, age INTEGER, email STRING);
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT);
 INSERT INTO t1 VALUES (1, 'Alice', 30, 'alice@example.com');
 UPDATE t1 SET name = 'Ghost' WHERE id = 999;
 SELECT id, name, age, email FROM t1 WHERE id = 999;

@@ -102,7 +102,7 @@ TRUE, FALSE
 ---- Selecting all columns with * ----
 
 --- can select all columns using *
-CREATE TABLE t1(id INTEGER, name STRING);
+CREATE TABLE t1(id INTEGER, name TEXT);
 INSERT INTO t1 VALUES(1, 'Alice');
 SELECT * FROM t1;
 --- returns:
@@ -173,5 +173,5 @@ CREATE TABLE t1(amount DECIMAL);
 --- returns status ok
 
 --- can create table with mixed types including NUMERIC
-CREATE TABLE t1(id INTEGER, price NUMERIC, name STRING);
+CREATE TABLE t1(id INTEGER, price NUMERIC, name TEXT);
 --- returns status ok

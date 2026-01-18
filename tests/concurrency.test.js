@@ -13,7 +13,7 @@ describe('Concurrency', () => {
 
     // Increase timeout for seeding
     test('Checkpoint should not block other queries', async () => {
-        await runQuery("CREATE TABLE t1(id INTEGER, data STRING);");
+        await runQuery("CREATE TABLE t1(id INTEGER, data TEXT);");
 
         for (let i = 0; i < 1000; i++) {
             const blob = 'x'.repeat(100);
