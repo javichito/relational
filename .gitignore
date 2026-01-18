@@ -5,3 +5,5 @@ npm-debug.log
 data
 run-tests
 .agent
+server_error.log
+server_output.log

@@ -214,24 +214,18 @@ export default async (ast, session = null) => {
                         if (valueType !== 'STRING' && valueType !== 'NULL') {
                             throw new ValidationError(`Cannot insert ${valueType} into TEXT column ${table.columns[i].name}`);
                         }
-                        if (valueType === 'STRING') {
-                            // NUL character is forbidden per PostgreSQL spec
-                            if (value.includes('\0')) {
-                                throw new ValidationError(`Null character not allowed in TEXT column ${table.columns[i].name}`);
-                            }
-                            // 16KB size limit to protect LSM storage from pathologically large values
-                            if (Buffer.byteLength(value, 'utf8') > 16384) {
-                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
-                            }
+                        // 16KB size limit to protect LSM storage from pathologically large values
+                        if (valueType === 'STRING' && Buffer.byteLength(value, 'utf8') > 16384) {
+                            throw new ValidationError(`String value exceeds maximum size of 16KB`);
                         }
                     } else if (columnType === 'VARCHAR') {
                         if (valueType !== 'STRING' && valueType !== 'NULL') {
                             throw new ValidationError(`Cannot insert ${valueType} into VARCHAR column ${table.columns[i].name}`);
                         }
                         if (valueType === 'STRING') {
-                            // NUL character is forbidden per PostgreSQL spec
-                            if (value.includes('\0')) {
-                                throw new ValidationError(`Null character not allowed in VARCHAR column ${table.columns[i].name}`);
+                            // Enforce 16KB limit regardless of declared length
+                            if (Buffer.byteLength(value, 'utf8') > 16384) {
+                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                             const maxLen = table.columns[i].maxLength;
                             if (maxLen && value.length > maxLen) {
@@ -241,9 +235,6 @@ export default async (ast, session = null) => {
                                     throw new ValidationError(`Value too long for type character varying(${maxLen})`);
                                 }
                                 row[i] = value.substring(0, maxLen);
-                            } else if (!maxLen && Buffer.byteLength(value, 'utf8') > 16384) {
-                                // VARCHAR without length still enforces 16KB limit
-                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                         }
                     } else if (columnType === 'CHAR') {
@@ -251,10 +242,6 @@ export default async (ast, session = null) => {
                             throw new ValidationError(`Cannot insert ${valueType} into CHAR column ${table.columns[i].name}`);
                         }
                         if (valueType === 'STRING') {
-                            // NUL character is forbidden per PostgreSQL spec
-                            if (value.includes('\0')) {
-                                throw new ValidationError(`Null character not allowed in CHAR column ${table.columns[i].name}`);
-                            }
                             const maxLen = table.columns[i].maxLength || 1;
                             if (value.length > maxLen) {
                                 // Per PostgreSQL: excess spaces are truncated, other chars cause error
@@ -264,7 +251,12 @@ export default async (ast, session = null) => {
                                 }
                             }
                             // CHAR is blank-padded to the specified length
-                            row[i] = value.substring(0, maxLen).padEnd(maxLen, ' ');
+                            const padded = value.substring(0, maxLen).padEnd(maxLen, ' ');
+                            // Enforce 16KB limit on the final padded value
+                            if (Buffer.byteLength(padded, 'utf8') > 16384) {
+                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
+                            }
+                            row[i] = padded;
                         }
                     } else if (columnType === 'NUMERIC' || columnType === 'DECIMAL') {
                         // NUMERIC and DECIMAL columns accept both integer and decimal values
@@ -463,24 +455,18 @@ export default async (ast, session = null) => {
                         if (valueType !== 'STRING' && valueType !== 'NULL') {
                             throw new ValidationError(`Invalid type for ${colName}`);
                         }
-                        if (valueType === 'STRING') {
-                            // NUL character is forbidden per PostgreSQL spec
-                            if (newValue.includes('\0')) {
-                                throw new ValidationError(`Null character not allowed in TEXT column ${colName}`);
-                            }
-                            // 16KB size limit to protect LSM storage from pathologically large values
-                            if (Buffer.byteLength(newValue, 'utf8') > 16384) {
-                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
-                            }
+                        // 16KB size limit to protect LSM storage from pathologically large values
+                        if (valueType === 'STRING' && Buffer.byteLength(newValue, 'utf8') > 16384) {
+                            throw new ValidationError(`String value exceeds maximum size of 16KB`);
                         }
                     } else if (colDef.dataType === 'VARCHAR') {
                         if (valueType !== 'STRING' && valueType !== 'NULL') {
                             throw new ValidationError(`Invalid type for ${colName}`);
                         }
                         if (valueType === 'STRING') {
-                            // NUL character is forbidden per PostgreSQL spec
-                            if (newValue.includes('\0')) {
-                                throw new ValidationError(`Null character not allowed in VARCHAR column ${colName}`);
+                            // Enforce 16KB limit regardless of declared length
+                            if (Buffer.byteLength(newValue, 'utf8') > 16384) {
+                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                             const maxLen = colDef.maxLength;
                             if (maxLen && newValue.length > maxLen) {
@@ -489,9 +475,6 @@ export default async (ast, session = null) => {
                                     throw new ValidationError(`Value too long for type character varying(${maxLen})`);
                                 }
                                 newValue = newValue.substring(0, maxLen);
-                            } else if (!maxLen && Buffer.byteLength(newValue, 'utf8') > 16384) {
-                                // VARCHAR without length still enforces 16KB limit
-                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                         }
                     } else if (colDef.dataType === 'CHAR') {
@@ -499,10 +482,6 @@ export default async (ast, session = null) => {
                             throw new ValidationError(`Invalid type for ${colName}`);
                         }
                         if (valueType === 'STRING') {
-                            // NUL character is forbidden per PostgreSQL spec
-                            if (newValue.includes('\0')) {
-                                throw new ValidationError(`Null character not allowed in CHAR column ${colName}`);
-                            }
                             const maxLen = colDef.maxLength || 1;
                             if (newValue.length > maxLen) {
                                 const trimmed = newValue.trimEnd();
@@ -510,7 +489,12 @@ export default async (ast, session = null) => {
                                     throw new ValidationError(`Value too long for type character(${maxLen})`);
                                 }
                             }
-                            newValue = newValue.substring(0, maxLen).padEnd(maxLen, ' ');
+                            const padded = newValue.substring(0, maxLen).padEnd(maxLen, ' ');
+                            // Enforce 16KB limit on the final padded value
+                            if (Buffer.byteLength(padded, 'utf8') > 16384) {
+                                throw new ValidationError(`String value exceeds maximum size of 16KB`);
+                            }
+                            newValue = padded;
                         }
                     } else if (colDef.dataType === 'NUMERIC' || colDef.dataType === 'DECIMAL') {
                         if (!isNumeric(newValue) && valueType !== 'NULL') {

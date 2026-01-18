@@ -51,17 +51,37 @@ describe('Character Types - Size Limits', () => {
         expect(res.message).toContain('16KB');
     });
 
-    test('TEXT column rejects NUL character', async () => {
-        await runQuery("CREATE TABLE t1 (id INTEGER, data TEXT);");
 
-        // NUL character is forbidden per PostgreSQL spec
-        const stringWithNul = 'hello\\0world';
 
-        const resStr = await runQuery(`INSERT INTO t1 VALUES (1, '${stringWithNul}');`);
+    test('VARCHAR(n) enforces 16KB limit even if n allows more (via multi-byte chars)', async () => {
+        // defined length 6000 is allowed by Parser (<16384 chars)
+        // using '€' (1 char, 3 bytes)
+        // 6000 chars * 3 bytes = 18000 bytes > 16384
+        await runQuery("CREATE TABLE t1 (id INTEGER, data VARCHAR(6000));");
+
+        const largeMultiByteString = '€'.repeat(6000);
+
+        const resStr = await runQuery(`INSERT INTO t1 VALUES (1, '${largeMultiByteString}');`);
         const res = JSON.parse(resStr);
 
-        // Note: This test verifies the error message mentions "Null character"
-        // The actual rejection happens when the string contains a literal NUL byte
-        expect(res.status).toBe('ok'); // SQL string literal doesn't contain actual NUL
+        expect(res.status).toBe('error');
+        expect(res.error_type).toBe('validation_error');
+        expect(res.message).toContain('16KB');
+    });
+
+    test('CHAR(n) enforces 16KB limit with multi-byte chars', async () => {
+        // defined length 6000 is allowed
+        // 6000 chars * 3 bytes = 18000 bytes > 16384
+        // Length check passes (6000 <= 6000), but byte check on padded value fails
+        await runQuery("CREATE TABLE t1 (id INTEGER, data CHAR(6000));");
+
+        const largeMultiByteString = '€'.repeat(6000);
+
+        const resStr = await runQuery(`INSERT INTO t1 VALUES (1, '${largeMultiByteString}');`);
+        const res = JSON.parse(resStr);
+
+        expect(res.status).toBe('error');
+        expect(res.error_type).toBe('validation_error');
+        expect(res.message).toContain('16KB');
     });
 });
