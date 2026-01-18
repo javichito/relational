@@ -228,3 +228,9 @@ CREATE TABLE t1(val TIMESTAMPTZ);
 INSERT INTO t1 VALUES('2024-02-30T10:00:00Z');
 --- returns error:
 validation_error
+
+--- INTERVAL rejects invalid ISO 8601 format
+CREATE TABLE t1(val INTERVAL);
+INSERT INTO t1 VALUES('pizza');
+--- returns error:
+validation_error

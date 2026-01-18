@@ -269,8 +269,17 @@ export const parseInterval = (str) => {
         throw new Error(`Invalid INTERVAL: empty string.`);
     }
 
-    // Check if it's already ISO 8601 duration format
+    // Check if it's already ISO 8601 duration format (P[n]Y[n]M[n]D[T[n]H[n]M[n]S])
     if (normalized.startsWith('p')) {
+        // Validate ISO 8601 duration structure
+        const isoDurationRegex = /^p(?:(\d+)y)?(?:(\d+)m)?(?:(\d+)d)?(?:t(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?)?$/;
+        if (!isoDurationRegex.test(normalized)) {
+            throw new Error(`Invalid ISO 8601 duration format: '${str}'.`);
+        }
+        // Ensure at least one component is present (not just "P" or "PT")
+        if (normalized === 'p' || normalized === 'pt') {
+            throw new Error(`Invalid INTERVAL: '${str}' has no duration components.`);
+        }
         return new IntervalValue(str.toUpperCase());
     }
 
