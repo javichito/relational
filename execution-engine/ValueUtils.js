@@ -222,7 +222,33 @@ export const parseTimestampTZ = (str) => {
     if (!match) {
         throw new Error(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM).`);
     }
-    // Parse the date to validate and convert to UTC
+
+    // Manually validate components to prevent Date constructor silent rollover
+    const year = parseInt(match[1], 10);
+    const month = parseInt(match[2], 10);
+    const day = parseInt(match[3], 10);
+    const hour = parseInt(match[4], 10);
+    const minute = parseInt(match[5], 10);
+    const second = parseInt(match[6], 10);
+
+    if (month < 1 || month > 12) {
+        throw new Error(`Invalid month ${month} in TIMESTAMPTZ '${str}'.`);
+    }
+    const maxDay = getDaysInMonth(year, month);
+    if (day < 1 || day > maxDay) {
+        throw new Error(`Invalid day ${day} for month ${month} in TIMESTAMPTZ '${str}'.`);
+    }
+    if (hour < 0 || hour > 23) {
+        throw new Error(`Invalid hour ${hour} in TIMESTAMPTZ '${str}'.`);
+    }
+    if (minute < 0 || minute > 59) {
+        throw new Error(`Invalid minute ${minute} in TIMESTAMPTZ '${str}'.`);
+    }
+    if (second < 0 || second > 59) {
+        throw new Error(`Invalid second ${second} in TIMESTAMPTZ '${str}'.`);
+    }
+
+    // Parse to convert to UTC (now safe after validation)
     const date = new Date(str);
     if (isNaN(date.getTime())) {
         throw new Error(`Invalid TIMESTAMPTZ value: '${str}'.`);

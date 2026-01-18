@@ -222,3 +222,9 @@ INSERT INTO t1 VALUES('2024-01-15T15:30:00');
 SELECT val FROM t1 WHERE val < TIMESTAMP '2024-01-15 12:00:00';
 --- returns:
 2024-01-15T10:00:00
+
+--- TIMESTAMPTZ validates invalid day
+CREATE TABLE t1(val TIMESTAMPTZ);
+INSERT INTO t1 VALUES('2024-02-30T10:00:00Z');
+--- returns error:
+validation_error
