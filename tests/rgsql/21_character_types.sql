@@ -155,7 +155,7 @@ SELECT id FROM t1 WHERE a = b;
 
 -- Test: CHAR with different input lengths compare equal after padding
 CREATE TABLE t1 (id INTEGER, a CHAR(5), b CHAR(5));
-INSERT INTO t1 VALUES (1, 'a', 'a');
+INSERT INTO t1 VALUES (1, 'a', 'a  ');
 SELECT a = b FROM t1;
 ----
 true
