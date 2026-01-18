@@ -3,7 +3,7 @@ import findTable from "./findTable.js";
 import ValidationError from "./errors/ValidationError.js";
 import DivisionByZeroError from "./errors/DivisionByZeroError.js";
 import {
-    Decimal, isDecimal, isNumeric, compareValues, isTemporal,
+    Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval
 } from "./ValueUtils.js";
 
@@ -217,13 +217,21 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers.`);
             }
         } else if (isRelationalOperation) {
-            // Allow numeric, boolean, or temporal types for comparison
+            // Allow numeric, boolean, or same temporal types for comparison
             const bothNumeric = (isNumeric(left) || left === null) && (isNumeric(right) || right === null);
             const bothBoolean = (typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null);
-            const bothTemporal = (isTemporal(left) || left === null) && (isTemporal(right) || right === null);
+
+            // For temporal types, enforce same-type comparison (PostgreSQL behavior)
+            const leftTemporalType = getTemporalType(left);
+            const rightTemporalType = getTemporalType(right);
+            const bothTemporal = (leftTemporalType !== null || left === null) && (rightTemporalType !== null || right === null);
+
+            if (bothTemporal && leftTemporalType !== null && rightTemporalType !== null && leftTemporalType !== rightTemporalType) {
+                throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
+            }
 
             if (!(bothNumeric || bothBoolean || bothTemporal)) {
-                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers, booleans, or temporal types.`);
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers, booleans, or matching temporal types.`);
             }
         } else if (isLogicalOperation) {
             if ((typeof left !== 'boolean' && left !== null) || (typeof right !== 'boolean' && right !== null)) {

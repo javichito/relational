@@ -93,6 +93,20 @@ export const isInterval = (val) => val instanceof IntervalValue;
 /** @param {*} val @returns {boolean} */
 export const isTemporal = (val) => isDate(val) || isTime(val) || isTimestamp(val) || isTimestampTZ(val) || isInterval(val);
 
+/**
+ * Gets the specific temporal type name for same-type comparison validation.
+ * @param {*} val - The value to check.
+ * @returns {string|null} The temporal type name or null if not temporal.
+ */
+export const getTemporalType = (val) => {
+    if (isDate(val)) return 'DATE';
+    if (isTime(val)) return 'TIME';
+    if (isTimestamp(val)) return 'TIMESTAMP';
+    if (isTimestampTZ(val)) return 'TIMESTAMPTZ';
+    if (isInterval(val)) return 'INTERVAL';
+    return null;
+};
+
 // ============================================================================
 // Date/Time Parsing and Validation (ISO 8601 only)
 // ============================================================================

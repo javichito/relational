@@ -113,7 +113,14 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             // Allow numeric, boolean, or matching temporal types
             const bothNumeric = NUMERIC_TYPES.includes(leftType) && NUMERIC_TYPES.includes(rightType);
             const bothBoolean = ['BOOLEAN', 'NULL'].includes(leftType) && ['BOOLEAN', 'NULL'].includes(rightType);
-            const bothTemporal = TEMPORAL_TYPES.includes(leftType) && TEMPORAL_TYPES.includes(rightType);
+            const leftIsTemporal = TEMPORAL_TYPES.includes(leftType);
+            const rightIsTemporal = TEMPORAL_TYPES.includes(rightType);
+            const bothTemporal = leftIsTemporal && rightIsTemporal;
+
+            // Enforce same-type temporal comparison (PostgreSQL behavior)
+            if (bothTemporal && leftType !== 'NULL' && rightType !== 'NULL' && leftType !== rightType) {
+                throw new ValidationError(`Cannot compare ${leftType} with ${rightType}. Temporal types must match.`);
+            }
 
             if (!(bothNumeric || bothBoolean || bothTemporal)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers, booleans, or matching temporal types.`);

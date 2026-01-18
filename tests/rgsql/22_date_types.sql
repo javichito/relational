@@ -234,3 +234,10 @@ CREATE TABLE t1(val INTERVAL);
 INSERT INTO t1 VALUES('pizza');
 --- returns error:
 validation_error
+
+--- cannot compare DATE with TIME
+CREATE TABLE t1(d DATE, t TIME);
+INSERT INTO t1 VALUES('2024-01-15', '10:00:00');
+SELECT * FROM t1 WHERE d > t;
+--- returns error:
+validation_error
