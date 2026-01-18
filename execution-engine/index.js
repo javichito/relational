@@ -1,4 +1,5 @@
 import { streamFilter, streamTake, streamSkip } from './iteratorUtils.js';
+import { MAX_STRING_LENGTH } from "../utils/constants.js";
 import validateNoNestedAggregates from "./validateAggregates.js";
 import getExpressionDataType from './getExpressionDataType.js';
 
@@ -215,7 +216,7 @@ export default async (ast, session = null) => {
                             throw new ValidationError(`Cannot insert ${valueType} into TEXT column ${table.columns[i].name}`);
                         }
                         // 16KB size limit to protect LSM storage from pathologically large values
-                        if (valueType === 'STRING' && Buffer.byteLength(value, 'utf8') > 16384) {
+                        if (valueType === 'STRING' && Buffer.byteLength(value, 'utf8') > MAX_STRING_LENGTH) {
                             throw new ValidationError(`String value exceeds maximum size of 16KB`);
                         }
                     } else if (columnType === 'VARCHAR') {
@@ -224,7 +225,7 @@ export default async (ast, session = null) => {
                         }
                         if (valueType === 'STRING') {
                             // Enforce 16KB limit regardless of declared length
-                            if (Buffer.byteLength(value, 'utf8') > 16384) {
+                            if (Buffer.byteLength(value, 'utf8') > MAX_STRING_LENGTH) {
                                 throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                             const maxLen = table.columns[i].maxLength;
@@ -253,7 +254,7 @@ export default async (ast, session = null) => {
                             // CHAR is blank-padded to the specified length
                             const padded = value.substring(0, maxLen).padEnd(maxLen, ' ');
                             // Enforce 16KB limit on the final padded value
-                            if (Buffer.byteLength(padded, 'utf8') > 16384) {
+                            if (Buffer.byteLength(padded, 'utf8') > MAX_STRING_LENGTH) {
                                 throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                             row[i] = padded;
@@ -456,7 +457,7 @@ export default async (ast, session = null) => {
                             throw new ValidationError(`Invalid type for ${colName}`);
                         }
                         // 16KB size limit to protect LSM storage from pathologically large values
-                        if (valueType === 'STRING' && Buffer.byteLength(newValue, 'utf8') > 16384) {
+                        if (valueType === 'STRING' && Buffer.byteLength(newValue, 'utf8') > MAX_STRING_LENGTH) {
                             throw new ValidationError(`String value exceeds maximum size of 16KB`);
                         }
                     } else if (colDef.dataType === 'VARCHAR') {
@@ -465,7 +466,7 @@ export default async (ast, session = null) => {
                         }
                         if (valueType === 'STRING') {
                             // Enforce 16KB limit regardless of declared length
-                            if (Buffer.byteLength(newValue, 'utf8') > 16384) {
+                            if (Buffer.byteLength(newValue, 'utf8') > MAX_STRING_LENGTH) {
                                 throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                             const maxLen = colDef.maxLength;
@@ -491,7 +492,7 @@ export default async (ast, session = null) => {
                             }
                             const padded = newValue.substring(0, maxLen).padEnd(maxLen, ' ');
                             // Enforce 16KB limit on the final padded value
-                            if (Buffer.byteLength(padded, 'utf8') > 16384) {
+                            if (Buffer.byteLength(padded, 'utf8') > MAX_STRING_LENGTH) {
                                 throw new ValidationError(`String value exceeds maximum size of 16KB`);
                             }
                             newValue = padded;

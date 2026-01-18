@@ -1,4 +1,5 @@
 import { TOKEN_TYPES } from "./token.js";
+import { MAX_STRING_LENGTH } from "../utils/constants.js";
 
 export default class Parser {
     constructor(lexer) {
@@ -483,7 +484,6 @@ export default class Parser {
      * @returns {{ dataType: string, maxLength?: number }}
      */
     parseColumnType() {
-        const MAX_STRING_LENGTH = 16384; // 16KB cap to protect LSM storage
         let columnType = this.currentToken.value;
         this.eat(TOKEN_TYPES.KEYWORD);
 
