@@ -2,6 +2,357 @@ import Decimal from 'decimal.js';
 
 Decimal.set({ toExpNeg: -1000, toExpPos: 1000 });
 
+// ============================================================================
+// Date/Time Type Wrappers (ISO 8601 exclusively)
+// ============================================================================
+
+/**
+ * Wrapper for DATE type values.
+ * Stores dates in ISO 8601 format: YYYY-MM-DD
+ */
+export class DateValue {
+    constructor(value) {
+        this.value = value;
+    }
+    toString() {
+        return this.value;
+    }
+}
+
+/**
+ * Wrapper for TIME type values.
+ * Stores times in ISO 8601 format: HH:MM:SS[.fraction]
+ */
+export class TimeValue {
+    constructor(value) {
+        this.value = value;
+    }
+    toString() {
+        return this.value;
+    }
+}
+
+/**
+ * Wrapper for TIMESTAMP type values.
+ * Stores timestamps in ISO 8601 format: YYYY-MM-DDTHH:MM:SS[.fraction]
+ */
+export class TimestampValue {
+    constructor(value) {
+        this.value = value;
+    }
+    toString() {
+        return this.value;
+    }
+}
+
+/**
+ * Wrapper for TIMESTAMPTZ type values.
+ * Stores timestamps with timezone as UTC in ISO 8601 format.
+ */
+export class TimestampTZValue {
+    constructor(value) {
+        this.value = value;
+    }
+    toString() {
+        return this.value;
+    }
+}
+
+/**
+ * Wrapper for INTERVAL type values.
+ * Stores interval as ISO 8601 duration string.
+ */
+export class IntervalValue {
+    constructor(value) {
+        this.value = value;
+    }
+    toString() {
+        return this.value;
+    }
+}
+
+// ============================================================================
+// Date/Time Type Guards
+// ============================================================================
+
+/** @param {*} val @returns {boolean} */
+export const isDate = (val) => val instanceof DateValue;
+
+/** @param {*} val @returns {boolean} */
+export const isTime = (val) => val instanceof TimeValue;
+
+/** @param {*} val @returns {boolean} */
+export const isTimestamp = (val) => val instanceof TimestampValue;
+
+/** @param {*} val @returns {boolean} */
+export const isTimestampTZ = (val) => val instanceof TimestampTZValue;
+
+/** @param {*} val @returns {boolean} */
+export const isInterval = (val) => val instanceof IntervalValue;
+
+/** @param {*} val @returns {boolean} */
+export const isTemporal = (val) => isDate(val) || isTime(val) || isTimestamp(val) || isTimestampTZ(val) || isInterval(val);
+
+/**
+ * Gets the specific temporal type name for same-type comparison validation.
+ * @param {*} val - The value to check.
+ * @returns {string|null} The temporal type name or null if not temporal.
+ */
+export const getTemporalType = (val) => {
+    if (isDate(val)) return 'DATE';
+    if (isTime(val)) return 'TIME';
+    if (isTimestamp(val)) return 'TIMESTAMP';
+    if (isTimestampTZ(val)) return 'TIMESTAMPTZ';
+    if (isInterval(val)) return 'INTERVAL';
+    return null;
+};
+
+// ============================================================================
+// Date/Time Parsing and Validation (ISO 8601 only)
+// ============================================================================
+
+// ISO 8601 date: YYYY-MM-DD
+const DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+// ISO 8601 time: HH:MM:SS or HH:MM:SS.fraction
+const TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$/;
+
+// ISO 8601 timestamp: YYYY-MM-DDTHH:MM:SS or YYYY-MM-DD HH:MM:SS
+const TIMESTAMP_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$/;
+
+// ISO 8601 timestamp with timezone: ends with Z or +/-HH:MM
+const TIMESTAMPTZ_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/;
+
+// PostgreSQL-style interval: '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'
+const INTERVAL_PARTS_REGEX = /(-?\d+)\s*(years?|months?|days?|hours?|minutes?|seconds?|mins?|secs?)/gi;
+
+/**
+ * Validates a date string and returns the number of days in the month.
+ */
+function getDaysInMonth(year, month) {
+    return new Date(year, month, 0).getDate();
+}
+
+/**
+ * Parses and validates an ISO 8601 date string.
+ * @param {string} str - Date string in YYYY-MM-DD format.
+ * @returns {DateValue} Parsed date value.
+ * @throws {Error} If the date is invalid.
+ */
+export const parseDate = (str) => {
+    const match = DATE_REGEX.exec(str);
+    if (!match) {
+        throw new Error(`Invalid DATE format: '${str}'. Expected YYYY-MM-DD.`);
+    }
+    const year = parseInt(match[1], 10);
+    const month = parseInt(match[2], 10);
+    const day = parseInt(match[3], 10);
+
+    if (month < 1 || month > 12) {
+        throw new Error(`Invalid month ${month} in DATE '${str}'.`);
+    }
+    const maxDay = getDaysInMonth(year, month);
+    if (day < 1 || day > maxDay) {
+        throw new Error(`Invalid day ${day} for month ${month} in DATE '${str}'.`);
+    }
+    return new DateValue(str);
+};
+
+/**
+ * Parses and validates an ISO 8601 time string.
+ * @param {string} str - Time string in HH:MM:SS format.
+ * @returns {TimeValue} Parsed time value.
+ * @throws {Error} If the time is invalid.
+ */
+export const parseTime = (str) => {
+    const match = TIME_REGEX.exec(str);
+    if (!match) {
+        throw new Error(`Invalid TIME format: '${str}'. Expected HH:MM:SS[.fraction].`);
+    }
+    const hour = parseInt(match[1], 10);
+    const minute = parseInt(match[2], 10);
+    const second = parseInt(match[3], 10);
+    const fraction = match[4] || '';
+
+    if (hour < 0 || hour > 23) {
+        throw new Error(`Invalid hour ${hour} in TIME '${str}'.`);
+    }
+    if (minute < 0 || minute > 59) {
+        throw new Error(`Invalid minute ${minute} in TIME '${str}'.`);
+    }
+    if (second < 0 || second > 59) {
+        throw new Error(`Invalid second ${second} in TIME '${str}'.`);
+    }
+
+    // Normalize fractional seconds to 6 digits (microseconds) for consistent sorting
+    const hh = match[1];
+    const mm = match[2];
+    const ss = match[3];
+    const normalizedFraction = fraction ? `.${fraction.padEnd(6, '0')}` : '';
+    const normalized = `${hh}:${mm}:${ss}${normalizedFraction}`;
+
+    return new TimeValue(normalized);
+};
+
+/**
+ * Parses and validates an ISO 8601 timestamp string.
+ * @param {string} str - Timestamp string.
+ * @returns {TimestampValue} Parsed timestamp value.
+ * @throws {Error} If the timestamp is invalid.
+ */
+export const parseTimestamp = (str) => {
+    const match = TIMESTAMP_REGEX.exec(str);
+    if (!match) {
+        throw new Error(`Invalid TIMESTAMP format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction].`);
+    }
+    const year = parseInt(match[1], 10);
+    const month = parseInt(match[2], 10);
+    const day = parseInt(match[3], 10);
+    const hour = parseInt(match[4], 10);
+    const minute = parseInt(match[5], 10);
+    const second = parseInt(match[6], 10);
+    const fraction = match[7] || '';
+
+    if (month < 1 || month > 12) {
+        throw new Error(`Invalid month ${month} in TIMESTAMP '${str}'.`);
+    }
+    const maxDay = getDaysInMonth(year, month);
+    if (day < 1 || day > maxDay) {
+        throw new Error(`Invalid day ${day} for month ${month} in TIMESTAMP '${str}'.`);
+    }
+    if (hour < 0 || hour > 23) {
+        throw new Error(`Invalid hour ${hour} in TIMESTAMP '${str}'.`);
+    }
+    if (minute < 0 || minute > 59) {
+        throw new Error(`Invalid minute ${minute} in TIMESTAMP '${str}'.`);
+    }
+    if (second < 0 || second > 59) {
+        throw new Error(`Invalid second ${second} in TIMESTAMP '${str}'.`);
+    }
+
+    // Normalize to T separator and 6-digit fractional seconds for consistent sorting
+    const normalizedFraction = fraction ? `.${fraction.padEnd(6, '0')}` : '';
+    const normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${normalizedFraction}`;
+    return new TimestampValue(normalized);
+};
+
+/**
+ * Parses and validates an ISO 8601 timestamp with timezone string.
+ * Converts to UTC for storage.
+ * @param {string} str - Timestamp with timezone string.
+ * @returns {TimestampTZValue} Parsed timestamp value in UTC.
+ * @throws {Error} If the timestamp is invalid.
+ */
+export const parseTimestampTZ = (str) => {
+    const match = TIMESTAMPTZ_REGEX.exec(str);
+    if (!match) {
+        throw new Error(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM).`);
+    }
+
+    // Manually validate components to prevent Date constructor silent rollover
+    const year = parseInt(match[1], 10);
+    const month = parseInt(match[2], 10);
+    const day = parseInt(match[3], 10);
+    const hour = parseInt(match[4], 10);
+    const minute = parseInt(match[5], 10);
+    const second = parseInt(match[6], 10);
+
+    if (month < 1 || month > 12) {
+        throw new Error(`Invalid month ${month} in TIMESTAMPTZ '${str}'.`);
+    }
+    const maxDay = getDaysInMonth(year, month);
+    if (day < 1 || day > maxDay) {
+        throw new Error(`Invalid day ${day} for month ${month} in TIMESTAMPTZ '${str}'.`);
+    }
+    if (hour < 0 || hour > 23) {
+        throw new Error(`Invalid hour ${hour} in TIMESTAMPTZ '${str}'.`);
+    }
+    if (minute < 0 || minute > 59) {
+        throw new Error(`Invalid minute ${minute} in TIMESTAMPTZ '${str}'.`);
+    }
+    if (second < 0 || second > 59) {
+        throw new Error(`Invalid second ${second} in TIMESTAMPTZ '${str}'.`);
+    }
+
+    // Parse to convert to UTC (now safe after validation)
+    const date = new Date(str);
+    if (isNaN(date.getTime())) {
+        throw new Error(`Invalid TIMESTAMPTZ value: '${str}'.`);
+    }
+    // Store as UTC in ISO 8601 format
+    return new TimestampTZValue(date.toISOString());
+};
+
+/**
+ * Parses a PostgreSQL-style interval string.
+ * @param {string} str - Interval string like '1 day 2 hours'.
+ * @returns {IntervalValue} Parsed interval value.
+ * @throws {Error} If the interval is invalid.
+ */
+export const parseInterval = (str) => {
+    const normalized = str.trim().toLowerCase();
+    if (!normalized) {
+        throw new Error(`Invalid INTERVAL: empty string.`);
+    }
+
+    // Check if it's already ISO 8601 duration format (P[n]Y[n]M[n]D[T[n]H[n]M[n]S])
+    if (normalized.startsWith('p')) {
+        // Validate ISO 8601 duration structure
+        const isoDurationRegex = /^p(?:(\d+)y)?(?:(\d+)m)?(?:(\d+)d)?(?:t(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?)?$/;
+        if (!isoDurationRegex.test(normalized)) {
+            throw new Error(`Invalid ISO 8601 duration format: '${str}'.`);
+        }
+        // Ensure at least one component is present (not just "P" or "PT")
+        if (normalized === 'p' || normalized === 'pt') {
+            throw new Error(`Invalid INTERVAL: '${str}' has no duration components.`);
+        }
+        return new IntervalValue(str.toUpperCase());
+    }
+
+    // Parse PostgreSQL-style interval
+    let match;
+    let years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0;
+    let matched = false;
+
+    // Reset global regex state to avoid stateful matching bugs
+    INTERVAL_PARTS_REGEX.lastIndex = 0;
+    while ((match = INTERVAL_PARTS_REGEX.exec(normalized)) !== null) {
+        matched = true;
+        const value = parseInt(match[1], 10);
+        const unit = match[2].toLowerCase();
+
+        if (unit.startsWith('year')) years += value;
+        else if (unit.startsWith('month')) months += value;
+        else if (unit.startsWith('day')) days += value;
+        else if (unit.startsWith('hour')) hours += value;
+        else if (unit.startsWith('min')) minutes += value;
+        else if (unit.startsWith('sec')) seconds += value;
+    }
+
+    if (!matched) {
+        throw new Error(`Invalid INTERVAL format: '${str}'.`);
+    }
+
+    // Convert to ISO 8601 duration format for storage
+    let iso = 'P';
+    if (years) iso += `${years}Y`;
+    if (months) iso += `${months}M`;
+    if (days) iso += `${days}D`;
+    if (hours || minutes || seconds) {
+        iso += 'T';
+        if (hours) iso += `${hours}H`;
+        if (minutes) iso += `${minutes}M`;
+        if (seconds) iso += `${seconds}S`;
+    }
+    if (iso === 'P') iso = 'PT0S'; // Zero interval
+
+    return new IntervalValue(iso);
+};
+
+// ============================================================================
+// Existing Numeric Type Helpers
+// ============================================================================
+
 /**
  * Checks if a value is a Decimal instance.
  * @param {*} val - The value to check.
@@ -25,7 +376,8 @@ export const isNumeric = (val) => typeof val === 'number' || typeof val === 'big
 
 /**
  * Converts a value to its storage representation.
- * Decimals are serialized as { __decimal: "stringValue" } for exact precision.
+ * Decimals are serialized as { __decimal: \"stringValue\" } for exact precision.
+ * Date/time types are serialized with type tag prefixes.
  * @param {*} val - The value to convert.
  * @returns {*} The storage-safe representation.
  */
@@ -33,25 +385,43 @@ export const toStorageValue = (val) => {
     if (isDecimal(val)) {
         return { __decimal: val.toString() };
     }
-    // BigInt must be serialized as string since JSON doesn't support BigInt
     if (typeof val === 'bigint') {
         return { __bigint: val.toString() };
+    }
+    // Date/time type wrappers
+    if (isDate(val)) {
+        return { __date: val.value };
+    }
+    if (isTime(val)) {
+        return { __time: val.value };
+    }
+    if (isTimestamp(val)) {
+        return { __timestamp: val.value };
+    }
+    if (isTimestampTZ(val)) {
+        return { __timestamptz: val.value };
+    }
+    if (isInterval(val)) {
+        return { __interval: val.value };
     }
     return val;
 };
 
 /**
  * Converts a storage value back to its runtime representation.
- * Detects { __decimal: "..." } and restores as Decimal instance.
+ * Detects type tags and restores appropriate wrapper instances.
  * @param {*} val - The stored value.
  * @returns {*} The runtime representation.
  */
 export const fromStorageValue = (val) => {
-    if (val && typeof val === 'object' && '__decimal' in val) {
-        return new Decimal(val.__decimal);
-    }
-    if (val && typeof val === 'object' && '__bigint' in val) {
-        return BigInt(val.__bigint);
+    if (val && typeof val === 'object') {
+        if ('__decimal' in val) return new Decimal(val.__decimal);
+        if ('__bigint' in val) return BigInt(val.__bigint);
+        if ('__date' in val) return new DateValue(val.__date);
+        if ('__time' in val) return new TimeValue(val.__time);
+        if ('__timestamp' in val) return new TimestampValue(val.__timestamp);
+        if ('__timestamptz' in val) return new TimestampTZValue(val.__timestamptz);
+        if ('__interval' in val) return new IntervalValue(val.__interval);
     }
     return val;
 };
@@ -59,7 +429,7 @@ export const fromStorageValue = (val) => {
 /**
  * Converts a row array's values from storage format.
  * @param {Array} row - The row array from storage.
- * @returns {Array} Row with Decimals restored.
+ * @returns {Array} Row with type wrappers restored.
  */
 export const fromStorageRow = (row) => {
     if (!Array.isArray(row)) return row;
@@ -69,7 +439,7 @@ export const fromStorageRow = (row) => {
 /**
  * Converts a row array's values to storage format.
  * @param {Array} row - The row array to store.
- * @returns {Array} Row with Decimals serialized.
+ * @returns {Array} Row with types serialized.
  */
 export const toStorageRow = (row) => {
     if (!Array.isArray(row)) return row;
@@ -78,18 +448,13 @@ export const toStorageRow = (row) => {
 
 /**
  * Converts a value to JSON-serializable format for client responses.
- * Decimals are converted to strings to preserve arbitrary precision (PostgreSQL-style).
  * @param {*} val - The value to convert.
  * @returns {*} JSON-serializable representation.
  */
 export const toOutputValue = (val) => {
-    if (isDecimal(val)) {
-        return val.toString();
-    }
-    // BigInt must be converted to string for JSON serialization to preserve precision
-    if (typeof val === 'bigint') {
-        return val.toString();
-    }
+    if (isDecimal(val)) return val.toString();
+    if (typeof val === 'bigint') return val.toString();
+    if (isTemporal(val)) return val.toString();
     return val;
 };
 
@@ -147,11 +512,16 @@ export const getValueType = (val) => {
     if (typeof val === 'number') return 'INTEGER';
     if (typeof val === 'boolean') return 'BOOLEAN';
     if (typeof val === 'string') return 'STRING';
+    if (isDate(val)) return 'DATE';
+    if (isTime(val)) return 'TIME';
+    if (isTimestamp(val)) return 'TIMESTAMP';
+    if (isTimestampTZ(val)) return 'TIMESTAMPTZ';
+    if (isInterval(val)) return 'INTERVAL';
     return 'UNKNOWN';
 };
 
 /**
- * Compares two values, handling Decimal types correctly.
+ * Compares two values, handling Decimal and temporal types correctly.
  * Returns -1 if a < b, 0 if a === b, 1 if a > b.
  * @param {*} a - First value.
  * @param {*} b - Second value.
@@ -172,6 +542,14 @@ export const compareValues = (a, b) => {
         if (a > b) return 1;
         return 0;
     }
+    // Handle temporal type comparisons (string-based ISO 8601 sorts correctly)
+    if (isTemporal(a) && isTemporal(b)) {
+        const strA = a.toString();
+        const strB = b.toString();
+        if (strA < strB) return -1;
+        if (strA > strB) return 1;
+        return 0;
+    }
     // Standard JavaScript comparison for other types
     if (a < b) return -1;
     if (a > b) return 1;
@@ -179,3 +557,4 @@ export const compareValues = (a, b) => {
 };
 
 export { Decimal };
+

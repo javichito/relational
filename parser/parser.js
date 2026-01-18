@@ -395,6 +395,28 @@ export default class Parser {
             };
         }
 
+        // Handle typed date/time literals: DATE 'value', TIME 'value', etc.
+        if (token.type === TOKEN_TYPES.KEYWORD && ['DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'INTERVAL'].includes(token.value)) {
+            let typeName = token.value;
+            this.eat(TOKEN_TYPES.KEYWORD);
+
+            // Handle TIMESTAMP WITH TIME ZONE 'value' syntax
+            if (typeName === 'TIMESTAMP' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+                this.eat(TOKEN_TYPES.KEYWORD); // WITH
+                this.eat(TOKEN_TYPES.KEYWORD); // TIME
+                this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+                typeName = 'TIMESTAMPTZ';
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.STRING) {
+                const value = this.currentToken.value;
+                this.eat(TOKEN_TYPES.STRING);
+                return { type: 'TYPED_LITERAL', value, dataType: typeName };
+            }
+            // If no string follows, treat as identifier (for column references)
+            return { type: 'IDENTIFIER', value: typeName };
+        }
+
         if (token.type === TOKEN_TYPES.NUMBER) {
             this.eat(TOKEN_TYPES.NUMBER);
             // Lexer returns string for decimals to preserve precision, integer for whole numbers
@@ -481,6 +503,7 @@ export default class Parser {
     /**
      * Parses a column type, handling compound types and length specifiers.
      * Supports: VARCHAR(n), CHAR(n), CHARACTER(n), CHARACTER VARYING(n), BPCHAR(n), TEXT, DOUBLE PRECISION
+     * Date/Time: DATE, TIME, TIMESTAMP, TIMESTAMP WITH TIME ZONE, INTERVAL
      * @returns {{ dataType: string, maxLength?: number }}
      */
     parseColumnType() {
@@ -498,6 +521,24 @@ export default class Parser {
             columnType = 'CHAR';
         } else if (columnType === 'BPCHAR') {
             columnType = 'CHAR';
+        } else if (columnType === 'TIMESTAMP' && this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+            // Handle TIMESTAMP WITH TIME ZONE and TIMESTAMP WITHOUT TIME ZONE
+            if (this.currentToken.value === 'WITH') {
+                this.eat(TOKEN_TYPES.KEYWORD); // WITH
+                this.eat(TOKEN_TYPES.KEYWORD); // TIME
+                this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+                columnType = 'TIMESTAMPTZ';
+            } else if (this.currentToken.value === 'WITHOUT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // WITHOUT
+                this.eat(TOKEN_TYPES.KEYWORD); // TIME
+                this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+                // TIMESTAMP WITHOUT TIME ZONE is just TIMESTAMP
+            }
+        } else if (columnType === 'TIME' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITHOUT') {
+            // Handle TIME WITHOUT TIME ZONE (same as TIME)
+            this.eat(TOKEN_TYPES.KEYWORD); // WITHOUT
+            this.eat(TOKEN_TYPES.KEYWORD); // TIME
+            this.eat(TOKEN_TYPES.KEYWORD); // ZONE
         }
 
         // Handle length specifier: VARCHAR(n), CHAR(n)

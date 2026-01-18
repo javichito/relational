@@ -9,7 +9,12 @@ import processGroupBy from './processGroupBy.js';
 import isValidGroupByReference from './validateGroupBy.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
-import { toStorageRow, fromStorageRow, isNumeric, isInteger, toOutputValue, getValueType, compareValues, toFloat, toFloat32, toBigInt } from './ValueUtils.js';
+import {
+    toStorageRow, fromStorageRow, isNumeric, isInteger, toOutputValue, getValueType,
+    compareValues, toFloat, toFloat32, toBigInt,
+    isDate, isTime, isTimestamp, isTimestampTZ, isInterval,
+    parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval
+} from './ValueUtils.js';
 
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
@@ -287,6 +292,77 @@ export default async (ast, session = null) => {
                             throw new ValidationError(`Value is out of range for DOUBLE PRECISION`);
                         }
                         row[i] = floatVal;
+                    } else if (columnType === 'DATE') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isDate(value)) {
+                            // Already a DateValue from typed literal
+                        } else if (valueType === 'STRING') {
+                            // Parse string as ISO 8601 date
+                            try {
+                                row[i] = parseDate(value);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Cannot insert ${valueType} into DATE column ${table.columns[i].name}`);
+                        }
+                    } else if (columnType === 'TIME') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isTime(value)) {
+                            // Already a TimeValue from typed literal
+                        } else if (valueType === 'STRING') {
+                            try {
+                                row[i] = parseTime(value);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Cannot insert ${valueType} into TIME column ${table.columns[i].name}`);
+                        }
+                    } else if (columnType === 'TIMESTAMP') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isTimestamp(value)) {
+                            // Already a TimestampValue from typed literal
+                        } else if (valueType === 'STRING') {
+                            try {
+                                row[i] = parseTimestamp(value);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Cannot insert ${valueType} into TIMESTAMP column ${table.columns[i].name}`);
+                        }
+                    } else if (columnType === 'TIMESTAMPTZ') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isTimestampTZ(value)) {
+                            // Already a TimestampTZValue from typed literal
+                        } else if (valueType === 'STRING') {
+                            try {
+                                row[i] = parseTimestampTZ(value);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Cannot insert ${valueType} into TIMESTAMPTZ column ${table.columns[i].name}`);
+                        }
+                    } else if (columnType === 'INTERVAL') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isInterval(value)) {
+                            // Already an IntervalValue from typed literal
+                        } else if (valueType === 'STRING') {
+                            try {
+                                row[i] = parseInterval(value);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Cannot insert ${valueType} into INTERVAL column ${table.columns[i].name}`);
+                        }
                     }
                 }
             });
@@ -523,6 +599,76 @@ export default async (ast, session = null) => {
                             throw new ValidationError(`Value is out of range for DOUBLE PRECISION`);
                         }
                         newValue = floatVal;
+                    } else if (colDef.dataType === 'DATE') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isDate(newValue)) {
+                            // Already a DateValue
+                        } else if (valueType === 'STRING') {
+                            try {
+                                newValue = parseDate(newValue);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                    } else if (colDef.dataType === 'TIME') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isTime(newValue)) {
+                            // Already a TimeValue
+                        } else if (valueType === 'STRING') {
+                            try {
+                                newValue = parseTime(newValue);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                    } else if (colDef.dataType === 'TIMESTAMP') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isTimestamp(newValue)) {
+                            // Already a TimestampValue
+                        } else if (valueType === 'STRING') {
+                            try {
+                                newValue = parseTimestamp(newValue);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                    } else if (colDef.dataType === 'TIMESTAMPTZ') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isTimestampTZ(newValue)) {
+                            // Already a TimestampTZValue
+                        } else if (valueType === 'STRING') {
+                            try {
+                                newValue = parseTimestampTZ(newValue);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
+                    } else if (colDef.dataType === 'INTERVAL') {
+                        if (valueType === 'NULL') {
+                            // NULL is allowed
+                        } else if (isInterval(newValue)) {
+                            // Already an IntervalValue
+                        } else if (valueType === 'STRING') {
+                            try {
+                                newValue = parseInterval(newValue);
+                            } catch (e) {
+                                throw new ValidationError(e.message);
+                            }
+                        } else {
+                            throw new ValidationError(`Invalid type for ${colName}`);
+                        }
                     }
 
                     newRow[colIndex] = newValue;
