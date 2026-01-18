@@ -11,6 +11,11 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         return type === 'NUMBER' ? 'INTEGER' : type;
     }
 
+    // Handle typed date/time literals: DATE '2024-01-15', TIMESTAMP '...', etc.
+    if (expression.type === 'TYPED_LITERAL') {
+        return expression.dataType;
+    }
+
     if (expression.type === 'IDENTIFIER') {
         // Prioritize table columns over aliases (standard SQL behavior)
         const matchingColumns = tableColumns.filter(col => col.name.toLowerCase() === expression.value.toLowerCase());
@@ -94,6 +99,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         ].includes(expression.operator);
 
         const NUMERIC_TYPES = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMBER', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION', 'NULL'];
+        const TEMPORAL_TYPES = ['DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'INTERVAL', 'NULL'];
         if (isNumericOperation) {
             if (!NUMERIC_TYPES.includes(leftType) || !NUMERIC_TYPES.includes(rightType)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers.`);
@@ -104,9 +110,13 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         } else if (isRelationalOperation) {
-            if (!((NUMERIC_TYPES.includes(leftType) && NUMERIC_TYPES.includes(rightType))
-                || ((['BOOLEAN', 'NULL'].includes(leftType)) && (['BOOLEAN', 'NULL'].includes(rightType))))) {
-                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers or both must be booleans.`);
+            // Allow numeric, boolean, or matching temporal types
+            const bothNumeric = NUMERIC_TYPES.includes(leftType) && NUMERIC_TYPES.includes(rightType);
+            const bothBoolean = ['BOOLEAN', 'NULL'].includes(leftType) && ['BOOLEAN', 'NULL'].includes(rightType);
+            const bothTemporal = TEMPORAL_TYPES.includes(leftType) && TEMPORAL_TYPES.includes(rightType);
+
+            if (!(bothNumeric || bothBoolean || bothTemporal)) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers, booleans, or matching temporal types.`);
             }
             return 'BOOLEAN';
         } else if (isLogicalOperation) {

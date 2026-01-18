@@ -2,7 +2,10 @@ import { TOKEN_TYPES } from "../parser/index.js";
 import findTable from "./findTable.js";
 import ValidationError from "./errors/ValidationError.js";
 import DivisionByZeroError from "./errors/DivisionByZeroError.js";
-import { Decimal, isDecimal, isNumeric, compareValues } from "./ValueUtils.js";
+import {
+    Decimal, isDecimal, isNumeric, compareValues, isTemporal,
+    parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval
+} from "./ValueUtils.js";
 
 /**
  * Converts a value to Decimal if needed for arithmetic.
@@ -52,6 +55,28 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             return new Decimal(expression.value);
         }
         return expression.value;
+    }
+
+    // Handle typed date/time literals: DATE '2024-01-15', TIME '14:30:00', etc.
+    if (expression.type === 'TYPED_LITERAL') {
+        try {
+            switch (expression.dataType) {
+                case 'DATE':
+                    return parseDate(expression.value);
+                case 'TIME':
+                    return parseTime(expression.value);
+                case 'TIMESTAMP':
+                    return parseTimestamp(expression.value);
+                case 'TIMESTAMPTZ':
+                    return parseTimestampTZ(expression.value);
+                case 'INTERVAL':
+                    return parseInterval(expression.value);
+                default:
+                    throw new ValidationError(`Unknown typed literal: ${expression.dataType}`);
+            }
+        } catch (e) {
+            throw new ValidationError(e.message);
+        }
     }
 
     if (expression.type === 'VALUE_DEFINITION') {
@@ -192,9 +217,13 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers.`);
             }
         } else if (isRelationalOperation) {
-            if (!(((isNumeric(left) || left === null) && (isNumeric(right) || right === null))
-                || ((typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null)))) {
-                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers or both must be booleans.`);
+            // Allow numeric, boolean, or temporal types for comparison
+            const bothNumeric = (isNumeric(left) || left === null) && (isNumeric(right) || right === null);
+            const bothBoolean = (typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null);
+            const bothTemporal = (isTemporal(left) || left === null) && (isTemporal(right) || right === null);
+
+            if (!(bothNumeric || bothBoolean || bothTemporal)) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers, booleans, or temporal types.`);
             }
         } else if (isLogicalOperation) {
             if ((typeof left !== 'boolean' && left !== null) || (typeof right !== 'boolean' && right !== null)) {

@@ -170,6 +170,14 @@ export default class Lexer {
             'CHARACTER',
             'VARYING',
             'BPCHAR',
+            'DATE',
+            'TIME',
+            'TIMESTAMP',
+            'TIMESTAMPTZ',
+            'INTERVAL',
+            'WITH',
+            'WITHOUT',
+            'ZONE',
         ]);
 
         if (keywordSet.has(upperValue)) {
