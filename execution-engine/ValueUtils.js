@@ -302,6 +302,8 @@ export const parseInterval = (str) => {
     let years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0;
     let matched = false;
 
+    // Reset global regex state to avoid stateful matching bugs
+    INTERVAL_PARTS_REGEX.lastIndex = 0;
     while ((match = INTERVAL_PARTS_REGEX.exec(normalized)) !== null) {
         matched = true;
         const value = parseInt(match[1], 10);
