@@ -477,6 +477,55 @@ export default class Parser {
         throw new Error(`Expected 'TABLE' but got ${this.currentToken.value}`);
     }
 
+    /**
+     * Parses a column type, handling compound types and length specifiers.
+     * Supports: VARCHAR(n), CHAR(n), CHARACTER(n), CHARACTER VARYING(n), BPCHAR(n), TEXT, DOUBLE PRECISION
+     * @returns {{ dataType: string, maxLength?: number }}
+     */
+    parseColumnType() {
+        const MAX_STRING_LENGTH = 16384; // 16KB cap to protect LSM storage
+        let columnType = this.currentToken.value;
+        this.eat(TOKEN_TYPES.KEYWORD);
+
+        // Handle compound types: CHARACTER VARYING, DOUBLE PRECISION
+        if (columnType === 'CHARACTER' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VARYING') {
+            columnType = 'VARCHAR';
+            this.eat(TOKEN_TYPES.KEYWORD);
+        } else if (columnType === 'DOUBLE' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRECISION') {
+            columnType = 'DOUBLE PRECISION';
+            this.eat(TOKEN_TYPES.KEYWORD);
+        } else if (columnType === 'CHARACTER') {
+            columnType = 'CHAR';
+        } else if (columnType === 'BPCHAR') {
+            columnType = 'CHAR';
+        }
+
+        // Handle length specifier: VARCHAR(n), CHAR(n)
+        let maxLength = null;
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
+                throw new Error('Parser error: Expected length specifier in type definition');
+            }
+            maxLength = this.currentToken.value;
+            if (typeof maxLength !== 'number' || maxLength <= 0 || !Number.isInteger(maxLength)) {
+                throw new Error('Parser error: Length specifier must be a positive integer');
+            }
+            if (maxLength > MAX_STRING_LENGTH) {
+                throw new Error(`Parser error: Length ${maxLength} exceeds maximum of ${MAX_STRING_LENGTH}`);
+            }
+            this.eat(TOKEN_TYPES.NUMBER);
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        }
+
+        // CHAR without length defaults to CHAR(1) per PostgreSQL spec
+        if (columnType === 'CHAR' && maxLength === null) {
+            maxLength = 1;
+        }
+
+        return { dataType: columnType, maxLength };
+    }
+
     parseCreateTableStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
         const tableName = this.currentToken.value;
@@ -488,18 +537,13 @@ export default class Parser {
 
         let columnName = this.currentToken.value;
         this.eat(TOKEN_TYPES.IDENTIFIER);
-        let columnType = this.currentToken.value;
-        this.eat(TOKEN_TYPES.KEYWORD);
-        // Handle DOUBLE PRECISION as compound type
-        if (columnType === 'DOUBLE' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRECISION') {
-            columnType = 'DOUBLE PRECISION';
-            this.eat(TOKEN_TYPES.KEYWORD);
-        }
+        let typeInfo = this.parseColumnType();
         columns.add(columnName);
         expressions.push({
             type: 'COLUMN_DEFINITION',
             name: columnName,
-            dataType: columnType
+            dataType: typeInfo.dataType,
+            ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength })
         });
 
 
@@ -507,13 +551,7 @@ export default class Parser {
             this.eat(TOKEN_TYPES.COMMA);
             columnName = this.currentToken.value;
             this.eat(TOKEN_TYPES.IDENTIFIER);
-            columnType = this.currentToken.value;
-            this.eat(TOKEN_TYPES.KEYWORD);
-            // Handle DOUBLE PRECISION as compound type
-            if (columnType === 'DOUBLE' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRECISION') {
-                columnType = 'DOUBLE PRECISION';
-                this.eat(TOKEN_TYPES.KEYWORD);
-            }
+            typeInfo = this.parseColumnType();
 
             if (columns.has(columnName)) {
                 throw new Error('validation_error');
@@ -522,7 +560,8 @@ export default class Parser {
             expressions.push({
                 type: 'COLUMN_DEFINITION',
                 name: columnName,
-                dataType: columnType
+                dataType: typeInfo.dataType,
+                ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength })
             });
         }
 

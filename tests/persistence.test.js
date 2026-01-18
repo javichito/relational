@@ -12,7 +12,7 @@ describe('Persistence', () => {
         server = await startServer(true);
 
         // 2. Insert Data
-        await runQuery("CREATE TABLE persistence_test(id INTEGER, name STRING);");
+        await runQuery("CREATE TABLE persistence_test(id INTEGER, name TEXT);");
         await runQuery("INSERT INTO persistence_test VALUES (1, 'Alice');");
         await runQuery("INSERT INTO persistence_test VALUES (2, 'Bob');");
         await runQuery("INSERT INTO persistence_test VALUES (3, 'Javier');");

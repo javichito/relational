@@ -405,7 +405,7 @@ a, b, c
 
 --- can JOIN on NUMERIC columns
 CREATE TABLE t1(id INTEGER, price NUMERIC);
-CREATE TABLE t2(price NUMERIC, name STRING);
+CREATE TABLE t2(price NUMERIC, name TEXT);
 INSERT INTO t1 VALUES(1, 9.99), (2, 19.99);
 INSERT INTO t2 VALUES(9.99, 'cheap'), (19.99, 'expensive');
 SELECT t1.id, t2.name FROM t1 INNER JOIN t2 ON t1.price = t2.price ORDER BY t1.id;

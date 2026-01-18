@@ -9,7 +9,7 @@ describe('Transactions', () => {
         // Initial setup
         const client = new Client();
         await client.connect();
-        await client.query("CREATE TABLE users (id INTEGER, name STRING, age INTEGER);");
+        await client.query("CREATE TABLE users (id INTEGER, name TEXT, age INTEGER);");
         await client.query("INSERT INTO users VALUES (1, 'Alice', 30);");
         await client.query("INSERT INTO users VALUES (2, 'Bob', 25);");
         client.close();

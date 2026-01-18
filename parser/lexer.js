@@ -140,7 +140,7 @@ export default class Lexer {
             'ON',
             'USING',
             'NATURAL',
-            'STRING',
+            'TEXT',
             'GROUP',
             'HAVING',
             'CHECKPOINT',
@@ -165,6 +165,11 @@ export default class Lexer {
             'REAL',
             'DOUBLE',
             'PRECISION',
+            'VARCHAR',
+            'CHAR',
+            'CHARACTER',
+            'VARYING',
+            'BPCHAR',
         ]);
 
         if (keywordSet.has(upperValue)) {
