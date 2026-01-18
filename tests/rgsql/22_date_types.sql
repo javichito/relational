@@ -241,3 +241,14 @@ INSERT INTO t1 VALUES('2024-01-15', '10:00:00');
 SELECT * FROM t1 WHERE d > t;
 --- returns error:
 validation_error
+
+--- fractional seconds sort correctly
+CREATE TABLE t1(val TIME);
+INSERT INTO t1 VALUES('10:30:00.5');
+INSERT INTO t1 VALUES('10:30:00.09');
+INSERT INTO t1 VALUES('10:30:00.1');
+SELECT val FROM t1 ORDER BY val;
+--- returns:
+10:30:00.090000
+10:30:00.100000
+10:30:00.500000

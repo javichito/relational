@@ -172,6 +172,7 @@ export const parseTime = (str) => {
     const hour = parseInt(match[1], 10);
     const minute = parseInt(match[2], 10);
     const second = parseInt(match[3], 10);
+    const fraction = match[4] || '';
 
     if (hour < 0 || hour > 23) {
         throw new Error(`Invalid hour ${hour} in TIME '${str}'.`);
@@ -182,7 +183,15 @@ export const parseTime = (str) => {
     if (second < 0 || second > 59) {
         throw new Error(`Invalid second ${second} in TIME '${str}'.`);
     }
-    return new TimeValue(str);
+
+    // Normalize fractional seconds to 6 digits (microseconds) for consistent sorting
+    const hh = match[1];
+    const mm = match[2];
+    const ss = match[3];
+    const normalizedFraction = fraction ? `.${fraction.padEnd(6, '0')}` : '';
+    const normalized = `${hh}:${mm}:${ss}${normalizedFraction}`;
+
+    return new TimeValue(normalized);
 };
 
 /**
@@ -202,6 +211,7 @@ export const parseTimestamp = (str) => {
     const hour = parseInt(match[4], 10);
     const minute = parseInt(match[5], 10);
     const second = parseInt(match[6], 10);
+    const fraction = match[7] || '';
 
     if (month < 1 || month > 12) {
         throw new Error(`Invalid month ${month} in TIMESTAMP '${str}'.`);
@@ -219,8 +229,10 @@ export const parseTimestamp = (str) => {
     if (second < 0 || second > 59) {
         throw new Error(`Invalid second ${second} in TIMESTAMP '${str}'.`);
     }
-    // Normalize to T separator for storage
-    const normalized = str.replace(' ', 'T');
+
+    // Normalize to T separator and 6-digit fractional seconds for consistent sorting
+    const normalizedFraction = fraction ? `.${fraction.padEnd(6, '0')}` : '';
+    const normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${normalizedFraction}`;
     return new TimestampValue(normalized);
 };
 
