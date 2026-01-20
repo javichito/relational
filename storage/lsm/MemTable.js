@@ -16,7 +16,7 @@ export class MemTable {
         await this.wal.replay((entry) => {
             this.skiplist.put(entry.key, entry.value === null ? { _type: 'DEL' } : entry.value);
             // Re-estimate size
-            this.size += (entry.key.length + (entry.value ? binaryEncode(entry.value).length : 0));
+            this.size += (Buffer.byteLength(entry.key) + (entry.value ? binaryEncode(entry.value).length : 0));
         });
     }
 
@@ -28,14 +28,14 @@ export class MemTable {
         this.skiplist.put(key, value);
 
         // Update size (rough)
-        this.size += (key.length + binaryEncode(value).length);
+        this.size += (Buffer.byteLength(key) + binaryEncode(value).length);
     }
 
     async delete(key) {
         // Tombstone
         await this.wal.append({ type: 'del', key, value: null });
         this.skiplist.put(key, { _type: 'DEL' }); // Tombstone marker
-        this.size += key.length;
+        this.size += Buffer.byteLength(key);
     }
 
     get(key) {
@@ -59,10 +59,10 @@ export class MemTable {
         for (const entry of entries) {
             if (entry.type === 'put') {
                 this.skiplist.put(entry.key, entry.value);
-                this.size += (entry.key.length + (entry.value ? binaryEncode(entry.value).length : 0));
+                this.size += (Buffer.byteLength(entry.key) + (entry.value ? binaryEncode(entry.value).length : 0));
             } else if (entry.type === 'del') {
                 this.skiplist.put(entry.key, { _type: 'DEL' }); // Tombstone
-                this.size += entry.key.length;
+                this.size += Buffer.byteLength(entry.key);
             }
         }
         return true;
