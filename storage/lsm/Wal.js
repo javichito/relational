@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'path';
+import { encode as binaryEncode, decode as binaryDecode } from './BinaryCodec.js';
 
 // Simple CRC32 implementation
 const crcTable = new Int32Array(256);
@@ -95,7 +96,7 @@ export class Wal {
     _serializeEntryBody(entry) {
         // [KeyLen: 4] [ValLen: 4] [Key] [Val]
         const keyBuf = Buffer.from(entry.key);
-        const valBuf = entry.type === 'put' ? Buffer.from(JSON.stringify(entry.value)) : Buffer.alloc(0);
+        const valBuf = entry.type === 'put' ? binaryEncode(entry.value) : Buffer.alloc(0);
 
         const len = 4 + 4 + keyBuf.length + valBuf.length;
         const buf = Buffer.alloc(len);
@@ -195,10 +196,10 @@ export class Wal {
                             let value = null;
                             if (entryType === 0) {
                                 try {
-                                    const valStr = buffer.subarray(entryOffset + 9 + keyLen, entryOffset + 9 + keyLen + valLen).toString();
-                                    value = JSON.parse(valStr);
+                                    const valBuf = buffer.subarray(entryOffset + 9 + keyLen, entryOffset + 9 + keyLen + valLen);
+                                    value = binaryDecode(valBuf);
                                 } catch (parseError) {
-                                    throw new Error(`CRITICAL WAL INTEGRITY FAILURE: JSON parse error in valid-CRC batch at ${offset}. Error: ${parseError.message}`);
+                                    throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Binary decode error in valid-CRC batch at ${offset}. Error: ${parseError.message}`);
                                 }
                             }
                             callback({ type: entryType === 0 ? 'put' : 'del', key, value });
@@ -230,11 +231,11 @@ export class Wal {
                         const key = buffer.subarray(9, 9 + keyLen).toString();
                         let value = null;
                         if (type === 0) {
-                            const valStr = buffer.subarray(9 + keyLen, 9 + keyLen + valLen).toString();
+                            const valBuf = buffer.subarray(9 + keyLen, 9 + keyLen + valLen);
                             try {
-                                value = JSON.parse(valStr);
+                                value = binaryDecode(valBuf);
                             } catch (parseError) {
-                                throw new Error(`CRITICAL WAL INTEGRITY FAILURE: JSON parse error in valid-CRC record at ${offset}. Error: ${parseError.message}`);
+                                throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Binary decode error in valid-CRC record at ${offset}. Error: ${parseError.message}`);
                             }
                         }
 

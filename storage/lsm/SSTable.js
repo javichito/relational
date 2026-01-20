@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { BloomFilter } from './BloomFilter.js';
+import { decode as binaryDecode } from './BinaryCodec.js';
 
 export class SSTable {
     constructor(filePath) {
@@ -124,14 +125,14 @@ export class SSTable {
 
             const key = buffer.subarray(pos, pos + keyLen).toString();
             pos += keyLen;
-            const valStr = buffer.subarray(pos, pos + valLen).toString();
+            const valBuf = buffer.subarray(pos, pos + valLen);
             pos += valLen;
 
             let value = null;
             try {
-                value = JSON.parse(valStr);
+                value = binaryDecode(valBuf);
             } catch (e) {
-                throw new Error(`CRITICAL: Failed to parse value in SSTable ${this.filePath} at pos ${pos}. Data corruption possible. Error: ${e.message}`);
+                throw new Error(`CRITICAL: Failed to decode value in SSTable ${this.filePath} at pos ${pos}. Data corruption possible. Error: ${e.message}`);
             }
 
             entries.push({ key, value });

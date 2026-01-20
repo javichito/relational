@@ -1,5 +1,6 @@
 import { SkipList } from './SkipList.js';
 import { Wal } from './Wal.js';
+import { encode as binaryEncode } from './BinaryCodec.js';
 
 export class MemTable {
     constructor(directory) {
@@ -15,7 +16,7 @@ export class MemTable {
         await this.wal.replay((entry) => {
             this.skiplist.put(entry.key, entry.value === null ? { _type: 'DEL' } : entry.value);
             // Re-estimate size
-            this.size += (entry.key.length + (entry.value ? JSON.stringify(entry.value).length : 0));
+            this.size += (entry.key.length + (entry.value ? binaryEncode(entry.value).length : 0));
         });
     }
 
@@ -27,7 +28,7 @@ export class MemTable {
         this.skiplist.put(key, value);
 
         // Update size (rough)
-        this.size += (key.length + JSON.stringify(value).length);
+        this.size += (key.length + binaryEncode(value).length);
     }
 
     async delete(key) {
@@ -58,7 +59,7 @@ export class MemTable {
         for (const entry of entries) {
             if (entry.type === 'put') {
                 this.skiplist.put(entry.key, entry.value);
-                this.size += (entry.key.length + (entry.value ? JSON.stringify(entry.value).length : 0));
+                this.size += (entry.key.length + (entry.value ? binaryEncode(entry.value).length : 0));
             } else if (entry.type === 'del') {
                 this.skiplist.put(entry.key, { _type: 'DEL' }); // Tombstone
                 this.size += entry.key.length;
