@@ -219,15 +219,19 @@ describe('LSM Tree Unit Tests', () => {
         await lsm.checkpoint();
         await lsm.close();
 
-        // Corrupt the file
+        // Corrupt the file by writing an invalid type tag
         const files = fs.readdirSync(TEST_DIR).filter(f => f.endsWith('.sst'));
         const sstPath = path.join(TEST_DIR, files[0]);
         const content = fs.readFileSync(sstPath);
 
-        // Find "data" and break the JSON safely using Buffer
-        const idx = content.indexOf('"data"');
-        if (idx !== -1) {
-            content.write('{data}', idx); // Invalid JSON (missing quotes around keys if object, or just invalid)
+        // Find the value payload area (after the key) and corrupt the type tag
+        // The SSTable has: [count:4][keyLen:4][valLen:4][key][val]...
+        // We need to find where the value starts and corrupt the first byte (type tag)
+        // For a single entry with key "valid" (5 bytes), after header bytes the value starts at:
+        // 4 (count) + 4 (keyLen) + 4 (valLen) + 5 (key) = offset 17
+        const valueOffset = 4 + 4 + 4 + 5; // 17
+        if (content.length > valueOffset) {
+            content.writeUInt8(0xFF, valueOffset); // Invalid type tag
         }
         fs.writeFileSync(sstPath, content);
 
@@ -235,7 +239,7 @@ describe('LSM Tree Unit Tests', () => {
         lsm = new LSMTree(TEST_DIR);
         await lsm.open();
 
-        // Should throw on read, NOT return null
-        await expect(lsm.get('valid')).rejects.toThrow(/Failed to parse value/);
+        // Should throw on read due to invalid binary format
+        await expect(lsm.get('valid')).rejects.toThrow(/Failed to decode value|Unknown type tag/);
     });
 });

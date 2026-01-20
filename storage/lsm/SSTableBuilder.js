@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { BloomFilter } from './BloomFilter.js';
+import { encode as binaryEncode } from './BinaryCodec.js';
 /**
  * @typedef {Object} Entry
  * @property {string} key
@@ -40,7 +41,7 @@ export class SSTableBuilder {
                 bloom.add(entry.key);
 
                 // Calculate size overhead
-                const entrySize = 4 + 4 + Buffer.byteLength(entry.key) + (entry.value !== undefined ? Buffer.byteLength(JSON.stringify(entry.value)) : 0);
+                const entrySize = 4 + 4 + Buffer.byteLength(entry.key) + (entry.value !== undefined ? binaryEncode(entry.value).length : 0);
 
                 currentBlock.push(entry);
                 currentBlockSize += entrySize;
@@ -93,12 +94,11 @@ export class SSTableBuilder {
         for (const entry of entries) {
             const keyBuf = Buffer.from(entry.key);
             // Handle logical updates vs deletes. Value might be object or { _type: 'DEL' }
-            let valStr = '';
+            let valBuf = Buffer.alloc(0);
 
             if (entry.value !== undefined) {
-                valStr = JSON.stringify(entry.value);
+                valBuf = binaryEncode(entry.value);
             }
-            const valBuf = Buffer.from(valStr);
 
             const meta = Buffer.alloc(8);
             meta.writeUInt32BE(keyBuf.length, 0);
