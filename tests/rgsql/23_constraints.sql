@@ -109,3 +109,30 @@ SELECT val FROM t1 ORDER BY id;
 'neg five'
 'zero'
 'five'
+
+---- Primary Key Updates ----
+
+--- can update PK value successfully
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Alice');
+UPDATE t1 SET id = 2 WHERE id = 1;
+SELECT * FROM t1;
+--- returns:
+2, 'Alice'
+--- with columns:
+id, name
+
+--- PK update rejects duplicate new value
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Alice');
+INSERT INTO t1 VALUES (2, 'Bob');
+UPDATE t1 SET id = 2 WHERE id = 1;
+--- returns error:
+validation_error
+
+--- PK update rejects NULL
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Alice');
+UPDATE t1 SET id = NULL WHERE id = 1;
+--- returns error:
+validation_error

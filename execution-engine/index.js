@@ -187,16 +187,44 @@ export default async (ast, session = null) => {
                         entries.push({ type: 'put', key, value: toStorageRow(row) });
                     }
                 } else if (write.type === 'UPDATE') {
+                    const table = tables.get(write.tableName);
+                    const pkColName = table?.primaryKey;
+                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
                     for (const update of write.updates) {
                         // OCC Validation
                         // eslint-disable-next-line no-await-in-loop
                         const currentVal = await lsm.get(update.key);
-                        // JSON stringify comparison after serialization
                         if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(update.oldRow))) {
                             session.transaction = null;
                             throw new ValidationError('Serialization Error: Concurrent update detected');
                         }
-                        entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
+
+                        // Handle PK updates with DELETE + INSERT
+                        if (update.pkWasUpdated && pkColIndex >= 0) {
+                            const newPkValue = update.row[pkColIndex];
+                            if (newPkValue === null || newPkValue === undefined) {
+                                session.transaction = null;
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            const newKey = `row:${write.tableName}:${encodePrimaryKey(newPkValue, pkDataType)}`;
+
+                            if (newKey !== update.key) {
+                                // eslint-disable-next-line no-await-in-loop
+                                const existing = await lsm.get(newKey);
+                                if (existing !== null) {
+                                    session.transaction = null;
+                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                                }
+                                entries.push({ type: 'del', key: update.key });
+                                entries.push({ type: 'put', key: newKey, value: toStorageRow(update.row) });
+                            } else {
+                                entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
+                            }
+                        } else {
+                            entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
+                        }
                     }
                 } else if (write.type === 'DELETE') {
                     for (const del of write.deletes) {
@@ -789,15 +817,50 @@ export default async (ast, session = null) => {
                     newRow[colIndex] = newValue;
                 }
 
+                // Detect if PK column was updated
+                const pkColName = table.primaryKey;
+                const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+                const pkWasUpdated = pkColIndex >= 0 && ast.updates.some(u => u.column === pkColName);
+
                 if (session && session.transaction) {
-                    // In transaction, we must buffer updates for commit time validation
-                    updates.push({ key: key, row: newRow, oldRow: row });
+                    // In transaction, buffer updates for commit time validation
+                    updates.push({ key: key, row: newRow, oldRow: row, pkWasUpdated });
                 } else {
-                    // Auto-commit mode: Batch execute immediately to save memory
-                    batchEntries.push({ type: 'put', key: key, value: toStorageRow(newRow) });
-                    if (batchEntries.length >= BATCH_SIZE) {
-                        await lsm.batch(batchEntries);
-                        batchEntries = [];
+                    // Auto-commit mode: handle PK updates with DELETE + INSERT
+                    if (pkWasUpdated) {
+                        // Use mutex for atomic check + write (ACID isolation)
+                        // eslint-disable-next-line no-await-in-loop
+                        await commitMutex.runExclusive(async () => {
+                            const newPkValue = newRow[pkColIndex];
+                            if (newPkValue === null || newPkValue === undefined) {
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            const newKey = `row:${tableName}:${encodePrimaryKey(newPkValue, pkDataType)}`;
+
+                            // Check uniqueness on new key (unless updating to same value)
+                            if (newKey !== key) {
+                                const existing = await lsm.get(newKey);
+                                if (existing !== null) {
+                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                                }
+                                // DELETE old + INSERT new
+                                await lsm.batch([
+                                    { type: 'del', key: key },
+                                    { type: 'put', key: newKey, value: toStorageRow(newRow) }
+                                ]);
+                            } else {
+                                // Same PK value, just update in place
+                                await lsm.batch([{ type: 'put', key: key, value: toStorageRow(newRow) }]);
+                            }
+                        });
+                    } else {
+                        // No PK change, simple update
+                        batchEntries.push({ type: 'put', key: key, value: toStorageRow(newRow) });
+                        if (batchEntries.length >= BATCH_SIZE) {
+                            await lsm.batch(batchEntries);
+                            batchEntries = [];
+                        }
                     }
                 }
 
