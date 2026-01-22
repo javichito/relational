@@ -1,0 +1,111 @@
+---- Primary Key Constraints ----
+
+--- can create table with primary key
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+--- returns status ok
+
+--- can insert into table with primary key
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Alice');
+SELECT * FROM t1;
+--- returns:
+1, 'Alice'
+--- with columns:
+id, name
+
+--- can lookup by primary key value
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (42, 'Bob');
+SELECT name FROM t1 WHERE id = 42;
+--- returns:
+'Bob'
+
+--- rejects duplicate primary key values
+CREATE TABLE t1(id INTEGER PRIMARY KEY);
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (1);
+--- returns error:
+validation_error
+
+--- allows NULL in non-PK columns
+CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT);
+INSERT INTO t1 VALUES (1, NULL);
+SELECT * FROM t1;
+--- returns:
+1, NULL
+
+--- tables without PK still work with internal auto-generated keys
+CREATE TABLE t1(message TEXT);
+INSERT INTO t1 VALUES ('hello');
+INSERT INTO t1 VALUES ('world');
+SELECT message FROM t1;
+--- returns:
+'hello'
+'world'
+
+--- rejects NULL in primary key column
+CREATE TABLE t1(id INTEGER PRIMARY KEY);
+INSERT INTO t1 VALUES (NULL);
+--- returns error:
+validation_error
+
+--- primary key works with text type
+CREATE TABLE t1(code TEXT PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES ('US', 'United States');
+INSERT INTO t1 VALUES ('UK', 'United Kingdom');
+SELECT * FROM t1;
+--- returns:
+'UK', 'United Kingdom'
+'US', 'United States'
+
+--- rejects multiple primary keys in create table
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY);
+--- returns error:
+parsing_error
+
+--- rejects unsupported type as primary key
+CREATE TABLE t1(active BOOLEAN PRIMARY KEY);
+--- returns error:
+parsing_error
+
+---- Security: Delimiter and Length Tests ----
+
+--- primary key with colon character works safely
+CREATE TABLE t1(id TEXT PRIMARY KEY, data TEXT);
+INSERT INTO t1 VALUES ('key:with:colons', 'value');
+SELECT data FROM t1;
+--- returns:
+'value'
+
+--- primary key with special characters works safely
+CREATE TABLE t1(id TEXT PRIMARY KEY, data TEXT);
+INSERT INTO t1 VALUES ('a/b/../c', 'path-like');
+SELECT data FROM t1;
+--- returns:
+'path-like'
+
+--- integer PKs maintain correct ordering for range scans
+CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT);
+INSERT INTO t1 VALUES (10, 'ten');
+INSERT INTO t1 VALUES (2, 'two');
+INSERT INTO t1 VALUES (1, 'one');
+INSERT INTO t1 VALUES (100, 'hundred');
+SELECT val FROM t1 ORDER BY id;
+--- returns:
+'one'
+'two'
+'ten'
+'hundred'
+
+--- negative integer PKs order correctly
+CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT);
+INSERT INTO t1 VALUES (-5, 'neg five');
+INSERT INTO t1 VALUES (0, 'zero');
+INSERT INTO t1 VALUES (5, 'five');
+INSERT INTO t1 VALUES (-100, 'neg hundred');
+SELECT val FROM t1 ORDER BY id;
+--- returns:
+'neg hundred'
+'neg five'
+'zero'
+'five'

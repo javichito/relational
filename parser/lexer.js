@@ -178,6 +178,8 @@ export default class Lexer {
             'WITH',
             'WITHOUT',
             'ZONE',
+            'PRIMARY',
+            'KEY',
         ]);
 
         if (keywordSet.has(upperValue)) {

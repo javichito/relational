@@ -22,6 +22,74 @@ import { randomUUID } from 'crypto';
 
 const tables = new Map();
 
+// Security: Maximum primary key length (255 bytes like PostgreSQL's practical limit)
+const MAX_PK_LENGTH = 255;
+
+/**
+ * Encodes a primary key value for safe, order-preserving storage keys.
+ *
+ * Type-specific encoding for storage efficiency:
+ *   - SMALLINT: 'h' + 2-byte big-endian (sign-flipped)
+ *   - INTEGER/INT: 'l' + 4-byte big-endian (sign-flipped)
+ *   - BIGINT: 'q' + 8-byte big-endian (sign-flipped)
+ *   - TEXT/VARCHAR/CHAR: 's' + hex-encoded UTF-8
+ *
+ * Uses big-endian with sign flip for correct byte-wise ordering of signed integers.
+ * This is the production-grade approach used by CockroachDB and FoundationDB.
+ *
+ * @param {*} value - The PK value (string, number, or BigInt)
+ * @param {string} dataType - The column data type from schema
+ * @returns {string} - Safe, order-preserving encoded key component
+ * @throws {ValidationError} - If PK exceeds length limit
+ */
+function encodePrimaryKey(value, dataType) {
+    switch (dataType) {
+        case 'SMALLINT':
+            return encodeSmallIntPK(value);
+        case 'INTEGER':
+        case 'INT':
+            return encodeIntPK(value);
+        case 'BIGINT':
+            return encodeBigIntPK(value);
+        default:
+            return encodeStringPK(value);
+    }
+}
+
+/** SMALLINT: 2-byte big-endian with sign flip. Prefix 'h' (half-word). */
+function encodeSmallIntPK(value) {
+    const buf = Buffer.alloc(2);
+    const unsigned = (Number(value) & 0xFFFF) ^ 0x8000;
+    buf.writeUInt16BE(unsigned);
+    return 'h' + buf.toString('hex');
+}
+
+/** INTEGER: 4-byte big-endian with sign flip. Prefix 'l' (long). */
+function encodeIntPK(value) {
+    const buf = Buffer.alloc(4);
+    const unsigned = (Number(value) >>> 0) ^ 0x80000000;
+    buf.writeUInt32BE(unsigned >>> 0);
+    return 'l' + buf.toString('hex');
+}
+
+/** BIGINT: 8-byte big-endian with sign flip. Prefix 'q' (quad-word). */
+function encodeBigIntPK(value) {
+    const buf = Buffer.alloc(8);
+    const bigVal = typeof value === 'bigint' ? value : BigInt(value);
+    const unsigned = BigInt.asUintN(64, bigVal) ^ 0x8000000000000000n;
+    buf.writeBigUInt64BE(unsigned);
+    return 'q' + buf.toString('hex');
+}
+
+/** String: hex-encoded UTF-8 with 's' prefix. */
+function encodeStringPK(value) {
+    const bytes = Buffer.from(String(value), 'utf8');
+    if (bytes.length > MAX_PK_LENGTH) {
+        throw new ValidationError(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
+    }
+    return 's' + bytes.toString('hex');
+}
+
 const hasAggregates = (node) => {
     if (!node) return false;
     if (Array.isArray(node)) return node.some(hasAggregates);
@@ -56,6 +124,7 @@ await lsm.open();
             if (entry.value && entry.value.columns) {
                 tables.set(tableName, {
                     columns: entry.value.columns,
+                    primaryKey: entry.value.primaryKey || null
                 });
             } else {
                 console.error(`Warning: Schema for ${tableName} is malformed`, entry.value);
@@ -91,9 +160,30 @@ export default async (ast, session = null) => {
             const entries = [];
             for (const write of session.transaction.writes) {
                 if (write.type === 'INSERT') {
+                    const table = tables.get(write.tableName);
+                    const pkColName = table?.primaryKey;
+                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
                     for (const row of write.rows) {
-                        const key = `row:${write.tableName}:${randomUUID()}`;
-                        // Serialize Decimal values for storage
+                        let key;
+                        if (pkColIndex >= 0) {
+                            const pkValue = row[pkColIndex];
+                            if (pkValue === null || pkValue === undefined) {
+                                session.transaction = null;
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            key = `row:${write.tableName}:${encodePrimaryKey(pkValue, pkDataType)}`;
+                            // Check for duplicate PK at commit time
+                            // eslint-disable-next-line no-await-in-loop
+                            const existing = await lsm.get(key);
+                            if (existing !== null) {
+                                session.transaction = null;
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                        } else {
+                            key = `row:${write.tableName}:${randomUUID()}`;
+                        }
                         entries.push({ type: 'put', key, value: toStorageRow(row) });
                     }
                 } else if (write.type === 'UPDATE') {
@@ -141,8 +231,10 @@ export default async (ast, session = null) => {
             throw new ValidationError(`Table ${ast.tableName} already exists`);
         }
         const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
-        await lsm.put(`schema:${ast.tableName}`, { columns });
-        tables.set(ast.tableName, { columns: columns });
+        const primaryKeyCol = columns.find(c => c.primaryKey);
+        const primaryKey = primaryKeyCol?.name || null;
+        await lsm.put(`schema:${ast.tableName}`, { columns, primaryKey });
+        tables.set(ast.tableName, { columns, primaryKey });
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         if (tables.has(ast.tableName)) {
@@ -375,13 +467,36 @@ export default async (ast, session = null) => {
                     rows: rows
                 });
             } else {
-                // Serialize Decimal values for storage
-                const entries = rows.map(r => ({
-                    type: 'put',
-                    key: `row:${ast.tableName}:${randomUUID()}`,
-                    value: toStorageRow(r)
-                }));
-                await lsm.batch(entries);
+                // Auto-commit mode: use mutex for atomic PK check + insert
+                await commitMutex.runExclusive(async () => {
+                    const pkColName = table.primaryKey;
+                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
+                    const entries = [];
+                    for (const row of rows) {
+                        let key;
+                        if (pkColIndex >= 0) {
+                            const pkValue = row[pkColIndex];
+                            if (pkValue === null || pkValue === undefined) {
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            // Type-specific encoding for storage efficiency
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            const encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                            key = `row:${ast.tableName}:${encodedPk}`;
+                            // Mutex ensures atomic check + insert
+                            // eslint-disable-next-line no-await-in-loop
+                            const existing = await lsm.get(key);
+                            if (existing !== null) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                        } else {
+                            key = `row:${ast.tableName}:${randomUUID()}`;
+                        }
+                        entries.push({ type: 'put', key, value: toStorageRow(row) });
+                    }
+                    await lsm.batch(entries);
+                });
             }
         } else {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
