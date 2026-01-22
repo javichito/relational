@@ -575,35 +575,57 @@ export default class Parser {
 
         const columns = new Set();
         const expressions = [];
+        let primaryKeyColumn = null;
 
-        let columnName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
-        let typeInfo = this.parseColumnType();
-        columns.add(columnName);
-        expressions.push({
-            type: 'COLUMN_DEFINITION',
-            name: columnName,
-            dataType: typeInfo.dataType,
-            ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength })
-        });
-
-
-        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
-            this.eat(TOKEN_TYPES.COMMA);
-            columnName = this.currentToken.value;
+        // Helper to parse a single column definition
+        const parseColumnDef = () => {
+            const colName = this.currentToken.value;
             this.eat(TOKEN_TYPES.IDENTIFIER);
-            typeInfo = this.parseColumnType();
+            const typeInfo = this.parseColumnType();
 
-            if (columns.has(columnName)) {
+            // Check for PRIMARY KEY constraint
+            let isPrimaryKey = false;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
+                this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                    throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // KEY
+                isPrimaryKey = true;
+
+                // Only integer and character types can be primary keys
+                const validPKTypes = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'];
+                if (!validPKTypes.includes(typeInfo.dataType)) {
+                    throw new Error(`Parser error: Data type ${typeInfo.dataType} cannot be used as a primary key`);
+                }
+
+                if (primaryKeyColumn !== null) {
+                    throw new Error('Parser error: Multiple primary keys are not allowed');
+                }
+                primaryKeyColumn = colName;
+            }
+
+            if (columns.has(colName)) {
                 throw new Error('validation_error');
             }
-            columns.add(columnName);
+            columns.add(colName);
+
             expressions.push({
                 type: 'COLUMN_DEFINITION',
-                name: columnName,
+                name: colName,
                 dataType: typeInfo.dataType,
-                ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength })
+                ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
+                ...(isPrimaryKey && { primaryKey: true })
             });
+        };
+
+        // Parse first column
+        parseColumnDef();
+
+        // Parse remaining columns
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            parseColumnDef();
         }
 
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);

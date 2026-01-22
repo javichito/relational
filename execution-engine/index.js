@@ -22,6 +22,74 @@ import { randomUUID } from 'crypto';
 
 const tables = new Map();
 
+// Security: Maximum primary key length (255 bytes like PostgreSQL's practical limit)
+const MAX_PK_LENGTH = 255;
+
+/**
+ * Encodes a primary key value for safe, order-preserving storage keys.
+ *
+ * Type-specific encoding for storage efficiency:
+ *   - SMALLINT: 'h' + 2-byte big-endian (sign-flipped)
+ *   - INTEGER/INT: 'l' + 4-byte big-endian (sign-flipped)
+ *   - BIGINT: 'q' + 8-byte big-endian (sign-flipped)
+ *   - TEXT/VARCHAR/CHAR: 's' + hex-encoded UTF-8
+ *
+ * Uses big-endian with sign flip for correct byte-wise ordering of signed integers.
+ * This is the production-grade approach used by CockroachDB and FoundationDB.
+ *
+ * @param {*} value - The PK value (string, number, or BigInt)
+ * @param {string} dataType - The column data type from schema
+ * @returns {string} - Safe, order-preserving encoded key component
+ * @throws {ValidationError} - If PK exceeds length limit
+ */
+function encodePrimaryKey(value, dataType) {
+    switch (dataType) {
+        case 'SMALLINT':
+            return encodeSmallIntPK(value);
+        case 'INTEGER':
+        case 'INT':
+            return encodeIntPK(value);
+        case 'BIGINT':
+            return encodeBigIntPK(value);
+        default:
+            return encodeStringPK(value);
+    }
+}
+
+/** SMALLINT: 2-byte big-endian with sign flip. Prefix 'h' (half-word). */
+function encodeSmallIntPK(value) {
+    const buf = Buffer.alloc(2);
+    const unsigned = (Number(value) & 0xFFFF) ^ 0x8000;
+    buf.writeUInt16BE(unsigned);
+    return 'h' + buf.toString('hex');
+}
+
+/** INTEGER: 4-byte big-endian with sign flip. Prefix 'l' (long). */
+function encodeIntPK(value) {
+    const buf = Buffer.alloc(4);
+    const unsigned = (Number(value) >>> 0) ^ 0x80000000;
+    buf.writeUInt32BE(unsigned >>> 0);
+    return 'l' + buf.toString('hex');
+}
+
+/** BIGINT: 8-byte big-endian with sign flip. Prefix 'q' (quad-word). */
+function encodeBigIntPK(value) {
+    const buf = Buffer.alloc(8);
+    const bigVal = typeof value === 'bigint' ? value : BigInt(value);
+    const unsigned = BigInt.asUintN(64, bigVal) ^ 0x8000000000000000n;
+    buf.writeBigUInt64BE(unsigned);
+    return 'q' + buf.toString('hex');
+}
+
+/** String: hex-encoded UTF-8 with 's' prefix. */
+function encodeStringPK(value) {
+    const bytes = Buffer.from(String(value), 'utf8');
+    if (bytes.length > MAX_PK_LENGTH) {
+        throw new ValidationError(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
+    }
+    return 's' + bytes.toString('hex');
+}
+
 const hasAggregates = (node) => {
     if (!node) return false;
     if (Array.isArray(node)) return node.some(hasAggregates);
@@ -56,6 +124,7 @@ await lsm.open();
             if (entry.value && entry.value.columns) {
                 tables.set(tableName, {
                     columns: entry.value.columns,
+                    primaryKey: entry.value.primaryKey || null
                 });
             } else {
                 console.error(`Warning: Schema for ${tableName} is malformed`, entry.value);
@@ -79,7 +148,7 @@ export default async (ast, session = null) => {
             throw new ValidationError('Transaction already in progress');
         }
         if (session) {
-            session.transaction = { writes: [] };
+            session.transaction = { writes: [], pkSets: new Map() };
         }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'COMMIT_TRANSACTION') {
@@ -91,22 +160,71 @@ export default async (ast, session = null) => {
             const entries = [];
             for (const write of session.transaction.writes) {
                 if (write.type === 'INSERT') {
+                    const table = tables.get(write.tableName);
+                    const pkColName = table?.primaryKey;
+                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
                     for (const row of write.rows) {
-                        const key = `row:${write.tableName}:${randomUUID()}`;
-                        // Serialize Decimal values for storage
+                        let key;
+                        if (pkColIndex >= 0) {
+                            const pkValue = row[pkColIndex];
+                            if (pkValue === null || pkValue === undefined) {
+                                session.transaction = null;
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            key = `row:${write.tableName}:${encodePrimaryKey(pkValue, pkDataType)}`;
+                            // Check for duplicate PK at commit time
+                            // eslint-disable-next-line no-await-in-loop
+                            const existing = await lsm.get(key);
+                            if (existing !== null) {
+                                session.transaction = null;
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                        } else {
+                            key = `row:${write.tableName}:${randomUUID()}`;
+                        }
                         entries.push({ type: 'put', key, value: toStorageRow(row) });
                     }
                 } else if (write.type === 'UPDATE') {
+                    const table = tables.get(write.tableName);
+                    const pkColName = table?.primaryKey;
+                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
                     for (const update of write.updates) {
                         // OCC Validation
                         // eslint-disable-next-line no-await-in-loop
                         const currentVal = await lsm.get(update.key);
-                        // JSON stringify comparison after serialization
                         if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(update.oldRow))) {
                             session.transaction = null;
                             throw new ValidationError('Serialization Error: Concurrent update detected');
                         }
-                        entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
+
+                        // Handle PK updates with DELETE + INSERT
+                        if (update.pkWasUpdated && pkColIndex >= 0) {
+                            const newPkValue = update.row[pkColIndex];
+                            if (newPkValue === null || newPkValue === undefined) {
+                                session.transaction = null;
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            const newKey = `row:${write.tableName}:${encodePrimaryKey(newPkValue, pkDataType)}`;
+
+                            if (newKey !== update.key) {
+                                // eslint-disable-next-line no-await-in-loop
+                                const existing = await lsm.get(newKey);
+                                if (existing !== null) {
+                                    session.transaction = null;
+                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                                }
+                                entries.push({ type: 'del', key: update.key });
+                                entries.push({ type: 'put', key: newKey, value: toStorageRow(update.row) });
+                            } else {
+                                entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
+                            }
+                        } else {
+                            entries.push({ type: 'put', key: update.key, value: toStorageRow(update.row) });
+                        }
                     }
                 } else if (write.type === 'DELETE') {
                     for (const del of write.deletes) {
@@ -141,8 +259,10 @@ export default async (ast, session = null) => {
             throw new ValidationError(`Table ${ast.tableName} already exists`);
         }
         const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
-        await lsm.put(`schema:${ast.tableName}`, { columns });
-        tables.set(ast.tableName, { columns: columns });
+        const primaryKeyCol = columns.find(c => c.primaryKey);
+        const primaryKey = primaryKeyCol?.name || null;
+        await lsm.put(`schema:${ast.tableName}`, { columns, primaryKey });
+        tables.set(ast.tableName, { columns, primaryKey });
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         if (tables.has(ast.tableName)) {
@@ -368,20 +488,91 @@ export default async (ast, session = null) => {
             });
 
             if (session && session.transaction) {
-                // Ensure rows are cloned if needed, but they are primitive values usually
-                session.transaction.writes.push({
-                    type: 'INSERT',
-                    tableName: ast.tableName,
-                    rows: rows
-                });
+                // Immediate PK validation within transaction to catch duplicates early
+                const pkColName = table.primaryKey;
+                const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
+                try {
+                    if (pkColIndex >= 0) {
+                        const pkDataType = table.columns[pkColIndex].dataType;
+                        // Get or create transaction-local Set for this table
+                        if (!session.transaction.pkSets.has(ast.tableName)) {
+                            session.transaction.pkSets.set(ast.tableName, new Set());
+                        }
+                        const txnPkSet = session.transaction.pkSets.get(ast.tableName);
+
+                        for (const row of rows) {
+                            const pkValue = row[pkColIndex];
+                            if (pkValue === null || pkValue === undefined) {
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                            const storageKey = `row:${ast.tableName}:${encodedPk}`;
+
+                            // Check transaction-local Set first (catches duplicates within same txn)
+                            if (txnPkSet.has(encodedPk)) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                            // Then check database (catches conflicts with existing data)
+                            // eslint-disable-next-line no-await-in-loop
+                            const existing = await lsm.get(storageKey);
+                            if (existing !== null) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                            // Track this PK in the transaction-local Set
+                            txnPkSet.add(encodedPk);
+                        }
+                    }
+
+                    session.transaction.writes.push({
+                        type: 'INSERT',
+                        tableName: ast.tableName,
+                        rows: rows
+                    });
+                } catch (e) {
+                    // Constraint violation aborts the transaction (PostgreSQL behavior)
+                    session.transaction = null;
+                    throw e;
+                }
             } else {
-                // Serialize Decimal values for storage
-                const entries = rows.map(r => ({
-                    type: 'put',
-                    key: `row:${ast.tableName}:${randomUUID()}`,
-                    value: toStorageRow(r)
-                }));
-                await lsm.batch(entries);
+                // Auto-commit mode: use mutex for atomic PK check + insert
+                await commitMutex.runExclusive(async () => {
+                    const pkColName = table.primaryKey;
+                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+                    // Track PKs within this batch to catch duplicates in multi-row INSERT
+                    const batchPkSet = pkColIndex >= 0 ? new Set() : null;
+
+                    const entries = [];
+                    for (const row of rows) {
+                        let key;
+                        if (pkColIndex >= 0) {
+                            const pkValue = row[pkColIndex];
+                            if (pkValue === null || pkValue === undefined) {
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            // Type-specific encoding for storage efficiency
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            const encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                            key = `row:${ast.tableName}:${encodedPk}`;
+
+                            // Check batch-local Set first (catches duplicates within same INSERT)
+                            if (batchPkSet.has(encodedPk)) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                            // Then check database
+                            // eslint-disable-next-line no-await-in-loop
+                            const existing = await lsm.get(key);
+                            if (existing !== null) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                            batchPkSet.add(encodedPk);
+                        } else {
+                            key = `row:${ast.tableName}:${randomUUID()}`;
+                        }
+                        entries.push({ type: 'put', key, value: toStorageRow(row) });
+                    }
+                    await lsm.batch(entries);
+                });
             }
         } else {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
@@ -674,15 +865,49 @@ export default async (ast, session = null) => {
                     newRow[colIndex] = newValue;
                 }
 
+                // Detect if PK column was updated
+                const pkColName = table.primaryKey;
+                const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+                const pkWasUpdated = pkColIndex >= 0 && ast.updates.some(u => u.column === pkColName);
+
                 if (session && session.transaction) {
-                    // In transaction, we must buffer updates for commit time validation
-                    updates.push({ key: key, row: newRow, oldRow: row });
+                    // In transaction, buffer updates for commit time validation
+                    updates.push({ key: key, row: newRow, oldRow: row, pkWasUpdated });
                 } else {
-                    // Auto-commit mode: Batch execute immediately to save memory
-                    batchEntries.push({ type: 'put', key: key, value: toStorageRow(newRow) });
-                    if (batchEntries.length >= BATCH_SIZE) {
-                        await lsm.batch(batchEntries);
-                        batchEntries = [];
+                    // Auto-commit mode: handle PK updates with DELETE + INSERT
+                    if (pkWasUpdated) {
+                        // Use mutex for atomic check + write (ACID isolation)
+                        await commitMutex.runExclusive(async () => {
+                            const newPkValue = newRow[pkColIndex];
+                            if (newPkValue === null || newPkValue === undefined) {
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const pkDataType = table.columns[pkColIndex].dataType;
+                            const newKey = `row:${tableName}:${encodePrimaryKey(newPkValue, pkDataType)}`;
+
+                            // Check uniqueness on new key (unless updating to same value)
+                            if (newKey !== key) {
+                                const existing = await lsm.get(newKey);
+                                if (existing !== null) {
+                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                                }
+                                // DELETE old + INSERT new
+                                await lsm.batch([
+                                    { type: 'del', key: key },
+                                    { type: 'put', key: newKey, value: toStorageRow(newRow) }
+                                ]);
+                            } else {
+                                // Same PK value, just update in place
+                                await lsm.batch([{ type: 'put', key: key, value: toStorageRow(newRow) }]);
+                            }
+                        });
+                    } else {
+                        // No PK change, simple update
+                        batchEntries.push({ type: 'put', key: key, value: toStorageRow(newRow) });
+                        if (batchEntries.length >= BATCH_SIZE) {
+                            await lsm.batch(batchEntries);
+                            batchEntries = [];
+                        }
                     }
                 }
 
