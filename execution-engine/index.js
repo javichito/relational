@@ -148,7 +148,7 @@ export default async (ast, session = null) => {
             throw new ValidationError('Transaction already in progress');
         }
         if (session) {
-            session.transaction = { writes: [] };
+            session.transaction = { writes: [], pkSets: new Map() };
         }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'COMMIT_TRANSACTION') {
@@ -488,12 +488,52 @@ export default async (ast, session = null) => {
             });
 
             if (session && session.transaction) {
-                // Ensure rows are cloned if needed, but they are primitive values usually
-                session.transaction.writes.push({
-                    type: 'INSERT',
-                    tableName: ast.tableName,
-                    rows: rows
-                });
+                // Immediate PK validation within transaction to catch duplicates early
+                const pkColName = table.primaryKey;
+                const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
+                try {
+                    if (pkColIndex >= 0) {
+                        const pkDataType = table.columns[pkColIndex].dataType;
+                        // Get or create transaction-local Set for this table
+                        if (!session.transaction.pkSets.has(ast.tableName)) {
+                            session.transaction.pkSets.set(ast.tableName, new Set());
+                        }
+                        const txnPkSet = session.transaction.pkSets.get(ast.tableName);
+
+                        for (const row of rows) {
+                            const pkValue = row[pkColIndex];
+                            if (pkValue === null || pkValue === undefined) {
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            }
+                            const encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                            const storageKey = `row:${ast.tableName}:${encodedPk}`;
+
+                            // Check transaction-local Set first (catches duplicates within same txn)
+                            if (txnPkSet.has(encodedPk)) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                            // Then check database (catches conflicts with existing data)
+                            // eslint-disable-next-line no-await-in-loop
+                            const existing = await lsm.get(storageKey);
+                            if (existing !== null) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                            // Track this PK in the transaction-local Set
+                            txnPkSet.add(encodedPk);
+                        }
+                    }
+
+                    session.transaction.writes.push({
+                        type: 'INSERT',
+                        tableName: ast.tableName,
+                        rows: rows
+                    });
+                } catch (e) {
+                    // Constraint violation aborts the transaction (PostgreSQL behavior)
+                    session.transaction = null;
+                    throw e;
+                }
             } else {
                 // Auto-commit mode: use mutex for atomic PK check + insert
                 await commitMutex.runExclusive(async () => {
@@ -829,7 +869,6 @@ export default async (ast, session = null) => {
                     // Auto-commit mode: handle PK updates with DELETE + INSERT
                     if (pkWasUpdated) {
                         // Use mutex for atomic check + write (ACID isolation)
-                        // eslint-disable-next-line no-await-in-loop
                         await commitMutex.runExclusive(async () => {
                             const newPkValue = newRow[pkColIndex];
                             if (newPkValue === null || newPkValue === undefined) {

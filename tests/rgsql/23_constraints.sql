@@ -136,3 +136,34 @@ INSERT INTO t1 VALUES (1, 'Alice');
 UPDATE t1 SET id = NULL WHERE id = 1;
 --- returns error:
 validation_error
+
+---- Transaction-Time PK Validation ----
+
+--- duplicate PK within same transaction is rejected immediately
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+BEGIN;
+INSERT INTO t1 VALUES (1, 'Alice');
+INSERT INTO t1 VALUES (1, 'Bob');
+--- returns error:
+validation_error
+
+--- transaction INSERT conflicts with existing data
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Alice');
+BEGIN;
+INSERT INTO t1 VALUES (1, 'Conflict');
+--- returns error:
+validation_error
+
+--- transaction commits successfully with unique PKs
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+BEGIN;
+INSERT INTO t1 VALUES (1, 'Alice');
+INSERT INTO t1 VALUES (2, 'Bob');
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+--- returns:
+1, 'Alice'
+2, 'Bob'
+--- with columns:
+id, name
