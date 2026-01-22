@@ -27,6 +27,12 @@ INSERT INTO t1 VALUES (1);
 --- returns error:
 validation_error
 
+--- rejects duplicate PKs in multi-row INSERT
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Alice'), (1, 'Bob');
+--- returns error:
+validation_error
+
 --- allows NULL in non-PK columns
 CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t1 VALUES (1, NULL);
@@ -134,6 +140,14 @@ validation_error
 CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
 INSERT INTO t1 VALUES (1, 'Alice');
 UPDATE t1 SET id = NULL WHERE id = 1;
+--- returns error:
+validation_error
+
+--- batch UPDATE to same PK value is rejected
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Alice');
+INSERT INTO t1 VALUES (2, 'Bob');
+UPDATE t1 SET id = 99;
 --- returns error:
 validation_error
 

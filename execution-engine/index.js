@@ -539,6 +539,8 @@ export default async (ast, session = null) => {
                 await commitMutex.runExclusive(async () => {
                     const pkColName = table.primaryKey;
                     const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+                    // Track PKs within this batch to catch duplicates in multi-row INSERT
+                    const batchPkSet = pkColIndex >= 0 ? new Set() : null;
 
                     const entries = [];
                     for (const row of rows) {
@@ -552,12 +554,18 @@ export default async (ast, session = null) => {
                             const pkDataType = table.columns[pkColIndex].dataType;
                             const encodedPk = encodePrimaryKey(pkValue, pkDataType);
                             key = `row:${ast.tableName}:${encodedPk}`;
-                            // Mutex ensures atomic check + insert
+
+                            // Check batch-local Set first (catches duplicates within same INSERT)
+                            if (batchPkSet.has(encodedPk)) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            }
+                            // Then check database
                             // eslint-disable-next-line no-await-in-loop
                             const existing = await lsm.get(key);
                             if (existing !== null) {
                                 throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
                             }
+                            batchPkSet.add(encodedPk);
                         } else {
                             key = `row:${ast.tableName}:${randomUUID()}`;
                         }
