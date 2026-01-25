@@ -583,26 +583,43 @@ export default class Parser {
             this.eat(TOKEN_TYPES.IDENTIFIER);
             const typeInfo = this.parseColumnType();
 
-            // Check for PRIMARY KEY constraint
+            // Parse constraints in any order: NOT NULL, PRIMARY KEY can appear in either sequence
             let isPrimaryKey = false;
-            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
-                this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
-                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
-                    throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
-                }
-                this.eat(TOKEN_TYPES.KEYWORD); // KEY
-                isPrimaryKey = true;
+            let isNotNull = false;
 
-                // Only integer and character types can be primary keys
-                const validPKTypes = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'];
-                if (!validPKTypes.includes(typeInfo.dataType)) {
-                    throw new Error(`Parser error: Data type ${typeInfo.dataType} cannot be used as a primary key`);
-                }
+            while (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+                if (this.currentToken.value === 'NOT') {
+                    this.eat(TOKEN_TYPES.KEYWORD); // NOT
+                    // NULL is tokenized as TOKEN_TYPES.NULL, not KEYWORD
+                    if (this.currentToken.type !== TOKEN_TYPES.NULL) {
+                        throw new Error("Parser error: Expected 'NULL' after 'NOT'");
+                    }
+                    this.eat(TOKEN_TYPES.NULL); // NULL
+                    if (isNotNull) {
+                        throw new Error('Parser error: Duplicate NOT NULL constraint');
+                    }
+                    isNotNull = true;
+                } else if (this.currentToken.value === 'PRIMARY') {
+                    this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
+                    if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                        throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
+                    }
+                    this.eat(TOKEN_TYPES.KEYWORD); // KEY
+                    isPrimaryKey = true;
 
-                if (primaryKeyColumn !== null) {
-                    throw new Error('Parser error: Multiple primary keys are not allowed');
+                    // Only integer and character types can be primary keys
+                    const validPKTypes = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'];
+                    if (!validPKTypes.includes(typeInfo.dataType)) {
+                        throw new Error(`Parser error: Data type ${typeInfo.dataType} cannot be used as a primary key`);
+                    }
+
+                    if (primaryKeyColumn !== null) {
+                        throw new Error('Parser error: Multiple primary keys are not allowed');
+                    }
+                    primaryKeyColumn = colName;
+                } else {
+                    break;
                 }
-                primaryKeyColumn = colName;
             }
 
             if (columns.has(colName)) {
@@ -615,7 +632,8 @@ export default class Parser {
                 name: colName,
                 dataType: typeInfo.dataType,
                 ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
-                ...(isPrimaryKey && { primaryKey: true })
+                ...(isPrimaryKey && { primaryKey: true }),
+                ...(isNotNull && { notNull: true })
             });
         };
 
