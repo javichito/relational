@@ -300,9 +300,15 @@ export default async (ast, session = null) => {
                 }
 
                 for (let i = 0; i < row.length; i++) {
-                    const columnType = table.columns[i].dataType;
+                    const colDef = table.columns[i];
+                    const columnType = colDef.dataType;
                     const value = row[i];
                     const valueType = getValueType(value);
+
+                    // NOT NULL constraint check
+                    if (colDef.notNull && (value === null || value === undefined)) {
+                        throw new ValidationError(`NULL value not allowed for column ${colDef.name}`);
+                    }
 
                     // Integer types with range validation
                     if (columnType === 'INTEGER' || columnType === 'INT') {
@@ -483,6 +489,14 @@ export default async (ast, session = null) => {
                         } else {
                             throw new ValidationError(`Cannot insert ${valueType} into INTERVAL column ${table.columns[i].name}`);
                         }
+                    }
+                }
+
+                // Validate that all NOT NULL columns have values (PostgreSQL behavior)
+                for (let i = row.length; i < table.columns.length; i++) {
+                    const colDef = table.columns[i];
+                    if (colDef.notNull) {
+                        throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`);
                     }
                 }
             });
@@ -687,6 +701,12 @@ export default async (ast, session = null) => {
                     }
 
                     const valueType = getValueType(newValue);
+
+                    // NOT NULL constraint check
+                    if (colDef.notNull && (newValue === null || newValue === undefined)) {
+                        throw new ValidationError(`NULL value not allowed for column ${colDef.name}`);
+                    }
+
                     // Integer types with range validation
                     if (colDef.dataType === 'INTEGER' || colDef.dataType === 'INT') {
                         if (valueType !== 'INTEGER' && valueType !== 'NULL') {

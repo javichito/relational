@@ -181,3 +181,72 @@ SELECT * FROM t1 ORDER BY id;
 2, 'Bob'
 --- with columns:
 id, name
+
+---- NOT NULL Constraints ----
+
+--- can create table with NOT NULL column
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL);
+--- returns status ok
+
+--- rejects NULL on INSERT for NOT NULL column
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL);
+INSERT INTO t1 VALUES (1, NULL);
+--- returns error:
+validation_error
+
+--- rejects NULL on UPDATE for NOT NULL column
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL);
+INSERT INTO t1 VALUES (1, 'Alice');
+UPDATE t1 SET name = NULL WHERE id = 1;
+--- returns error:
+validation_error
+
+--- allows NULL in non-constrained columns
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL, bio TEXT);
+INSERT INTO t1 VALUES (1, 'Alice', NULL);
+SELECT * FROM t1;
+--- returns:
+1, 'Alice', NULL
+
+--- NOT NULL with PRIMARY KEY combination works
+CREATE TABLE t1(id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL);
+INSERT INTO t1 VALUES (1, 'Alice');
+SELECT * FROM t1;
+--- returns:
+1, 'Alice'
+--- with columns:
+id, name
+
+--- NOT NULL before PRIMARY KEY ordering works
+CREATE TABLE t1(id INTEGER NOT NULL PRIMARY KEY, name TEXT);
+INSERT INTO t1 VALUES (1, 'Test');
+SELECT * FROM t1;
+--- returns:
+1, 'Test'
+--- with columns:
+id, name
+
+--- multiple NOT NULL columns work
+CREATE TABLE t1(id INTEGER NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL);
+INSERT INTO t1 VALUES (1, 'Alice', 'alice@example.com');
+SELECT * FROM t1;
+--- returns:
+1, 'Alice', 'alice@example.com'
+
+--- NOT NULL with DEFAULT on UPDATE still rejects NULL
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL);
+INSERT INTO t1 VALUES (1, 'Alice');
+UPDATE t1 SET name = DEFAULT WHERE id = 1;
+--- returns error:
+validation_error
+
+--- rejects INSERT with missing NOT NULL column value
+CREATE TABLE t1(a INTEGER, b TEXT NOT NULL);
+INSERT INTO t1 VALUES (1);
+--- returns error:
+validation_error
+
+--- rejects duplicate NOT NULL constraint
+CREATE TABLE t1(id INTEGER NOT NULL NOT NULL);
+--- returns error:
+parsing_error
