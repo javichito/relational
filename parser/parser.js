@@ -493,11 +493,86 @@ export default class Parser {
     parseCreateStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT CREATE
 
+        // Handle CREATE UNIQUE INDEX
+        let isUnique = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UNIQUE') {
+            isUnique = true;
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
+            if (isUnique) {
+                throw new Error("Parser error: UNIQUE cannot be used with CREATE TABLE");
+            }
             return this.parseCreateTableStatement();
         }
 
-        throw new Error(`Expected 'TABLE' but got ${this.currentToken.value}`);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INDEX') {
+            return this.parseCreateIndexStatement(isUnique);
+        }
+
+        throw new Error(`Expected 'TABLE' or 'INDEX' but got ${this.currentToken.value}`);
+    }
+
+    /**
+     * Parses CREATE [UNIQUE] INDEX statement per PostgreSQL spec.
+     * Syntax: CREATE [UNIQUE] INDEX name ON table (columns) [INCLUDE (columns)]
+     * @param {boolean} isUnique - Whether this is a unique index
+     * @returns {Object} AST node for CREATE_INDEX_STATEMENT
+     */
+    parseCreateIndexStatement(isUnique) {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT INDEX
+
+        const indexName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        if (this.currentToken.value !== 'ON') {
+            throw new Error("Parser error: Expected 'ON' after index name");
+        }
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT ON
+
+        const tableName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        // Parse indexed columns: (col1, col2, ...)
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        const columns = [];
+        columns.push(this.currentToken.value);
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            columns.push(this.currentToken.value);
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+        }
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+        // Parse optional INCLUDE clause for covering indexes
+        const includeColumns = [];
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INCLUDE') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT INCLUDE
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            includeColumns.push(this.currentToken.value);
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                includeColumns.push(this.currentToken.value);
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'CREATE_INDEX_STATEMENT',
+            indexName,
+            tableName,
+            unique: isUnique,
+            columns,
+            includeColumns
+        };
     }
 
     /**
@@ -661,7 +736,8 @@ export default class Parser {
 
     parseDropStatement() {
         const expressions = [];
-        this.eat(TOKEN_TYPES.KEYWORD);
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT DROP
+
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
             this.eat(TOKEN_TYPES.KEYWORD);
 
@@ -687,7 +763,31 @@ export default class Parser {
             };
         }
 
-        throw new Error(`Expected 'TABLE' but got ${this.currentToken.value}`);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INDEX') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT INDEX
+
+            let ifExists = false;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifExists = true;
+            }
+
+            const indexName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'DROP_INDEX_STATEMENT',
+                indexName,
+                ifExists
+            };
+        }
+
+        throw new Error(`Expected 'TABLE' or 'INDEX' but got ${this.currentToken.value}`);
     }
 
     parseInsertStatement() {

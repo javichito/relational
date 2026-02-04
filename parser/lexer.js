@@ -180,6 +180,10 @@ export default class Lexer {
             'ZONE',
             'PRIMARY',
             'KEY',
+            'INDEX',
+            'INCLUDE',
+            'UNIQUE',
+            'ONLY',
         ]);
 
         if (keywordSet.has(upperValue)) {

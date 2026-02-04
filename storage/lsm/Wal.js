@@ -77,6 +77,63 @@ export class Wal {
         await this._write(buf);
     }
 
+    /**
+     * Append a multi-LSM batch for atomic cross-LSM writes.
+     * Type 3 = Multi-LSM Batch
+     * Format: [Type: 1] [LSMCount: 2] [LSM Groups...] [CRC: 4]
+     * LSM Group: [NameLen: 2] [Name] [EntryCount: 4] [Entries...]
+     * Entry: [Type: 1] [KeyLen: 4] [ValLen: 4] [Key] [Val]
+     * 
+     * @param {Map<string, Array>} lsmBatches - Map of LSM name to entries
+     */
+    async appendMultiLSMBatch(lsmBatches) {
+        if (lsmBatches.size === 0) return;
+
+        const parts = [];
+        let totalLen = 1 + 2; // Type + LSMCount
+
+        // Header: Type 3 + LSM count
+        const header = Buffer.alloc(3);
+        header.writeUInt8(3, 0); // Type 3 = Multi-LSM Batch
+        header.writeUInt16BE(lsmBatches.size, 1);
+        parts.push(header);
+
+        for (const [lsmName, entries] of lsmBatches) {
+            // LSM name header
+            const nameBuf = Buffer.from(lsmName, 'utf8');
+            const lsmHeader = Buffer.alloc(2 + nameBuf.length + 4);
+            lsmHeader.writeUInt16BE(nameBuf.length, 0);
+            nameBuf.copy(lsmHeader, 2);
+            lsmHeader.writeUInt32BE(entries.length, 2 + nameBuf.length);
+            parts.push(lsmHeader);
+            totalLen += lsmHeader.length;
+
+            // Entries for this LSM
+            for (const entry of entries) {
+                const entryHeader = Buffer.alloc(1);
+                entryHeader.writeUInt8(entry.type === 'put' ? 0 : 1, 0);
+
+                const body = this._serializeEntryBody(entry);
+
+                parts.push(entryHeader);
+                parts.push(body);
+                totalLen += 1 + body.length;
+            }
+        }
+
+        // CRC placeholder
+        totalLen += 4;
+
+        const buf = Buffer.concat(parts, totalLen);
+
+        // CRC covers everything except the CRC itself
+        const dataToCrc = buf.subarray(0, totalLen - 4);
+        const checksum = crc32(dataToCrc);
+        buf.writeUInt32BE(checksum, totalLen - 4);
+
+        await this._write(buf);
+    }
+
     _serializeEntry(entry) {
         // [Type: 1] [Body...] [CRC: 4]
         const body = this._serializeEntryBody(entry);
@@ -118,7 +175,12 @@ export class Wal {
         await this.fd.sync();
     }
 
-    async replay(callback) {
+    /**
+     * Replay WAL entries for recovery.
+     * @param {Function} callback - Called for single/batch entries: callback(entry)
+     * @param {Function} multiLsmCallback - Called for multi-LSM entries: multiLsmCallback(lsmName, entry)
+     */
+    async replay(callback, multiLsmCallback = null) {
         let handle = null;
         try {
             handle = await fs.open(this.path, 'r+');
@@ -204,6 +266,87 @@ export class Wal {
                             }
                             callback({ type: entryType === 0 ? 'put' : 'del', key, value });
                             entryOffset += 1 + 8 + keyLen + valLen;
+                        }
+
+                        consumed = totalBatchLen;
+
+                    } else if (type === 3) { // MULTI-LSM BATCH
+                        if (buffer.length < 3) break; // Need header
+                        const lsmCount = buffer.readUInt16BE(1);
+
+                        // Dry run to calculate total length
+                        let tempOffset = 3;
+                        let valid = true;
+
+                        for (let lsmIdx = 0; lsmIdx < lsmCount; lsmIdx++) {
+                            if (buffer.length < tempOffset + 2) { valid = false; break; }
+                            const nameLen = buffer.readUInt16BE(tempOffset);
+                            if (buffer.length < tempOffset + 2 + nameLen + 4) { valid = false; break; }
+                            const entryCount = buffer.readUInt32BE(tempOffset + 2 + nameLen);
+                            tempOffset += 2 + nameLen + 4;
+
+                            for (let i = 0; i < entryCount; i++) {
+                                if (buffer.length < tempOffset + 9) { valid = false; break; }
+                                const keyLen = buffer.readUInt32BE(tempOffset + 1);
+                                const valLen = buffer.readUInt32BE(tempOffset + 5);
+                                const entryLen = 1 + 8 + keyLen + valLen;
+                                if (buffer.length < tempOffset + entryLen) { valid = false; break; }
+                                tempOffset += entryLen;
+                            }
+                            if (!valid) break;
+                        }
+
+                        if (!valid) break; // Need more data
+
+                        // Check CRC
+                        const totalBatchLen = tempOffset + 4;
+                        if (buffer.length < totalBatchLen) break;
+
+                        const dataBuf = buffer.subarray(0, totalBatchLen - 4);
+                        const storedCrc = buffer.readUInt32BE(totalBatchLen - 4);
+
+                        if (crc32(dataBuf) !== storedCrc) {
+                            console.error(`WAL Corruption (Multi-LSM) detected at offset ${offset}. Truncating remainder.`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.truncate(offset);
+                            // eslint-disable-next-line no-await-in-loop
+                            await handle.sync();
+                            return;
+                        }
+
+                        // Apply multi-LSM batch
+                        let entryOffset = 3;
+                        for (let lsmIdx = 0; lsmIdx < lsmCount; lsmIdx++) {
+                            const nameLen = buffer.readUInt16BE(entryOffset);
+                            const lsmName = buffer.subarray(entryOffset + 2, entryOffset + 2 + nameLen).toString('utf8');
+                            const entryCount = buffer.readUInt32BE(entryOffset + 2 + nameLen);
+                            entryOffset += 2 + nameLen + 4;
+
+                            for (let i = 0; i < entryCount; i++) {
+                                const entryType = buffer.readUInt8(entryOffset);
+                                const keyLen = buffer.readUInt32BE(entryOffset + 1);
+                                const valLen = buffer.readUInt32BE(entryOffset + 5);
+                                const key = buffer.subarray(entryOffset + 9, entryOffset + 9 + keyLen).toString();
+
+                                let value = null;
+                                if (entryType === 0) {
+                                    try {
+                                        const valBuf = buffer.subarray(entryOffset + 9 + keyLen, entryOffset + 9 + keyLen + valLen);
+                                        value = binaryDecode(valBuf);
+                                    } catch (parseError) {
+                                        throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Binary decode error in Multi-LSM batch at ${offset}. Error: ${parseError.message}`);
+                                    }
+                                }
+
+                                // Call with lsmName for multi-LSM entries
+                                if (multiLsmCallback) {
+                                    multiLsmCallback(lsmName, { type: entryType === 0 ? 'put' : 'del', key, value });
+                                } else if (lsmName === 'primary') {
+                                    // Fallback: only replay primary LSM entries
+                                    callback({ type: entryType === 0 ? 'put' : 'del', key, value });
+                                }
+                                entryOffset += 1 + 8 + keyLen + valLen;
+                            }
                         }
 
                         consumed = totalBatchLen;

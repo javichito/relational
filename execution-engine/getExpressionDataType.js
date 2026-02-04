@@ -1,6 +1,7 @@
 import { TOKEN_TYPES } from "../parser/index.js";
 import ValidationError from "./errors/ValidationError.js";
 import findTable from "./findTable.js";
+import { normalizeTypeName, isNumericType, isTemporalType } from "./TypeUtils.js";
 
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
@@ -55,7 +56,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
     if (expression.type === 'UNARY_EXPRESSION') {
         const rightType = getExpressionDataType(expression.right, tableColumns, fromClause, selectExpressions, tables);
         if (expression.operator === TOKEN_TYPES.MINUS) {
-            if (!['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMBER', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION', 'NULL'].includes(rightType)) {
+            if (!isNumericType(rightType) && rightType !== 'NULL') {
                 throw new ValidationError(`Invalid operand type for unary minus: ${rightType}`);
             }
             if (rightType === 'NUMERIC' || rightType === 'DECIMAL') return 'NUMERIC';
@@ -98,10 +99,8 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             'OR',
         ].includes(expression.operator);
 
-        const NUMERIC_TYPES = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMBER', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION', 'NULL'];
-        const TEMPORAL_TYPES = ['DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'INTERVAL', 'NULL'];
         if (isNumericOperation) {
-            if (!NUMERIC_TYPES.includes(leftType) || !NUMERIC_TYPES.includes(rightType)) {
+            if ((!isNumericType(leftType) && leftType !== 'NULL') || (!isNumericType(rightType) && rightType !== 'NULL')) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers.`);
             }
             // Type widening: if either operand is NUMERIC/DECIMAL, result is NUMERIC
@@ -111,10 +110,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             return 'INTEGER';
         } else if (isRelationalOperation) {
             // Allow numeric, boolean, or matching temporal types
-            const bothNumeric = NUMERIC_TYPES.includes(leftType) && NUMERIC_TYPES.includes(rightType);
+            const bothNumeric = (isNumericType(leftType) || leftType === 'NULL') && (isNumericType(rightType) || rightType === 'NULL');
             const bothBoolean = ['BOOLEAN', 'NULL'].includes(leftType) && ['BOOLEAN', 'NULL'].includes(rightType);
-            const leftIsTemporal = TEMPORAL_TYPES.includes(leftType);
-            const rightIsTemporal = TEMPORAL_TYPES.includes(rightType);
+            const leftIsTemporal = isTemporalType(leftType) || leftType === 'NULL';
+            const rightIsTemporal = isTemporalType(rightType) || rightType === 'NULL';
             const bothTemporal = leftIsTemporal && rightIsTemporal;
 
             // Enforce same-type temporal comparison (PostgreSQL behavior)
@@ -132,10 +131,8 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'BOOLEAN';
         } else if (isEqualityOperation) {
-            // Normalize all numeric types for comparison
-            const normalizeType = (t) => ['NUMBER', 'INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION'].includes(t) ? 'NUMERIC' : t;
-            const normLeftType = normalizeType(leftType);
-            const normRightType = normalizeType(rightType);
+            const normLeftType = normalizeTypeName(leftType);
+            const normRightType = normalizeTypeName(rightType);
             if (normLeftType !== 'NULL' && normRightType !== 'NULL' && normLeftType !== normRightType) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be of the same type.`);
             }
