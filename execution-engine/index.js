@@ -18,9 +18,8 @@ import {
 
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
+import { Catalog } from '../catalog/Catalog.js';
 import { randomUUID } from 'crypto';
-
-const tables = new Map();
 
 // Security: Maximum primary key length (255 bytes like PostgreSQL's practical limit)
 const MAX_PK_LENGTH = 255;
@@ -116,24 +115,12 @@ const absoluteDataPath = path.join(__dirname, '..', 'data');
 const lsm = new LSMTree(absoluteDataPath);
 await lsm.open();
 
-// Load Schemas from LSM on startup
-{
-    try {
-        for await (const entry of lsm.scan('schema:', 'schema:~')) {
-            const tableName = entry.key.split(':')[1];
-            if (entry.value && entry.value.columns) {
-                tables.set(tableName, {
-                    columns: entry.value.columns,
-                    primaryKey: entry.value.primaryKey || null
-                });
-            } else {
-                console.error(`Warning: Schema for ${tableName} is malformed`, entry.value);
-            }
-        }
-    } catch (e) {
-        console.error("Error loading schemas:", e);
-    }
-}
+// Initialize Catalog (replaces the old tables Map)
+const catalog = new Catalog(absoluteDataPath);
+await catalog.open();
+
+// Backward-compatible view for code that uses tables.get()/has()
+const tables = catalog.getTablesView();
 
 import Mutex from '../utils/Mutex.js';
 const commitMutex = new Mutex();
@@ -255,19 +242,20 @@ export default async (ast, session = null) => {
         await lsm.checkpoint();
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
-        if (tables.has(ast.tableName)) {
+        if (catalog.hasTable(ast.tableName)) {
             throw new ValidationError(`Table ${ast.tableName} already exists`);
         }
         const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
-        const primaryKeyCol = columns.find(c => c.primaryKey);
-        const primaryKey = primaryKeyCol?.name || null;
-        await lsm.put(`schema:${ast.tableName}`, { columns, primaryKey });
-        tables.set(ast.tableName, { columns, primaryKey });
+        await catalog.createTable(ast.tableName, columns);
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
-        if (tables.has(ast.tableName)) {
-            await lsm.delete(`schema:${ast.tableName}`);
+        const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
+        if (catalog.hasTable(ast.tableName)) {
+            // Drop from catalog first for crash safety: orphaned LSM data is
+            // preferable to ghost tables (table exists but data is missing)
+            await catalog.dropTable(ast.tableName);
 
+            // Then clean up row data from LSM
             let deleteBatch = [];
             const BATCH_SIZE = 1000;
             for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
@@ -278,12 +266,8 @@ export default async (ast, session = null) => {
                 }
             }
             if (deleteBatch.length > 0) await lsm.batch(deleteBatch);
-
-            tables.delete(ast.tableName);
-        } else {
-            if (!ast.expressions.find(e => e.type === 'IF_DEFINITION')) {
-                throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
-            }
+        } else if (!ifExists) {
+            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
         }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'INSERT_INTO_EXPRESSION') {
