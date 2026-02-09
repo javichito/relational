@@ -68,3 +68,33 @@ SELECT name FROM t1 WHERE category = 'Electronics';
 'Tablet'
 --- with columns:
 name
+
+--- unique index rejects duplicate insert
+DROP INDEX IF EXISTS idx_category;
+DROP TABLE IF EXISTS t1;
+CREATE TABLE t2 (id INTEGER PRIMARY KEY, email TEXT);
+CREATE UNIQUE INDEX idx_email2 ON t2 (email);
+INSERT INTO t2 VALUES (1, 'alice@test.com');
+INSERT INTO t2 VALUES (2, 'alice@test.com');
+--- returns error:
+validation_error
+
+--- unique index rejects duplicate update
+DROP INDEX IF EXISTS idx_email2;
+DROP TABLE IF EXISTS t2;
+CREATE TABLE t3 (id INTEGER PRIMARY KEY, email TEXT);
+CREATE UNIQUE INDEX idx_email3 ON t3 (email);
+INSERT INTO t3 VALUES (1, 'alice@test.com');
+INSERT INTO t3 VALUES (2, 'bob@test.com');
+UPDATE t3 SET email = 'alice@test.com' WHERE id = 2;
+--- returns error:
+validation_error
+
+--- unique index allows update to same value
+DROP INDEX IF EXISTS idx_email3;
+DROP TABLE IF EXISTS t3;
+CREATE TABLE t4 (id INTEGER PRIMARY KEY, email TEXT);
+CREATE UNIQUE INDEX idx_email4 ON t4 (email);
+INSERT INTO t4 VALUES (1, 'alice@test.com');
+UPDATE t4 SET email = 'alice@test.com' WHERE id = 1;
+--- returns status ok
