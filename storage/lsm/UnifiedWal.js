@@ -177,24 +177,22 @@ export class UnifiedWal {
 
         await this.wal.replay(
             // Regular callback for Type 0/1/2 entries (legacy, apply to primary)
-            (entry) => {
+            async (entry) => {
                 const primaryLsm = this.lsmRegistry.get('primary');
                 if (primaryLsm) {
-                    primaryLsm.memtable.put(entry.key, entry.value, entry.type === 'del');
+                    // Use batchPut with skipWal to avoid double-logging during replay
+                    await primaryLsm.memtable.batchPut([entry], { skipWal: true });
                 } else if (!missingLsms.has('primary')) {
                     missingLsms.add('primary');
                     console.warn('[UnifiedWal] Legacy WAL entries found but no primary LSM registered');
                 }
             },
             // Multi-LSM callback for Type 3 entries
-            (lsmName, entry) => {
+            async (lsmName, entry) => {
                 const lsm = this.lsmRegistry.get(lsmName);
                 if (lsm) {
-                    if (entry.type === 'put') {
-                        lsm.memtable.put(entry.key, entry.value, false);
-                    } else {
-                        lsm.memtable.put(entry.key, null, true);
-                    }
+                    // Use batchPut with skipWal to avoid double-logging during replay
+                    await lsm.memtable.batchPut([entry], { skipWal: true });
                 } else {
                     // Track missing LSMs but don't fail immediately
                     // This allows recovery to complete partially

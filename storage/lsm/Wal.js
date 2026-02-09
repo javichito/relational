@@ -264,7 +264,8 @@ export class Wal {
                                     throw new Error(`CRITICAL WAL INTEGRITY FAILURE: Binary decode error in valid-CRC batch at ${offset}. Error: ${parseError.message}`);
                                 }
                             }
-                            callback({ type: entryType === 0 ? 'put' : 'del', key, value });
+                            // eslint-disable-next-line no-await-in-loop
+                            await callback({ type: entryType === 0 ? 'put' : 'del', key, value });
                             entryOffset += 1 + 8 + keyLen + valLen;
                         }
 
@@ -340,10 +341,12 @@ export class Wal {
 
                                 // Call with lsmName for multi-LSM entries
                                 if (multiLsmCallback) {
-                                    multiLsmCallback(lsmName, { type: entryType === 0 ? 'put' : 'del', key, value });
+                                    // eslint-disable-next-line no-await-in-loop
+                                    await multiLsmCallback(lsmName, { type: entryType === 0 ? 'put' : 'del', key, value });
                                 } else if (lsmName === 'primary') {
                                     // Fallback: only replay primary LSM entries
-                                    callback({ type: entryType === 0 ? 'put' : 'del', key, value });
+                                    // eslint-disable-next-line no-await-in-loop
+                                    await callback({ type: entryType === 0 ? 'put' : 'del', key, value });
                                 }
                                 entryOffset += 1 + 8 + keyLen + valLen;
                             }
@@ -382,7 +385,8 @@ export class Wal {
                             }
                         }
 
-                        callback({ type: type === 0 ? 'put' : 'del', key, value });
+                        // eslint-disable-next-line no-await-in-loop
+                        await callback({ type: type === 0 ? 'put' : 'del', key, value });
                         consumed = totalRecordLen;
                     }
 
