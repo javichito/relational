@@ -260,15 +260,20 @@ export class SecondaryIndex {
 
     /**
      * Scan index entries matching a prefix of indexed column values.
+     * For exact-match scans, includes the delimiter to prevent matching prefix values.
      * @param {Array} startValues - Start values for indexed columns (partial OK)
      * @param {Array} endValues - End values for indexed columns (partial OK)
      * @param {Array} columnDefs - Column definitions for encoding
+     * @param {Object} [options] - Scan options
+     * @param {boolean} [options.exactMatch=true] - If true, only match exact values (not prefixes)
      * @yields {Object} Index entries with key and value
      */
-    async *scan(startValues, endValues, columnDefs) {
+    async *scan(startValues, endValues, columnDefs, options = {}) {
         if (this.#state !== 'OPEN') {
             throw new Error('Cannot scan: index is not open');
         }
+
+        const { exactMatch = true } = options;
 
         const startEncoded = startValues && startValues.length > 0
             ? this.encodeIndexedValues(startValues, columnDefs)
@@ -278,8 +283,21 @@ export class SecondaryIndex {
             : '\xFF'; // High byte, sorts after all valid encoded values
 
         const prefix = `idx:${this.indexDef.name}|`;
-        const startKey = prefix + startEncoded;
-        const endKey = prefix + endEncoded + '\xFF';
+
+        let startKey, endKey;
+        if (exactMatch) {
+            // Include `|` delimiter to prevent prefix-matching.
+            // Key format: idx:{name}|{encodedValue}|{pk}
+            // Without delimiter, scanning for 'alice' would also match 'alice123'.
+            // With delimiter: startKey='...alice|' endKey='...alice|\xFF' excludes 'alice123|...'
+            startKey = prefix + startEncoded + '|';
+            endKey = prefix + endEncoded + '|\xFF';
+        } else {
+            // Prefix scan: match any key that starts with the encoded value
+            // Used for LIKE 'value%' queries
+            startKey = prefix + startEncoded;
+            endKey = prefix + endEncoded + '\xFF';
+        }
 
         yield* this.lsm.scan(startKey, endKey);
     }
