@@ -3,7 +3,17 @@ import getExpressionDataType from "./getExpressionDataType.js";
 import evaluateExpression from "./evaluateExpression.js";
 import { fromStorageRow } from "./ValueUtils.js";
 
-const processFromClause = async (fromClause, tables, lsm) => {
+/**
+ * Process FROM clause and return an iterator over rows.
+ * @param {Object} fromClause - FROM clause AST node
+ * @param {Map} tables - Table schemas
+ * @param {import('../storage/lsm/LSMTree.js').LSMTree} lsm - Primary LSM
+ * @param {Object} [indexAccess] - Optional index access info from IndexManager.analyzeWhereForIndex
+ * @param {import('../storage/lsm/SecondaryIndex.js').SecondaryIndex} indexAccess.index - Index to use
+ * @param {any} indexAccess.value - Value to lookup
+ * @param {import('../storage/lsm/IndexManager.js').IndexManager} indexAccess.indexManager - IndexManager for lookup
+ */
+const processFromClause = async (fromClause, tables, lsm, indexAccess = null) => {
     if (fromClause.from.type === 'TABLE_REFERENCE') {
         const tableName = fromClause.from.tableName;
 
@@ -14,7 +24,34 @@ const processFromClause = async (fromClause, tables, lsm) => {
         const table = tables.get(tableName);
         const tableAlias = fromClause.from.alias;
 
-        // Return Iterator
+        // Check if we can use index access
+        if (indexAccess && indexAccess.index && indexAccess.index.indexDef.tableName === tableName) {
+            // Use index scan instead of table scan
+            const iterator = (async function* () {
+                try {
+                    for await (const row of indexAccess.indexManager.lookupByIndex(
+                        indexAccess.index,
+                        indexAccess.value,
+                        table,
+                        tableName,
+                        lsm
+                    )) {
+                        yield fromStorageRow(row);
+                    }
+                } catch (e) {
+                    console.error(`Error scanning index ${indexAccess.index.indexDef.name}:`, e);
+                    throw e;
+                }
+            })();
+
+            return {
+                columns: table.columns.map(c => ({ ...c, tableName, tableAlias })),
+                iterator: iterator,
+                usedIndex: indexAccess.index.indexDef.name
+            };
+        }
+
+        // Default: full table scan
         const iterator = (async function* () {
             try {
                 for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {

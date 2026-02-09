@@ -51,9 +51,17 @@ export class MemTable {
     }
 
     // Called after flushing to SSTable
-    async batchPut(entries) {
-        // Log to WAL first (Atomic Batch)
-        await this.wal.appendBatch(entries);
+    /**
+     * Batch put entries into memtable.
+     * @param {Array} entries - Array of {type: 'put'|'del', key, value}
+     * @param {Object} options - Optional settings
+     * @param {boolean} options.skipWal - Skip local WAL (when using unified WAL)
+     */
+    async batchPut(entries, options = {}) {
+        // Log to WAL first (Atomic Batch) unless using unified WAL
+        if (!options.skipWal) {
+            await this.wal.appendBatch(entries);
+        }
 
         // Apply to MemTable
         for (const entry of entries) {

@@ -1118,6 +1118,12 @@ export default async (ast, session = null) => {
         }
 
         return `{"status":"ok"}\0`;
+    } else if (ast.type === 'CREATE_INDEX_STATEMENT') {
+        // Stub: Secondary index creation will be integrated later
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'DROP_INDEX_STATEMENT') {
+        // Stub: Secondary index dropping will be integrated later
+        return `{"status":"ok"}\0`;
     } else {
         const fromClause = ast.expressions.find(exp => exp.type === 'FROM_CLAUSE');
 
