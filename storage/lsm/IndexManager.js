@@ -209,6 +209,22 @@ export class IndexManager {
     }
 
     /**
+     * Clean up orphaned index files (from incomplete CREATE).
+     * @param {string} indexName - Name of orphaned index
+     */
+    async cleanupOrphanedIndex(indexName) {
+        // If index is loaded, drop it normally
+        if (this.indexes.has(indexName)) {
+            await this.dropIndex(indexName, true);
+            return;
+        }
+
+        // Otherwise just delete the directory
+        const indexDir = path.join(this.indexesDir, indexName);
+        await rm(indexDir, { recursive: true, force: true });
+    }
+
+    /**
      * Get all indexes for a table.
      * @param {string} tableName - Table name
      * @returns {SecondaryIndex[]} Array of indexes

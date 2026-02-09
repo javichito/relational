@@ -134,6 +134,25 @@ await indexManager.init(catalog.tables);
 for (const index of indexManager.getAllIndexes()) {
     unifiedWal.register(`idx:${index.indexDef.name}`, index.lsm);
 }
+
+// Startup recovery: clean up incomplete DDL operations
+for (const pending of catalog.getPendingOps()) {
+    if (pending.type === 'CREATE') {
+        // Incomplete create: delete orphaned index files, clear pending
+        // eslint-disable-next-line no-await-in-loop
+        await indexManager.cleanupOrphanedIndex(pending.name);
+        // eslint-disable-next-line no-await-in-loop
+        await catalog.dropIndex(pending.name, true);
+    } else if (pending.type === 'DROP') {
+        // Incomplete drop: finish deletion
+        unifiedWal.unregister(`idx:${pending.name}`);
+        // eslint-disable-next-line no-await-in-loop
+        await indexManager.dropIndex(pending.name, true);
+        // eslint-disable-next-line no-await-in-loop
+        await catalog.dropIndex(pending.name, true);
+    }
+}
+
 await unifiedWal.open();
 
 import Mutex from '../utils/Mutex.js';
@@ -1281,8 +1300,8 @@ export default async (ast, session = null) => {
             unique: ast.unique || false
         };
 
-        // Persist to catalog first (crash safety)
-        await catalog.createIndex(indexDef);
+        // Mark pending FIRST for crash recovery
+        await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef);
 
         try {
             // Create index and backfill from existing data
@@ -1290,8 +1309,12 @@ export default async (ast, session = null) => {
 
             // Register with UnifiedWal for atomic writes
             unifiedWal.register(`idx:${indexDef.name}`, index.lsm);
+
+            // Persist to catalog (clears pending)
+            await catalog.createIndex(indexDef);
         } catch (err) {
-            // Rollback catalog on failure
+            // Cleanup orphaned index files and catalog pending marker
+            await indexManager.cleanupOrphanedIndex(indexDef.name);
             await catalog.dropIndex(indexDef.name, true);
             throw err;
         }
@@ -1309,13 +1332,16 @@ export default async (ast, session = null) => {
             return `{"status":"ok"}\0`;
         }
 
-        // Unregister from UnifiedWal first
+        // Mark pending for crash recovery - ensures drop completes on restart
+        await catalog.markIndexPending(indexName, 'DROP');
+
+        // Unregister from UnifiedWal first (prevent new writes)
         unifiedWal.unregister(`idx:${indexName}`);
 
         // Drop from IndexManager (closes LSM, cleans up files)
         await indexManager.dropIndex(indexName, ifExists);
 
-        // Drop from catalog
+        // Drop from catalog (clears pending)
         await catalog.dropIndex(indexName, ifExists);
 
         return `{"status":"ok"}\0`;
