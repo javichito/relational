@@ -251,7 +251,11 @@ export default async (ast, session = null) => {
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
         if (catalog.hasTable(ast.tableName)) {
-            // Delete all rows from LSM first
+            // Drop from catalog first for crash safety: orphaned LSM data is
+            // preferable to ghost tables (table exists but data is missing)
+            await catalog.dropTable(ast.tableName);
+
+            // Then clean up row data from LSM
             let deleteBatch = [];
             const BATCH_SIZE = 1000;
             for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
@@ -262,8 +266,6 @@ export default async (ast, session = null) => {
                 }
             }
             if (deleteBatch.length > 0) await lsm.batch(deleteBatch);
-
-            await catalog.dropTable(ast.tableName);
         } else if (!ifExists) {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
         }
