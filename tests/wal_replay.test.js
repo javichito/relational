@@ -113,14 +113,15 @@ describe('WAL Replay Crash Recovery', () => {
         });
 
         afterEach(async () => {
+            // Cleanup - ignore errors from already-closed resources
             if (unifiedWal) {
-                try { await unifiedWal.close(); } catch { }
+                try { await unifiedWal.close(); } catch { /* ignore */ }
             }
             if (primaryLsm) {
-                try { await primaryLsm.close(); } catch { }
+                try { await primaryLsm.close(); } catch { /* ignore */ }
             }
             if (indexLsm) {
-                try { await indexLsm.close(); } catch { }
+                try { await indexLsm.close(); } catch { /* ignore */ }
             }
             if (fs.existsSync(UNIFIED_WAL_DIR)) {
                 fs.rmSync(UNIFIED_WAL_DIR, { recursive: true, force: true });
