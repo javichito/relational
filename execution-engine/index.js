@@ -1786,3 +1786,12 @@ export default async (ast, session = null) => {
         }
     }
 }
+
+/**
+ * Graceful shutdown: flush all data to SSTables, truncate WAL, close resources.
+ * Called by the server's signal handler on SIGTERM/SIGINT.
+ */
+export async function shutdown() {
+    await unifiedWal.close();
+    await lsm.close();
+}

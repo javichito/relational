@@ -79,6 +79,9 @@ export class UnifiedWal {
             }
             await Promise.allSettled(flushPromises);
 
+            // All data is safely in SSTables; WAL entries are no longer needed
+            await this.wal.truncate();
+
             // Close WAL after all data is flushed
             await this.wal.close();
             this.lsmRegistry.clear();

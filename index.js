@@ -1,6 +1,6 @@
 import net from 'net';
 import parseSql from './parser/index.js';
-import executeSql, { ValidationError, DivisionByZeroError } from './execution-engine/index.js';
+import executeSql, { ValidationError, DivisionByZeroError, shutdown } from './execution-engine/index.js';
 
 const port = process.env.PORT || 3003;
 const host = process.env.HOST || "127.0.0.1";
@@ -86,3 +86,30 @@ server.on('error', (error) => {
 server.on('close', () => {
     console.log('TCP server closed');
 });
+
+let shutdownInProgress = false;
+
+/**
+ * Graceful shutdown handler for SIGTERM/SIGINT.
+ * Closes the TCP server, flushes all data to SSTables, truncates the WAL,
+ * and exits cleanly.
+ * @param {string} signal - The signal that triggered shutdown
+ */
+async function handleShutdown(signal) {
+    if (shutdownInProgress) return;
+    shutdownInProgress = true;
+
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    server.close();
+
+    try {
+        await shutdown();
+    } catch (err) {
+        console.error('Error during shutdown:', err);
+    }
+
+    process.exit(0);
+}
+
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+process.on('SIGINT', () => handleShutdown('SIGINT'));

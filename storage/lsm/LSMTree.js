@@ -138,6 +138,13 @@ export class LSMTree {
         }
     }
 
+    /**
+     * Alias for checkpoint() to satisfy UnifiedWal interface.
+     */
+    async flush() {
+        await this.checkpoint();
+    }
+
     triggerCompaction() {
         if (this.compacting || this.sstables.length < 5) return;
 
