@@ -1,4 +1,4 @@
-import { ValidationError } from '../../errors/ValidationError.js';
+import { ValidationError } from '../errors/ValidationError.js';
 import { BindingContext } from './BindingContext.js';
 
 /**
@@ -149,7 +149,7 @@ export class Binder {
             // Validate column exists
             try {
                 context.resolveColumn(colName, node.table.alias || tableName);
-            } catch (e) {
+            } catch {
                 throw new ValidationError(`Column ${colName} does not exist in ${tableName}`);
             }
 
