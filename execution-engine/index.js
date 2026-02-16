@@ -19,6 +19,7 @@ import {
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { Catalog } from '../catalog/Catalog.js';
+import { SystemTables } from '../catalog/SystemTables.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
 import { randomUUID } from 'crypto';
@@ -1363,6 +1364,49 @@ export default async (ast, session = null) => {
         await catalog.dropIndex(indexName, ifExists);
 
         return `{"status":"ok"}\0`;
+    } else if (ast.type === 'SHOW_STATEMENT') {
+        let result;
+        switch (ast.target) {
+            case 'TABLES':
+                result = SystemTables.getTablesList(catalog);
+                break;
+            case 'COLUMNS': {
+                result = SystemTables.getColumnsList(catalog, ast.tableName);
+                if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+                break;
+            }
+            case 'INDEXES': {
+                result = SystemTables.getIndexesList(catalog, ast.tableName);
+                if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+                break;
+            }
+            case 'CONSTRAINTS': {
+                result = SystemTables.getConstraintsList(catalog, ast.tableName);
+                if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+                break;
+            }
+            default:
+                throw new ValidationError(`Unknown SHOW target: ${ast.target}`);
+        }
+
+        const rowsStr = result.rows.map(row =>
+            '[' + row.map(v => v === null ? 'null' : JSON.stringify(v)).join(', ') + ']'
+        ).join(', ');
+        const colNamesStr = result.columnNames.map(n => `"${n}"`).join(', ');
+        const colTypesStr = result.columnTypes.map(t => `"${t}"`).join(', ');
+        return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
+
+    } else if (ast.type === 'DESCRIBE_STATEMENT') {
+        const result = SystemTables.describeTable(catalog, ast.tableName);
+        if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+
+        const rowsStr = result.rows.map(row =>
+            '[' + row.map(v => v === null ? 'null' : JSON.stringify(v)).join(', ') + ']'
+        ).join(', ');
+        const colNamesStr = result.columnNames.map(n => `"${n}"`).join(', ');
+        const colTypesStr = result.columnTypes.map(t => `"${t}"`).join(', ');
+        return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
+
     } else {
         const fromClause = ast.expressions.find(exp => exp.type === 'FROM_CLAUSE');
 

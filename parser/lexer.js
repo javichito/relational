@@ -184,6 +184,12 @@ export default class Lexer {
             'INCLUDE',
             'UNIQUE',
             'ONLY',
+            'SHOW',
+            'DESCRIBE',
+            'TABLES',
+            'INDEXES',
+            'COLUMNS',
+            'CONSTRAINTS',
         ]);
 
         if (keywordSet.has(upperValue)) {

@@ -1012,6 +1012,46 @@ export default class Parser {
         };
     }
 
+    parseShowStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // SHOW
+
+        const target = this.currentToken.value;
+
+        if (target === 'TABLES') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'TABLES' };
+        }
+
+        if (target === 'COLUMNS' || target === 'INDEXES' || target === 'CONSTRAINTS') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.value !== 'FROM') {
+                throw new Error(`Parse error: Expected FROM after ${target}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // FROM
+            const tableName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target, tableName };
+        }
+
+        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, or CONSTRAINTS after SHOW, but got ${target}`);
+    }
+
+    parseDescribeStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // DESCRIBE
+        const tableName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'DESCRIBE_STATEMENT', tableName };
+    }
+
     parse() {
         let ast = null;
 
@@ -1039,6 +1079,10 @@ export default class Parser {
             ast = this.parseRollbackStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
             ast = this.parseDeleteStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SHOW') {
+            ast = this.parseShowStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DESCRIBE') {
+            ast = this.parseDescribeStatement();
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }
