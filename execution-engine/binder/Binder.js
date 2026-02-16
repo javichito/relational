@@ -46,53 +46,81 @@ export class Binder {
      */
     bindSelect(node) {
         const context = new BindingContext();
+        const expressions = node.expressions || [];
 
-        // 1. Bind FROM clause (populates context)
-        const from = node.from ? this.bindFrom(node.from, context) : null;
+        // 1. Identify Clauses
+        const fromClause = expressions.find(e => e.type === 'FROM_CLAUSE');
+        const whereClause = expressions.find(e => e.type === 'WHERE_CLAUSE');
+        const groupByClause = expressions.find(e => e.type === 'GROUP_BY_CLAUSE');
+        const havingClause = expressions.find(e => e.type === 'HAVING_CLAUSE');
+        const orderByClause = expressions.find(e => e.type === 'ORDER_BY_CLAUSE');
+        const limitClause = expressions.find(e => e.type === 'LIMIT_CLAUSE');
 
-        // 2. Bind WHERE clause
-        const where = node.where ? this.bindExpression(node.where.expression, context) : null;
+        const selectExprs = expressions.filter(e => e.type === 'SELECT_EXPRESSION');
+
+        // 2. Bind FROM clause (populates context)
+        const from = fromClause ? this.bindFrom(fromClause, context) : null;
+
+        // 3. Bind WHERE clause
+        const where = whereClause ? this.bindExpression(whereClause.expression, context) : null;
         if (where) {
             if (where.dataType !== 'BOOLEAN' && where.dataType !== 'NULL') {
                 throw new ValidationError(`WHERE clause must evaluate to BOOLEAN, got ${where.dataType}`);
             }
         }
 
-        // 3. Bind GROUP BY clause
+        // 4. Bind GROUP BY clause
         let groupBy = null;
-        if (node.groupBy) {
-            groupBy = node.groupBy.map(expr => this.bindExpression(expr, context));
+        if (groupByClause) {
+            groupBy = groupByClause.groupByExpressions.map(expr => this.bindExpression(expr, context));
         }
 
-        // 4. Bind SELECT list
-        const selectList = node.columns.map(col => {
-            // TODO: partial support for aliases in ORDER BY (not fully implemented in binding scope yet)
-            return this.bindExpression(col, context);
+        // 5. Bind HAVING clause
+        let having = null;
+        if (havingClause) {
+            having = this.bindExpression(havingClause.expression, context);
+            if (having.dataType !== 'BOOLEAN' && having.dataType !== 'NULL') {
+                throw new ValidationError(`HAVING clause must evaluate to BOOLEAN, got ${having.dataType}`);
+            }
+        }
+
+        // 6. Bind SELECT list
+        const selectList = selectExprs.map(se => {
+            const boundEx = this.bindExpression(se.expression, context);
+            return {
+                boundExpression: boundEx,
+                alias: se.alias ? se.alias.value : null
+            };
         });
 
-        // 5. Bind ORDER BY
+        // 7. Bind ORDER BY
         let orderBy = null;
-        if (node.orderBy) {
-            orderBy = node.orderBy.map(order => ({
+        if (orderByClause) {
+            orderBy = orderByClause.orderByExpressions.map(order => ({
                 expression: this.bindExpression(order.expression, context),
-                direction: order.direction
+                direction: order.order
             }));
         }
 
-        // 6. Bind LIMIT/OFFSET
-        const limit = node.limit ? this.bindExpression(node.limit.value, context) : null;
-        const offset = node.offset ? this.bindExpression(node.offset.value, context) : null;
+        // 8. Bind LIMIT/OFFSET
+        let limit = null;
+        let offset = null;
+        if (limitClause) {
+            limit = limitClause.limit ? this.bindExpression(limitClause.limit, context) : null;
+            offset = limitClause.offset ? this.bindExpression(limitClause.offset, context) : null;
+        }
 
         return {
             type: 'BoundSelect',
             from,
             where,
             groupBy,
+            having,
             selectList,
             orderBy,
             limit,
             offset,
-            isDistinct: node.distinct || false
+            isDistinct: node.distinct || false // distinct not yet in 600 lines of parser, possibly missing
         };
     }
 
@@ -156,30 +184,23 @@ export class Binder {
     }
 
     bindDelete(node) {
-        const tableName = node.from[0].tableName; // Parser puts single table in array? or just object?
-        // Parser for DELETE: "DELETE FROM table ..."
-        // Assuming node.table or similar based on parser.
-        // Let's assume standard structure: DELETE FROM table [WHERE ...]
+        const tableName = node.table.tableName;
 
-        let targetTable = tableName;
-        if (!targetTable && node.table) targetTable = node.table.tableName;
-        if (!targetTable && Array.isArray(node.from)) targetTable = node.from[0].tableName;
-
-        if (!this.catalog.hasTable(targetTable)) {
-            throw new ValidationError(`Table ${targetTable} doesn't exist`);
+        if (!this.catalog.hasTable(tableName)) {
+            throw new ValidationError(`Table ${tableName} doesn't exist`);
         }
 
         const context = new BindingContext();
-        const tableDescriptor = this.catalog.getTable(targetTable);
-        context.registerTable(node.alias || targetTable, tableDescriptor);
+        const tableDescriptor = this.catalog.getTable(tableName);
+        context.registerTable(node.table.alias || tableName, tableDescriptor);
 
-        // TODO: Handle USING clause if supported
+        // TODO: Handle USING clause if parsed
 
         const where = node.where ? this.bindExpression(node.where.expression, context) : null;
 
         return {
             type: 'BoundDelete',
-            table: targetTable,
+            table: tableName,
             where
         };
     }
@@ -239,6 +260,16 @@ export class Binder {
      */
     bindExpression(expr, context) {
         if (!expr) return null;
+
+        if (expr.type === 'ASTERISK' || (expr.type === 'SELECT_EXPRESSION' && expr.expression.type === 'ASTERISK')) {
+            // Check context? Expansion happens at execution, but we can check if FROM exists
+            // For now, allow it
+            return { type: 'BoundStar', dataType: 'NULL' };
+        }
+
+        if (expr.type === 'SELECT_EXPRESSION') {
+            return this.bindExpression(expr.expression, context);
+        }
 
         if (expr.type === 'LITERAL') {
             const val = expr.value;
