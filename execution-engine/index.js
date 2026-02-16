@@ -1789,7 +1789,7 @@ export default async (ast, session = null) => {
             const result = values.map(value => value === null ? 'null' : JSON.stringify(toOutputValue(value))).join(', ');
 
             // Determine column types from the select expressions for accuracy
-            const columnTypes = ast.expressions.map(se => getExpressionDataType(se.expression, [], null, ast.expressions, tables));
+            const columnTypes = (ast.columns || []).map(se => getExpressionDataType(se.expression, [], null, ast.columns || [], tables));
             const columnTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
 
             return `{"status":"ok","rows":[[${result}]],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;
