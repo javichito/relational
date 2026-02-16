@@ -28,6 +28,7 @@ export class Catalog {
         this.manifestPath = path.join(dataDir, 'MANIFEST');
         this.tables = new Map();
         this.indexes = new Map();
+        this.pendingOps = new Map();  // Track incomplete DDL operations
         this._state = Catalog.State.CLOSED;
         this._manifestHandle = null;
     }
@@ -118,6 +119,8 @@ export class Catalog {
                 if (table) {
                     table.addIndex(index);
                 }
+                // Clear any pending op for this index
+                this.pendingOps.delete(index.name);
                 break;
             }
             case 'DROP_INDEX': {
@@ -129,6 +132,16 @@ export class Catalog {
                     }
                     this.indexes.delete(edit.name);
                 }
+                // Clear any pending op for this index
+                this.pendingOps.delete(edit.name);
+                break;
+            }
+            case 'BEGIN_CREATE_INDEX': {
+                this.pendingOps.set(edit.name, { type: 'CREATE', indexDef: edit.indexDef });
+                break;
+            }
+            case 'BEGIN_DROP_INDEX': {
+                this.pendingOps.set(edit.name, { type: 'DROP' });
                 break;
             }
         }
@@ -285,6 +298,34 @@ export class Catalog {
     getIndexesForTable(tableName) {
         const table = this.tables.get(tableName);
         return table ? [...table.indexes.values()] : [];
+    }
+
+    // ==================== Pending DDL Operations ====================
+
+    /**
+     * Mark an index operation as pending (for crash recovery).
+     * @param {string} name - Index name
+     * @param {'CREATE'|'DROP'} op - Operation type
+     * @param {Object} [indexDef] - Index definition (for CREATE)
+     */
+    async markIndexPending(name, op, indexDef = null) {
+        const edit = op === 'CREATE'
+            ? { type: 'BEGIN_CREATE_INDEX', name, indexDef }
+            : { type: 'BEGIN_DROP_INDEX', name };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * Get all pending (incomplete) DDL operations.
+     * @returns {Array<{name: string, type: 'CREATE'|'DROP', indexDef?: Object}>}
+     */
+    getPendingOps() {
+        return [...this.pendingOps.entries()].map(([name, op]) => ({
+            name,
+            type: op.type,
+            indexDef: op.indexDef
+        }));
     }
 
     // ==================== Introspection ====================

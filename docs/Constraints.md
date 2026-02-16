@@ -62,12 +62,46 @@ INSERT INTO users VALUES (NULL, 'Alice');  -- Error: NULL not allowed
 CREATE TABLE t (val BOOLEAN PRIMARY KEY);  -- Error: Invalid PK type
 ```
 
+## NOT NULL
+
+NOT NULL constraints prevent NULL values from being stored in a column.
+
+### Syntax
+
+```sql
+CREATE TABLE table_name (
+    column_name data_type NOT NULL,
+    ...
+);
+```
+
+### Behavior
+
+- **INSERT**: Rejects rows where a NOT NULL column is NULL or missing
+- **UPDATE**: Rejects updates that would set a NOT NULL column to NULL
+- **Combinable**: Can be used with PRIMARY KEY: `id INTEGER PRIMARY KEY NOT NULL`
+
+### Examples
+
+```sql
+CREATE TABLE users (id INTEGER, name TEXT NOT NULL);
+INSERT INTO users VALUES (1, NULL);     -- Error: NULL not allowed
+INSERT INTO users VALUES (1, 'Alice');  -- OK
+UPDATE users SET name = NULL WHERE id = 1;  -- Error
+```
+
+## UNIQUE
+
+UNIQUE constraints are enforced via UNIQUE indexes. See [Indexes.md](Indexes.md) for full documentation.
+
+```sql
+CREATE UNIQUE INDEX idx_email ON users (email);
+```
+
 ## Future Constraints
 
 The following constraints are planned for future releases:
 
-- **UNIQUE**: Enforce uniqueness without being the primary key (see [Issue #42](https://github.com/javichito/relational/issues/42))
-- **NOT NULL**: Prevent NULL values in a column (see [Issue #43](https://github.com/javichito/relational/issues/43))
 - **FOREIGN KEY**: Referential integrity between tables (see [Issue #44](https://github.com/javichito/relational/issues/44))
 - **CHECK**: Custom validation expressions (see [Issue #45](https://github.com/javichito/relational/issues/45))
 - **Composite PRIMARY KEY**: Multi-column primary keys (see [Issue #41](https://github.com/javichito/relational/issues/41))
