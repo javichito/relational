@@ -119,8 +119,17 @@ export class Binder {
         // TODO: Handle INSERT INTO table (col1, col2) ...
         const expectedCols = table.columns.length;
         values.forEach(row => {
-            if (row.length !== expectedCols) {
+            if (row.length > expectedCols) {
                 throw new ValidationError(`INSERT has ${row.length} expressions, target table has ${expectedCols} columns`);
+            }
+
+            // Pad with NULLs for missing columns (legacy behavior)
+            while (row.length < expectedCols) {
+                row.push({
+                    type: 'BoundLiteral',
+                    dataType: 'NULL',
+                    value: null
+                });
             }
         });
 
