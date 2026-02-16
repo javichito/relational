@@ -1418,12 +1418,12 @@ export default async (ast, session = null) => {
         return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
     } else {
-        const fromClause = ast.expressions.find(exp => exp.type === 'FROM_CLAUSE');
+        const fromClause = ast.from;
 
         if (fromClause) {
             const { columns, iterator } = await processFromClause(fromClause, tables, lsm);
 
-            const rawSelectExpressions = ast.expressions.filter(exp => exp.type === 'SELECT_EXPRESSION');
+            const rawSelectExpressions = ast.columns || [];
             const selectExpressions = [];
             for (const exp of rawSelectExpressions) {
                 if (exp.expression.type === 'ASTERISK') {
@@ -1467,7 +1467,7 @@ export default async (ast, session = null) => {
 
             let pipeline = iterator;
 
-            const whereClause = ast.expressions.find(exp => exp.type === 'WHERE_CLAUSE');
+            const whereClause = ast.where;
             if (whereClause) {
                 if (hasAggregates(whereClause.expression)) {
                     throw new ValidationError('Aggregate functions cannot be used in WHERE clause. Use HAVING instead.');
@@ -1486,7 +1486,7 @@ export default async (ast, session = null) => {
                 });
             }
 
-            const groupByClause = ast.expressions.find(exp => exp.type === 'GROUP_BY_CLAUSE');
+            const groupByClause = ast.groupBy;
             if (groupByClause) {
                 groupByClause.groupByExpressions.forEach(exp => {
                     getExpressionDataType(exp, columns, fromClause, [], tables);
@@ -1509,7 +1509,7 @@ export default async (ast, session = null) => {
                 }
             });
 
-            const havingClause = ast.expressions.find(exp => exp.type === 'HAVING_CLAUSE');
+            const havingClause = ast.having;
             if (havingClause) {
                 try {
                     validateNoNestedAggregates(havingClause.expression);
@@ -1535,7 +1535,7 @@ export default async (ast, session = null) => {
                 }
             }
 
-            const orderByClause = ast.expressions.find(exp => exp.type === 'ORDER_BY_CLAUSE');
+            const orderByClause = ast.orderBy;
             if (orderByClause) {
                 orderByClause.orderByExpressions.forEach(od => {
                     try { validateNoNestedAggregates(od.expression); }
@@ -1694,7 +1694,7 @@ export default async (ast, session = null) => {
                 }
             } else {
                 // PURE STREAMING PATH
-                const limitClause = ast.expressions.find(exp => exp.type === 'LIMIT_CLAUSE');
+                const limitClause = (ast.limit || ast.offset) ? { limit: ast.limit, offset: ast.offset } : null;
                 if (limitClause) {
                     try {
                         const offset = evaluateExpression(tables, limitClause.offset, null, columns, selectExpressions, fromClause) ?? 0;
@@ -1719,7 +1719,7 @@ export default async (ast, session = null) => {
             }
 
             // Apply LIMIT / OFFSET
-            const limitClause = ast.expressions.find(exp => exp.type === 'LIMIT_CLAUSE');
+            const limitClause = (ast.limit || ast.offset) ? { limit: ast.limit, offset: ast.offset } : null;
             if (limitClause && !skipFinalLimit) {
                 if (limitClause.limit.type === 'IDENTIFIER' || limitClause.offset.type === 'IDENTIFIER') {
                     throw new ValidationError('Expected a number or null but got an IDENTIFIER');
@@ -1781,8 +1781,8 @@ export default async (ast, session = null) => {
             return `{"status":"ok","rows":[${result}],"column_names":[${columnNamesStr}],"column_types":[${columnTypesStr}]}\0`;
         } else {
             // NO FROM CLAUSE (SELECT 1)
-            const values = ast.expressions.map(selectExpression => evaluateExpression(tables, selectExpression.expression));
-            const columnNames = ast.expressions
+            const values = (ast.columns || []).map(selectExpression => evaluateExpression(tables, selectExpression.expression));
+            const columnNames = (ast.columns || [])
                 .filter(exp => exp.alias)
                 .map(exp => `"${exp.alias.value}"`);
             const columnNamesStr = columnNames.join(', ');
