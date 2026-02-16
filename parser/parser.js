@@ -1027,6 +1027,9 @@ export default class Parser {
 
         if (target === 'COLUMNS' || target === 'INDEXES' || target === 'CONSTRAINTS') {
             this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.value !== 'FROM') {
+                throw new Error(`Parse error: Expected FROM after ${target}`);
+            }
             this.eat(TOKEN_TYPES.KEYWORD); // FROM
             const tableName = this.currentToken.value;
             this.eat(TOKEN_TYPES.IDENTIFIER);
