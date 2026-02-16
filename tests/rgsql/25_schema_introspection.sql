@@ -1,5 +1,25 @@
 ---- Schema Introspection ----
 
+--- SHOW TABLES lists created tables
+CREATE TABLE t1(id INTEGER PRIMARY KEY);
+SHOW TABLES;
+--- returns:
+'t1'
+--- with columns:
+table_name
+
+--- SHOW TABLES lists multiple tables sorted
+CREATE TABLE t1(id INTEGER PRIMARY KEY);
+CREATE TABLE t2(id INTEGER PRIMARY KEY);
+CREATE TABLE t3(id INTEGER PRIMARY KEY);
+SHOW TABLES;
+--- returns:
+'t1'
+'t2'
+'t3'
+--- with columns:
+table_name
+
 --- SHOW COLUMNS FROM a table with various column types
 CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);
 SHOW COLUMNS FROM t1;
@@ -7,6 +27,16 @@ SHOW COLUMNS FROM t1;
 1, 'id', 'INTEGER', 'YES', 'YES'
 2, 'name', 'TEXT', 'YES', 'NO'
 3, 'email', 'TEXT', 'NO', 'NO'
+--- with columns:
+ordinal_position, column_name, data_type, is_not_null, is_primary_key
+
+--- SHOW COLUMNS formats VARCHAR with max length
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name VARCHAR(100), code CHAR(5));
+SHOW COLUMNS FROM t1;
+--- returns:
+1, 'id', 'INTEGER', 'YES', 'YES'
+2, 'name', 'VARCHAR(100)', 'NO', 'NO'
+3, 'code', 'CHAR(5)', 'NO', 'NO'
 --- with columns:
 ordinal_position, column_name, data_type, is_not_null, is_primary_key
 
@@ -40,7 +70,16 @@ SHOW INDEXES FROM nonexistent;
 --- returns error:
 validation_error
 
---- SHOW CONSTRAINTS FROM table lists derived constraints
+--- SHOW CONSTRAINTS FROM table with only PK and NOT NULL
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);
+SHOW CONSTRAINTS FROM t1;
+--- returns:
+'t1_name_not_null', 't1', 'NOT_NULL', 'name'
+'t1_pkey', 't1', 'PRIMARY_KEY', 'id'
+--- with columns:
+constraint_name, table_name, constraint_type, columns
+
+--- SHOW CONSTRAINTS FROM table with UNIQUE index
 CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);
 CREATE UNIQUE INDEX idx_sc_email ON t1(email);
 SHOW CONSTRAINTS FROM t1;
@@ -56,6 +95,15 @@ DROP INDEX IF EXISTS idx_sc_email;
 SHOW CONSTRAINTS FROM nonexistent;
 --- returns error:
 validation_error
+
+--- DESCRIBE table with no indexes shows NULL for indexes column
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+DESCRIBE t1;
+--- returns:
+'id', 'INTEGER', 'YES', 'PRIMARY_KEY', NULL
+'name', 'TEXT', 'YES', 'NOT_NULL', NULL
+--- with columns:
+column_name, data_type, is_not_null, constraints, indexes
 
 --- DESCRIBE shows combined column info with constraints and indexes
 CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);
@@ -75,3 +123,13 @@ DROP INDEX IF EXISTS idx_desc_email;
 DESCRIBE nonexistent;
 --- returns error:
 validation_error
+
+--- SHOW with invalid target returns parse error
+SHOW INVALID;
+--- returns error:
+parsing_error
+
+--- SHOW COLUMNS without FROM returns parse error
+SHOW COLUMNS t1;
+--- returns error:
+parsing_error
