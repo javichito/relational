@@ -636,6 +636,10 @@ export default class Parser {
             this.eat(TOKEN_TYPES.KEYWORD); // WITHOUT
             this.eat(TOKEN_TYPES.KEYWORD); // TIME
             this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+        } else if (columnType === 'INT') {
+            columnType = 'INTEGER';
+        } else if (columnType === 'DECIMAL') {
+            columnType = 'NUMERIC';
         }
 
         // Handle length specifier: VARCHAR(n), CHAR(n)

@@ -13,16 +13,19 @@ import { fromStorageRow } from "./ValueUtils.js";
  * @param {any} indexAccess.value - Value to lookup
  * @param {import('../storage/lsm/IndexManager.js').IndexManager} indexAccess.indexManager - IndexManager for lookup
  */
-const processFromClause = async (fromClause, tables, lsm, indexAccess = null) => {
-    if (fromClause.from.type === 'TABLE_REFERENCE') {
-        const tableName = fromClause.from.tableName;
+const processFromClause = async (node, tables, lsm, indexAccess = null) => {
+    const fromNode = node.from || node;
+    const type = fromNode.type;
+
+    if (type === 'TABLE_REFERENCE' || type === 'BoundTable') {
+        const tableName = fromNode.tableName || fromNode.table;
+        const tableAlias = fromNode.alias;
 
         if (!tables.has(tableName)) {
             throw new ValidationError(`Table ${tableName} doesn't exist`);
         }
 
         const table = tables.get(tableName);
-        const tableAlias = fromClause.from.alias;
 
         // Check if we can use index access
         if (indexAccess && indexAccess.index && indexAccess.index.indexDef.tableName === tableName) {
@@ -45,7 +48,7 @@ const processFromClause = async (fromClause, tables, lsm, indexAccess = null) =>
             })();
 
             return {
-                columns: table.columns.map(c => ({ ...c, tableName, tableAlias })),
+                columns: (fromNode.columns || table.columns).map(c => ({ ...c, tableName, tableAlias })),
                 iterator: iterator,
                 usedIndex: indexAccess.index.indexDef.name
             };
@@ -64,30 +67,36 @@ const processFromClause = async (fromClause, tables, lsm, indexAccess = null) =>
         })();
 
         return {
-            columns: table.columns.map(c => ({ ...c, tableName, tableAlias })),
+            columns: (fromNode.columns || table.columns).map(c => ({ ...c, tableName, tableAlias })),
             iterator: iterator
         };
     }
 
-    if (fromClause.from.type === 'JOIN_CLAUSE') {
-        if (fromClause.from.left.type === 'TABLE_REFERENCE' &&
-            fromClause.from.right.type === 'TABLE_REFERENCE' &&
-            fromClause.from.left.tableName === fromClause.from.right.tableName &&
-            !fromClause.from.right.alias) {
-            throw new ValidationError(`Table name '${fromClause.from.right.tableName}' specified more than once`);
+    if (type === 'JOIN_CLAUSE' || type === 'BoundJoin') {
+        const leftNode = fromNode.left;
+        const rightNode = fromNode.right;
+
+        // Self-join check (legacy logic)
+        if (type === 'JOIN_CLAUSE') {
+            if (leftNode.type === 'TABLE_REFERENCE' &&
+                rightNode.type === 'TABLE_REFERENCE' &&
+                leftNode.tableName === rightNode.tableName &&
+                !rightNode.alias) {
+                throw new ValidationError(`Table name '${rightNode.tableName}' specified more than once`);
+            }
         }
 
-        const leftData = await processFromClause({ from: fromClause.from.left }, tables, lsm);
-        const rightData = await processFromClause({ from: fromClause.from.right }, tables, lsm);
+        const leftData = await processFromClause(leftNode, tables, lsm);
+        const rightData = await processFromClause(rightNode, tables, lsm);
 
         const joinedColumns = [...leftData.columns, ...rightData.columns];
 
-        // Static Type Validation for ON condition
-        if (fromClause.from.condition && fromClause.from.condition.type === 'ON_CONDITION') {
+        // Static Type Validation for ON condition (legacy)
+        if (type === 'JOIN_CLAUSE' && fromNode.condition && fromNode.condition.type === 'ON_CONDITION') {
             const conditionType = getExpressionDataType(
-                fromClause.from.condition.expression,
+                fromNode.condition.expression,
                 joinedColumns,
-                fromClause,
+                node,
                 [],
                 tables
             );
@@ -96,54 +105,66 @@ const processFromClause = async (fromClause, tables, lsm, indexAccess = null) =>
             }
         }
 
-        // Materialize Right Side (Nested Loop Join Requirement)
-        // Optimization: In a real DB, we could stream both if sorted, or hash join.
-        // For now, we must buffer one side.
-        // Materialize Right Side (Nested Loop Join Requirement)
+        // Materialize Right Side
         const rightRows = [];
         for await (const r of rightData.iterator) rightRows.push(r);
 
         const matchedRightIndices = new Set();
+        const joinType = fromNode.joinType;
 
         const iterator = (async function* () {
-            for await (const leftRow of leftData.iterator) {
+            const leftDataIter = leftData.iterator;
+            for await (const leftRow of leftDataIter) {
                 let matchFound = false;
 
-                // Need index to track visited
                 for (let i = 0; i < rightRows.length; i++) {
                     const rightRow = rightRows[i];
 
-                    const leftKey = fromClause.from.left.alias || fromClause.from.left.tableName;
-                    const rightKey = fromClause.from.right.alias || fromClause.from.right.tableName;
+                    const leftKey = leftNode.alias || leftNode.table || leftNode.tableName;
+                    const rightKey = rightNode.alias || rightNode.table || rightNode.tableName;
                     const combinedRow = { [leftKey]: leftRow, [rightKey]: rightRow };
-                    let conditionResult = false;
 
-                    if (fromClause.from.condition.type === 'ON_CONDITION') {
-                        conditionResult = evaluateExpression(tables, fromClause.from.condition.expression, combinedRow, joinedColumns, [], fromClause);
-                        if (typeof conditionResult !== 'boolean' && conditionResult !== null) {
-                            throw new ValidationError(`JOIN condition must be a boolean expression, but got ${typeof conditionResult}`);
-                        }
-                    } else if (fromClause.from.condition.type === 'USING_CONDITION') {
-                        conditionResult = fromClause.from.condition.columns.every(colName => {
-                            const leftTable = fromClause.from.left.tableName;
-                            const rightTable = fromClause.from.right.tableName;
+                    let conditionResult = false;
+                    const condition = fromNode.condition;
+
+                    if (condition) {
+                        if (type === 'BoundJoin' && condition.type !== 'BoundJoinCondition') {
+                            // Standard Bound Expression (ON condition)
+                            conditionResult = evaluateExpression(tables, condition, combinedRow, joinedColumns, [], fromNode);
+                        } else if (condition.type === 'BoundJoinCondition') {
+                            // USING or NATURAL (resolved columns)
+                            conditionResult = condition.columns.every(colName => {
+                                const leftColIndex = leftData.columns.findIndex(c => c.name.toLowerCase() === colName.toLowerCase());
+                                const rightColIndex = rightData.columns.findIndex(c => c.name.toLowerCase() === colName.toLowerCase());
+                                return combinedRow[leftKey][leftColIndex] === combinedRow[rightKey][rightColIndex];
+                            });
+                        } else if (condition.type === 'ON_CONDITION') {
+                            conditionResult = evaluateExpression(tables, condition.expression, combinedRow, joinedColumns, [], node);
+                        } else if (condition.type === 'USING_CONDITION') {
+                            conditionResult = condition.columns.every(colName => {
+                                const leftTable = leftNode.tableName;
+                                const rightTable = rightNode.tableName;
+                                const leftTableData = tables.get(leftTable);
+                                const rightTableData = tables.get(rightTable);
+                                const leftColIndex = leftTableData.columns.findIndex(c => c.name === colName);
+                                const rightColIndex = rightTableData.columns.findIndex(c => c.name === colName);
+                                return combinedRow[leftTable][leftColIndex] === combinedRow[rightTable][rightColIndex];
+                            });
+                        } else if (condition.type === 'NATURAL_CONDITION') {
+                            const leftTable = leftNode.tableName;
+                            const rightTable = rightNode.tableName;
                             const leftTableData = tables.get(leftTable);
                             const rightTableData = tables.get(rightTable);
-                            const leftColIndex = leftTableData.columns.findIndex(c => c.name === colName);
-                            const rightColIndex = rightTableData.columns.findIndex(c => c.name === colName);
-                            return combinedRow[leftTable][leftColIndex] === combinedRow[rightTable][rightColIndex];
-                        });
-                    } else if (fromClause.from.condition.type === 'NATURAL_CONDITION') {
-                        const leftTable = fromClause.from.left.tableName;
-                        const rightTable = fromClause.from.right.tableName;
-                        const leftTableData = tables.get(leftTable);
-                        const rightTableData = tables.get(rightTable);
-                        const commonColumns = leftTableData.columns.filter(lc => rightTableData.columns.some(rc => rc.name === lc.name));
-                        conditionResult = commonColumns.every(col => {
-                            const leftColIndex = leftTableData.columns.findIndex(c => c.name === col.name);
-                            const rightColIndex = rightTableData.columns.findIndex(c => c.name === col.name);
-                            return combinedRow[leftTable][leftColIndex] === combinedRow[rightTable][rightColIndex];
-                        });
+                            const commonColumns = leftTableData.columns.filter(lc => rightTableData.columns.some(rc => rc.name === lc.name));
+                            conditionResult = commonColumns.every(col => {
+                                const leftColIndex = leftTableData.columns.findIndex(c => c.name === col.name);
+                                const rightColIndex = rightTableData.columns.findIndex(c => c.name === col.name);
+                                return combinedRow[leftTable][leftColIndex] === combinedRow[rightTable][rightColIndex];
+                            });
+                        }
+                    } else {
+                        // Cartesian product (CROSS JOIN)
+                        conditionResult = true;
                     }
 
                     if (conditionResult) {
@@ -154,23 +175,22 @@ const processFromClause = async (fromClause, tables, lsm, indexAccess = null) =>
                 }
 
                 if (!matchFound) {
-                    if (fromClause.from.joinType === 'LEFT' || fromClause.from.joinType === 'FULL') {
-                        const rightTableName = fromClause.from.right.alias || fromClause.from.right.tableName;
+                    if (joinType === 'LEFT' || joinType === 'FULL') {
+                        const rightTableName = rightNode.alias || rightNode.table || rightNode.tableName;
                         const nullRightRow = { [rightTableName]: new Array(rightData.columns.length).fill(null) };
-                        const leftTableName = fromClause.from.left.alias || fromClause.from.left.tableName;
+                        const leftTableName = leftNode.alias || leftNode.table || leftNode.tableName;
                         yield { [leftTableName]: leftRow, ...nullRightRow };
                     }
                 }
             }
 
-            // RIGHT / FULL JOIN remainder
-            if (fromClause.from.joinType === 'RIGHT' || fromClause.from.joinType === 'FULL') {
+            if (joinType === 'RIGHT' || joinType === 'FULL') {
                 for (let i = 0; i < rightRows.length; i++) {
                     if (!matchedRightIndices.has(i)) {
                         const rightRow = rightRows[i];
-                        const leftTableName = fromClause.from.left.alias || fromClause.from.left.tableName;
+                        const leftTableName = leftNode.alias || leftNode.table || leftNode.tableName;
                         const nullLeftRow = { [leftTableName]: new Array(leftData.columns.length).fill(null) };
-                        const rightTableName = fromClause.from.right.alias || fromClause.from.right.tableName;
+                        const rightTableName = rightNode.alias || rightNode.table || rightNode.tableName;
                         yield { ...nullLeftRow, [rightTableName]: rightRow };
                     }
                 }
@@ -180,7 +200,7 @@ const processFromClause = async (fromClause, tables, lsm, indexAccess = null) =>
         return { columns: joinedColumns, iterator: iterator };
     }
 
-    throw new Error(`Unknown FROM clause type: ${fromClause.from.type}`);
-}
+    throw new Error(`Unknown FROM clause type: ${type}`);
+};
 
 export default processFromClause;
