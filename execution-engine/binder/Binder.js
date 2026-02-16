@@ -304,7 +304,12 @@ export class Binder {
             // Simple type inference (strict for now)
             // TODO: Use TypeUtils to determine result type based on operator
             let resultType = left.dataType;
-            if (['=', '<>', '<', '>', '<=', '>='].includes(expr.operator)) {
+            const booleanOps = [
+                '=', '<>', '<', '>', '<=', '>=', // Standard SQL ops
+                'EQUAL', 'NOT_EQUAL', 'LESS_THAN', 'MORE_THAN', 'LESS_THAN_OR_EQUAL', 'GREATER_THAN_OR_EQUAL' // Token types
+            ];
+
+            if (booleanOps.includes(expr.operator)) {
                 resultType = 'BOOLEAN';
             }
 
