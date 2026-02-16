@@ -157,9 +157,19 @@ for (const pending of catalog.getPendingOps()) {
 await unifiedWal.open();
 
 import Mutex from '../utils/Mutex.js';
+import { Binder } from './binder/Binder.js';
+
 const commitMutex = new Mutex();
+const binder = new Binder(catalog);
 
 export default async (ast, session = null) => {
+    // Phase 1: Semantic Analysis (Binding)
+    // We bind the AST to validate it against the catalog (types, existence).
+    // For now, we discard the bound plan and proceed with the existing execution engine,
+    // which effectively uses the Binder as a validator.
+    if (binder.bind(ast)) {
+        // Binding successful
+    }
     if (session && session.transaction && ['CREATE_TABLE_EXPRESSION', 'DROP_TABLE_EXPRESSION', 'CHECKPOINT_STATEMENT'].includes(ast.type)) {
         throw new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
     }
