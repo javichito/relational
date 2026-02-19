@@ -74,7 +74,19 @@ export async function waitForServer() {
 
 export async function startServer(clean = false) {
     if (clean && fs.existsSync(DATA_DIR)) {
-        fs.rmSync(DATA_DIR, { recursive: true, force: true });
+        for (let i = 0; i < 5; i++) {
+            try {
+                fs.rmSync(DATA_DIR, { recursive: true, force: true });
+                break;
+            } catch (err) {
+                if (err.code === 'ENOTEMPTY' || err.code === 'EBUSY') {
+                    if (i === 4) throw err;
+                    await sleep(100);
+                } else {
+                    throw err;
+                }
+            }
+        }
     }
 
     const server = spawn(NODE_PATH, [SERVER_PATH], {

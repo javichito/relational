@@ -23,42 +23,57 @@ export default class Parser {
             this.eat(TOKEN_TYPES.SEMICOLON);
             return {
                 type: 'SELECT_STATEMENT',
-                expressions: []
+                columns: [], // Structured empty list
+                from: null,
+                where: null,
+                groupBy: null,
+                having: null,
+                orderBy: null,
+                limit: null,
+                offset: null
             };
         }
 
-        const expressions = this.parseSelectList();
+        const columns = this.parseSelectList();
 
+        let from = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM') {
-            expressions.push(this.parseFromClause());
+            from = this.parseFromClause();
         }
 
+        let where = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WHERE') {
             this.eat(TOKEN_TYPES.KEYWORD);
-            expressions.push({
+            where = {
                 type: 'WHERE_CLAUSE',
                 expression: this.parseExpression()
-            });
-
+            };
         }
 
+        let groupBy = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'GROUP') {
-            expressions.push(this.parseGroupByClause());
+            groupBy = this.parseGroupByClause();
         }
 
+        let having = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'HAVING') {
-            expressions.push(this.parseHavingClause());
+            having = this.parseHavingClause();
         }
 
+        let orderBy = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ORDER') {
-            expressions.push(this.parseOrderByClause());
+            orderBy = this.parseOrderByClause();
         }
 
+        let limit = null;
+        let offset = null;
         if (
             this.currentToken.type === TOKEN_TYPES.KEYWORD
             && (this.currentToken.value === 'LIMIT' || this.currentToken.value === 'OFFSET')
         ) {
-            expressions.push(this.parseLimitClause());
+            const limitClause = this.parseLimitClause();
+            limit = limitClause.limit;
+            offset = limitClause.offset;
         }
 
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
@@ -67,7 +82,14 @@ export default class Parser {
 
         return {
             type: 'SELECT_STATEMENT',
-            expressions
+            columns,
+            from,
+            where,
+            groupBy,
+            having,
+            orderBy,
+            limit,
+            offset
         };
     }
 
@@ -614,6 +636,10 @@ export default class Parser {
             this.eat(TOKEN_TYPES.KEYWORD); // WITHOUT
             this.eat(TOKEN_TYPES.KEYWORD); // TIME
             this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+        } else if (columnType === 'INT') {
+            columnType = 'INTEGER';
+        } else if (columnType === 'DECIMAL') {
+            columnType = 'NUMERIC';
         }
 
         // Handle length specifier: VARCHAR(n), CHAR(n)

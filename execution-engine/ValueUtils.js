@@ -452,7 +452,14 @@ export const toStorageRow = (row) => {
  * @returns {*} JSON-serializable representation.
  */
 export const toOutputValue = (val) => {
-    if (isDecimal(val)) return val.toString();
+    if (isDecimal(val)) {
+        // Match common SQL behavior: very small/large numbers use scientific notation
+        const num = val.toNumber();
+        if (Math.abs(num) < 1e-6 && num !== 0) {
+            return val.toExponential().replace('e', 'E');
+        }
+        return val.toString();
+    }
     if (typeof val === 'bigint') return val.toString();
     if (isTemporal(val)) return val.toString();
     return val;
@@ -528,6 +535,11 @@ export const getValueType = (val) => {
  * @returns {number} Comparison result.
  */
 export const compareValues = (a, b) => {
+    // Treat NULL as larger than any non-null value (PostgreSQL default behavior)
+    if ((a === null || a === undefined) && (b === null || b === undefined)) return 0;
+    if (a === null || a === undefined) return 1;
+    if (b === null || b === undefined) return -1;
+
     // Handle Decimal comparisons using Decimal.js methods
     if (isDecimal(a) || isDecimal(b)) {
         const decA = isDecimal(a) ? a : new Decimal(a);

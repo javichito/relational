@@ -1,0 +1,82 @@
+
+import {
+    LogicalProject,
+    LogicalFilter,
+    LogicalScan,
+    LogicalJoin,
+    LogicalLimit,
+    LogicalSort,
+    LogicalInsert,
+    LogicalUpdate,
+    LogicalDelete
+} from './LogicalPlan.js';
+
+/**
+ * The LogicalPlanner converts a Bound Statement (from the Binder) 
+ * into a tree of LogicalNode objects.
+ */
+export class LogicalPlanner {
+    plan(boundNode) {
+        if (!boundNode) return null;
+
+        switch (boundNode.type) {
+            case 'BoundSelect':
+                return this.planSelect(boundNode);
+            case 'BoundInsert':
+                return new LogicalInsert(boundNode.table, boundNode.values);
+            case 'BoundUpdate':
+                return new LogicalUpdate(boundNode.table, boundNode.updates, boundNode.where, boundNode.from);
+            case 'BoundDelete':
+                return new LogicalDelete(boundNode.table, boundNode.where, boundNode.using);
+            default:
+                // Pass-through for nodes that don't need planning yet (DDL, etc.)
+                return boundNode;
+        }
+    }
+
+    planSelect(node) {
+        // Build plan from bottom up: Scan/Join -> Filter -> Project -> Sort -> Limit
+
+        // 1. Base: FROM clause (Scan or Join)
+        let root = this.planFrom(node.from);
+
+        // 2. Filter: WHERE clause
+        if (node.where) {
+            root = new LogicalFilter(root, node.where);
+        }
+
+        // 3. Project: SELECT list
+        // Note: In a full optimizer, we might push projections down.
+        if (node.selectList && node.selectList.length > 0) {
+            root = new LogicalProject(root, node.selectList);
+        }
+
+        // 4. Sort: ORDER BY
+        if (node.orderBy && node.orderBy.length > 0) {
+            root = new LogicalSort(root, node.orderBy);
+        }
+
+        // 5. Limit/Offset
+        if (node.limit !== null || node.offset !== null) {
+            root = new LogicalLimit(root, node.limit, node.offset);
+        }
+
+        return root;
+    }
+
+    planFrom(node) {
+        if (!node) return null;
+
+        if (node.type === 'BoundTable') {
+            return new LogicalScan(node.table, node.alias, node.tableDescriptor);
+        }
+
+        if (node.type === 'BoundJoin') {
+            const left = this.planFrom(node.left);
+            const right = this.planFrom(node.right);
+            return new LogicalJoin(left, right, node.joinType, node.condition);
+        }
+
+        throw new Error(`Unsupported bound FROM node type: ${node.type}`);
+    }
+}

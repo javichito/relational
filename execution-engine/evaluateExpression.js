@@ -49,11 +49,18 @@ const doArithmetic = (left, right, op) => {
 };
 
 const evaluateExpression = (tables, expression, row, tableColumns = [], selectExpressions = [], fromClause = null, isOrderBy = false) => {
-    if (expression.type === 'LITERAL') {
+    if (expression.type === 'LITERAL' || expression.type === 'BoundLiteral') {
         // For NUMERIC literals (parsed as string to preserve precision), convert to Decimal
-        if (expression.dataType === 'NUMERIC' && typeof expression.value === 'string') {
+        if ((expression.dataType === 'NUMERIC' || expression.dataType === 'DECIMAL') && typeof expression.value === 'string') {
             return new Decimal(expression.value);
         }
+        // Handle temporal types in literals
+        if (expression.dataType === 'DATE') return parseDate(expression.value);
+        if (expression.dataType === 'TIME') return parseTime(expression.value);
+        if (expression.dataType === 'TIMESTAMP') return parseTimestamp(expression.value);
+        if (expression.dataType === 'TIMESTAMPTZ') return parseTimestampTZ(expression.value);
+        if (expression.dataType === 'INTERVAL') return parseInterval(expression.value);
+
         return expression.value;
     }
 
@@ -71,6 +78,9 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     return parseTimestampTZ(expression.value);
                 case 'INTERVAL':
                     return parseInterval(expression.value);
+                case 'NUMERIC':
+                case 'DECIMAL':
+                    return new Decimal(expression.value);
                 default:
                     throw new ValidationError(`Unknown typed literal: ${expression.dataType}`);
             }
@@ -163,7 +173,42 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         throw new ValidationError(`Could not find column ${expression.attribute} in table ${expression.table}`);
     }
 
-    if (expression.type === 'UNARY_EXPRESSION') {
+    if (expression.type === 'BoundColumn') {
+        const columnName = expression.column;
+        const tableName = expression.table || expression.tableAlias || expression.tableName;
+
+        // Find matching column in tableColumns
+        const columnIndex = tableColumns.findIndex(col =>
+            col.name.toLowerCase() === columnName.toLowerCase() &&
+            (tableName ? (col.tableAlias === tableName || col.tableName === tableName) : true)
+        );
+
+        if (columnIndex === -1) {
+            throw new ValidationError(`Unknown column: ${columnName}${tableName ? ' in table ' + tableName : ''}`);
+        }
+
+        const effectiveRow = row.isGroup ? row.rows[0] : row;
+
+        if (fromClause) {
+            const isJoin = (fromClause.type === 'JOIN_CLAUSE' || fromClause.type === 'BoundJoin' ||
+                (fromClause.from && (fromClause.from.type === 'JOIN_CLAUSE' || fromClause.from.type === 'BoundJoin')));
+
+            if (isJoin) {
+                const colDef = tableColumns[columnIndex];
+                const rowKey = colDef.tableAlias || colDef.tableName;
+
+                if (effectiveRow[rowKey]) {
+                    const tableData = tables.get(colDef.tableName);
+                    const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
+                    return effectiveRow[rowKey][relativeIndex];
+                }
+            }
+        }
+
+        return effectiveRow[columnIndex];
+    }
+
+    if (expression.type === 'UNARY_EXPRESSION' || expression.type === 'BoundUnaryExpression') {
         const right = evaluateExpression(tables, expression.right, row, tableColumns, selectExpressions, fromClause, isOrderBy);
 
         if (expression.operator === TOKEN_TYPES.MINUS) {
@@ -184,7 +229,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
     }
 
-    if (expression.type === 'BINARY_EXPRESSION') {
+    if (expression.type === 'BINARY_EXPRESSION' || expression.type === 'BoundBinaryExpression') {
         const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
         const right = evaluateExpression(tables, expression.right, row, tableColumns, selectExpressions, fromClause, isOrderBy);
 
@@ -238,17 +283,21 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be booleans.`);
             }
         } else if (isEqualityOperation) {
-            // Allow comparison between different numeric types (int vs Decimal)
-            // But both must be numeric, or both must be same non-numeric type
             const leftIsNumeric = isNumeric(left);
             const rightIsNumeric = isNumeric(right);
+            const leftTemporalType = getTemporalType(left);
+            const rightTemporalType = getTemporalType(right);
+
             if (left !== null && right !== null) {
-                // If one is numeric and the other is not, error
-                if (leftIsNumeric !== rightIsNumeric) {
-                    throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be of the same type.`);
-                }
-                // If both non-numeric, check they're the same type
-                if (!leftIsNumeric && !rightIsNumeric && typeof left !== typeof right) {
+                if (leftIsNumeric && rightIsNumeric) {
+                    // Numeric comparison (Number, BigInt, Decimal)
+                } else if (leftTemporalType !== null && rightTemporalType !== null) {
+                    // Temporal vs Temporal: must match specific type (DATE vs DATE)
+                    if (leftTemporalType !== rightTemporalType) {
+                        throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
+                    }
+                } else if (typeof left !== typeof right) {
+                    // Type mismatch for other cases (e.g. string vs boolean)
                     throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be of the same type.`);
                 }
             }
@@ -300,49 +349,48 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
     }
 
-    if (expression.type === 'FUNCTION_CALL') {
-        if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(expression.functionName)) {
+    if (expression.type === 'FUNCTION_CALL' || expression.type === 'BoundFunction') {
+        const functionName = (expression.functionName || expression.name).toUpperCase();
+        const args = expression.arguments || expression.args;
+
+        if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
             if (!row.isGroup) {
-                throw new ValidationError(`Aggregate function ${expression.functionName} must be used with GROUP BY or in an aggregate query.`);
+                throw new ValidationError(`Aggregate function ${functionName} must be used with GROUP BY or in an aggregate query.`);
             }
 
             const rows = row.rows;
 
-            if (expression.functionName === 'COUNT') {
-                if (expression.arguments.length === 0) { // COUNT() - syntactically invalid usually, but...
+            if (functionName === 'COUNT') {
+                if (args.length === 0) {
                     throw new ValidationError('COUNT requires an argument');
                 }
-                if (expression.arguments[0].type === 'ASTERISK') {
+                if (args[0].type === 'ASTERISK' || args[0].type === 'BoundStar') {
                     return rows.length;
                 }
                 // COUNT(expression) - count non-null values
-                const values = rows.map(r => evaluateExpression(tables, expression.arguments[0], r, tableColumns, selectExpressions, fromClause, isOrderBy));
+                const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy));
                 return values.filter(v => v !== null).length;
             }
 
-            if (rows.length === 0) return null; // Standard SQL behavior for empty set (except COUNT, handled above)
-            // Though if rows.length is 0, COUNT(*)=0 handled above.
-            // If we have strict empty group handling (e.g. empty table with no group by), index.js logic handles the "empty row" case?
+            if (rows.length === 0) return null;
 
-            const values = rows.map(r => evaluateExpression(tables, expression.arguments[0], r, tableColumns, selectExpressions, fromClause, isOrderBy));
+            const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy));
             const validValues = values.filter(v => v !== null);
 
-            if (expression.functionName === 'SUM') {
+            if (functionName === 'SUM') {
                 if (validValues.length === 0) return null;
                 if (validValues.some(v => !isNumeric(v))) throw new ValidationError('SUM requires numeric values');
-                // Use Decimal arithmetic for precision
                 return validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
             }
 
-            if (expression.functionName === 'AVG') {
+            if (functionName === 'AVG') {
                 if (validValues.length === 0) return null;
                 if (validValues.some(v => !isNumeric(v))) throw new ValidationError('AVG requires numeric values');
-                // Use Decimal arithmetic for precision, then divide
                 const sum = validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
                 return sum.dividedBy(validValues.length);
             }
 
-            if (expression.functionName === 'MIN') {
+            if (functionName === 'MIN') {
                 if (validValues.length === 0) return null;
                 let min = validValues[0];
                 for (let i = 1; i < validValues.length; i++) {
@@ -351,7 +399,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 return min;
             }
 
-            if (expression.functionName === 'MAX') {
+            if (functionName === 'MAX') {
                 if (validValues.length === 0) return null;
                 let max = validValues[0];
                 for (let i = 1; i < validValues.length; i++) {
@@ -361,35 +409,40 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             }
         }
 
-        const args = expression.arguments.map(arg => evaluateExpression(tables, arg, row, tableColumns, selectExpressions, fromClause, isOrderBy));
-        switch (expression.functionName) {
+        const argsEvaluated = args.map(arg => evaluateExpression(tables, arg, row, tableColumns, selectExpressions, fromClause, isOrderBy));
+        switch (functionName) {
             case 'ABS':
-                if (args.length > 1) {
-                    throw new ValidationError(`Too many arguments for ABS, expected 1 but got ${args.length}`);
-                } else if (!isNumeric(args[0]) && args[0] !== null) {
-                    throw new ValidationError(`Invalid argument type for ABS: ${typeof args[0]}. Must be numeric.`);
+                if (argsEvaluated.length > 1) {
+                    throw new ValidationError(`Too many arguments for ABS, expected 1 but got ${argsEvaluated.length}`);
                 }
-                if (args[0] === null) return null;
-                return isDecimal(args[0]) ? args[0].abs() : Math.abs(args[0]);
+                if (argsEvaluated[0] === null) return null;
+                if (!isNumeric(argsEvaluated[0])) throw new ValidationError(`Invalid argument type for ABS: ${typeof argsEvaluated[0]}. Must be numeric.`);
+                return isDecimal(argsEvaluated[0]) ? argsEvaluated[0].abs() : Math.abs(argsEvaluated[0]);
             case 'MOD':
-                if (args.length !== 2) {
-                    throw new ValidationError(`Invalid number of arguments for MOD, expected 2 but got ${args.length}`);
-                }
-                if (!isNumeric(args[0]) && args[0] !== null || !isNumeric(args[1]) && args[1] !== null) {
-                    throw new ValidationError(`Invalid argument types for MOD: ${typeof args[0]} and ${typeof args[1]}. Both must be numeric.`);
-                }
-                if (args[0] === null || args[1] === null) return null;
-                if (isDecimal(args[0]) || isDecimal(args[1])) {
-                    const decA = toDecimal(args[0]);
-                    const decB = toDecimal(args[1]);
+                if (argsEvaluated.length !== 2) throw new ValidationError(`Invalid number of arguments for MOD, expected 2 but got ${argsEvaluated.length}`);
+                if (argsEvaluated[0] === null || argsEvaluated[1] === null) return null;
+                if (!isNumeric(argsEvaluated[0]) || !isNumeric(argsEvaluated[1])) throw new ValidationError('MOD requires numeric values');
+                if (isDecimal(argsEvaluated[0]) || isDecimal(argsEvaluated[1])) {
+                    const decB = toDecimal(argsEvaluated[1]);
                     if (decB.isZero()) throw new DivisionByZeroError();
-                    return decA.mod(decB);
+                    return toDecimal(argsEvaluated[0]).mod(decB);
                 }
-                if (args[1] === 0) throw new DivisionByZeroError();
-                return args[0] % args[1];
+                if (argsEvaluated[1] === 0) throw new DivisionByZeroError();
+                return argsEvaluated[0] % argsEvaluated[1];
+            case 'LENGTH':
+            case 'CHAR_LENGTH':
+            case 'CHARACTER_LENGTH':
+                return argsEvaluated[0] === null ? null : String(argsEvaluated[0]).length;
+            case 'UPPER':
+                return argsEvaluated[0] === null ? null : String(argsEvaluated[0]).toUpperCase();
+            case 'LOWER':
+                return argsEvaluated[0] === null ? null : String(argsEvaluated[0]).toLowerCase();
             default:
-                throw new Error(`Unknown function: ${expression.functionName}`);
+                throw new Error(`Unknown function: ${functionName}`);
         }
+    }
+    if (expression.type === 'BoundStar') {
+        return null; // Should usually be handled by COUNT logic
     }
 
     throw new Error(`Unknown expression type: ${expression.type}`);

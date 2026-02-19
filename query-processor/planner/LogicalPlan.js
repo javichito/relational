@@ -1,0 +1,125 @@
+
+/**
+ * Base class for all logical plan nodes.
+ */
+export class LogicalNode {
+    constructor(type, children = []) {
+        this.type = type;
+        this.children = children;
+    }
+
+    /**
+     * Returns a string representation of the node.
+     */
+    toString() {
+        return `${this.type}`;
+    }
+
+    /**
+     * Pretty prints the plan tree.
+     */
+    explain(indent = '') {
+        let result = `${indent}${this.toString()}\n`;
+        for (const child of this.children) {
+            result += child.explain(indent + '  ');
+        }
+        return result;
+    }
+}
+
+export class LogicalProject extends LogicalNode {
+    constructor(input, projections) {
+        super('LogicalProject', [input]);
+        this.projections = projections; // List of BoundExpressions
+    }
+
+    toString() {
+        return `LogicalProject [${this.projections.map(p => p.alias || p.toString()).join(', ')}]`;
+    }
+}
+
+export class LogicalFilter extends LogicalNode {
+    constructor(input, condition) {
+        super('LogicalFilter', [input]);
+        this.condition = condition; // BoundExpression
+    }
+
+    toString() {
+        return `LogicalFilter [${this.condition}]`;
+    }
+}
+
+export class LogicalScan extends LogicalNode {
+    constructor(tableName, alias, tableDescriptor) {
+        super('LogicalScan', []);
+        this.tableName = tableName;
+        this.alias = alias;
+        this.tableDescriptor = tableDescriptor;
+    }
+
+    toString() {
+        return `LogicalScan [${this.tableName} AS ${this.alias}]`;
+    }
+}
+
+export class LogicalJoin extends LogicalNode {
+    constructor(left, right, joinType, condition) {
+        super('LogicalJoin', [left, right]);
+        this.joinType = joinType;
+        this.condition = condition;
+    }
+
+    toString() {
+        return `LogicalJoin ${this.joinType} [${this.condition}]`;
+    }
+}
+
+export class LogicalLimit extends LogicalNode {
+    constructor(input, limit, offset) {
+        super('LogicalLimit', [input]);
+        this.limit = limit;
+        this.offset = offset;
+    }
+
+    toString() {
+        return `LogicalLimit [LIMIT: ${this.limit}, OFFSET: ${this.offset}]`;
+    }
+}
+
+export class LogicalSort extends LogicalNode {
+    constructor(input, sortExpressions) {
+        super('LogicalSort', [input]);
+        this.sortExpressions = sortExpressions; // Array of { expression, direction }
+    }
+
+    toString() {
+        return `LogicalSort [${this.sortExpressions.map(s => `${s.expression} ${s.direction}`).join(', ')}]`;
+    }
+}
+
+export class LogicalInsert extends LogicalNode {
+    constructor(table, values) {
+        super('LogicalInsert', []);
+        this.table = table;
+        this.values = values;
+    }
+}
+
+export class LogicalUpdate extends LogicalNode {
+    constructor(table, updates, where, from) {
+        super('LogicalUpdate', []);
+        this.table = table;
+        this.updates = updates;
+        this.where = where;
+        this.from = from;
+    }
+}
+
+export class LogicalDelete extends LogicalNode {
+    constructor(table, where, using) {
+        super('LogicalDelete', []);
+        this.table = table;
+        this.where = where;
+        this.using = using;
+    }
+}

@@ -1,0 +1,244 @@
+
+import ValidationError from '../../execution-engine/errors/ValidationError.js';
+import * as TypeSystem from './TypeSystem.js';
+
+/**
+ * ExpressionBinder transforms AST expressions into BoundNodes.
+ */
+export class ExpressionBinder {
+    /**
+     * Bind an AST expression to a bound representation.
+     * @param {Object} expr - AST expression node.
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context.
+     * @param {Map} [aliases] - Optional select aliases for resolution.
+     * @returns {Object} BoundExpression.
+     */
+    bindExpression(expr, context, aliases = null) {
+        if (!expr) return null;
+
+        if (expr.type === 'ASTERISK' || (expr.type === 'SELECT_EXPRESSION' && expr.expression.type === 'ASTERISK')) {
+            return { type: 'BoundStar', dataType: 'NULL' };
+        }
+
+        if (expr.type === 'SELECT_EXPRESSION') {
+            return this.bindExpression(expr.expression, context, aliases);
+        }
+
+        if (expr.type === 'LITERAL') {
+            const val = expr.value;
+            let type = expr.dataType;
+            if (typeof val === 'bigint') type = 'BIGINT';
+            else if (type === 'NUMBER') type = 'INTEGER';
+
+            return {
+                type: 'BoundLiteral',
+                dataType: type,
+                value: val
+            };
+        }
+
+        if (expr.type === 'TYPED_LITERAL') {
+            return {
+                type: 'BoundLiteral',
+                dataType: expr.dataType,
+                value: expr.value
+            };
+        }
+
+        if (expr.type === 'IDENTIFIER') {
+            if (aliases && aliases.has(expr.value.toLowerCase())) {
+                return aliases.get(expr.value.toLowerCase());
+            }
+
+            const { table, column, alias } = context.resolveColumn(expr.value);
+            return {
+                type: 'BoundColumn',
+                column: column.name,
+                table: alias || table.name,
+                dataType: column.dataType
+            };
+        }
+
+        if (expr.type === 'SCOPED_IDENTIFIER') {
+            const { table, column, alias } = context.resolveColumn(expr.attribute, expr.table);
+            return {
+                type: 'BoundColumn',
+                column: column.name,
+                table: alias || table.name,
+                dataType: column.dataType
+            };
+        }
+
+        if (expr.type === 'BINARY_EXPRESSION') {
+            return this.bindBinaryExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'UNARY_EXPRESSION') {
+            return this.bindUnaryExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'FUNCTION_CALL') {
+            return this.bindFunctionCall(expr, context, aliases);
+        }
+
+        return expr;
+    }
+
+    bindBinaryExpression(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const right = this.bindExpression(expr.right, context, aliases);
+
+        const booleanOps = [
+            '=', '<>', '<', '>', '<=', '>=',
+            'EQUAL', 'NOT_EQUAL', 'LESS_THAN', 'MORE_THAN', 'LESS_THAN_OR_EQUAL', 'GREATER_THAN_OR_EQUAL'
+        ];
+        const numericOps = ['+', '-', '*', '/', 'PLUS', 'MINUS', 'MULTIPLY', 'DIVIDE'];
+        const logicalOps = ['AND', 'OR'];
+
+        let dataType = 'UNKNOWN';
+
+        if (logicalOps.includes(expr.operator)) {
+            if (!TypeSystem.isBoolean(left.dataType) && left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`Invalid operand type for ${expr.operator}: ${left.dataType}. Must be BOOLEAN.`);
+            }
+            if (!TypeSystem.isBoolean(right.dataType) && right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`Invalid operand type for ${expr.operator}: ${right.dataType}. Must be BOOLEAN.`);
+            }
+            dataType = 'BOOLEAN';
+        } else if (numericOps.includes(expr.operator)) {
+            if (!TypeSystem.isNumeric(left.dataType) || !TypeSystem.isNumeric(right.dataType)) {
+                if ((left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') &&
+                    (right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN')) {
+                    throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}. Both must be numeric.`);
+                }
+            }
+            dataType = this.promoteNumericTypes(left.dataType, right.dataType);
+        } else if (booleanOps.includes(expr.operator)) {
+            if (left.dataType === 'UNKNOWN' || right.dataType === 'UNKNOWN' || left.dataType === 'NULL' || right.dataType === 'NULL') {
+                dataType = 'BOOLEAN';
+            } else if (TypeSystem.isNumeric(left.dataType) && TypeSystem.isNumeric(right.dataType)) {
+                dataType = 'BOOLEAN';
+            } else if (TypeSystem.isBoolean(left.dataType) && TypeSystem.isBoolean(right.dataType)) {
+                dataType = 'BOOLEAN';
+            } else if (TypeSystem.isText(left.dataType) && TypeSystem.isText(right.dataType)) {
+                dataType = 'BOOLEAN';
+            } else if (TypeSystem.isTemporal(left.dataType) && TypeSystem.isTemporal(right.dataType)) {
+                if (left.dataType !== right.dataType) {
+                    throw new ValidationError(`Cannot compare ${left.dataType} with ${right.dataType}`);
+                }
+                dataType = 'BOOLEAN';
+            } else if (left.dataType === right.dataType) {
+                dataType = 'BOOLEAN';
+            } else {
+                throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}`);
+            }
+        }
+
+        return {
+            type: 'BoundBinaryExpression',
+            operator: expr.operator,
+            left,
+            right,
+            dataType
+        };
+    }
+
+    bindUnaryExpression(expr, context, aliases) {
+        const right = this.bindExpression(expr.right, context, aliases);
+        let dataType = right.dataType;
+
+        if (expr.operator === 'NOT') {
+            if (!TypeSystem.isBoolean(right.dataType) && right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`Invalid operand type for NOT: ${right.dataType}. Must be BOOLEAN.`);
+            }
+            dataType = 'BOOLEAN';
+        } else if (['-', '+', 'MINUS', 'PLUS'].includes(expr.operator)) {
+            if (!TypeSystem.isNumeric(right.dataType) && right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`Invalid operand type for unary ${expr.operator}: ${right.dataType}. Must be numeric.`);
+            }
+        }
+
+        return {
+            type: 'BoundUnaryExpression',
+            operator: expr.operator,
+            right,
+            dataType
+        };
+    }
+
+    bindFunctionCall(expr, context, aliases) {
+        const args = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
+        const funcName = expr.functionName.toUpperCase();
+        const argTypes = args.map(a => a.dataType);
+
+        const dataType = TypeSystem.inferFunctionReturnType(funcName, argTypes);
+        const isAgg = ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(funcName);
+
+        if (isAgg) {
+            if (args.some(arg => this.hasAggregates(arg))) {
+                throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain aggregate function calls`);
+            }
+        }
+
+        return {
+            type: 'BoundFunction',
+            name: expr.functionName,
+            args,
+            dataType,
+            isAggregate: isAgg
+        };
+    }
+
+    promoteNumericTypes(leftType, rightType) {
+        if (leftType === 'DOUBLE PRECISION' || rightType === 'DOUBLE PRECISION') return 'DOUBLE PRECISION';
+        if (leftType === 'REAL' || rightType === 'REAL') return 'REAL';
+        if (['NUMERIC', 'DECIMAL'].includes(leftType) || ['NUMERIC', 'DECIMAL'].includes(rightType)) return 'NUMERIC';
+        if (leftType === 'BIGINT' || rightType === 'BIGINT') return 'BIGINT';
+        return 'INTEGER';
+    }
+
+    hasAggregates(expr) {
+        if (!expr) return false;
+        if (expr.type === 'BoundFunction' && expr.isAggregate) return true;
+
+        if (expr.left && this.hasAggregates(expr.left)) return true;
+        if (expr.right && this.hasAggregates(expr.right)) return true;
+        if (expr.args && expr.args.some(arg => this.hasAggregates(arg))) return true;
+
+        return false;
+    }
+
+    /**
+     * Structural equality check for bound expression trees.
+     * @param {Object} a - First bound expression
+     * @param {Object} b - Second bound expression
+     * @returns {boolean}
+     */
+    areBoundExpressionsEqual(a, b) {
+        if (!a || !b) return a === b;
+        if (a.type !== b.type) return false;
+
+        if (a.type === 'BoundColumn') {
+            return a.column?.toLowerCase() === b.column?.toLowerCase() &&
+                a.table?.toLowerCase() === b.table?.toLowerCase();
+        }
+        if (a.type === 'BoundLiteral') {
+            return a.value === b.value && a.dataType === b.dataType;
+        }
+        if (a.type === 'BoundBinaryExpression') {
+            return a.operator === b.operator &&
+                this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundExpressionsEqual(a.right, b.right);
+        }
+        if (a.type === 'BoundUnaryExpression') {
+            return a.operator === b.operator &&
+                this.areBoundExpressionsEqual(a.right, b.right);
+        }
+        if (a.type === 'BoundFunction') {
+            return a.name?.toUpperCase() === b.name?.toUpperCase() &&
+                a.args.length === b.args.length &&
+                a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
+        }
+        return false;
+    }
+}
