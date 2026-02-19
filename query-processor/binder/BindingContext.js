@@ -38,7 +38,12 @@ export class BindingContext {
             return this.tables.get(normalizedName);
         }
         if (this.parent) {
-            return this.parent.resolveTable(name);
+            if (typeof this.parent.resolveTable === 'function') {
+                return this.parent.resolveTable(name);
+            }
+            if (typeof this.parent.getTable === 'function') {
+                return this.parent.getTable(name);
+            }
         }
         return null;
     }
@@ -79,7 +84,7 @@ export class BindingContext {
 
         if (match) return match;
 
-        if (this.parent) {
+        if (this.parent && typeof this.parent.resolveColumn === 'function') {
             return this.parent.resolveColumn(columnName);
         }
 
@@ -100,10 +105,9 @@ export class BindingContext {
             const table = this.tables.get(normalizedAlias);
 
             if (!table) {
-                // If not found in local scope, check parent? 
-                // Standard SQL: table.* usually refers to tables in the FROM clause of the current query.
-                // But let's check parent just in case of weird scoping, though unlikely for * expansion.
-                if (this.parent) return this.parent.getAllColumns(targetTableAlias);
+                if (this.parent && typeof this.parent.getAllColumns === 'function') {
+                    return this.parent.getAllColumns(targetTableAlias);
+                }
                 throw new ValidationError(`Unknown table: ${targetTableAlias}`);
             }
 

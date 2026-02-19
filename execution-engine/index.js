@@ -1420,7 +1420,7 @@ export default async (ast, session = null) => {
         if (fromClause) {
             const { columns, iterator } = await processFromClause(fromClause, tables, lsm);
 
-            const selectExpressions = isBoundSelect ? target.columns : [];
+            const selectExpressions = isBoundSelect ? target.selectList : [];
             if (!isBoundSelect) {
                 const rawSelectExpressions = ast.columns || [];
                 for (const exp of rawSelectExpressions) {
@@ -1555,7 +1555,9 @@ export default async (ast, session = null) => {
             }).join(', ');
 
             const columnNames = selectExpressions.map(exp => {
-                if (exp.alias) return exp.alias;
+                if (exp.alias) {
+                    return typeof exp.alias === 'object' ? exp.alias.value : exp.alias;
+                }
                 const inner = exp.boundExpression || exp.expression;
                 return inner.attribute || inner.name || inner.column || inner.value || 'column';
             });
@@ -1573,10 +1575,14 @@ export default async (ast, session = null) => {
             return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
         } else {
             // NO FROM CLAUSE (SELECT 1)
-            const selectExpressions = isBoundSelect ? target.columns : (ast.columns || []);
+            const selectExpressions = isBoundSelect ? target.selectList : (ast.columns || []);
             const values = selectExpressions.map(se => evaluateExpression(tables, se.boundExpression || se.expression));
 
-            const columnNames = selectExpressions.map(exp => exp.alias || 'column');
+            const columnNames = selectExpressions.map(exp => {
+                const alias = exp.alias;
+                if (!alias) return 'column';
+                return typeof alias === 'object' ? alias.value : alias;
+            });
             const colNamesStr = columnNames.map(name => `"${name}"`).join(', ');
 
             const result = values.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))).join(', ');

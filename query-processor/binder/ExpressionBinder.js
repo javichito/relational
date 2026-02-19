@@ -207,4 +207,38 @@ export class ExpressionBinder {
 
         return false;
     }
+
+    /**
+     * Structural equality check for bound expression trees.
+     * @param {Object} a - First bound expression
+     * @param {Object} b - Second bound expression
+     * @returns {boolean}
+     */
+    areBoundExpressionsEqual(a, b) {
+        if (!a || !b) return a === b;
+        if (a.type !== b.type) return false;
+
+        if (a.type === 'BoundColumn') {
+            return a.column?.toLowerCase() === b.column?.toLowerCase() &&
+                a.table?.toLowerCase() === b.table?.toLowerCase();
+        }
+        if (a.type === 'BoundLiteral') {
+            return a.value === b.value && a.dataType === b.dataType;
+        }
+        if (a.type === 'BoundBinaryExpression') {
+            return a.operator === b.operator &&
+                this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundExpressionsEqual(a.right, b.right);
+        }
+        if (a.type === 'BoundUnaryExpression') {
+            return a.operator === b.operator &&
+                this.areBoundExpressionsEqual(a.right, b.right);
+        }
+        if (a.type === 'BoundFunction') {
+            return a.name?.toUpperCase() === b.name?.toUpperCase() &&
+                a.args.length === b.args.length &&
+                a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
+        }
+        return false;
+    }
 }

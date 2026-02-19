@@ -19,12 +19,16 @@ export class Binder {
 
         switch (ast.type) {
             case 'SELECT':
+            case 'SELECT_STATEMENT':
                 return this.bindSelect(ast);
             case 'INSERT':
+            case 'INSERT_STATEMENT':
                 return this.bindInsert(ast);
             case 'UPDATE':
+            case 'UPDATE_STATEMENT':
                 return this.bindUpdate(ast);
             case 'DELETE':
+            case 'DELETE_STATEMENT':
                 return this.bindDelete(ast);
             default:
                 // For DDL or unsupported types, pass AST as-is
@@ -45,28 +49,64 @@ export class Binder {
         const selectAliases = new Map();
 
         // 3. Bind SELECT list
-        const boundSelectList = node.columns.map(col => {
-            const boundExpr = this.expressionBinder.bindExpression(col.expression, context);
-
-            const result = {
-                type: 'BoundSelectExpression',
-                expression: col.expression,
-                boundExpression: boundExpr,
-                alias: col.alias ? col.alias.value : null
-            };
-
-            if (result.alias) {
-                selectAliases.set(result.alias.toLowerCase(), boundExpr);
+        const boundSelectList = [];
+        for (const col of node.columns) {
+            const expr = col.expression;
+            if (expr.type === 'ASTERISK') {
+                const expanded = context.getAllColumns();
+                expanded.forEach(c => {
+                    boundSelectList.push({
+                        type: 'BoundSelectExpression',
+                        expression: expr,
+                        boundExpression: {
+                            type: 'BoundColumn',
+                            column: c.column,
+                            table: c.table,
+                            dataType: c.dataType
+                        },
+                        alias: null
+                    });
+                });
+            } else if (expr.type === 'QUALIFIED_ASTERISK') {
+                const expanded = context.getAllColumns(expr.table);
+                expanded.forEach(c => {
+                    boundSelectList.push({
+                        type: 'BoundSelectExpression',
+                        expression: expr,
+                        boundExpression: {
+                            type: 'BoundColumn',
+                            column: c.column,
+                            table: c.table,
+                            dataType: c.dataType
+                        },
+                        alias: null
+                    });
+                });
+            } else {
+                const boundExpr = this.expressionBinder.bindExpression(expr, context);
+                const result = {
+                    type: 'BoundSelectExpression',
+                    expression: expr,
+                    boundExpression: boundExpr,
+                    alias: col.alias ? col.alias.value : null
+                };
+                if (result.alias) {
+                    selectAliases.set(result.alias.toLowerCase(), boundExpr);
+                }
+                boundSelectList.push(result);
             }
-            return result;
-        });
+        }
 
         // 4. Bind WHERE
         let boundWhere = null;
         if (node.where) {
-            boundWhere = this.expressionBinder.bindExpression(node.where, context);
+            const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
             if (!TypeSystem.isBoolean(boundWhere.dataType) && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`);
+            }
+            if (this.expressionBinder.hasAggregates(boundWhere)) {
+                throw new ValidationError('Aggregate functions are not allowed in WHERE');
             }
         }
 
@@ -81,7 +121,8 @@ export class Binder {
         // 6. Bind HAVING
         let boundHaving = null;
         if (node.having) {
-            boundHaving = this.expressionBinder.bindExpression(node.having, context);
+            const havingExpr = node.having.type === 'HAVING_CLAUSE' ? node.having.expression : node.having;
+            boundHaving = this.expressionBinder.bindExpression(havingExpr, context);
             if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`);
             }
@@ -93,9 +134,10 @@ export class Binder {
         // 8. Bind ORDER BY (can reference aliases)
         let boundOrderBy = null;
         if (node.orderBy) {
-            boundOrderBy = node.orderBy.map(item => ({
+            const orderItems = node.orderBy.type === 'ORDER_BY_CLAUSE' ? node.orderBy.orderByExpressions : node.orderBy;
+            boundOrderBy = orderItems.map(item => ({
                 expression: this.expressionBinder.bindExpression(item.expression, context, selectAliases),
-                direction: item.direction
+                direction: item.direction || item.order || 'ASC'
             }));
         }
 
@@ -156,10 +198,13 @@ export class Binder {
 
     bindUpdate(node) {
         const context = new BindingContext(this.catalog);
-        const table = this.catalog.getTable(node.tableName);
-        if (!table) throw new ValidationError(`Table ${node.tableName} doesn't exist`);
+        const tableRef = typeof node.table === 'string' ? { tableName: node.table } : (node.table || {});
+        const name = node.tableName || tableRef.tableName;
+        const alias = tableRef.alias || null;
+        const table = this.catalog.getTable(name);
+        if (!table) throw new ValidationError(`Table ${name} doesn't exist`);
 
-        context.addTable(table);
+        context.registerTable(alias || name, table);
 
         // Bind FROM/JOIN if exists (for UPDATE ... FROM)
         let boundFrom = null;
@@ -175,29 +220,46 @@ export class Binder {
                 throw new ValidationError(`Column ${column.name} expects ${column.dataType}, but got ${value.dataType}`);
             }
 
-            return { column, value };
+            return { column: column.name, value };
         });
 
         let boundWhere = null;
         if (node.where) {
-            boundWhere = this.expressionBinder.bindExpression(node.where, context);
+            const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+        }
+
+        let boundReturning = null;
+        if (node.returning) {
+            boundReturning = node.returning.map(r => {
+                const expr = r.type === 'SELECT_EXPRESSION' ? r.expression : r;
+                const aliasValue = r.alias ? (typeof r.alias === 'string' ? r.alias : r.alias.value) : null;
+                return {
+                    boundExpression: this.expressionBinder.bindExpression(expr, context),
+                    alias: aliasValue
+                };
+            });
         }
 
         return {
             type: 'BoundUpdate',
-            table: node.tableName,
+            table: name,
             updates,
             where: boundWhere,
-            from: boundFrom
+            from: boundFrom,
+            returning: boundReturning
         };
     }
 
     bindDelete(node) {
         const context = new BindingContext(this.catalog);
-        const table = this.catalog.getTable(node.tableName);
-        if (!table) throw new ValidationError(`Table ${node.tableName} doesn't exist`);
+        const tableRef = typeof node.table === 'string' ? { tableName: node.table } : (node.table || {});
+        const name = node.tableName || tableRef.tableName;
+        const alias = tableRef.alias || null;
+        const table = this.catalog.getTable(name);
+        if (!table) throw new ValidationError(`Table ${name} doesn't exist`);
 
-        context.addTable(table);
+        context.registerTable(alias || name, table);
 
         let boundUsing = null;
         if (node.using) {
@@ -206,24 +268,42 @@ export class Binder {
 
         let boundWhere = null;
         if (node.where) {
-            boundWhere = this.expressionBinder.bindExpression(node.where, context);
+            const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+        }
+
+        let boundReturning = null;
+        if (node.returning) {
+            boundReturning = node.returning.map(r => {
+                const expr = r.type === 'SELECT_EXPRESSION' ? r.expression : r;
+                const aliasValue = r.alias ? (typeof r.alias === 'string' ? r.alias : r.alias.value) : null;
+                return {
+                    boundExpression: this.expressionBinder.bindExpression(expr, context),
+                    alias: aliasValue
+                };
+            });
         }
 
         return {
             type: 'BoundDelete',
-            table: node.tableName,
+            table: name,
             where: boundWhere,
-            using: boundUsing
+            using: boundUsing,
+            returning: boundReturning
         };
     }
 
     bindFrom(node, context) {
         if (!node) return null;
 
+        if (node.type === 'FROM_CLAUSE') {
+            return this.bindFrom(node.from, context);
+        }
+
         if (node.type === 'TABLE_REFERENCE') {
             const table = this.catalog.getTable(node.tableName);
             if (!table) throw new ValidationError(`Table ${node.tableName} doesn't exist`);
-            context.addTable(table, node.alias);
+            context.registerTable(node.alias || node.tableName, table);
             return {
                 type: 'BoundTable',
                 table: node.tableName,
@@ -240,8 +320,10 @@ export class Binder {
             if (node.condition) {
                 if (node.condition.type === 'ON_CONDITION') {
                     condition = this.expressionBinder.bindExpression(node.condition.expression, context);
+                    if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
+                        throw new ValidationError(`JOIN condition must be a boolean expression, but got ${condition.dataType}`);
+                    }
                 } else {
-                    // TODO: handle USING/NATURAL
                     condition = node.condition;
                 }
             }
