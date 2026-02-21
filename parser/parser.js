@@ -1078,10 +1078,31 @@ export default class Parser {
         return { type: 'DESCRIBE_STATEMENT', tableName };
     }
 
+    parseExplainStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EXPLAIN
+
+        let analyze = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ANALYZE') {
+            analyze = true;
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+
+        let statement;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+            statement = this.parseSelectStatement();
+        } else {
+            throw new Error(`Parse error: EXPLAIN only supports SELECT statements, got ${this.currentToken.value}`);
+        }
+
+        return { type: 'EXPLAIN_STATEMENT', analyze, statement };
+    }
+
     parse() {
         let ast = null;
 
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'EXPLAIN') {
+            ast = this.parseExplainStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
             ast = this.parseSelectStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CREATE') {
             ast = this.parseCreateStatement();

@@ -30,6 +30,12 @@ export class Binder {
             case 'DELETE':
             case 'DELETE_STATEMENT':
                 return this.bindDelete(ast);
+            case 'EXPLAIN_STATEMENT':
+                return {
+                    type: 'EXPLAIN_STATEMENT',
+                    analyze: ast.analyze,
+                    statement: this.bind(ast.statement)
+                };
             default:
                 // For DDL or unsupported types, pass AST as-is
                 return ast;

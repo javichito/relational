@@ -1413,6 +1413,19 @@ export default async (ast, session = null) => {
         const colTypesStr = result.columnTypes.map(t => `"${t}"`).join(', ');
         return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
+    } else if (ast.type === 'EXPLAIN_STATEMENT' || (boundNode && boundNode.type === 'EXPLAIN_STATEMENT')) {
+        const target = (boundNode && boundNode.type === 'EXPLAIN_STATEMENT') ? boundNode : ast;
+        const innerBound = target.statement;
+
+        if (!innerBound || innerBound.type !== 'BoundSelect') {
+            throw new ValidationError('EXPLAIN currently only supports SELECT statements');
+        }
+
+        if (target.analyze) {
+            return await planExecutor.explainAnalyzeSelect(innerBound);
+        }
+        return planExecutor.explainSelect(innerBound);
+
     } else if (ast.type === 'SELECT_STATEMENT' || (boundNode && boundNode.type === 'BoundSelect')) {
         const isBoundSelect = boundNode && boundNode.type === 'BoundSelect';
         if (isBoundSelect) {
