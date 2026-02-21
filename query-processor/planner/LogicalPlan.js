@@ -97,6 +97,19 @@ export class LogicalSort extends LogicalNode {
     }
 }
 
+export class LogicalAggregate extends LogicalNode {
+    constructor(input, groupByExprs, havingExpr, hasAggregates) {
+        super('LogicalAggregate', [input]);
+        this.groupByExprs = groupByExprs;
+        this.havingExpr = havingExpr;
+        this.hasAggregates = hasAggregates;
+    }
+
+    toString() {
+        return `LogicalAggregate [GROUP BY: ${this.groupByExprs ? this.groupByExprs.length + ' exprs' : 'none'}]`;
+    }
+}
+
 export class LogicalInsert extends LogicalNode {
     constructor(table, values) {
         super('LogicalInsert', []);

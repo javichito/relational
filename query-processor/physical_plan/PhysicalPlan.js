@@ -1,4 +1,7 @@
 
+import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import { fromStorageRow, compareValues } from '../../execution-engine/ValueUtils.js';
+
 /**
  * Base class for all physical plan nodes.
  */
@@ -22,6 +25,11 @@ export class PhysicalNode {
     toString() {
         return `${this.type}`;
     }
+
+    // eslint-disable-next-line require-yield -- Abstract base: subclasses override with real yields
+    async *execute(_ctx) {
+        throw new Error(`${this.type} does not implement execute()`);
+    }
 }
 
 export class PhysicalSeqScan extends PhysicalNode {
@@ -34,6 +42,12 @@ export class PhysicalSeqScan extends PhysicalNode {
 
     toString() {
         return `SeqScan [${this.tableName} AS ${this.alias}]`;
+    }
+
+    async *execute(ctx) {
+        for await (const entry of ctx.lsm.scan(`row:${this.tableName}:`, `row:${this.tableName}:~`)) {
+            yield fromStorageRow(entry.value);
+        }
     }
 }
 
@@ -50,12 +64,26 @@ export class PhysicalIndexScan extends PhysicalNode {
     toString() {
         return `IndexScan [${this.tableName} AS ${this.alias} USE INDEX ${this.indexName} COND ${this.condition}]`;
     }
+
+    // eslint-disable-next-line require-yield -- Throws before yielding; implementation pending
+    async *execute(_ctx) {
+        throw new Error('PhysicalIndexScan.execute() not yet implemented');
+    }
 }
 
 export class PhysicalFilter extends PhysicalNode {
     constructor(input, condition) {
         super('PhysicalFilter', [input]);
         this.condition = condition;
+    }
+
+    async *execute(ctx) {
+        for await (const row of this.children[0].execute(ctx)) {
+            const conditionValue = evaluateExpression(
+                ctx.tables, this.condition, row, ctx.columns, ctx.selectExpressions, ctx.fromClause
+            );
+            if (conditionValue) yield row;
+        }
     }
 }
 
@@ -64,6 +92,15 @@ export class PhysicalProject extends PhysicalNode {
         super('PhysicalProject', [input]);
         this.projections = projections;
     }
+
+    async *execute(ctx) {
+        for await (const row of this.children[0].execute(ctx)) {
+            const projected = this.projections.map(exp =>
+                evaluateExpression(ctx.tables, exp.boundExpression || exp.expression, row, ctx.columns, ctx.selectExpressions, ctx.fromClause)
+            );
+            yield { _projected: projected, _sourceRow: row };
+        }
+    }
 }
 
 export class PhysicalNestedLoopJoin extends PhysicalNode {
@@ -71,6 +108,78 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
         super('PhysicalNestedLoopJoin', [left, right]);
         this.condition = condition;
         this.joinType = joinType;
+    }
+
+    async *execute(ctx) {
+        const [leftChild, rightChild] = this.children;
+
+        // Materialize right side for nested-loop
+        const rightRows = [];
+        for await (const r of rightChild.execute(ctx)) {
+            rightRows.push(r);
+        }
+
+        const matchedRightIndices = new Set();
+        const joinNode = ctx.fromClause?.from || ctx.fromClause;
+
+        // Determine keys for combined row construction
+        const leftKey = joinNode?.left?.alias || joinNode?.left?.table || joinNode?.left?.tableName ||
+            leftChild.alias || leftChild.tableName;
+        const rightKey = joinNode?.right?.alias || joinNode?.right?.table || joinNode?.right?.tableName ||
+            rightChild.alias || rightChild.tableName;
+
+        for await (const leftRow of leftChild.execute(ctx)) {
+            let matchFound = false;
+
+            for (let i = 0; i < rightRows.length; i++) {
+                const rightRow = rightRows[i];
+                const combinedRow = { [leftKey]: leftRow, [rightKey]: rightRow };
+
+                let conditionResult = false;
+                if (this.condition) {
+                    if (this.condition.type === 'BoundJoinCondition') {
+                        // USING or NATURAL (resolved columns)
+                        const leftCols = ctx.leftColumns || [];
+                        const rightCols = ctx.rightColumns || [];
+                        conditionResult = this.condition.columns.every(colName => {
+                            const leftColIndex = leftCols.findIndex(c => c.name.toLowerCase() === colName.toLowerCase());
+                            const rightColIndex = rightCols.findIndex(c => c.name.toLowerCase() === colName.toLowerCase());
+                            return combinedRow[leftKey][leftColIndex] === combinedRow[rightKey][rightColIndex];
+                        });
+                    } else {
+                        conditionResult = evaluateExpression(
+                            ctx.tables, this.condition, combinedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                        );
+                    }
+                } else {
+                    // Cartesian product (CROSS JOIN)
+                    conditionResult = true;
+                }
+
+                if (conditionResult) {
+                    yield combinedRow;
+                    matchFound = true;
+                    matchedRightIndices.add(i);
+                }
+            }
+
+            if (!matchFound) {
+                if (this.joinType === 'LEFT' || this.joinType === 'FULL') {
+                    const nullRightRow = new Array(ctx.rightColumnCount || 0).fill(null);
+                    yield { [leftKey]: leftRow, [rightKey]: nullRightRow };
+                }
+            }
+        }
+
+        // RIGHT / FULL: unmatched right rows
+        if (this.joinType === 'RIGHT' || this.joinType === 'FULL') {
+            for (let i = 0; i < rightRows.length; i++) {
+                if (!matchedRightIndices.has(i)) {
+                    const nullLeftRow = new Array(ctx.leftColumnCount || 0).fill(null);
+                    yield { [leftKey]: nullLeftRow, [rightKey]: rightRows[i] };
+                }
+            }
+        }
     }
 }
 
@@ -88,6 +197,31 @@ export class PhysicalSort extends PhysicalNode {
         super('PhysicalSort', [input]);
         this.sortExpressions = sortExpressions;
     }
+
+    async *execute(ctx) {
+        // Buffer all rows from child
+        const rows = [];
+        for await (const row of this.children[0].execute(ctx)) {
+            rows.push(row);
+        }
+
+        rows.sort((a, b) => {
+            // Unwrap projected rows back to source for ORDER BY evaluation
+            const rowA = a._sourceRow || a;
+            const rowB = b._sourceRow || b;
+            for (const order of this.sortExpressions) {
+                const valA = evaluateExpression(ctx.tables, order.expression, rowA, ctx.columns, ctx.selectExpressions, ctx.fromClause, true);
+                const valB = evaluateExpression(ctx.tables, order.expression, rowB, ctx.columns, ctx.selectExpressions, ctx.fromClause, true);
+                const cmp = compareValues(valA, valB);
+                if (cmp !== 0) return (order.order === 'DESC' || order.direction === 'DESC') ? -cmp : cmp;
+            }
+            return 0;
+        });
+
+        for (const row of rows) {
+            yield row;
+        }
+    }
 }
 
 export class PhysicalLimit extends PhysicalNode {
@@ -95,5 +229,76 @@ export class PhysicalLimit extends PhysicalNode {
         super('PhysicalLimit', [input]);
         this.limit = limit;
         this.offset = offset;
+    }
+
+    async *execute(ctx) {
+        let offsetVal = 0;
+        if (this.offset) {
+            offsetVal = evaluateExpression(ctx.tables, this.offset, {}, [], [], ctx.fromClause);
+            if (offsetVal === null) offsetVal = 0;
+        }
+
+        let limitVal = null;
+        if (this.limit) {
+            limitVal = evaluateExpression(ctx.tables, this.limit, {}, [], [], ctx.fromClause);
+        }
+
+        let index = 0;
+        let yielded = 0;
+        for await (const row of this.children[0].execute(ctx)) {
+            if (index < offsetVal) {
+                index++;
+                continue;
+            }
+            if (limitVal !== null && yielded >= limitVal) break;
+            yield row;
+            yielded++;
+            index++;
+        }
+    }
+}
+
+/**
+ * Handles GROUP BY, HAVING, and implicit aggregation (e.g. SELECT COUNT(*) FROM t).
+ */
+export class PhysicalAggregate extends PhysicalNode {
+    constructor(input, groupByExprs, havingExpr, hasAggregates) {
+        super('PhysicalAggregate', input ? [input] : []);
+        this.groupByExprs = groupByExprs;
+        this.havingExpr = havingExpr;
+        this.hasAggregates = hasAggregates;
+    }
+
+    async *execute(ctx) {
+        const groups = new Map();
+
+        for await (const row of this.children[0].execute(ctx)) {
+            let groupKey = 'SINGLE_GROUP';
+            if (this.groupByExprs) {
+                const keyValues = this.groupByExprs.map(expr =>
+                    evaluateExpression(ctx.tables, expr, row, ctx.columns, ctx.selectExpressions, ctx.fromClause)
+                );
+                groupKey = JSON.stringify(keyValues);
+            }
+            if (!groups.has(groupKey)) {
+                groups.set(groupKey, { isGroup: true, rows: [], key: groupKey });
+            }
+            groups.get(groupKey).rows.push(row);
+        }
+
+        // Empty table with no GROUP BY but aggregates → single empty group
+        if (groups.size === 0 && !this.groupByExprs && this.hasAggregates) {
+            groups.set('SINGLE_GROUP', { isGroup: true, rows: [] });
+        }
+
+        for (const group of groups.values()) {
+            if (this.havingExpr) {
+                const havingValue = evaluateExpression(
+                    ctx.tables, this.havingExpr, group, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                );
+                if (!havingValue) continue;
+            }
+            yield group;
+        }
     }
 }
