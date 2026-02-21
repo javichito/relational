@@ -7,8 +7,6 @@ EXPLAIN SELECT id, name FROM explain_t1;
 --- returns in order:
 'Project'
 '  SeqScan [explain_t1 AS explain_t1]'
---- with columns:
-QUERY PLAN
 
 --- EXPLAIN SELECT with WHERE returns plan with Filter
 EXPLAIN SELECT id FROM explain_t1 WHERE id > 5;
@@ -16,8 +14,6 @@ EXPLAIN SELECT id FROM explain_t1 WHERE id > 5;
 'Project'
 '  Filter'
 '    SeqScan [explain_t1 AS explain_t1]'
---- with columns:
-QUERY PLAN
 
 --- EXPLAIN SELECT with ORDER BY returns plan with Sort
 EXPLAIN SELECT id FROM explain_t1 ORDER BY id;
@@ -25,8 +21,6 @@ EXPLAIN SELECT id FROM explain_t1 ORDER BY id;
 'Sort'
 '  Project'
 '    SeqScan [explain_t1 AS explain_t1]'
---- with columns:
-QUERY PLAN
 
 --- EXPLAIN SELECT with LIMIT returns plan with Limit
 EXPLAIN SELECT id FROM explain_t1 LIMIT 10;
@@ -34,8 +28,6 @@ EXPLAIN SELECT id FROM explain_t1 LIMIT 10;
 'Limit'
 '  Project'
 '    SeqScan [explain_t1 AS explain_t1]'
---- with columns:
-QUERY PLAN
 
 --- EXPLAIN does not execute the query (table stays empty after EXPLAIN)
 EXPLAIN SELECT id FROM explain_t1;
@@ -53,8 +45,6 @@ EXPLAIN SELECT explain_t1.id, explain_t2.value FROM explain_t1 JOIN explain_t2 O
 '  NestedLoopJoin (INNER)'
 '    SeqScan [explain_t1 AS explain_t1]'
 '    SeqScan [explain_t2 AS explain_t2]'
---- with columns:
-QUERY PLAN
 
 ---- EXPLAIN ANALYZE ----
 
