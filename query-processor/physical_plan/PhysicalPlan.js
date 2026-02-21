@@ -41,7 +41,10 @@ export class PhysicalSeqScan extends PhysicalNode {
     }
 
     toString() {
-        return `SeqScan [${this.tableName} AS ${this.alias}]`;
+        const display = this.alias && this.alias !== this.tableName
+            ? `${this.tableName} AS ${this.alias}`
+            : this.tableName;
+        return `SeqScan [${display}]`;
     }
 
     async *execute(ctx) {
@@ -62,7 +65,10 @@ export class PhysicalIndexScan extends PhysicalNode {
     }
 
     toString() {
-        return `IndexScan [${this.tableName} AS ${this.alias} USE INDEX ${this.indexName} COND ${this.condition}]`;
+        const display = this.alias && this.alias !== this.tableName
+            ? `${this.tableName} AS ${this.alias}`
+            : this.tableName;
+        return `IndexScan [${display} USE INDEX ${this.indexName}]`;
     }
 
     // eslint-disable-next-line require-yield -- Throws before yielding; implementation pending

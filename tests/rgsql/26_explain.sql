@@ -5,28 +5,28 @@ CREATE TABLE t1(id INTEGER, name TEXT);
 EXPLAIN SELECT id, name FROM t1;
 --- returns in order:
 'Project'
-'  SeqScan [t1 AS t1]'
+'  SeqScan [t1]'
 
 --- EXPLAIN SELECT with WHERE returns plan with Filter
 EXPLAIN SELECT id FROM t1 WHERE id > 5;
 --- returns in order:
 'Project'
 '  Filter'
-'    SeqScan [t1 AS t1]'
+'    SeqScan [t1]'
 
 --- EXPLAIN SELECT with ORDER BY returns plan with Sort
 EXPLAIN SELECT id FROM t1 ORDER BY id;
 --- returns in order:
 'Sort'
 '  Project'
-'    SeqScan [t1 AS t1]'
+'    SeqScan [t1]'
 
 --- EXPLAIN SELECT with LIMIT returns plan with Limit
 EXPLAIN SELECT id FROM t1 LIMIT 10;
 --- returns in order:
 'Limit'
 '  Project'
-'    SeqScan [t1 AS t1]'
+'    SeqScan [t1]'
 
 --- EXPLAIN does not execute the query (table stays empty after EXPLAIN)
 EXPLAIN SELECT id FROM t1;
@@ -41,8 +41,8 @@ EXPLAIN SELECT t1.id, t2.value FROM t1 JOIN t2 ON t1.id = t2.id;
 --- returns in order:
 'Project'
 '  NestedLoopJoin (INNER)'
-'    SeqScan [t1 AS t1]'
-'    SeqScan [t2 AS t2]'
+'    SeqScan [t1]'
+'    SeqScan [t2]'
 
 ---- EXPLAIN ANALYZE ----
 
