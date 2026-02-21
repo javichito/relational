@@ -4,7 +4,8 @@ import {
     PhysicalProject,
     PhysicalNestedLoopJoin,
     PhysicalSort,
-    PhysicalLimit
+    PhysicalLimit,
+    PhysicalAggregate
 } from '../physical_plan/PhysicalPlan.js';
 
 /**
@@ -41,9 +42,16 @@ export class Optimizer {
             case 'LogicalLimit':
                 return new PhysicalLimit(optimizedChildren[0], logicalNode.limit, logicalNode.offset);
 
+            case 'LogicalAggregate':
+                return new PhysicalAggregate(
+                    optimizedChildren[0],
+                    logicalNode.groupByExprs,
+                    logicalNode.havingExpr,
+                    logicalNode.hasAggregates
+                );
+
             default:
                 // For nodes without physical equivalents (like DDL/Insert/etc), just pass through
-                // or handle as specific physical nodes if they exist.
                 return logicalNode;
         }
     }

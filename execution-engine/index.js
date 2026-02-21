@@ -1,13 +1,13 @@
 import { MAX_STRING_LENGTH } from "../utils/constants.js";
-import getExpressionDataType from './getExpressionDataType.js';
 
-import processFromClause from './processFromClause.js';
 import evaluateExpression from './evaluateExpression.js';
+import processFromClause from './processFromClause.js';
+import { PlanExecutor } from './PlanExecutor.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 import {
-    toStorageRow, fromStorageRow, isNumeric, isInteger, toOutputValue, getValueType,
-    compareValues, toFloat, toFloat32, toBigInt,
+    toStorageRow, fromStorageRow, isNumeric, isInteger, getValueType,
+    toFloat, toFloat32, toBigInt,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval
 } from './ValueUtils.js';
@@ -145,6 +145,7 @@ import { Binder } from '../query-processor/binder/Binder.js';
 
 const commitMutex = new Mutex();
 const binder = new Binder(catalog);
+const planExecutor = new PlanExecutor(catalog, tables, lsm);
 
 export default async (ast, session = null) => {
     // Phase 1: Semantic Analysis (Binding)
@@ -1414,190 +1415,11 @@ export default async (ast, session = null) => {
 
     } else if (ast.type === 'SELECT_STATEMENT' || (boundNode && boundNode.type === 'BoundSelect')) {
         const isBoundSelect = boundNode && boundNode.type === 'BoundSelect';
-        const target = isBoundSelect ? boundNode : ast;
-        const fromClause = target.from;
-
-        if (fromClause) {
-            const { columns, iterator } = await processFromClause(fromClause, tables, lsm);
-
-            const selectExpressions = isBoundSelect ? target.selectList : [];
-            if (!isBoundSelect) {
-                const rawSelectExpressions = ast.columns || [];
-                for (const exp of rawSelectExpressions) {
-                    if (exp.expression.type === 'ASTERISK') {
-                        columns.forEach(col => {
-                            selectExpressions.push({
-                                type: 'SELECT_EXPRESSION',
-                                expression: {
-                                    type: 'SCOPED_IDENTIFIER',
-                                    table: col.tableAlias || col.tableName,
-                                    attribute: col.name
-                                }
-                            });
-                        });
-                    } else if (exp.expression.type === 'QUALIFIED_ASTERISK') {
-                        const targetTable = exp.expression.table.toLowerCase();
-                        const matchingCols = columns.filter(col => (col.tableAlias || col.tableName).toLowerCase() === targetTable);
-                        if (matchingCols.length === 0) {
-                            throw new ValidationError(`missing FROM-clause entry for table '${exp.expression.table}'`);
-                        }
-                        matchingCols.forEach(col => {
-                            selectExpressions.push({
-                                type: 'SELECT_EXPRESSION',
-                                expression: {
-                                    type: 'QUALIFIED_ASTERISK_EXPANDED',
-                                    table: col.tableAlias || col.tableName,
-                                    attribute: col.name
-                                }
-                            });
-                        });
-                    } else {
-                        selectExpressions.push(exp);
-                    }
-                }
-            }
-
-            const selectHasAggregates = isBoundSelect ? target.hasAggregates : selectExpressions.some(exp => {
-                const checkAgg = (node) => {
-                    if (!node) return false;
-                    if (node.type === 'FUNCTION_CALL' && ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(node.functionName)) return true;
-                    if (node.arguments) return node.arguments.some(checkAgg);
-                    if (node.left) return checkAgg(node.left);
-                    if (node.right) return checkAgg(node.right);
-                    return false;
-                };
-                return checkAgg(exp.expression);
-            });
-
-            // 1. Filtering (WHERE)
-            const filteredIterator = (async function* () {
-                for await (const row of iterator) {
-                    if (target.where) {
-                        const conditionValue = evaluateExpression(tables, target.where.expression || target.where, row, columns, selectExpressions, target);
-                        if (conditionValue) yield row;
-                    } else {
-                        yield row;
-                    }
-                }
-            })();
-
-            // 2. Aggregation (GROUP BY / implicit aggregate)
-            let groupIterator = filteredIterator;
-            const groupBy = target.groupBy;
-            if (selectHasAggregates || groupBy) {
-                const groups = new Map();
-                for await (const row of filteredIterator) {
-                    let groupKey = 'SINGLE_GROUP';
-                    if (groupBy) {
-                        const groupByExprs = groupBy.groupByExpressions || groupBy;
-                        const keyValues = groupByExprs.map(expr => evaluateExpression(tables, expr, row, columns, selectExpressions, target));
-                        groupKey = JSON.stringify(keyValues);
-                    }
-                    if (!groups.has(groupKey)) {
-                        groups.set(groupKey, { isGroup: true, rows: [], key: groupKey });
-                    }
-                    groups.get(groupKey).rows.push(row);
-                }
-
-                if (groups.size === 0 && !groupBy && selectHasAggregates) {
-                    groups.set('SINGLE_GROUP', { isGroup: true, rows: [] });
-                }
-
-                groupIterator = (async function* () {
-                    for (const group of groups.values()) {
-                        if (target.having) {
-                            const havingValue = evaluateExpression(tables, target.having.expression || target.having, group, columns, selectExpressions, target);
-                            if (!havingValue) continue;
-                        }
-                        yield group;
-                    }
-                })();
-            }
-
-            // 3. Buffer Rows (for Sorting/Limiting on raw data)
-            let bufferedRows = [];
-            for await (const row of groupIterator) {
-                bufferedRows.push(row);
-            }
-
-            // 4. ORDER BY
-            if (target.orderBy) {
-                const orderByExprs = target.orderBy.orderByExpressions || target.orderBy;
-                bufferedRows.sort((a, b) => {
-                    for (const order of orderByExprs) {
-                        const valA = evaluateExpression(tables, order.expression, a, columns, selectExpressions, target, true);
-                        const valB = evaluateExpression(tables, order.expression, b, columns, selectExpressions, target, true);
-                        const cmp = compareValues(valA, valB);
-                        if (cmp !== 0) return (order.order === 'DESC' || order.direction === 'DESC') ? -cmp : cmp;
-                    }
-                    return 0;
-                });
-            }
-
-            // 5. OFFSET / LIMIT
-            if (target.offset) {
-                const offsetExpr = target.offset.expression || target.offset;
-                const offsetValue = evaluateExpression(tables, offsetExpr, {}, [], [], target);
-                bufferedRows = bufferedRows.slice(offsetValue);
-            }
-            if (target.limit) {
-                const limitExpr = target.limit.expression || target.limit;
-                const limitValue = evaluateExpression(tables, limitExpr, {}, [], [], target);
-                if (limitValue !== null) bufferedRows = bufferedRows.slice(0, limitValue);
-            }
-
-            // 6. Projection
-            const formattedRows = bufferedRows.map(row => {
-                const projectedRow = selectExpressions.map(exp =>
-                    evaluateExpression(tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, target)
-                );
-                return '[' + projectedRow.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))).join(', ') + ']';
-            }).join(', ');
-
-            const columnNames = selectExpressions.map(exp => {
-                if (exp.alias) {
-                    return typeof exp.alias === 'object' ? exp.alias.value : exp.alias;
-                }
-                const inner = exp.boundExpression || exp.expression;
-                return inner.attribute || inner.name || inner.column || inner.value || 'column';
-            });
-            const colNamesStr = columnNames.map(name => `"${name}"`).join(', ');
-
-            const columnTypes = selectExpressions.map(se => {
-                try {
-                    return getExpressionDataType(se.boundExpression || se.expression, columns, fromClause, selectExpressions, tables);
-                } catch {
-                    return 'unknown';
-                }
-            });
-            const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
-
-            return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
-        } else {
-            // NO FROM CLAUSE (SELECT 1)
-            const selectExpressions = isBoundSelect ? target.selectList : (ast.columns || []);
-            const values = selectExpressions.map(se => evaluateExpression(tables, se.boundExpression || se.expression));
-
-            const columnNames = selectExpressions.map(exp => {
-                const alias = exp.alias;
-                if (!alias) return 'column';
-                return typeof alias === 'object' ? alias.value : alias;
-            });
-            const colNamesStr = columnNames.map(name => `"${name}"`).join(', ');
-
-            const result = values.map(value => (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))).join(', ');
-
-            const columnTypes = selectExpressions.map(se => {
-                try {
-                    return getExpressionDataType(se.boundExpression || se.expression, [], null, selectExpressions, tables);
-                } catch {
-                    return 'unknown';
-                }
-            });
-            const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
-
-            return `{"status":"ok","rows":[[${result}]],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
+        if (isBoundSelect) {
+            return await planExecutor.executeSelect(boundNode);
         }
+        // Fallback for unbound SELECT (shouldn't happen since Binder handles SELECT_STATEMENT)
+        throw new ValidationError('SELECT statement was not bound');
     } else {
         throw new ValidationError(`Unsupported statement type: ${ast.type}`);
     }

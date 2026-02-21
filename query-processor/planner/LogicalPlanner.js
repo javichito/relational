@@ -6,6 +6,7 @@ import {
     LogicalJoin,
     LogicalLimit,
     LogicalSort,
+    LogicalAggregate,
     LogicalInsert,
     LogicalUpdate,
     LogicalDelete
@@ -35,7 +36,7 @@ export class LogicalPlanner {
     }
 
     planSelect(node) {
-        // Build plan from bottom up: Scan/Join -> Filter -> Project -> Sort -> Limit
+        // Build plan from bottom up: Scan/Join -> Filter -> Aggregate -> Project -> Sort -> Limit
 
         // 1. Base: FROM clause (Scan or Join)
         let root = this.planFrom(node.from);
@@ -45,18 +46,22 @@ export class LogicalPlanner {
             root = new LogicalFilter(root, node.where);
         }
 
-        // 3. Project: SELECT list
-        // Note: In a full optimizer, we might push projections down.
+        // 3. Aggregate: GROUP BY / HAVING / implicit aggregates
+        if (node.hasAggregates || node.groupBy) {
+            root = new LogicalAggregate(root, node.groupBy, node.having, node.hasAggregates);
+        }
+
+        // 4. Project: SELECT list
         if (node.selectList && node.selectList.length > 0) {
             root = new LogicalProject(root, node.selectList);
         }
 
-        // 4. Sort: ORDER BY
+        // 5. Sort: ORDER BY
         if (node.orderBy && node.orderBy.length > 0) {
             root = new LogicalSort(root, node.orderBy);
         }
 
-        // 5. Limit/Offset
+        // 6. Limit/Offset
         if (node.limit !== null || node.offset !== null) {
             root = new LogicalLimit(root, node.limit, node.offset);
         }
