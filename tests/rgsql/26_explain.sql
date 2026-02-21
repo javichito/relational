@@ -1,7 +1,6 @@
 ---- EXPLAIN ----
 
 --- EXPLAIN SELECT returns a plan with SeqScan
-DROP TABLE IF EXISTS t1;
 CREATE TABLE t1(id INTEGER, name TEXT);
 EXPLAIN SELECT id, name FROM t1;
 --- returns in order:
@@ -37,7 +36,6 @@ SELECT id FROM t1;
 ---- EXPLAIN with JOIN ----
 
 --- EXPLAIN SELECT with JOIN returns plan with NestedLoopJoin
-DROP TABLE IF EXISTS t2;
 CREATE TABLE t2(id INTEGER, value INTEGER);
 EXPLAIN SELECT t1.id, t2.value FROM t1 JOIN t2 ON t1.id = t2.id;
 --- returns in order:
