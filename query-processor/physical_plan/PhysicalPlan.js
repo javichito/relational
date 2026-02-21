@@ -26,7 +26,7 @@ export class PhysicalNode {
         return `${this.type}`;
     }
 
-    // Subclasses override this to yield rows
+    // eslint-disable-next-line require-yield -- Abstract base: subclasses override with real yields
     async *execute(_ctx) {
         throw new Error(`${this.type} does not implement execute()`);
     }
@@ -65,6 +65,7 @@ export class PhysicalIndexScan extends PhysicalNode {
         return `IndexScan [${this.tableName} AS ${this.alias} USE INDEX ${this.indexName} COND ${this.condition}]`;
     }
 
+    // eslint-disable-next-line require-yield -- Throws before yielding; implementation pending
     async *execute(_ctx) {
         throw new Error('PhysicalIndexScan.execute() not yet implemented');
     }
