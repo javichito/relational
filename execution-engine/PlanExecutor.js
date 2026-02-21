@@ -120,12 +120,17 @@ export class PlanExecutor {
         const nodeStat = stats.get(node);
 
         node.execute = async function* (ctx) {
-            const start = performance.now();
-            for await (const row of originalExecute(ctx)) {
+            let totalTime = 0;
+            const iter = originalExecute(ctx);
+            while (true) {
+                const start = performance.now();
+                const { value, done } = await iter.next();
+                totalTime += performance.now() - start;
+                nodeStat.timeMs = totalTime;
+                if (done) break;
                 nodeStat.rows++;
-                yield row;
+                yield value;
             }
-            nodeStat.timeMs += performance.now() - start;
         };
     }
 
