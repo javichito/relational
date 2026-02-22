@@ -124,6 +124,7 @@ export class PlanExecutor {
             const iter = originalExecute(ctx);
             while (true) {
                 const start = performance.now();
+                // eslint-disable-next-line no-await-in-loop
                 const { value, done } = await iter.next();
                 totalTime += performance.now() - start;
                 nodeStat.timeMs = totalTime;
