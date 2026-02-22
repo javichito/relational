@@ -197,10 +197,32 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 const colDef = tableColumns[columnIndex];
                 const rowKey = colDef.tableAlias || colDef.tableName;
 
-                if (effectiveRow[rowKey]) {
+                // If effectiveRow has the rowKey, it's a combined join row
+                if (effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow) && effectiveRow[rowKey]) {
                     const tableData = tables.get(colDef.tableName);
                     const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
                     return effectiveRow[rowKey][relativeIndex];
+                }
+            }
+        }
+
+        // Fallback for non-join rows, or join rows where the row is just a flat array (e.g. pushed down filter)
+        if (Array.isArray(effectiveRow)) {
+            // Find relative index of column within its original table because pushed down filters
+            // operate on raw table rows (arrays) rather than the combined tableColumns indexing.
+            if (fromClause && Array.isArray(effectiveRow)) {
+                const colDef = tableColumns[columnIndex];
+                if (colDef && colDef.tableName) {
+                    const tableData = tables.get(colDef.tableName);
+                    if (tableData) {
+                        // We are evaluating a row that belongs to colDef.tableName.
+                        // Are we sure `effectiveRow` is exactly this table's row?
+                        // In a pushed down filter, it is.
+                        const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
+                        if (relativeIndex !== -1 && relativeIndex < effectiveRow.length) {
+                            return effectiveRow[relativeIndex];
+                        }
+                    }
                 }
             }
         }
