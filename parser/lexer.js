@@ -190,6 +190,8 @@ export default class Lexer {
             'INDEXES',
             'COLUMNS',
             'CONSTRAINTS',
+            'EXPLAIN',
+            'ANALYZE',
         ]);
 
         if (keywordSet.has(upperValue)) {

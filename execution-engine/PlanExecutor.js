@@ -59,6 +59,98 @@ export class PlanExecutor {
         return this.formatResult(resultRows, selectExpressions, columns, fromClause);
     }
 
+    explainSelect(boundNode) {
+        const logicalPlan = this.logicalPlanner.plan(boundNode);
+        const physicalPlan = this.optimizer.optimize(logicalPlan);
+        const planText = physicalPlan.explain().trimEnd();
+        return this.formatExplainResult(planText);
+    }
+
+    async explainAnalyzeSelect(boundNode) {
+        const fromClause = boundNode.from;
+
+        if (!fromClause) {
+            // No FROM: nothing meaningful to analyze, just show the plan
+            return this.explainSelect(boundNode);
+        }
+
+        const { columns } = await processFromClause(fromClause, this.tables, this.lsm);
+        const selectExpressions = boundNode.selectList;
+
+        const logicalPlan = this.logicalPlanner.plan(boundNode);
+        const physicalPlan = this.optimizer.optimize(logicalPlan);
+
+        const ctx = {
+            lsm: this.lsm,
+            tables: this.tables,
+            columns,
+            selectExpressions,
+            fromClause: boundNode
+        };
+
+        if (fromClause.type === 'BoundJoin') {
+            this.setupJoinContext(ctx, fromClause);
+        }
+
+        // Instrument every node to collect row counts and timing
+        const stats = new Map();
+        this.instrumentNode(physicalPlan, stats);
+
+        // Drain the iterator to collect actual metrics
+        for await (const _ of physicalPlan.execute(ctx)) { // eslint-disable-line no-unused-vars
+            // Consuming rows triggers instrumentation in wrapped generators
+        }
+
+        const planText = this.buildAnalyzeOutput(physicalPlan, stats).trimEnd();
+        return this.formatExplainResult(planText);
+    }
+
+    /**
+     * Recursively wraps each node's execute() to measure rows and time.
+     */
+    instrumentNode(node, stats) {
+        const nodeId = stats.size;
+        stats.set(node, { id: nodeId, rows: 0, timeMs: 0 });
+
+        for (const child of node.children) {
+            this.instrumentNode(child, stats);
+        }
+
+        const originalExecute = node.execute.bind(node);
+        const nodeStat = stats.get(node);
+
+        node.execute = async function* (ctx) {
+            let totalTime = 0;
+            const iter = originalExecute(ctx);
+            while (true) {
+                const start = performance.now();
+                // eslint-disable-next-line no-await-in-loop
+                const { value, done } = await iter.next();
+                totalTime += performance.now() - start;
+                nodeStat.timeMs = totalTime;
+                if (done) break;
+                nodeStat.rows++;
+                yield value;
+            }
+        };
+    }
+
+    buildAnalyzeOutput(node, stats, indent = '') {
+        const stat = stats.get(node);
+        const timing = `(actual rows=${stat.rows} time=${stat.timeMs.toFixed(3)}ms)`;
+        let result = `${indent}${node.toString()} ${timing}\n`;
+        for (const child of node.children) {
+            result += this.buildAnalyzeOutput(child, stats, indent + '  ');
+        }
+        return result;
+    }
+
+    formatExplainResult(planText) {
+        const lines = planText.split('\n');
+        const rows = lines.map(line => `[${JSON.stringify(line)}]`).join(', ');
+        return `{"status":"ok","rows":[${rows}],"column_names":["QUERY PLAN"],"column_types":["TEXT"]}\0`;
+    }
+
     setupJoinContext(ctx, fromClause) {
         // Count columns per side for NULL padding in outer joins
         const countColumns = (node) => {

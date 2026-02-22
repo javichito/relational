@@ -41,7 +41,10 @@ export class PhysicalSeqScan extends PhysicalNode {
     }
 
     toString() {
-        return `SeqScan [${this.tableName} AS ${this.alias}]`;
+        const display = this.alias && this.alias !== this.tableName
+            ? `${this.tableName} AS ${this.alias}`
+            : this.tableName;
+        return `SeqScan [${display}]`;
     }
 
     async *execute(ctx) {
@@ -62,7 +65,10 @@ export class PhysicalIndexScan extends PhysicalNode {
     }
 
     toString() {
-        return `IndexScan [${this.tableName} AS ${this.alias} USE INDEX ${this.indexName} COND ${this.condition}]`;
+        const display = this.alias && this.alias !== this.tableName
+            ? `${this.tableName} AS ${this.alias}`
+            : this.tableName;
+        return `IndexScan [${display} USE INDEX ${this.indexName}]`;
     }
 
     // eslint-disable-next-line require-yield -- Throws before yielding; implementation pending
@@ -85,6 +91,10 @@ export class PhysicalFilter extends PhysicalNode {
             if (conditionValue) yield row;
         }
     }
+
+    toString() {
+        return 'Filter';
+    }
 }
 
 export class PhysicalProject extends PhysicalNode {
@@ -101,6 +111,10 @@ export class PhysicalProject extends PhysicalNode {
             yield { _projected: projected, _sourceRow: row };
         }
     }
+
+    toString() {
+        return 'Project';
+    }
 }
 
 export class PhysicalNestedLoopJoin extends PhysicalNode {
@@ -108,6 +122,10 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
         super('PhysicalNestedLoopJoin', [left, right]);
         this.condition = condition;
         this.joinType = joinType;
+    }
+
+    toString() {
+        return `NestedLoopJoin (${this.joinType || 'INNER'})`;
     }
 
     async *execute(ctx) {
@@ -222,6 +240,10 @@ export class PhysicalSort extends PhysicalNode {
             yield row;
         }
     }
+
+    toString() {
+        return 'Sort';
+    }
 }
 
 export class PhysicalLimit extends PhysicalNode {
@@ -255,6 +277,10 @@ export class PhysicalLimit extends PhysicalNode {
             yielded++;
             index++;
         }
+    }
+
+    toString() {
+        return 'Limit';
     }
 }
 
@@ -300,5 +326,9 @@ export class PhysicalAggregate extends PhysicalNode {
             }
             yield group;
         }
+    }
+
+    toString() {
+        return 'Aggregate';
     }
 }
