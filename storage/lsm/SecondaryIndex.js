@@ -291,7 +291,7 @@ export class SecondaryIndex {
             // This precise delimiter prevents prefix-matching (e.g. 'y' matching 'yellow')
             const isPartial = startValues && startValues.length > 0 && startValues.length < this.indexDef.columns.length;
             const startSuffix = isPartial ? '~' : '|';
-            const endSuffix = isPartial ? '~\\xFF' : '|\\xFF';
+            const endSuffix = isPartial ? '~\xFF' : '|\xFF';
 
             startKey = prefix + startEncoded + startSuffix;
             endKey = prefix + endEncoded + endSuffix;
