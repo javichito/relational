@@ -207,21 +207,16 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
 
         // Fallback for non-join rows, or join rows where the row is just a flat array (e.g. pushed down filter)
-        if (Array.isArray(effectiveRow)) {
-            // Find relative index of column within its original table because pushed down filters
-            // operate on raw table rows (arrays) rather than the combined tableColumns indexing.
-            if (fromClause && Array.isArray(effectiveRow)) {
-                const colDef = tableColumns[columnIndex];
-                if (colDef && colDef.tableName) {
-                    const tableData = tables.get(colDef.tableName);
-                    if (tableData) {
-                        // We are evaluating a row that belongs to colDef.tableName.
-                        // Are we sure `effectiveRow` is exactly this table's row?
-                        // In a pushed down filter, it is.
-                        const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
-                        if (relativeIndex !== -1 && relativeIndex < effectiveRow.length) {
-                            return effectiveRow[relativeIndex];
-                        }
+        if (fromClause && Array.isArray(effectiveRow)) {
+            // Pushed down filters operate on flat table rows prior to materializing combined 
+            // join rows, requiring resolution via table-specific relative indexing.
+            const colDef = tableColumns[columnIndex];
+            if (colDef && colDef.tableName) {
+                const tableData = tables.get(colDef.tableName);
+                if (tableData) {
+                    const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
+                    if (relativeIndex !== -1 && relativeIndex < effectiveRow.length) {
+                        return effectiveRow[relativeIndex];
                     }
                 }
             }
