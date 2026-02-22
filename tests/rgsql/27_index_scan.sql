@@ -69,7 +69,7 @@ INSERT INTO t6 VALUES (2, 'x', 'y', 'w');
 INSERT INTO t6 VALUES (3, 'x', 'n', 'z');
 INSERT INTO t6 VALUES (4, 'p', 'y', 'z');
 CREATE INDEX idx_abc1 ON t6 (a, b, c);
-EXPLAIN SELECT id FROM t6 WHERE a = 'x' AND b = 'y';
+EXPLAIN SELECT id FROM t6 WHERE (a = 'x') AND (b = 'y');
 --- returns rows containing:
 IndexScan
 idx_abc1
@@ -82,7 +82,7 @@ INSERT INTO t7 VALUES (2, 'x', 'y', 'w');
 INSERT INTO t7 VALUES (3, 'x', 'n', 'z');
 INSERT INTO t7 VALUES (4, 'p', 'y', 'z');
 CREATE INDEX idx_abc2 ON t7 (a, b, c);
-SELECT id FROM t7 WHERE a = 'x' AND b = 'y' ORDER BY id;
+SELECT id FROM t7 WHERE (a = 'x') AND (b = 'y') ORDER BY id;
 --- returns in order:
 1
 2
@@ -126,7 +126,7 @@ CREATE TABLE t11 (id INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t11 VALUES (1, 'x', 'y');
 CREATE INDEX idx_a ON t11 (a);
 CREATE INDEX idx_b ON t11 (b);
-EXPLAIN SELECT id FROM t11 WHERE a = 'x' OR b = 'y';
+EXPLAIN SELECT id FROM t11 WHERE (a = 'x') OR (b = 'y');
 --- returns rows containing:
 SeqScan
 
