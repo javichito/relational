@@ -144,7 +144,12 @@ SELECT id FROM t1 WHERE val = 20 ORDER BY id;
 4
 
 --- now with index, same result
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, val INTEGER);
 CREATE INDEX idx_val ON t1 (val);
+INSERT INTO t1 VALUES (1, 10);
+INSERT INTO t1 VALUES (2, 20);
+INSERT INTO t1 VALUES (3, 30);
+INSERT INTO t1 VALUES (4, 20);
 SELECT id FROM t1 WHERE val = 20 ORDER BY id;
 --- returns in order:
 2
