@@ -55,25 +55,39 @@ export class PhysicalSeqScan extends PhysicalNode {
 }
 
 export class PhysicalIndexScan extends PhysicalNode {
-    constructor(tableName, alias, tableDescriptor, indexName, condition) {
+    constructor(tableName, alias, tableDescriptor, indexDescriptor, scanBounds) {
         super('PhysicalIndexScan', []);
         this.tableName = tableName;
         this.alias = alias;
         this.tableDescriptor = tableDescriptor;
-        this.indexName = indexName;
-        this.condition = condition;
+        this.indexDescriptor = indexDescriptor;
+        this.scanBounds = scanBounds;
     }
 
     toString() {
         const display = this.alias && this.alias !== this.tableName
             ? `${this.tableName} AS ${this.alias}`
             : this.tableName;
-        return `IndexScan [${display} USE INDEX ${this.indexName}]`;
+        const cols = this.indexDescriptor.columns.join(', ');
+        return `IndexScan [${display} USE INDEX ${this.indexDescriptor.name} (${cols})]`;
     }
 
-    // eslint-disable-next-line require-yield -- Throws before yielding; implementation pending
-    async *execute(_ctx) {
-        throw new Error('PhysicalIndexScan.execute() not yet implemented');
+    async *execute(ctx) {
+        const secondaryIndex = ctx.indexManager.getIndex(this.indexDescriptor.name);
+        const { startValues, endValues, startColumnDefs, endColumnDefs, exactMatch } = this.scanBounds;
+
+        // SecondaryIndex.scan() takes a single columnDefs; use whichever side
+        // is longer — the empty side defaults to start/end of keyspace in scan().
+        const columnDefs = startColumnDefs.length >= endColumnDefs.length
+            ? startColumnDefs : endColumnDefs;
+
+        for await (const entry of secondaryIndex.scan(startValues, endValues, columnDefs, { exactMatch })) {
+            const encodedPK = secondaryIndex.extractPKFromKey(entry.key);
+            const rowData = await ctx.lsm.get(`row:${this.tableName}:${encodedPK}`);
+            if (rowData !== null) {
+                yield fromStorageRow(rowData);
+            }
+        }
     }
 }
 

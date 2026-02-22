@@ -286,12 +286,15 @@ export class SecondaryIndex {
 
         let startKey, endKey;
         if (exactMatch) {
-            // Include `|` delimiter to prevent prefix-matching.
-            // Key format: idx:{name}|{encodedValue}|{pk}
-            // Without delimiter, scanning for 'alice' would also match 'alice123'.
-            // With delimiter: startKey='...alice|' endKey='...alice|\xFF' excludes 'alice123|...'
-            startKey = prefix + startEncoded + '|';
-            endKey = prefix + endEncoded + '|\xFF';
+            // If we matched all index columns, the encoded value is immediately followed by '|'
+            // If we matched a partial prefix of the index, the next character MUST be '~'
+            // This precise delimiter prevents prefix-matching (e.g. 'y' matching 'yellow')
+            const isPartial = startValues && startValues.length > 0 && startValues.length < this.indexDef.columns.length;
+            const startSuffix = isPartial ? '~' : '|';
+            const endSuffix = isPartial ? '~\xFF' : '|\xFF';
+
+            startKey = prefix + startEncoded + startSuffix;
+            endKey = prefix + endEncoded + endSuffix;
         } else {
             // Prefix scan: match any key that starts with the encoded value
             // Used for LIKE 'value%' queries
