@@ -121,9 +121,9 @@ export class Optimizer {
 
         if (!bestMatch) return null;
 
-        // Build residual condition from predicates not covered by the index
+        // Build residual condition from predicates not fully covered by the index
         const residualCondition = this.buildResidualCondition(
-            condition, bestMatch.coveredPredicates
+            condition, bestMatch.exactPredicates
         );
 
         return {
@@ -222,7 +222,8 @@ export class Optimizer {
      */
     matchIndexToPredicates(indexDesc, predicates, tableDescriptor) {
         const indexColumns = indexDesc.columns;
-        const coveredPredicates = [];
+        const coveredPredicates = []; // Used for scoring and index selection
+        const exactPredicates = [];   // Satisifed completely by the index, can be removed from residual
         const startValues = [];
         const endValues = [];
         const startColumnDefs = [];
@@ -248,13 +249,11 @@ export class Optimizer {
                 startColumnDefs.push(colDef);
                 endColumnDefs.push(colDef);
                 coveredPredicates.push(eqPred);
+                exactPredicates.push(eqPred);
                 continue;
             }
 
             // Range predicates on the last matched column.
-            // Only include values in the bound arrays when the bound exists;
-            // an omitted bound causes SecondaryIndex.scan() to default to
-            // the start/end of the keyspace.
             const gtPred = matching.find(p => p.operator === 'GT' || p.operator === 'GTE');
             const ltPred = matching.find(p => p.operator === 'LT' || p.operator === 'LTE');
 
@@ -263,14 +262,14 @@ export class Optimizer {
                 if (gtPred) {
                     startValues.push(gtPred.value);
                     startColumnDefs.push(colDef);
-                    // Do not add to coveredPredicates: keep it in residual filter
-                    // to properly evaluate strict vs inclusive inequality (>, >=)
+                    coveredPredicates.push(gtPred);
+                    // Do not add to exactPredicates to preserve strict vs inclusive inequality
                 }
                 if (ltPred) {
                     endValues.push(ltPred.value);
                     endColumnDefs.push(colDef);
-                    // Do not add to coveredPredicates: keep it in residual filter
-                    // to properly evaluate strict vs inclusive inequality (<, <=)
+                    coveredPredicates.push(ltPred);
+                    // Do not add to exactPredicates to preserve strict vs inclusive inequality
                 }
                 break;
             }
@@ -284,7 +283,7 @@ export class Optimizer {
             indexDescriptor: indexDesc,
             score: coveredPredicates.length,
             isUnique: indexDesc.unique && coveredPredicates.every(p => p.operator === 'EQ'),
-            coveredPredicates,
+            exactPredicates,
             scanBounds: { startValues, endValues, startColumnDefs, endColumnDefs, exactMatch }
         };
     }
