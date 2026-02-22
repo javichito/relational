@@ -197,10 +197,27 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 const colDef = tableColumns[columnIndex];
                 const rowKey = colDef.tableAlias || colDef.tableName;
 
-                if (effectiveRow[rowKey]) {
+                // If effectiveRow has the rowKey, it's a combined join row
+                if (effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow) && effectiveRow[rowKey]) {
                     const tableData = tables.get(colDef.tableName);
                     const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
                     return effectiveRow[rowKey][relativeIndex];
+                }
+            }
+        }
+
+        // Fallback for non-join rows, or join rows where the row is just a flat array (e.g. pushed down filter)
+        if (fromClause && Array.isArray(effectiveRow)) {
+            // Pushed down filters operate on flat table rows prior to materializing combined 
+            // join rows, requiring resolution via table-specific relative indexing.
+            const colDef = tableColumns[columnIndex];
+            if (colDef && colDef.tableName) {
+                const tableData = tables.get(colDef.tableName);
+                if (tableData) {
+                    const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
+                    if (relativeIndex !== -1 && relativeIndex < effectiveRow.length) {
+                        return effectiveRow[relativeIndex];
+                    }
                 }
             }
         }

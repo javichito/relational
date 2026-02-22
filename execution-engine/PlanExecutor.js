@@ -4,6 +4,7 @@ import { toOutputValue } from './ValueUtils.js';
 import processFromClause from './processFromClause.js';
 import { LogicalPlanner } from '../query-processor/planner/LogicalPlanner.js';
 import { Optimizer } from '../query-processor/optimizer/Optimizer.js';
+import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdown.js';
 
 /**
  * Executes a physical plan tree produced by the planner pipeline and formats
@@ -19,6 +20,7 @@ export class PlanExecutor {
         this.indexManager = indexManager;
         this.logicalPlanner = new LogicalPlanner();
         this.optimizer = new Optimizer(catalog);
+        this.predicatePushdown = new PredicatePushdown();
     }
 
     async executeSelect(boundNode) {
@@ -35,7 +37,8 @@ export class PlanExecutor {
 
         // Plan and optimize
         const logicalPlan = this.logicalPlanner.plan(boundNode);
-        const physicalPlan = this.optimizer.optimize(logicalPlan);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
 
         // Build execution context shared by all nodes
         const ctx = {
@@ -63,7 +66,8 @@ export class PlanExecutor {
 
     explainSelect(boundNode) {
         const logicalPlan = this.logicalPlanner.plan(boundNode);
-        const physicalPlan = this.optimizer.optimize(logicalPlan);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
         const planText = physicalPlan.explain().trimEnd();
         return this.formatExplainResult(planText);
     }
@@ -80,7 +84,8 @@ export class PlanExecutor {
         const selectExpressions = boundNode.selectList;
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
-        const physicalPlan = this.optimizer.optimize(logicalPlan);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
 
         const ctx = {
             lsm: this.lsm,
