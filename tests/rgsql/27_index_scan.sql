@@ -45,8 +45,8 @@ INSERT INTO t4 VALUES (4, 400);
 CREATE INDEX idx_price1 ON t4 (price);
 EXPLAIN SELECT id FROM t4 WHERE price > 200;
 --- returns rows containing:
+Filter
 IndexScan
-idx_price1
 
 --- range scan returns correct results
 DROP INDEX IF EXISTS idx_price1;

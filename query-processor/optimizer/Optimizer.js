@@ -263,12 +263,14 @@ export class Optimizer {
                 if (gtPred) {
                     startValues.push(gtPred.value);
                     startColumnDefs.push(colDef);
-                    coveredPredicates.push(gtPred);
+                    // Do not add to coveredPredicates: keep it in residual filter
+                    // to properly evaluate strict vs inclusive inequality (>, >=)
                 }
                 if (ltPred) {
                     endValues.push(ltPred.value);
                     endColumnDefs.push(colDef);
-                    coveredPredicates.push(ltPred);
+                    // Do not add to coveredPredicates: keep it in residual filter
+                    // to properly evaluate strict vs inclusive inequality (<, <=)
                 }
                 break;
             }
