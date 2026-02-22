@@ -145,7 +145,7 @@ import { Binder } from '../query-processor/binder/Binder.js';
 
 const commitMutex = new Mutex();
 const binder = new Binder(catalog);
-const planExecutor = new PlanExecutor(catalog, tables, lsm);
+const planExecutor = new PlanExecutor(catalog, tables, lsm, indexManager);
 
 export default async (ast, session = null) => {
     // Phase 1: Semantic Analysis (Binding)

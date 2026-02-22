@@ -12,10 +12,11 @@ import { Optimizer } from '../query-processor/optimizer/Optimizer.js';
  * SELECT pipeline: BoundSelect → LogicalPlanner → Optimizer → execute() → format
  */
 export class PlanExecutor {
-    constructor(catalog, tables, lsm) {
+    constructor(catalog, tables, lsm, indexManager) {
         this.catalog = catalog;
         this.tables = tables;
         this.lsm = lsm;
+        this.indexManager = indexManager;
         this.logicalPlanner = new LogicalPlanner();
         this.optimizer = new Optimizer(catalog);
     }
@@ -40,6 +41,7 @@ export class PlanExecutor {
         const ctx = {
             lsm: this.lsm,
             tables: this.tables,
+            indexManager: this.indexManager,
             columns,
             selectExpressions,
             fromClause: boundNode
@@ -83,6 +85,7 @@ export class PlanExecutor {
         const ctx = {
             lsm: this.lsm,
             tables: this.tables,
+            indexManager: this.indexManager,
             columns,
             selectExpressions,
             fromClause: boundNode
