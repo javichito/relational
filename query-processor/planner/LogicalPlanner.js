@@ -26,9 +26,9 @@ export class LogicalPlanner {
             case 'BoundInsert':
                 return new LogicalInsert(boundNode.table, boundNode.values);
             case 'BoundUpdate':
-                return new LogicalUpdate(boundNode.table, boundNode.updates, boundNode.where, boundNode.from);
+                return this.planUpdate(boundNode);
             case 'BoundDelete':
-                return new LogicalDelete(boundNode.table, boundNode.where, boundNode.using);
+                return this.planDelete(boundNode);
             default:
                 // Pass-through for nodes that don't need planning yet (DDL, etc.)
                 return boundNode;
@@ -83,5 +83,33 @@ export class LogicalPlanner {
         }
 
         throw new Error(`Unsupported bound FROM node type: ${node.type}`);
+    }
+
+    planUpdate(node) {
+        let root = new LogicalScan(node.table, node.alias, node.tableDescriptor);
+
+        if (node.from) {
+            root = new LogicalJoin(root, this.planFrom(node.from), 'INNER JOIN', null);
+        }
+
+        if (node.where) {
+            root = new LogicalFilter(root, node.where);
+        }
+
+        return new LogicalUpdate(root, node.table, node.updates, node.returning);
+    }
+
+    planDelete(node) {
+        let root = new LogicalScan(node.table, node.alias, node.tableDescriptor);
+
+        if (node.using) {
+            root = new LogicalJoin(root, this.planFrom(node.using), 'INNER JOIN', null);
+        }
+
+        if (node.where) {
+            root = new LogicalFilter(root, node.where);
+        }
+
+        return new LogicalDelete(root, node.table, node.returning);
     }
 }

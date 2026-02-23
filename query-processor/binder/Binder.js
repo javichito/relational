@@ -250,6 +250,8 @@ export class Binder {
         return {
             type: 'BoundUpdate',
             table: name,
+            alias,
+            tableDescriptor: table,
             updates,
             where: boundWhere,
             from: boundFrom,
@@ -293,6 +295,8 @@ export class Binder {
         return {
             type: 'BoundDelete',
             table: name,
+            alias,
+            tableDescriptor: table,
             where: boundWhere,
             using: boundUsing,
             returning: boundReturning

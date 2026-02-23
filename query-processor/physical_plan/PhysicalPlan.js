@@ -1,6 +1,7 @@
 
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
-import { fromStorageRow, compareValues } from '../../execution-engine/ValueUtils.js';
+import { fromStorageRow, compareValues, encodePrimaryKey, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
+import ValidationError from '../../execution-engine/errors/ValidationError.js';
 
 /**
  * Base class for all physical plan nodes.
@@ -68,7 +69,9 @@ export class PhysicalSeqScan extends PhysicalNode {
         for await (const entry of ctx.lsm.scan(`row:${this.tableName}:`, `row:${this.tableName}:~`)) {
             if (maxYields !== null && yielded >= maxYields) break;
 
-            yield fromStorageRow(entry.value);
+            const row = fromStorageRow(entry.value);
+            row._meta = { key: entry.key };
+            yield row;
             yielded++;
         }
     }
@@ -124,7 +127,9 @@ export class PhysicalIndexScan extends PhysicalNode {
             const encodedPK = secondaryIndex.extractPKFromKey(entry.key);
             const rowData = await ctx.lsm.get(`row:${this.tableName}:${encodedPK}`);
             if (rowData !== null) {
-                yield fromStorageRow(rowData);
+                const row = fromStorageRow(rowData);
+                row._meta = { key: `row:${this.tableName}:${encodedPK}` };
+                yield row;
                 yielded++;
             }
         }
@@ -384,5 +389,214 @@ export class PhysicalAggregate extends PhysicalNode {
 
     toString() {
         return 'Aggregate';
+    }
+}
+
+export class PhysicalUpdate extends PhysicalNode {
+    constructor(input, tableName, updates, returning) {
+        super('PhysicalUpdate', [input]);
+        this.tableName = tableName;
+        this.updates = updates;
+        this.returning = returning;
+    }
+
+    async *execute(ctx) {
+        const table = ctx.tables.get(this.tableName);
+        const pkColName = table?.primaryKey;
+        const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
+        const deletes = [];
+        const pendingUpdates = [];
+
+        for await (const rowData of this.children[0].execute(ctx)) {
+            const row = rowData[this.tableName] || rowData;
+            const key = row._meta.key;
+
+            const newRow = [...row];
+            let pkWasUpdated = false;
+
+            for (const update of this.updates) {
+                const colIndex = table.columns.findIndex(c => c.name === update.column);
+                let newValue;
+                if (update.value.type === 'DEFAULT') {
+                    newValue = table.columns[colIndex].default !== undefined ? table.columns[colIndex].default : null;
+                } else if (update.value.type === 'NULL') {
+                    newValue = null;
+                } else {
+                    newValue = evaluateExpression(
+                        ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                    );
+                }
+
+                if (colIndex === pkColIndex && newRow[colIndex] !== newValue) {
+                    pkWasUpdated = true;
+                }
+
+                try {
+                    newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
+                } catch (err) {
+                    ctx.session && (ctx.session.transaction = null);
+                    throw new ValidationError(err.message);
+                }
+            }
+
+            for (let i = 0; i < table.columns.length; i++) {
+                const colDef = table.columns[i];
+                if (colDef.notNull && (newRow[i] === null || newRow[i] === undefined)) {
+                    ctx.session && (ctx.session.transaction = null);
+                    throw new ValidationError(`NULL value not allowed for column ${colDef.name}`);
+                }
+            }
+
+            const encodedPk = key.split(':').slice(2).join(':');
+            let newEncodedPk = encodedPk;
+            let newKey = key;
+
+            if (pkWasUpdated && pkColIndex >= 0) {
+                const pkValue = newRow[pkColIndex];
+                if (pkValue === null || pkValue === undefined) {
+                    ctx.session && (ctx.session.transaction = null);
+                    throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`);
+                }
+
+                const pkDataType = table.columns[pkColIndex].dataType;
+                newEncodedPk = encodePrimaryKey(pkValue, pkDataType);
+                newKey = `row:${this.tableName}:${newEncodedPk}`;
+            }
+
+            if (ctx.session && ctx.session.transaction) {
+                deletes.push({ key: key, newKey: newKey, oldRow: row, newRow: newRow, pkWasUpdated });
+            } else {
+                pendingUpdates.push({ key, newKey, row, newRow, encodedPk, newEncodedPk, pkWasUpdated, pkColName });
+            }
+
+            let yieldedRow;
+            if (rowData[this.tableName]) {
+                yieldedRow = { ...rowData, [this.tableName]: newRow };
+            } else {
+                yieldedRow = newRow;
+            }
+            yield yieldedRow;
+        }
+
+        if (pendingUpdates.length > 0) {
+            await ctx.commitMutex.runExclusive(async () => {
+                const primaryEntries = [];
+                const allIndexEntries = new Map();
+                const usedNewKeys = new Set();
+
+                for (const update of pendingUpdates) {
+                    const { key, newKey, row, newRow, encodedPk, newEncodedPk, pkWasUpdated, pkColName } = update;
+
+                    const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(newRow, table, this.tableName, encodedPk);
+                    if (uniqueViolation.violated) {
+                        throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
+                    }
+
+                    const indexEntries = ctx.indexManager.buildUpdateEntriesGrouped(row, newRow, encodedPk, newEncodedPk, table, this.tableName);
+                    for (const [indexName, entries] of indexEntries) {
+                        if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
+                        allIndexEntries.get(indexName).push(...entries);
+                    }
+
+                    if (pkWasUpdated && newKey !== key) {
+                        if (usedNewKeys.has(newKey)) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        const existing = await ctx.lsm.get(newKey);
+                        if (existing !== null) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        usedNewKeys.add(newKey);
+                        primaryEntries.push({ type: 'del', key: key });
+                        primaryEntries.push({ type: 'put', key: newKey, value: toStorageRow(newRow) });
+                    } else {
+                        primaryEntries.push({ type: 'put', key: key, value: toStorageRow(newRow) });
+                    }
+                }
+
+                const lsmBatches = new Map();
+                lsmBatches.set('primary', primaryEntries);
+                for (const [indexName, entries] of allIndexEntries) {
+                    lsmBatches.set(indexName, entries);
+                }
+                await ctx.unifiedWal.multiLSMBatch(lsmBatches);
+            });
+        }
+
+        if (ctx.session && ctx.session.transaction && deletes.length > 0) {
+            ctx.session.transaction.writes.push({
+                type: 'UPDATE',
+                tableName: this.tableName,
+                updates: deletes
+            });
+        }
+    }
+
+    toString() {
+        return `Update [${this.tableName}]`;
+    }
+}
+
+export class PhysicalDelete extends PhysicalNode {
+    constructor(input, tableName, returning) {
+        super('PhysicalDelete', [input]);
+        this.tableName = tableName;
+        this.returning = returning;
+    }
+
+    async *execute(ctx) {
+        const table = ctx.tables.get(this.tableName);
+
+        const deletes = [];
+        const pendingDeletes = [];
+
+        for await (const rowData of this.children[0].execute(ctx)) {
+            const row = rowData[this.tableName] || rowData;
+            const key = row._meta.key;
+            const encodedPk = key.split(':').slice(2).join(':');
+
+            if (ctx.session && ctx.session.transaction) {
+                deletes.push({ key: key, oldRow: row });
+            } else {
+                pendingDeletes.push({ key, row, encodedPk });
+            }
+
+            yield rowData; // Yield original row for RETURNING
+        }
+
+        if (pendingDeletes.length > 0) {
+            await ctx.commitMutex.runExclusive(async () => {
+                const primaryEntries = [];
+                const allIndexEntries = new Map();
+
+                for (const del of pendingDeletes) {
+                    const { key, row, encodedPk } = del;
+
+                    const indexEntries = ctx.indexManager.buildDeleteEntriesGrouped(row, encodedPk, table, this.tableName);
+                    for (const [indexName, entries] of indexEntries) {
+                        if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
+                        allIndexEntries.get(indexName).push(...entries);
+                    }
+
+                    primaryEntries.push({ type: 'del', key: key });
+                }
+
+                const lsmBatches = new Map();
+                lsmBatches.set('primary', primaryEntries);
+                for (const [indexName, entries] of allIndexEntries) {
+                    lsmBatches.set(indexName, entries);
+                }
+                await ctx.unifiedWal.multiLSMBatch(lsmBatches);
+            });
+        }
+
+        if (ctx.session && ctx.session.transaction && deletes.length > 0) {
+            ctx.session.transaction.writes.push({
+                type: 'DELETE',
+                tableName: this.tableName,
+                deletes: deletes
+            });
+        }
+    }
+
+    toString() {
+        return `Delete [${this.tableName}]`;
     }
 }
