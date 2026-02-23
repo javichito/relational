@@ -48,8 +48,28 @@ export class PhysicalSeqScan extends PhysicalNode {
     }
 
     async *execute(ctx) {
+        let maxYields = null;
+        if (this.limitExpr || this.offsetExpr) {
+            let offsetVal = 0;
+            if (this.offsetExpr) {
+                offsetVal = evaluateExpression(ctx.tables, this.offsetExpr, {}, [], [], ctx.fromClause);
+                if (offsetVal === null) offsetVal = 0;
+            }
+            let limitVal = null;
+            if (this.limitExpr) {
+                limitVal = evaluateExpression(ctx.tables, this.limitExpr, {}, [], [], ctx.fromClause);
+            }
+            if (limitVal !== null) {
+                maxYields = offsetVal + limitVal;
+            }
+        }
+
+        let yielded = 0;
         for await (const entry of ctx.lsm.scan(`row:${this.tableName}:`, `row:${this.tableName}:~`)) {
+            if (maxYields !== null && yielded >= maxYields) break;
+
             yield fromStorageRow(entry.value);
+            yielded++;
         }
     }
 }
@@ -76,16 +96,36 @@ export class PhysicalIndexScan extends PhysicalNode {
         const secondaryIndex = ctx.indexManager.getIndex(this.indexDescriptor.name);
         const { startValues, endValues, startColumnDefs, endColumnDefs, exactMatch } = this.scanBounds;
 
+        let maxYields = null;
+        if (this.limitExpr || this.offsetExpr) {
+            let offsetVal = 0;
+            if (this.offsetExpr) {
+                offsetVal = evaluateExpression(ctx.tables, this.offsetExpr, {}, [], [], ctx.fromClause);
+                if (offsetVal === null) offsetVal = 0;
+            }
+            let limitVal = null;
+            if (this.limitExpr) {
+                limitVal = evaluateExpression(ctx.tables, this.limitExpr, {}, [], [], ctx.fromClause);
+            }
+            if (limitVal !== null) {
+                maxYields = offsetVal + limitVal;
+            }
+        }
+
         // SecondaryIndex.scan() takes a single columnDefs; use whichever side
         // is longer — the empty side defaults to start/end of keyspace in scan().
         const columnDefs = startColumnDefs.length >= endColumnDefs.length
             ? startColumnDefs : endColumnDefs;
 
+        let yielded = 0;
         for await (const entry of secondaryIndex.scan(startValues, endValues, columnDefs, { exactMatch })) {
+            if (maxYields !== null && yielded >= maxYields) break;
+
             const encodedPK = secondaryIndex.extractPKFromKey(entry.key);
             const rowData = await ctx.lsm.get(`row:${this.tableName}:${encodedPK}`);
             if (rowData !== null) {
                 yield fromStorageRow(rowData);
+                yielded++;
             }
         }
     }

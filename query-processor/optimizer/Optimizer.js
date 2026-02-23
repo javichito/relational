@@ -60,11 +60,19 @@ export class Optimizer {
             case 'LogicalJoin':
                 return this.optimizeJoin(logicalNode, optimizedChildren);
 
-            case 'LogicalSort':
-                return new PhysicalSort(optimizedChildren[0], logicalNode.sortExpressions);
+            case 'LogicalSort': {
+                const physicalChild = optimizedChildren[0];
+                if (this.canEliminateSort(physicalChild, logicalNode.sortExpressions)) {
+                    return physicalChild;
+                }
+                return new PhysicalSort(physicalChild, logicalNode.sortExpressions);
+            }
 
-            case 'LogicalLimit':
-                return new PhysicalLimit(optimizedChildren[0], logicalNode.limit, logicalNode.offset);
+            case 'LogicalLimit': {
+                const physicalChild = optimizedChildren[0];
+                this.pushLimitDown(physicalChild, logicalNode.limit, logicalNode.offset);
+                return new PhysicalLimit(physicalChild, logicalNode.limit, logicalNode.offset);
+            }
 
             case 'LogicalAggregate':
                 return new PhysicalAggregate(
@@ -90,6 +98,66 @@ export class Optimizer {
             node.condition,
             node.joinType
         );
+    }
+
+    /**
+     * Checks if a sort operation can be eliminated because the underlying index scan
+     * already provides the requested ordering.
+     */
+    canEliminateSort(physicalNode, sortExpressions) {
+        if (!physicalNode) return false;
+
+        // Traverse down through operations that don't change row ordering
+        let currentNode = physicalNode;
+        while (currentNode && ['PhysicalProject', 'PhysicalFilter', 'PhysicalLimit'].includes(currentNode.type)) {
+            currentNode = currentNode.children[0];
+        }
+
+        // If we didn't end up at an IndexScan, we can't guarantee ordering
+        if (!currentNode || currentNode.type !== 'PhysicalIndexScan') {
+            return false;
+        }
+
+        // Check if all sort expressions are ASC
+        for (const sortExpr of sortExpressions) {
+            if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
+                return false;
+            }
+        }
+
+        // Check if the sort columns match the index columns in order
+        const indexColumns = currentNode.indexDescriptor.columns;
+        if (sortExpressions.length > indexColumns.length) {
+            return false;
+        }
+
+        for (let i = 0; i < sortExpressions.length; i++) {
+            const sortExpr = sortExpressions[i];
+            const colName = sortExpr.expression.column.toLowerCase();
+            if (colName !== indexColumns[i].toLowerCase()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Attempts to push down LIMIT and OFFSET values to the underlying scan nodes.
+     */
+    pushLimitDown(physicalNode, limitExpr, offsetExpr) {
+        if (!physicalNode) return;
+
+        // Traverse down through operations that don't change row counts
+        let currentNode = physicalNode;
+        while (currentNode && ['PhysicalProject'].includes(currentNode.type)) {
+            currentNode = currentNode.children[0];
+        }
+
+        if (currentNode && (currentNode.type === 'PhysicalSeqScan' || currentNode.type === 'PhysicalIndexScan')) {
+            currentNode.limitExpr = limitExpr;
+            currentNode.offsetExpr = offsetExpr;
+        }
     }
 
     /**
