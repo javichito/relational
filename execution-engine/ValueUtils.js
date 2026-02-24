@@ -665,7 +665,7 @@ export function validateAndCastValue(value, colDef) {
 
         if (valueType === 'STRING') {
             // Check character limits
-            const maxLength = colDef.length;
+            const maxLength = colDef.maxLength;
             if (maxLength) {
                 if (value.length > maxLength) {
                     throw new Error(`Value too long for type ${columnType}(${maxLength})`);

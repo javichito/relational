@@ -417,6 +417,11 @@ export class PhysicalUpdate extends PhysicalNode {
 
             for (const update of this.updates) {
                 const colIndex = table.columns.findIndex(c => c.name === update.column);
+                if (colIndex === -1) {
+                    ctx.session && (ctx.session.transaction = null);
+                    throw new ValidationError(`Column ${update.column} does not exist in table ${table.name}`);
+                }
+
                 let newValue;
                 if (update.value.type === 'DEFAULT') {
                     newValue = table.columns[colIndex].default !== undefined ? table.columns[colIndex].default : null;
