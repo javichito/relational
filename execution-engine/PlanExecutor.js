@@ -66,7 +66,7 @@ export class PlanExecutor {
         return this.formatResult(resultRows, selectExpressions, columns, fromClause);
     }
 
-    explainSelect(boundNode) {
+    explainStatement(boundNode) {
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
@@ -74,12 +74,12 @@ export class PlanExecutor {
         return this.formatExplainResult(planText);
     }
 
-    async explainAnalyzeSelect(boundNode) {
+    async explainAnalyzeStatement(boundNode) {
         const fromClause = boundNode.from;
 
         if (!fromClause) {
             // No FROM: nothing meaningful to analyze, just show the plan
-            return this.explainSelect(boundNode);
+            return this.explainStatement(boundNode);
         }
 
         const { columns } = await processFromClause(fromClause, this.tables, this.lsm);

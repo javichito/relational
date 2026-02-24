@@ -583,14 +583,14 @@ export default async (ast, session = null) => {
         const target = (boundNode && boundNode.type === 'EXPLAIN_STATEMENT') ? boundNode : ast;
         const innerBound = target.statement;
 
-        if (!innerBound || innerBound.type !== 'BoundSelect') {
-            throw new ValidationError('EXPLAIN currently only supports SELECT statements');
+        if (!innerBound || !['BoundSelect', 'BoundUpdate', 'BoundDelete'].includes(innerBound.type)) {
+            throw new ValidationError('EXPLAIN currently only supports SELECT, UPDATE and DELETE statements');
         }
 
         if (target.analyze) {
-            return await planExecutor.explainAnalyzeSelect(innerBound);
+            return await planExecutor.explainAnalyzeStatement(innerBound);
         }
-        return planExecutor.explainSelect(innerBound);
+        return planExecutor.explainStatement(innerBound);
 
     } else if (ast.type === 'SELECT_STATEMENT' || (boundNode && boundNode.type === 'BoundSelect')) {
         const isBoundSelect = boundNode && boundNode.type === 'BoundSelect';
