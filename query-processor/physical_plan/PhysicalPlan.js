@@ -488,6 +488,7 @@ export class PhysicalUpdate extends PhysicalNode {
                 for (const update of pendingUpdates) {
                     const { key, newKey, row, newRow, encodedPk, newEncodedPk, pkWasUpdated, pkColName } = update;
 
+                    // eslint-disable-next-line no-await-in-loop
                     const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(newRow, table, this.tableName, encodedPk);
                     if (uniqueViolation.violated) {
                         throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
@@ -501,6 +502,7 @@ export class PhysicalUpdate extends PhysicalNode {
 
                     if (pkWasUpdated && newKey !== key) {
                         if (usedNewKeys.has(newKey)) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        // eslint-disable-next-line no-await-in-loop
                         const existing = await ctx.lsm.get(newKey);
                         if (existing !== null) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
                         usedNewKeys.add(newKey);
