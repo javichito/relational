@@ -1,4 +1,5 @@
 import Decimal from 'decimal.js';
+import { MAX_STRING_LENGTH } from '../utils/constants.js';
 
 Decimal.set({ toExpNeg: -1000, toExpPos: 1000 });
 
@@ -672,8 +673,13 @@ export function validateAndCastValue(value, colDef) {
 
                 // For CHAR, pad with spaces to the exact length
                 if (columnType === 'CHAR' && value.length < maxLength) {
-                    return value.padEnd(maxLength, ' ');
+                    value = value.padEnd(maxLength, ' ');
                 }
+            }
+
+            // Enforce 16KB limit on the final (potentially padded) value
+            if (Buffer.byteLength(value, 'utf8') > MAX_STRING_LENGTH) {
+                throw new Error(`String value exceeds maximum size of 16KB`);
             }
         }
     } else if (columnType === 'DATE') {

@@ -1,13 +1,10 @@
-import { MAX_STRING_LENGTH } from "../utils/constants.js";
-
 import evaluateExpression from './evaluateExpression.js';
-import processFromClause from './processFromClause.js';
 import { PlanExecutor } from './PlanExecutor.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 import {
-    toStorageRow, getValueType,
-    validateAndCastValue, encodePrimaryKey
+    toStorageRow, encodePrimaryKey,
+    validateAndCastValue
 } from './ValueUtils.js';
 
 
