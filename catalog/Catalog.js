@@ -3,6 +3,7 @@ import path from 'path';
 import { TableDescriptor } from './TableDescriptor.js';
 import { ColumnDescriptor } from './ColumnDescriptor.js';
 import { IndexDescriptor } from './IndexDescriptor.js';
+import { Statistics } from './Statistics.js';
 
 /**
  * Catalog - Central registry for all database metadata.
@@ -29,6 +30,7 @@ export class Catalog {
         this.tables = new Map();
         this.indexes = new Map();
         this.pendingOps = new Map();  // Track incomplete DDL operations
+        this.stats = new Statistics();
         this._state = Catalog.State.CLOSED;
         this._manifestHandle = null;
     }
@@ -99,6 +101,7 @@ export class Catalog {
                 const columns = edit.columns.map(c => ColumnDescriptor.fromJSON(c));
                 const table = new TableDescriptor(edit.name, columns, edit.primaryKey);
                 this.tables.set(edit.name, table);
+                this.stats.initTable(edit.name);
                 break;
             }
             case 'DROP_TABLE': {
@@ -110,6 +113,11 @@ export class Catalog {
                     }
                     this.tables.delete(edit.name);
                 }
+                this.stats.dropTable(edit.name);
+                break;
+            }
+            case 'STATS_SNAPSHOT': {
+                this.stats.loadSnapshot(edit.counts);
                 break;
             }
             case 'CREATE_INDEX': {
@@ -155,6 +163,42 @@ export class Catalog {
         const line = JSON.stringify(edit) + '\n';
         await this._manifestHandle.write(line);
         await this._manifestHandle.sync();
+    }
+
+    // ==================== Statistics ====================
+
+    /**
+     * Update row count in memory. No disk I/O — stats are flushed to manifest
+     * only on CHECKPOINT or clean shutdown, like PostgreSQL's approach.
+     * @param {string} tableName
+     * @param {number} delta - positive for inserts, negative for deletes
+     */
+    updateStats(tableName, delta) {
+        if (delta === 0) return;
+        if (delta > 0) {
+            this.stats.increment(tableName, delta);
+        } else {
+            this.stats.decrement(tableName, -delta);
+        }
+    }
+
+    /**
+     * Persist a snapshot of all current row counts to the manifest.
+     * Called during CHECKPOINT and clean shutdown.
+     */
+    async flushStats() {
+        const counts = this.stats.getSnapshot();
+        if (Object.keys(counts).length === 0) return;
+        await this._appendEdit({ type: 'STATS_SNAPSHOT', counts });
+    }
+
+    /**
+     * Return the current row count estimate for a table.
+     * @param {string} tableName
+     * @returns {number}
+     */
+    getRowCount(tableName) {
+        return this.stats.getRowCount(tableName);
     }
 
     // ==================== Table Operations ====================

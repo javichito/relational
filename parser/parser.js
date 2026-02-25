@@ -1065,7 +1065,21 @@ export default class Parser {
             return { type: 'SHOW_STATEMENT', target, tableName };
         }
 
-        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, or CONSTRAINTS after SHOW, but got ${target}`);
+        if (target === 'TABLE') {
+            this.eat(TOKEN_TYPES.KEYWORD); // TABLE
+            if (this.currentToken.value !== 'STATS') {
+                throw new Error(`Parse error: Expected STATS after SHOW TABLE, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // STATS
+            const tableName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_TABLE_STATS_STATEMENT', tableName };
+        }
+
+        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, CONSTRAINTS, or TABLE STATS after SHOW, but got ${target}`);
     }
 
     parseDescribeStatement() {
@@ -1101,6 +1115,16 @@ export default class Parser {
         return { type: 'EXPLAIN_STATEMENT', analyze, statement };
     }
 
+    parseAnalyzeStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // ANALYZE
+        const tableName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'ANALYZE_STATEMENT', tableName };
+    }
+
     parse() {
         let ast = null;
 
@@ -1134,6 +1158,8 @@ export default class Parser {
             ast = this.parseShowStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DESCRIBE') {
             ast = this.parseDescribeStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ANALYZE') {
+            ast = this.parseAnalyzeStatement();
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }
