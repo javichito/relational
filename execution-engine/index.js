@@ -597,8 +597,9 @@ export default async (ast, session = null) => {
         }
         let count = 0;
         for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
-            void entry;
-            count++;
+            if (entry.value !== null) {
+                count++;
+            }
         }
         // Reset the in-memory stat to the true count
         const currentCount = catalog.getRowCount(ast.tableName);
