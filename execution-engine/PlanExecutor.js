@@ -13,11 +13,13 @@ import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdow
  * SELECT pipeline: BoundSelect → LogicalPlanner → Optimizer → execute() → format
  */
 export class PlanExecutor {
-    constructor(catalog, tables, lsm, indexManager) {
+    constructor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex) {
         this.catalog = catalog;
         this.tables = tables;
         this.lsm = lsm;
         this.indexManager = indexManager;
+        this.unifiedWal = unifiedWal;
+        this.commitMutex = commitMutex;
         this.logicalPlanner = new LogicalPlanner();
         this.optimizer = new Optimizer(catalog);
         this.predicatePushdown = new PredicatePushdown();
@@ -64,7 +66,7 @@ export class PlanExecutor {
         return this.formatResult(resultRows, selectExpressions, columns, fromClause);
     }
 
-    explainSelect(boundNode) {
+    explainStatement(boundNode) {
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
@@ -72,12 +74,12 @@ export class PlanExecutor {
         return this.formatExplainResult(planText);
     }
 
-    async explainAnalyzeSelect(boundNode) {
+    async explainAnalyzeStatement(boundNode) {
         const fromClause = boundNode.from;
 
         if (!fromClause) {
             // No FROM: nothing meaningful to analyze, just show the plan
-            return this.explainSelect(boundNode);
+            return this.explainStatement(boundNode);
         }
 
         const { columns } = await processFromClause(fromClause, this.tables, this.lsm);
@@ -249,5 +251,101 @@ export class PlanExecutor {
         const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
 
         return `{"status":"ok","rows":[[${result}]],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
+    }
+
+    async executeUpdate(boundNode, session) {
+        const fromClause = boundNode.from;
+
+        const table = this.tables.get(boundNode.table);
+        let columns = table.columns.map(c => ({ ...c, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
+        if (fromClause) {
+            const fromData = await processFromClause(fromClause, this.tables, this.lsm);
+            columns = [...columns, ...fromData.columns];
+        }
+
+        const logicalPlan = this.logicalPlanner.plan(boundNode);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+
+        const ctx = {
+            lsm: this.lsm,
+            tables: this.tables,
+            indexManager: this.indexManager,
+            unifiedWal: this.unifiedWal,
+            commitMutex: this.commitMutex,
+            session,
+            columns,
+            selectExpressions: [],
+            fromClause: null
+        };
+
+        if (fromClause) {
+            ctx.fromClause = {
+                type: 'JOIN_CLAUSE',
+                left: { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table },
+                right: fromClause
+            };
+        } else {
+            ctx.fromClause = { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table };
+        }
+
+        const resultRows = [];
+        for await (const row of physicalPlan.execute(ctx)) {
+            resultRows.push(row);
+        }
+
+        if (boundNode.returning) {
+            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause);
+        }
+
+        return `{"status":"ok"}\0`;
+    }
+
+    async executeDelete(boundNode, session) {
+        const usingClause = boundNode.using;
+
+        const table = this.tables.get(boundNode.table);
+        let columns = table.columns.map(c => ({ ...c, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
+        if (usingClause) {
+            const usingData = await processFromClause(usingClause, this.tables, this.lsm);
+            columns = [...columns, ...usingData.columns];
+        }
+
+        const logicalPlan = this.logicalPlanner.plan(boundNode);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+
+        const ctx = {
+            lsm: this.lsm,
+            tables: this.tables,
+            indexManager: this.indexManager,
+            unifiedWal: this.unifiedWal,
+            commitMutex: this.commitMutex,
+            session,
+            columns,
+            selectExpressions: [],
+            fromClause: null
+        };
+
+        if (usingClause) {
+            ctx.fromClause = {
+                type: 'JOIN_CLAUSE',
+                left: { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table },
+                right: usingClause
+            };
+        } else {
+            ctx.fromClause = { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table };
+        }
+
+        const resultRows = [];
+        for await (const row of physicalPlan.execute(ctx)) {
+            resultRows.push(row);
+        }
+
+        if (boundNode.returning) {
+            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause);
+        }
+
+        return `{"status":"ok"}\0`;
     }
 }

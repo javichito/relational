@@ -1,4 +1,5 @@
 import Decimal from 'decimal.js';
+import { MAX_STRING_LENGTH } from '../utils/constants.js';
 
 Decimal.set({ toExpNeg: -1000, toExpPos: 1000 });
 
@@ -570,3 +571,260 @@ export const compareValues = (a, b) => {
 
 export { Decimal };
 
+
+// ============================================================================
+// Type Validation and Casting
+// ============================================================================
+
+/**
+ * Validates a value against column constraints and returning the properly cast
+ * value (e.g. coercing integer types to BigInt if needed or capping string length).
+ * 
+ * @param {*} value - The input value to validate
+ * @param {object} colDef - The column definition (notNull, dataType, name, length)
+ * @throws {ValidationError} - If the value violates constraints
+ * @returns {*} - The validated and properly typed value
+ */
+export function validateAndCastValue(value, colDef) {
+    const columnType = colDef.dataType;
+    const valueType = getValueType(value);
+
+    // NOT NULL constraint check
+    if (colDef.notNull && (value === null || value === undefined)) {
+        throw new Error(`NULL value not allowed for column ${colDef.name}`);
+    }
+
+    // Allow NULL for nullable columns
+    if (value === null || value === undefined) {
+        return null;
+    }
+
+    // Integer types with range validation
+    if (columnType === 'INTEGER' || columnType === 'INT') {
+        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into INTEGER column ${colDef.name}`);
+        }
+        if (valueType === 'INTEGER' && (value < -2147483648 || value > 2147483647)) {
+            throw new Error(`Value ${value} is out of range for INTEGER (-2147483648 to 2147483647)`);
+        }
+    } else if (columnType === 'SMALLINT') {
+        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into SMALLINT column ${colDef.name}`);
+        }
+        if (valueType === 'INTEGER' && (value < -32768 || value > 32767)) {
+            throw new Error(`Value ${value} is out of range for SMALLINT (-32768 to 32767)`);
+        }
+    } else if (columnType === 'BIGINT') {
+        // BIGINT accepts both INTEGER and BIGINT values
+        if (!isInteger(value) && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into BIGINT column ${colDef.name}`);
+        }
+        // Coerce to BigInt for proper 8-byte integer storage
+        if (valueType !== 'NULL') {
+            const bigVal = toBigInt(value);
+            if (bigVal < -9223372036854775808n || bigVal > 9223372036854775807n) {
+                throw new Error(`Value ${value} is out of range for BIGINT`);
+            }
+            return bigVal;
+        }
+    } else if (columnType === 'BOOLEAN') {
+        if (valueType !== 'BOOLEAN' && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into BOOLEAN column ${colDef.name}`);
+        }
+    } else if (columnType === 'DECIMAL' || columnType === 'NUMERIC') {
+        if (!isNumeric(value) && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`);
+        }
+    } else if (columnType === 'REAL') {
+        // REAL: 4-byte float with overflow detection
+        if (!isNumeric(value) && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into REAL column ${colDef.name}`);
+        }
+        if (valueType !== 'NULL') {
+            const floatVal = toFloat32(value);
+            // Check for overflow (value becomes Infinity) or non-finite inputs
+            if (!Number.isFinite(floatVal)) {
+                throw new Error(`Value is out of range for REAL (±3.4e38)`);
+            }
+            return floatVal;
+        }
+    } else if (columnType === 'DOUBLE PRECISION') {
+        // DOUBLE PRECISION: 8-byte float (native JS number)
+        if (!isNumeric(value) && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into DOUBLE PRECISION column ${colDef.name}`);
+        }
+        const floatVal = toFloat(value);
+        if (valueType !== 'NULL' && !Number.isFinite(floatVal)) {
+            throw new Error(`Value is out of range for DOUBLE PRECISION`);
+        }
+        return floatVal;
+    } else if (columnType === 'VARCHAR' || columnType === 'CHAR' || columnType === 'TEXT') {
+        if (valueType !== 'STRING' && valueType !== 'NULL') {
+            throw new Error(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`);
+        }
+
+        if (valueType === 'STRING') {
+            // Check character limits
+            const maxLength = colDef.maxLength;
+            if (maxLength) {
+                if (value.length > maxLength) {
+                    throw new Error(`Value too long for type ${columnType}(${maxLength})`);
+                }
+
+                // For CHAR, pad with spaces to the exact length
+                if (columnType === 'CHAR' && value.length < maxLength) {
+                    value = value.padEnd(maxLength, ' ');
+                }
+            }
+
+            // Enforce 16KB limit on the final (potentially padded) value
+            if (Buffer.byteLength(value, 'utf8') > MAX_STRING_LENGTH) {
+                throw new Error(`String value exceeds maximum size of 16KB`);
+            }
+        }
+    } else if (columnType === 'DATE') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isDate(value)) {
+            return value;
+        } else if (valueType === 'STRING') {
+            try {
+                return parseDate(value);
+            } catch (e) {
+                throw new Error(e.message);
+            }
+        } else {
+            throw new Error(`Cannot store ${valueType} into DATE column ${colDef.name}`);
+        }
+    } else if (columnType === 'TIME') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isTime(value)) {
+            return value;
+        } else if (valueType === 'STRING') {
+            try {
+                return parseTime(value);
+            } catch (e) {
+                throw new Error(e.message);
+            }
+        } else {
+            throw new Error(`Cannot store ${valueType} into TIME column ${colDef.name}`);
+        }
+    } else if (columnType === 'TIMESTAMP') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isTimestamp(value)) {
+            return value;
+        } else if (valueType === 'STRING') {
+            try {
+                return parseTimestamp(value);
+            } catch (e) {
+                throw new Error(e.message);
+            }
+        } else {
+            throw new Error(`Cannot store ${valueType} into TIMESTAMP column ${colDef.name}`);
+        }
+    } else if (columnType === 'TIMESTAMPTZ') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isTimestampTZ(value)) {
+            return value;
+        } else if (valueType === 'STRING') {
+            try {
+                return parseTimestampTZ(value);
+            } catch (e) {
+                throw new Error(e.message);
+            }
+        } else {
+            throw new Error(`Cannot store ${valueType} into TIMESTAMPTZ column ${colDef.name}`);
+        }
+    } else if (columnType === 'INTERVAL') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isInterval(value)) {
+            return value;
+        } else if (valueType === 'STRING') {
+            try {
+                return parseInterval(value);
+            } catch (e) {
+                throw new Error(e.message);
+            }
+        } else {
+            throw new Error(`Cannot store ${valueType} into INTERVAL column ${colDef.name}`);
+        }
+    }
+
+    return value;
+}
+
+// ============================================================================
+// Primary Key Encoding
+// ============================================================================
+
+// Security: Maximum primary key length (255 bytes like PostgreSQL's practical limit)
+export const MAX_PK_LENGTH = 255;
+
+/**
+ * Encodes a primary key value for safe, order-preserving storage keys.
+ *
+ * Type-specific encoding for storage efficiency:
+ *   - SMALLINT: 'h' + 2-byte big-endian (sign-flipped)
+ *   - INTEGER/INT: 'l' + 4-byte big-endian (sign-flipped)
+ *   - BIGINT: 'q' + 8-byte big-endian (sign-flipped)
+ *   - TEXT/VARCHAR/CHAR: 's' + hex-encoded UTF-8
+ *
+ * Uses big-endian with sign flip for correct byte-wise ordering of signed integers.
+ * This is the production-grade approach used by CockroachDB and FoundationDB.
+ *
+ * @param {*} value - The PK value (string, number, or BigInt)
+ * @param {string} dataType - The column data type from schema
+ * @returns {string} - Safe, order-preserving encoded key component
+ * @throws {Error} - If PK exceeds length limit
+ */
+export function encodePrimaryKey(value, dataType) {
+    switch (dataType) {
+        case 'SMALLINT':
+            return encodeSmallIntPK(value);
+        case 'INTEGER':
+        case 'INT':
+            return encodeIntPK(value);
+        case 'BIGINT':
+            return encodeBigIntPK(value);
+        default:
+            return encodeStringPK(value);
+    }
+}
+
+/** SMALLINT: 2-byte big-endian with sign flip. Prefix 'h' (half-word). */
+function encodeSmallIntPK(value) {
+    const buf = Buffer.alloc(2);
+    const unsigned = (Number(value) & 0xFFFF) ^ 0x8000;
+    buf.writeUInt16BE(unsigned);
+    return 'h' + buf.toString('hex');
+}
+
+/** INTEGER: 4-byte big-endian with sign flip. Prefix 'l' (long). */
+function encodeIntPK(value) {
+    const buf = Buffer.alloc(4);
+    const unsigned = (Number(value) >>> 0) ^ 0x80000000;
+    buf.writeUInt32BE(unsigned >>> 0);
+    return 'l' + buf.toString('hex');
+}
+
+/** BIGINT: 8-byte big-endian with sign flip. Prefix 'q' (quad-word). */
+function encodeBigIntPK(value) {
+    const buf = Buffer.alloc(8);
+    const bigVal = typeof value === 'bigint' ? value : BigInt(value);
+    const unsigned = BigInt.asUintN(64, bigVal) ^ 0x8000000000000000n;
+    buf.writeBigUInt64BE(unsigned);
+    return 'q' + buf.toString('hex');
+}
+
+/** String: hex-encoded UTF-8 with 's' prefix. */
+function encodeStringPK(value) {
+    const bytes = Buffer.from(String(value), 'utf8');
+    if (bytes.length > MAX_PK_LENGTH) {
+        throw new Error(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
+    }
+    return 's' + bytes.toString('hex');
+}

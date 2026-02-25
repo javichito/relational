@@ -119,20 +119,26 @@ export class LogicalInsert extends LogicalNode {
 }
 
 export class LogicalUpdate extends LogicalNode {
-    constructor(table, updates, where, from) {
-        super('LogicalUpdate', []);
+    constructor(input, table, updates, returning) {
+        super('LogicalUpdate', [input]);
         this.table = table;
         this.updates = updates;
-        this.where = where;
-        this.from = from;
+        this.returning = returning;
+    }
+
+    toString() {
+        return `LogicalUpdate [${this.table}]`;
     }
 }
 
 export class LogicalDelete extends LogicalNode {
-    constructor(table, where, using) {
-        super('LogicalDelete', []);
+    constructor(input, table, returning) {
+        super('LogicalDelete', [input]);
         this.table = table;
-        this.where = where;
-        this.using = using;
+        this.returning = returning;
+    }
+
+    toString() {
+        return `LogicalDelete [${this.table}]`;
     }
 }

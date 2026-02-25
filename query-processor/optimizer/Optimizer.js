@@ -6,7 +6,9 @@ import {
     PhysicalSort,
     PhysicalLimit,
     PhysicalAggregate,
-    PhysicalIndexScan
+    PhysicalIndexScan,
+    PhysicalUpdate,
+    PhysicalDelete
 } from '../physical_plan/PhysicalPlan.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
@@ -32,6 +34,19 @@ export class Optimizer {
         const optimizedChildren = (logicalNode.children || []).map(child => this.optimize(child));
 
         switch (logicalNode.type) {
+            case 'LogicalUpdate':
+                return new PhysicalUpdate(
+                    optimizedChildren[0],
+                    logicalNode.table,
+                    logicalNode.updates,
+                    logicalNode.returning
+                );
+            case 'LogicalDelete':
+                return new PhysicalDelete(
+                    optimizedChildren[0],
+                    logicalNode.table,
+                    logicalNode.returning
+                );
             case 'LogicalScan':
                 return this.optimizeScan(logicalNode);
 
