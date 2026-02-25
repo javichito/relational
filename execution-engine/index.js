@@ -591,6 +591,20 @@ export default async (ast, session = null) => {
         const rowCount = catalog.getRowCount(ast.tableName);
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
 
+    } else if (ast.type === 'ANALYZE_STATEMENT') {
+        if (!catalog.hasTable(ast.tableName)) {
+            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        }
+        let count = 0;
+        for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
+            void entry;
+            count++;
+        }
+        // Reset the in-memory stat to the true count
+        const currentCount = catalog.getRowCount(ast.tableName);
+        catalog.updateStats(ast.tableName, count - currentCount);
+        return `{"status":"ok"}\0`;
+
     } else if (ast.type === 'DESCRIBE_STATEMENT') {
         const result = SystemTables.describeTable(catalog, ast.tableName);
         if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);

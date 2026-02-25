@@ -76,3 +76,13 @@ SHOW TABLE STATS t1;
 1
 --- with columns:
 row_count
+
+--- ANALYZE recalculates the true row count
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT);
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+ANALYZE t1;
+SHOW TABLE STATS t1;
+--- returns:
+3
+--- with columns:
+row_count

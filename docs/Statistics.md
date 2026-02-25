@@ -52,6 +52,21 @@ This means that after an unclean crash (e.g., power failure), row counts will re
 | After crash (no recent checkpoint) | Stale by ≤1 checkpoint interval |
 | After `DROP TABLE` + re-`CREATE` | Reset to 0 |
 
+## Correcting Drifted Statistics
+
+If stats become inaccurate (e.g., after an unclean crash), use `ANALYZE` to recalculate the true row count by scanning the table:
+
+```sql
+ANALYZE table_name;
+```
+
+This performs a full table scan and resets the row count to the exact value. It is an SQL-standard command (SQL:2003) and is distinct from `EXPLAIN ANALYZE`, which runs a query and shows execution statistics.
+
+Use `ANALYZE` when:
+- The server restarted without a recent `CHECKPOINT`
+- You suspect stats have drifted
+- After a large bulk load or delete
+
 ## Example
 
 ```sql
