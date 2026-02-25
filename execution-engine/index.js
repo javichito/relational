@@ -260,6 +260,20 @@ export default async (ast, session = null) => {
                 }
                 await unifiedWal.multiLSMBatch(lsmBatches);
             }
+
+            // Update stats after the write is durable — counts changes per table
+            const statDeltas = new Map();
+            for (const write of session.transaction.writes) {
+                if (write.type === 'INSERT') {
+                    statDeltas.set(write.tableName, (statDeltas.get(write.tableName) ?? 0) + write.rows.length);
+                } else if (write.type === 'DELETE') {
+                    statDeltas.set(write.tableName, (statDeltas.get(write.tableName) ?? 0) - write.deletes.length);
+                }
+            }
+            for (const [tableName, delta] of statDeltas) {
+                catalog.updateStats(tableName, delta);
+            }
+
             session.transaction = null;
             return `{"status":"ok"}\0`;
         });
@@ -270,6 +284,7 @@ export default async (ast, session = null) => {
         session.transaction = null;
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CHECKPOINT_STATEMENT') {
+        await catalog.flushStats();
         await lsm.checkpoint();
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
@@ -457,6 +472,7 @@ export default async (ast, session = null) => {
                         lsmBatches.set(indexName, entries);
                     }
                     await unifiedWal.multiLSMBatch(lsmBatches);
+                    catalog.updateStats(ast.tableName, rows.length);
                 });
             }
         } else {
@@ -568,6 +584,13 @@ export default async (ast, session = null) => {
         const colTypesStr = result.columnTypes.map(t => `"${t}"`).join(', ');
         return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
+    } else if (ast.type === 'SHOW_TABLE_STATS_STATEMENT') {
+        if (!catalog.hasTable(ast.tableName)) {
+            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        }
+        const rowCount = catalog.getRowCount(ast.tableName);
+        return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
+
     } else if (ast.type === 'DESCRIBE_STATEMENT') {
         const result = SystemTables.describeTable(catalog, ast.tableName);
         if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
@@ -609,6 +632,7 @@ export default async (ast, session = null) => {
  * Called by the server's signal handler on SIGTERM/SIGINT.
  */
 export async function shutdown() {
+    await catalog.flushStats();
     await unifiedWal.close();
     await lsm.close();
 }

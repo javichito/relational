@@ -592,7 +592,9 @@ export class PhysicalDelete extends PhysicalNode {
                 }
                 await ctx.unifiedWal.multiLSMBatch(lsmBatches);
             });
+            ctx.catalog.updateStats(this.tableName, -pendingDeletes.length);
         }
+
 
         if (ctx.session && ctx.session.transaction && deletes.length > 0) {
             ctx.session.transaction.writes.push({

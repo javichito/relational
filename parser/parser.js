@@ -1065,7 +1065,21 @@ export default class Parser {
             return { type: 'SHOW_STATEMENT', target, tableName };
         }
 
-        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, or CONSTRAINTS after SHOW, but got ${target}`);
+        if (target === 'TABLE') {
+            this.eat(TOKEN_TYPES.KEYWORD); // TABLE
+            if (this.currentToken.value !== 'STATS') {
+                throw new Error(`Parse error: Expected STATS after SHOW TABLE, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // STATS
+            const tableName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_TABLE_STATS_STATEMENT', tableName };
+        }
+
+        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, CONSTRAINTS, or TABLE STATS after SHOW, but got ${target}`);
     }
 
     parseDescribeStatement() {
