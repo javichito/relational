@@ -117,6 +117,15 @@ export class Statistics {
     }
 
     /**
+     * Remove all column statistics for a table. Called at the start of ANALYZE
+     * so that columns from dropped indexes don't linger.
+     * @param {string} tableName
+     */
+    clearColumnStats(tableName) {
+        this._columnStats.delete(tableName);
+    }
+
+    /**
      * Serializes all column statistics for manifest persistence.
      * @returns {Object}
      */

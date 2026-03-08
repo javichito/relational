@@ -619,6 +619,9 @@ export default async (ast, session = null) => {
         const currentCount = catalog.getRowCount(ast.tableName);
         catalog.updateStats(ast.tableName, totalCount - currentCount);
 
+        // Wipe previous column stats so dropped-index columns don't linger
+        catalog.stats.clearColumnStats(ast.tableName);
+
         // Build per-column statistics for each indexed column
         for (const colName of indexedColNames) {
             const colIndex = table.columns.findIndex(c => c.name === colName);
@@ -667,7 +670,7 @@ export default async (ast, session = null) => {
         }
         const colStats = catalog.getColumnStats(ast.tableName);
         const rows = [];
-        for (const [colName, stats] of colStats) {
+        for (const [colName, stats] of [...colStats].sort((a, b) => a[0].localeCompare(b[0]))) {
             rows.push([
                 colName,
                 stats.nullFrac,
