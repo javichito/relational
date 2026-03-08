@@ -189,6 +189,7 @@ export default class Lexer {
             'TABLES',
             'INDEXES',
             'COLUMNS',
+            'COLUMN',
             'CONSTRAINTS',
             'EXPLAIN',
             'ANALYZE',

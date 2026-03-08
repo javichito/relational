@@ -6,6 +6,10 @@ import {
     toStorageRow, encodePrimaryKey,
     validateAndCastValue
 } from './ValueUtils.js';
+import {
+    reservoirSample, buildEquiDepthHistogram, truncateBoundary, compareValues,
+    MAX_SAMPLE_SIZE, DEFAULT_NUM_BUCKETS
+} from '../catalog/Statistics.js';
 
 
 import { LSMTree } from '../storage/lsm/LSMTree.js';
@@ -595,16 +599,90 @@ export default async (ast, session = null) => {
         if (!catalog.hasTable(ast.tableName)) {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
         }
-        let count = 0;
-        for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
-            if (entry.value !== null) {
-                count++;
+
+        const table = tables.get(ast.tableName);
+        const indexes = catalog.getIndexesForTable(ast.tableName);
+
+        // Collect the set of columns that have indexes
+        const indexedColNames = new Set();
+        for (const idx of indexes) {
+            for (const col of idx.columns) {
+                indexedColNames.add(col);
             }
         }
-        // Reset the in-memory stat to the true count
+
+        // Reservoir sampling: collect at most MAX_SAMPLE_SIZE rows
+        const scanStream = lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`);
+        const { sample, totalCount } = await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
+
+        // Reset the in-memory row count to the true count
         const currentCount = catalog.getRowCount(ast.tableName);
-        catalog.updateStats(ast.tableName, count - currentCount);
+        catalog.updateStats(ast.tableName, totalCount - currentCount);
+
+        // Build per-column statistics for each indexed column
+        for (const colName of indexedColNames) {
+            const colIndex = table.columns.findIndex(c => c.name === colName);
+            if (colIndex === -1) continue;
+
+            let nullCount = 0;
+            const values = [];
+
+            for (const entry of sample) {
+                const row = entry.value;
+                const val = row[colIndex];
+                if (val === null || val === undefined) {
+                    nullCount++;
+                } else {
+                    values.push(val);
+                }
+            }
+
+            const sampleSize = sample.length;
+            const nullFrac = sampleSize > 0 ? parseFloat((nullCount / sampleSize).toFixed(4)) : 0;
+
+            const distinctSet = new Set(values);
+            let nDistinct = distinctSet.size;
+            // Scale up distinct count estimate when sampling was used
+            if (totalCount > MAX_SAMPLE_SIZE && nDistinct > 0) {
+                nDistinct = Math.round(nDistinct * (totalCount / sampleSize));
+            }
+
+            values.sort(compareValues);
+
+            const rawBoundaries = buildEquiDepthHistogram(values, DEFAULT_NUM_BUCKETS);
+            const histogram = rawBoundaries.map(truncateBoundary);
+
+            catalog.stats.setColumnStats(ast.tableName, colName, {
+                nullFrac,
+                nDistinct,
+                histogram
+            });
+        }
+
         return `{"status":"ok"}\0`;
+
+    } else if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
+        if (!catalog.hasTable(ast.tableName)) {
+            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        }
+        const colStats = catalog.getColumnStats(ast.tableName);
+        const rows = [];
+        for (const [colName, stats] of colStats) {
+            rows.push([
+                colName,
+                stats.nullFrac,
+                stats.nDistinct,
+                JSON.stringify(stats.histogram)
+            ]);
+        }
+        const rowsStr = rows.map(row =>
+            '[' + row.map(v => v === null ? 'null' : JSON.stringify(v)).join(', ') + ']'
+        ).join(', ');
+        const colNames = ['column_name', 'null_frac', 'n_distinct', 'histogram_bounds'];
+        const colTypes = ['VARCHAR', 'NUMERIC', 'INTEGER', 'VARCHAR'];
+        const colNamesStr = colNames.map(n => `"${n}"`).join(', ');
+        const colTypesStr = colTypes.map(t => `"${t}"`).join(', ');
+        return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
     } else if (ast.type === 'DESCRIBE_STATEMENT') {
         const result = SystemTables.describeTable(catalog, ast.tableName);
