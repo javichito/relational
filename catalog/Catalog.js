@@ -120,6 +120,10 @@ export class Catalog {
                 this.stats.loadSnapshot(edit.counts);
                 break;
             }
+            case 'COLUMN_STATS_SNAPSHOT': {
+                this.stats.loadColumnStatsSnapshot(edit.columnStats);
+                break;
+            }
             case 'CREATE_INDEX': {
                 const index = IndexDescriptor.fromJSON(edit.index);
                 this.indexes.set(index.name, index);
@@ -183,13 +187,18 @@ export class Catalog {
     }
 
     /**
-     * Persist a snapshot of all current row counts to the manifest.
-     * Called during CHECKPOINT and clean shutdown.
+     * Persist a snapshot of all current row counts and column statistics
+     * to the manifest. Called during CHECKPOINT and clean shutdown.
      */
     async flushStats() {
         const counts = this.stats.getSnapshot();
-        if (Object.keys(counts).length === 0) return;
-        await this._appendEdit({ type: 'STATS_SNAPSHOT', counts });
+        if (Object.keys(counts).length > 0) {
+            await this._appendEdit({ type: 'STATS_SNAPSHOT', counts });
+        }
+        const columnStats = this.stats.getColumnStatsSnapshot();
+        if (Object.keys(columnStats).length > 0) {
+            await this._appendEdit({ type: 'COLUMN_STATS_SNAPSHOT', columnStats });
+        }
     }
 
     /**
@@ -199,6 +208,15 @@ export class Catalog {
      */
     getRowCount(tableName) {
         return this.stats.getRowCount(tableName);
+    }
+
+    /**
+     * Return per-column statistics for a table (populated by ANALYZE).
+     * @param {string} tableName
+     * @returns {Map<string, { nullFrac: number, nDistinct: number, histogram: Array<number|string> }>}
+     */
+    getColumnStats(tableName) {
+        return this.stats.getColumnStats(tableName);
     }
 
     // ==================== Table Operations ====================
