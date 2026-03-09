@@ -65,10 +65,9 @@ export function enumerateFilterScanPlans(
                 const match = matchIndexFn(indexDesc, predicates, scanNode.tableDescriptor);
                 if (!match) continue;
 
-                // Selectivity from only the predicates this index covers
-
+                // Selectivity from all predicates this index covers (EQ + range)
                 let indexSelectivity = 1.0;
-                for (const coveredPred of match.exactPredicates) {
+                for (const coveredPred of match.coveredPredicates) {
                     indexSelectivity *= estimatePredicateSelectivity(coveredPred, colStatsMap);
                 }
 

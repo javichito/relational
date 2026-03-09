@@ -378,6 +378,7 @@ export class Optimizer {
             indexDescriptor: indexDesc,
             score: coveredPredicates.length,
             isUnique: indexDesc.unique && coveredPredicates.every(p => p.operator === 'EQ'),
+            coveredPredicates,
             exactPredicates,
             scanBounds: { startValues, endValues, startColumnDefs, endColumnDefs, exactMatch }
         };
