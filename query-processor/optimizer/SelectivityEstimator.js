@@ -23,18 +23,27 @@ export function estimatePredicateSelectivity(predicate, colStatsMap) {
         return predicate.operator === 'EQ' ? DEFAULT_EQ_SELECTIVITY : DEFAULT_RANGE_SELECTIVITY;
     }
 
+    // Comparison predicates cannot match NULL rows
+    const nonNullFraction = 1.0 - (stats.nullFrac || 0);
+
+    let baseSel;
     switch (predicate.operator) {
         case 'EQ':
-            return estimateEqualitySelectivity(stats);
+            baseSel = estimateEqualitySelectivity(stats);
+            break;
         case 'LT':
         case 'LTE':
-            return estimateRangeSelectivity(predicate.value, stats, predicate.operator);
+            baseSel = estimateRangeSelectivity(predicate.value, stats, predicate.operator);
+            break;
         case 'GT':
         case 'GTE':
-            return 1.0 - estimateRangeSelectivity(predicate.value, stats, predicate.operator === 'GT' ? 'LTE' : 'LT');
+            baseSel = 1.0 - estimateRangeSelectivity(predicate.value, stats, predicate.operator === 'GT' ? 'LTE' : 'LT');
+            break;
         default:
             return DEFAULT_RANGE_SELECTIVITY;
     }
+
+    return baseSel * nonNullFraction;
 }
 
 /**

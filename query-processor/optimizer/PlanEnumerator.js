@@ -20,7 +20,7 @@ import {
     estimateFilterCost
 } from './CostModel.js';
 
-import { estimateConditionSelectivity } from './SelectivityEstimator.js';
+import { estimatePredicateSelectivity } from './SelectivityEstimator.js';
 
 /**
  * @typedef {Object} PlanCandidate
@@ -43,7 +43,7 @@ import { estimateConditionSelectivity } from './SelectivityEstimator.js';
  */
 export function enumerateFilterScanPlans(
     condition, scanNode, catalog,
-    matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, classifyFn
+    matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, _classifyFn
 ) {
     const tableName = scanNode.tableName;
     const rowCount = catalog.getRowCount(tableName);
@@ -53,7 +53,6 @@ export function enumerateFilterScanPlans(
     // Candidate 1: SeqScan + Filter (always available)
     const seqScan = new PhysicalSeqScan(scanNode.tableName, scanNode.alias, scanNode.tableDescriptor);
     const seqScanWithFilter = new PhysicalFilter(seqScan, condition);
-    const selectivity = estimateConditionSelectivity(condition, colStatsMap, classifyFn);
     const seqCost = estimateSeqScanCost(rowCount) + estimateFilterCost(rowCount);
     candidates.push({ node: seqScanWithFilter, cost: seqCost });
 
@@ -66,20 +65,28 @@ export function enumerateFilterScanPlans(
                 const match = matchIndexFn(indexDesc, predicates, scanNode.tableDescriptor);
                 if (!match) continue;
 
+                // Selectivity from only the predicates this index covers
+
+                let indexSelectivity = 1.0;
+                for (const coveredPred of match.exactPredicates) {
+                    indexSelectivity *= estimatePredicateSelectivity(coveredPred, colStatsMap);
+                }
+
                 const indexScan = new PhysicalIndexScan(
                     scanNode.tableName, scanNode.alias, scanNode.tableDescriptor,
                     match.indexDescriptor, match.scanBounds
                 );
+                indexScan.estimatedSelectivity = indexSelectivity;
 
                 const residualCondition = buildResidualFn(condition, match.exactPredicates);
-                const idxCost = estimateIndexScanCost(rowCount, selectivity);
+                const idxCost = estimateIndexScanCost(rowCount, indexSelectivity);
 
                 let candidateNode;
                 let totalCost = idxCost;
 
                 if (residualCondition) {
                     candidateNode = new PhysicalFilter(indexScan, residualCondition);
-                    totalCost += estimateFilterCost(rowCount * selectivity);
+                    totalCost += estimateFilterCost(rowCount * indexSelectivity);
                 } else {
                     candidateNode = indexScan;
                 }

@@ -104,8 +104,8 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
         }
         case 'PhysicalIndexScan': {
             const rowCount = catalog.getRowCount(physicalNode.tableName);
-            // Rough selectivity estimate from scan bounds
-            ownCost = estimateIndexScanCost(rowCount, 0.1);
+            const selectivity = physicalNode.estimatedSelectivity || 0.1;
+            ownCost = estimateIndexScanCost(rowCount, selectivity);
             break;
         }
         case 'PhysicalFilter': {
@@ -122,6 +122,15 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             const leftRows = _estimateInputRows(physicalNode.children[0], catalog);
             const rightRows = _estimateInputRows(physicalNode.children[1], catalog);
             ownCost = estimateNLJCost(leftRows, rightRows);
+            break;
+        }
+        case 'PhysicalProject':
+        case 'PhysicalLimit':
+        case 'PhysicalAggregate':
+        case 'PhysicalUpdate':
+        case 'PhysicalDelete': {
+            const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
+            ownCost = inputRows * CPU_OPERATOR_COST;
             break;
         }
         default:
