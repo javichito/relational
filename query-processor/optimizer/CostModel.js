@@ -7,7 +7,10 @@
  */
 
 const SEQ_PAGE_COST = 1.0;
-const RANDOM_PAGE_COST = 4.0;
+// LSM-tree random reads are only marginally costlier than sequential
+// (no disk seek penalty). PostgreSQL uses 1.1 for SSDs; 1.5 accounts
+// for the extra memtable + SSTable lookups in our LSM.
+const RANDOM_PAGE_COST = 1.5;
 const CPU_TUPLE_COST = 0.01;
 const CPU_INDEX_TUPLE_COST = 0.005;
 const CPU_OPERATOR_COST = 0.0025;
