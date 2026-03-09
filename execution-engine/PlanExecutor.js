@@ -70,6 +70,7 @@ export class PlanExecutor {
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        this.optimizer.annotatePlanCosts(physicalPlan);
         const planText = physicalPlan.explain().trimEnd();
         return this.formatExplainResult(planText);
     }

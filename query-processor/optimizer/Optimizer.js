@@ -6,10 +6,12 @@ import {
     PhysicalSort,
     PhysicalLimit,
     PhysicalAggregate,
-    PhysicalIndexScan,
     PhysicalUpdate,
     PhysicalDelete
 } from '../physical_plan/PhysicalPlan.js';
+
+import { enumerateFilterScanPlans } from './PlanEnumerator.js';
+import { annotateCosts } from './CostModel.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
 const RANGE_OPS = new Map([
@@ -21,13 +23,20 @@ const RANGE_OPS = new Map([
 
 /**
  * The Optimizer transforms a LogicalPlan into a PhysicalPlan.
- * Uses heuristic-based index selection when applicable indexes exist.
+ * Uses cost-based selection when histogram statistics are available,
+ * falling back to heuristic index selection otherwise.
  */
 export class Optimizer {
     constructor(catalog) {
         this.catalog = catalog;
     }
 
+    /**
+     * Transform a logical plan tree into an optimized physical plan tree.
+     *
+     * @param {import('../planner/LogicalPlan.js').LogicalNode} logicalNode
+     * @returns {import('../physical_plan/PhysicalPlan.js').PhysicalNode}
+     */
     optimize(logicalNode) {
         if (!logicalNode) return null;
 
@@ -52,19 +61,8 @@ export class Optimizer {
 
             case 'LogicalFilter': {
                 const child = logicalNode.children[0];
-                // Filter-pushdown: if the filter sits directly above a scan,
-                // try to convert it into an index scan with optional residual filter
                 if (child.type === 'LogicalScan') {
-                    const result = this.tryIndexScan(logicalNode.condition, child);
-                    if (result) {
-                        const indexScan = new PhysicalIndexScan(
-                            child.tableName, child.alias, child.tableDescriptor,
-                            result.indexDescriptor, result.scanBounds
-                        );
-                        return result.residualCondition
-                            ? new PhysicalFilter(indexScan, result.residualCondition)
-                            : indexScan;
-                    }
+                    return this._costBasedFilterScan(logicalNode.condition, child);
                 }
                 return new PhysicalFilter(optimizedChildren[0], logicalNode.condition);
             }
@@ -102,10 +100,28 @@ export class Optimizer {
         }
     }
 
+    /**
+     * Annotate the physical plan tree with estimated costs for EXPLAIN display.
+     *
+     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode} physicalPlan
+     */
+    annotatePlanCosts(physicalPlan) {
+        annotateCosts(physicalPlan, this.catalog, this.classifyPredicate.bind(this));
+    }
+
+    /**
+     * @param {import('../planner/LogicalPlan.js').LogicalScan} node
+     * @returns {PhysicalSeqScan}
+     */
     optimizeScan(node) {
         return new PhysicalSeqScan(node.tableName, node.alias, node.tableDescriptor);
     }
 
+    /**
+     * @param {import('../planner/LogicalPlan.js').LogicalJoin} node
+     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode[]} optimizedChildren
+     * @returns {PhysicalNestedLoopJoin}
+     */
     optimizeJoin(node, optimizedChildren) {
         return new PhysicalNestedLoopJoin(
             optimizedChildren[0],
@@ -116,8 +132,34 @@ export class Optimizer {
     }
 
     /**
+     * Cost-based filter+scan optimization. Enumerates SeqScan and IndexScan
+     * alternatives and picks the lowest-cost candidate.
+     *
+     * @param {Object} condition - Filter condition
+     * @param {Object} scanNode - LogicalScan node
+     * @returns {import('../physical_plan/PhysicalPlan.js').PhysicalNode}
+     */
+    _costBasedFilterScan(condition, scanNode) {
+        const candidates = enumerateFilterScanPlans(
+            condition, scanNode, this.catalog,
+            this.matchIndexToPredicates.bind(this),
+            this.extractPredicates.bind(this),
+            this.buildResidualCondition.bind(this),
+            this.hasTopLevelOr.bind(this),
+            this.classifyPredicate.bind(this)
+        );
+
+        // First candidate is the lowest cost (array is pre-sorted)
+        return candidates[0].node;
+    }
+
+    /**
      * Checks if a sort operation can be eliminated because the underlying index scan
      * already provides the requested ordering.
+     *
+     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode} physicalNode
+     * @param {Array} sortExpressions
+     * @returns {boolean}
      */
     canEliminateSort(physicalNode, sortExpressions) {
         if (!physicalNode) return false;
@@ -128,19 +170,16 @@ export class Optimizer {
             currentNode = currentNode.children[0];
         }
 
-        // If we didn't end up at an IndexScan, we can't guarantee ordering
         if (!currentNode || currentNode.type !== 'PhysicalIndexScan') {
             return false;
         }
 
-        // Check if all sort expressions are ASC
         for (const sortExpr of sortExpressions) {
             if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
                 return false;
             }
         }
 
-        // Check if the sort columns match the index columns in order
         const indexColumns = currentNode.indexDescriptor.columns;
         if (sortExpressions.length > indexColumns.length) {
             return false;
@@ -159,11 +198,14 @@ export class Optimizer {
 
     /**
      * Attempts to push down LIMIT and OFFSET values to the underlying scan nodes.
+     *
+     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode} physicalNode
+     * @param {*} limitExpr
+     * @param {*} offsetExpr
      */
     pushLimitDown(physicalNode, limitExpr, offsetExpr) {
         if (!physicalNode) return;
 
-        // Traverse down through operations that don't change row counts
         let currentNode = physicalNode;
         while (currentNode && ['PhysicalProject'].includes(currentNode.type)) {
             currentNode = currentNode.children[0];
@@ -176,49 +218,11 @@ export class Optimizer {
     }
 
     /**
-     * Attempts to convert a filter + scan into an index scan.
-     * Returns null when no index is applicable, preserving SeqScan + Filter.
-     */
-    tryIndexScan(condition, scanNode) {
-        const predicates = this.extractPredicates(condition);
-        if (predicates.length === 0) return null;
-
-        // OR across different columns → conservative: no index scan
-        if (this.hasTopLevelOr(condition)) return null;
-
-        const indexes = this.catalog.getIndexesForTable(scanNode.tableName);
-        if (!indexes || indexes.length === 0) return null;
-
-        let bestMatch = null;
-
-        for (const indexDesc of indexes) {
-            const match = this.matchIndexToPredicates(indexDesc, predicates, scanNode.tableDescriptor);
-            if (!match) continue;
-
-            if (!bestMatch ||
-                match.score > bestMatch.score ||
-                (match.score === bestMatch.score && match.isUnique && !bestMatch.isUnique)) {
-                bestMatch = match;
-            }
-        }
-
-        if (!bestMatch) return null;
-
-        // Build residual condition from predicates not fully covered by the index
-        const residualCondition = this.buildResidualCondition(
-            condition, bestMatch.exactPredicates
-        );
-
-        return {
-            indexDescriptor: bestMatch.indexDescriptor,
-            scanBounds: bestMatch.scanBounds,
-            residualCondition
-        };
-    }
-
-    /**
      * Flattens AND-conjunctions into a list of simple comparison predicates.
      * Each predicate: { column, operator, value, normalizedOp, original }
+     *
+     * @param {Object} condition
+     * @returns {Array}
      */
     extractPredicates(condition) {
         const results = [];
@@ -247,6 +251,9 @@ export class Optimizer {
     /**
      * Classifies a binary expression as an indexable predicate.
      * Normalizes col-op-val ordering so the column is always on the left.
+     *
+     * @param {Object} expr
+     * @returns {Object|null}
      */
     classifyPredicate(expr) {
         const { left, right, operator } = expr;
@@ -291,6 +298,10 @@ export class Optimizer {
         };
     }
 
+    /**
+     * @param {Object} condition
+     * @returns {boolean}
+     */
     hasTopLevelOr(condition) {
         if (!condition) return false;
         if (condition.type === 'BoundBinaryExpression' && condition.operator === 'OR') {
@@ -302,18 +313,22 @@ export class Optimizer {
     /**
      * Scores an index against a set of predicates and builds scan bounds.
      * Only considers the leading prefix of index columns that have predicates.
+     *
+     * @param {Object} indexDesc
+     * @param {Array} predicates
+     * @param {Object} tableDescriptor
+     * @returns {Object|null}
      */
     matchIndexToPredicates(indexDesc, predicates, tableDescriptor) {
         const indexColumns = indexDesc.columns;
-        const coveredPredicates = []; // Used for scoring and index selection
-        const exactPredicates = [];   // Satisifed completely by the index, can be removed from residual
+        const coveredPredicates = [];
+        const exactPredicates = [];
         const startValues = [];
         const endValues = [];
         const startColumnDefs = [];
         const endColumnDefs = [];
         let exactMatch = true;
 
-        // Match predicates to the leading prefix of index columns
         for (let i = 0; i < indexColumns.length; i++) {
             const idxCol = indexColumns[i].toLowerCase();
             const matching = predicates.filter(p => p.column.toLowerCase() === idxCol);
@@ -336,7 +351,6 @@ export class Optimizer {
                 continue;
             }
 
-            // Range predicates on the last matched column.
             const gtPred = matching.find(p => p.operator === 'GT' || p.operator === 'GTE');
             const ltPred = matching.find(p => p.operator === 'LT' || p.operator === 'LTE');
 
@@ -346,13 +360,11 @@ export class Optimizer {
                     startValues.push(gtPred.value);
                     startColumnDefs.push(colDef);
                     coveredPredicates.push(gtPred);
-                    // Do not add to exactPredicates to preserve strict vs inclusive inequality
                 }
                 if (ltPred) {
                     endValues.push(ltPred.value);
                     endColumnDefs.push(colDef);
                     coveredPredicates.push(ltPred);
-                    // Do not add to exactPredicates to preserve strict vs inclusive inequality
                 }
                 break;
             }
@@ -374,6 +386,10 @@ export class Optimizer {
     /**
      * Rebuilds a filter condition from the parts of the original condition
      * that are NOT covered by the index scan (the residual).
+     *
+     * @param {Object} originalCondition
+     * @param {Array} coveredPredicates
+     * @returns {Object|null}
      */
     buildResidualCondition(originalCondition, coveredPredicates) {
         const coveredSet = new Set(coveredPredicates.map(p => p.original));
