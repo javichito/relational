@@ -1,0 +1,164 @@
+/**
+ * Cost-model for physical plan operators.
+ *
+ * Cost constants are aligned with PostgreSQL defaults to produce
+ * reasonable relative comparisons between SeqScan and IndexScan.
+ * Absolute values are meaningless — only relative ordering matters.
+ */
+
+const SEQ_PAGE_COST = 1.0;
+// LSM-tree random reads are only marginally costlier than sequential
+// (no disk seek penalty). PostgreSQL uses 1.1 for SSDs; 1.5 accounts
+// for the extra memtable + SSTable lookups in our LSM.
+const RANDOM_PAGE_COST = 1.5;
+const CPU_TUPLE_COST = 0.01;
+const CPU_INDEX_TUPLE_COST = 0.005;
+const CPU_OPERATOR_COST = 0.0025;
+
+export { SEQ_PAGE_COST, RANDOM_PAGE_COST, CPU_TUPLE_COST, CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST };
+
+/**
+ * Estimate the total cost of a sequential table scan.
+ *
+ * @param {number} rowCount - Estimated total rows in the table
+ * @returns {number}
+ */
+export function estimateSeqScanCost(rowCount) {
+    return (rowCount * SEQ_PAGE_COST) + (rowCount * CPU_TUPLE_COST);
+}
+
+/**
+ * Estimate the total cost of an index scan for a given selectivity.
+ * Index scans incur random I/O per row but touch fewer rows overall.
+ *
+ * @param {number} rowCount - Total rows in the table
+ * @param {number} selectivity - Fraction of rows the index scan returns
+ * @returns {number}
+ */
+export function estimateIndexScanCost(rowCount, selectivity) {
+    const matchingRows = rowCount * selectivity;
+    const indexCost = matchingRows * (RANDOM_PAGE_COST + CPU_INDEX_TUPLE_COST);
+    const heapFetchCost = matchingRows * CPU_TUPLE_COST;
+    return indexCost + heapFetchCost;
+}
+
+/**
+ * Estimate cost of applying a filter on top of an input.
+ *
+ * @param {number} inputRows - Rows entering the filter
+ * @returns {number}
+ */
+export function estimateFilterCost(inputRows) {
+    return inputRows * CPU_OPERATOR_COST;
+}
+
+/**
+ * Estimate cost of an in-memory sort.
+ *
+ * @param {number} rowCount - Number of rows to sort
+ * @returns {number}
+ */
+export function estimateSortCost(rowCount) {
+    if (rowCount <= 1) return 0;
+    return rowCount * Math.log2(rowCount) * CPU_OPERATOR_COST + rowCount * CPU_TUPLE_COST;
+}
+
+/**
+ * Estimate cost of a nested-loop join.
+ *
+ * @param {number} leftRows - Rows from left input
+ * @param {number} rightRows - Rows from right input
+ * @returns {number}
+ */
+export function estimateNLJCost(leftRows, rightRows) {
+    return (leftRows * rightRows * CPU_TUPLE_COST) + (leftRows + rightRows) * CPU_TUPLE_COST;
+}
+
+/**
+ * Recursively annotate a physical plan tree with estimated costs.
+ * Each node receives an `estimatedCost` property representing the
+ * cumulative cost of that node and all its descendants.
+ *
+ * @param {Object} physicalNode - Root of the physical plan tree
+ * @param {Object} catalog - Catalog instance for statistics access
+ * @param {Function} classifyFn - Optimizer.classifyPredicate bound method
+ */
+export function annotateCosts(physicalNode, catalog, classifyFn) {
+    if (!physicalNode) return;
+
+    for (const child of physicalNode.children || []) {
+        annotateCosts(child, catalog, classifyFn);
+    }
+
+    const childCost = (physicalNode.children || []).reduce(
+        (sum, c) => sum + (c.estimatedCost || 0), 0
+    );
+
+    let ownCost = 0;
+
+    switch (physicalNode.type) {
+        case 'PhysicalSeqScan': {
+            const rowCount = catalog.getRowCount(physicalNode.tableName);
+            ownCost = estimateSeqScanCost(rowCount);
+            break;
+        }
+        case 'PhysicalIndexScan': {
+            const rowCount = catalog.getRowCount(physicalNode.tableName);
+            const selectivity = physicalNode.estimatedSelectivity || 0.1;
+            ownCost = estimateIndexScanCost(rowCount, selectivity);
+            break;
+        }
+        case 'PhysicalFilter': {
+            const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
+            ownCost = estimateFilterCost(inputRows);
+            break;
+        }
+        case 'PhysicalSort': {
+            const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
+            ownCost = estimateSortCost(inputRows);
+            break;
+        }
+        case 'PhysicalNestedLoopJoin': {
+            const leftRows = _estimateInputRows(physicalNode.children[0], catalog);
+            const rightRows = _estimateInputRows(physicalNode.children[1], catalog);
+            ownCost = estimateNLJCost(leftRows, rightRows);
+            break;
+        }
+        case 'PhysicalProject':
+        case 'PhysicalLimit':
+        case 'PhysicalAggregate':
+        case 'PhysicalUpdate':
+        case 'PhysicalDelete': {
+            const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
+            ownCost = inputRows * CPU_OPERATOR_COST;
+            break;
+        }
+        default:
+            break;
+    }
+
+    physicalNode.estimatedCost = childCost + ownCost;
+}
+
+/**
+ * Rough row-count estimate for a physical node, used during cost annotation.
+ *
+ * @param {Object} node - Physical plan node
+ * @param {Object} catalog - Catalog instance
+ * @returns {number}
+ */
+function _estimateInputRows(node, catalog) {
+    if (!node) return 0;
+    if (node.type === 'PhysicalSeqScan' || node.type === 'PhysicalIndexScan') {
+        return catalog.getRowCount(node.tableName);
+    }
+    // Filters reduce rows; conservative 33% passthrough
+    if (node.type === 'PhysicalFilter') {
+        return _estimateInputRows(node.children[0], catalog) * 0.33;
+    }
+    // Pass-through nodes
+    if (node.children && node.children.length > 0) {
+        return _estimateInputRows(node.children[0], catalog);
+    }
+    return 0;
+}

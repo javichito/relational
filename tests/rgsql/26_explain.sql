@@ -4,32 +4,32 @@
 CREATE TABLE t1(id INTEGER, name TEXT);
 EXPLAIN SELECT id, name FROM t1;
 --- returns in order:
-'Project'
-'  SeqScan [t1]'
+'Project (cost=0.00)'
+'  SeqScan [t1] (cost=0.00)'
 
 --- EXPLAIN SELECT with WHERE returns plan with Filter
 CREATE TABLE t1(id INTEGER, name TEXT);
 EXPLAIN SELECT id FROM t1 WHERE id > 5;
 --- returns in order:
-'Project'
-'  Filter'
-'    SeqScan [t1]'
+'Project (cost=0.00)'
+'  Filter (cost=0.00)'
+'    SeqScan [t1] (cost=0.00)'
 
 --- EXPLAIN SELECT with ORDER BY returns plan with Sort
 CREATE TABLE t1(id INTEGER, name TEXT);
 EXPLAIN SELECT id FROM t1 ORDER BY id;
 --- returns in order:
-'Sort'
-'  Project'
-'    SeqScan [t1]'
+'Sort (cost=0.00)'
+'  Project (cost=0.00)'
+'    SeqScan [t1] (cost=0.00)'
 
 --- EXPLAIN SELECT with LIMIT returns plan with Limit
 CREATE TABLE t1(id INTEGER, name TEXT);
 EXPLAIN SELECT id FROM t1 LIMIT 10;
 --- returns in order:
-'Limit'
-'  Project'
-'    SeqScan [t1]'
+'Limit (cost=0.00)'
+'  Project (cost=0.00)'
+'    SeqScan [t1] (cost=0.00)'
 
 --- EXPLAIN does not execute the query (table stays empty after EXPLAIN)
 CREATE TABLE t1(id INTEGER, name TEXT);
@@ -44,10 +44,10 @@ CREATE TABLE t1(id INTEGER, name TEXT);
 CREATE TABLE t2(id INTEGER, value INTEGER);
 EXPLAIN SELECT t1.id, t2.value FROM t1 JOIN t2 ON t1.id = t2.id;
 --- returns in order:
-'Project'
-'  NestedLoopJoin (INNER)'
-'    SeqScan [t1]'
-'    SeqScan [t2]'
+'Project (cost=0.00)'
+'  NestedLoopJoin (INNER) (cost=0.00)'
+'    SeqScan [t1] (cost=0.00)'
+'    SeqScan [t2] (cost=0.00)'
 
 ---- EXPLAIN ANALYZE ----
 

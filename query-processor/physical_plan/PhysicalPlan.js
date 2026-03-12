@@ -13,10 +13,13 @@ export class PhysicalNode {
     }
 
     /**
-     * Pretty prints the plan tree.
+     * Pretty prints the plan tree. Includes cost estimates when available.
      */
     explain(indent = '') {
-        let result = `${indent}${this.toString()}\n`;
+        const costStr = this.estimatedCost != null
+            ? ` (cost=${this.estimatedCost.toFixed(2)})`
+            : '';
+        let result = `${indent}${this.toString()}${costStr}\n`;
         for (const child of this.children) {
             result += child.explain(indent + '  ');
         }
