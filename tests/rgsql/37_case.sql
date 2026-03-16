@@ -54,10 +54,12 @@ INSERT INTO t1 VALUES (2, 20);
 INSERT INTO t1 VALUES (3, 30);
 INSERT INTO t1 VALUES (4, 40);
 INSERT INTO t1 VALUES (5, NULL);
-SELECT id, CASE WHEN val > 25 THEN val * 2 ELSE val END FROM t1 ORDER BY id;
+SELECT id, CASE WHEN val > 25 THEN val * 2 ELSE val END AS computed FROM t1 ORDER BY id;
 --- returns:
 1, 10
 2, 20
 3, 60
 4, 80
 5, NULL
+--- with columns:
+id, computed
