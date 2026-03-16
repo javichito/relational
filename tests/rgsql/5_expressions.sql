@@ -325,3 +325,106 @@ SELECT ABS(-1.5);
 SELECT MOD(5.5, 2);
 --- returns:
 1.5
+
+
+---- Operator Precedence ----
+
+--- multiplication binds tighter than addition
+SELECT 1 + 2 * 3;
+--- returns:
+7
+
+--- subtraction and addition are left-associative
+SELECT 10 - 3 + 2;
+--- returns:
+9
+
+--- unary minus binds tightest
+SELECT -2 * 3;
+--- returns:
+-6
+
+--- parentheses override precedence
+SELECT (1 + 2) * 3;
+--- returns:
+9
+
+
+---- Boolean Precedence ----
+
+--- AND binds tighter than OR
+CREATE TABLE t1 (id INTEGER, a INTEGER, b INTEGER, c INTEGER);
+INSERT INTO t1 VALUES (1, 10, 20, 999);
+INSERT INTO t1 VALUES (2, 25, 5, 5);
+INSERT INTO t1 VALUES (3, 15, 15, 15);
+SELECT id FROM t1 WHERE a < b OR a = b AND b = c ORDER BY id;
+--- returns:
+1
+3
+
+--- NOT binds tighter than AND
+SELECT NOT FALSE AND FALSE;
+--- returns:
+FALSE
+
+--- NOT NOT is supported
+SELECT NOT NOT TRUE;
+--- returns:
+TRUE
+
+--- NOT NOT FALSE evaluates correctly
+SELECT NOT NOT FALSE;
+--- returns:
+FALSE
+
+
+---- BETWEEN ----
+
+--- BETWEEN is inclusive on both ends
+CREATE TABLE t1 (id INTEGER, val INTEGER);
+INSERT INTO t1 VALUES (1, 5);
+INSERT INTO t1 VALUES (2, 10);
+INSERT INTO t1 VALUES (3, 15);
+INSERT INTO t1 VALUES (4, 20);
+SELECT id FROM t1 WHERE val BETWEEN 10 AND 15 ORDER BY id;
+--- returns:
+2
+3
+
+--- NOT BETWEEN excludes the range
+CREATE TABLE t1 (id INTEGER, val INTEGER);
+INSERT INTO t1 VALUES (1, 5);
+INSERT INTO t1 VALUES (2, 10);
+INSERT INTO t1 VALUES (3, 15);
+INSERT INTO t1 VALUES (4, 20);
+SELECT id FROM t1 WHERE val NOT BETWEEN 10 AND 15 ORDER BY id;
+--- returns:
+1
+4
+
+--- BETWEEN with expressions as bounds
+CREATE TABLE t1 (id INTEGER, val INTEGER);
+INSERT INTO t1 VALUES (1, 5);
+INSERT INTO t1 VALUES (2, 10);
+INSERT INTO t1 VALUES (3, 15);
+INSERT INTO t1 VALUES (4, 20);
+SELECT id FROM t1 WHERE val BETWEEN 5 + 5 AND 20 - 5 ORDER BY id;
+--- returns:
+2
+3
+
+--- BETWEEN with NULL returns no rows
+CREATE TABLE t1 (id INTEGER, val INTEGER);
+INSERT INTO t1 VALUES (1, 5);
+INSERT INTO t1 VALUES (2, 10);
+INSERT INTO t1 VALUES (3, 15);
+INSERT INTO t1 VALUES (4, 20);
+SELECT id FROM t1 WHERE val BETWEEN NULL AND 15 ORDER BY id;
+--- returns:
+
+--- BETWEEN with incompatible types raises error
+CREATE TABLE t1 (id INTEGER, val INTEGER);
+INSERT INTO t1 VALUES (1, 5);
+SELECT id FROM t1 WHERE val BETWEEN 'a' AND 'z';
+--- returns error:
+validation_error

@@ -23,6 +23,7 @@ export class Binder {
                 return this.bindSelect(ast);
             case 'INSERT':
             case 'INSERT_STATEMENT':
+            case 'INSERT_INTO_EXPRESSION':
                 return this.bindInsert(ast);
             case 'UPDATE':
             case 'UPDATE_STATEMENT':
@@ -183,16 +184,44 @@ export class Binder {
         const table = this.catalog.getTable(node.tableName);
         if (!table) throw new ValidationError(`Table ${node.tableName} doesn't exist`);
 
-        const values = node.values.map(row => {
-            return row.map((val, i) => {
-                const targetCol = table.columns[i];
+        const hasExplicitColumns = !!node.columns;
+        const rawRows = node.values || (node.expressions || []).filter(e => e.type === 'ROW_DEFINITION').map(e => e.expressions);
+        const columns = node.columns || table.columns.map(c => c.name);
+
+        const seen = new Set();
+        const columnMap = columns.map(colName => {
+            const normalizedName = colName.toLowerCase();
+            if (seen.has(normalizedName)) {
+                throw new ValidationError(`Column '${colName}' specified more than once`);
+            }
+            seen.add(normalizedName);
+            const index = table.columns.findIndex(c => c.name.toLowerCase() === normalizedName);
+            if (index === -1) throw new ValidationError(`Column ${colName} doesn't exist in table ${node.tableName}`);
+            return { index, def: table.columns[index] };
+        });
+
+        const values = rawRows.map(row => {
+            if (hasExplicitColumns && row.length !== columns.length) {
+                throw new ValidationError(`Number of inserted values (${row.length}) does not match number of columns (${columns.length}) in table ${node.tableName}`);
+            }
+            if (row.length > table.columns.length) {
+                throw new ValidationError(`Too many values (${row.length}) for table ${node.tableName} with ${table.columns.length} columns`);
+            }
+
+            const fullRow = Array.from({ length: table.columns.length }, () => ({ type: 'LITERAL', value: null, dataType: 'NULL' }));
+
+            row.forEach((val, i) => {
+                const targetColIndex = columnMap[i].index;
+                const targetColDef = columnMap[i].def;
                 const boundVal = this.expressionBinder.bindExpression(val, new BindingContext(this.catalog));
 
-                if (!TypeSystem.isCompatible(targetCol.dataType, boundVal.dataType)) {
-                    throw new ValidationError(`Column ${targetCol.name} expects ${targetCol.dataType}, but got ${boundVal.dataType}`);
+                if (!TypeSystem.isCompatible(targetColDef.dataType, boundVal.dataType)) {
+                    throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`);
                 }
-                return boundVal;
+                fullRow[targetColIndex] = boundVal;
             });
+
+            return fullRow;
         });
 
         return {
