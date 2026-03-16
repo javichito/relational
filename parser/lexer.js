@@ -27,11 +27,6 @@ export default class Lexer {
         let hasDecimal = false;
         let hasExponent = false;
 
-        if (this.currentChar === '-') {
-            value += this.currentChar;
-            this.advance();
-        }
-
         while (this.currentChar && /\d/.test(this.currentChar)) {
             value += this.currentChar;
             this.advance();
@@ -126,6 +121,15 @@ export default class Lexer {
             'MOD',
             'WHERE',
             'ORDER',
+            'CASE',
+            'WHEN',
+            'THEN',
+            'ELSE',
+            'END',
+            'BETWEEN',
+            'IS',
+            'IN',
+            'LIKE',
             'BY',
             'ASC',
             'DESC',
@@ -220,8 +224,7 @@ export default class Lexer {
                 break;
             }
 
-            if (/\d/.test(this.currentChar)
-                || (this.currentChar === '-' && /\d/.test(this.input[this.position + 1]))) {
+            if (/\d/.test(this.currentChar)) {
                 return this.number();
             }
 

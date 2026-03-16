@@ -81,6 +81,18 @@ export class ExpressionBinder {
             return this.bindFunctionCall(expr, context, aliases);
         }
 
+        if (expr.type === 'BETWEEN_EXPRESSION') {
+            return this.bindBetweenExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'IS_NULL_EXPRESSION') {
+            return this.bindIsNullExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'CASE_EXPRESSION') {
+            return this.bindCaseExpression(expr, context, aliases);
+        }
+
         return expr;
     }
 
@@ -186,6 +198,62 @@ export class ExpressionBinder {
             args,
             dataType,
             isAggregate: isAgg
+        };
+    }
+
+    bindBetweenExpression(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const lowerBound = this.bindExpression(expr.lowerBound, context, aliases);
+        const upperBound = this.bindExpression(expr.upperBound, context, aliases);
+
+        // For simplicity, we assume evaluateExpression will catch type-mismatches
+        return {
+            type: 'BoundBetweenExpression',
+            left,
+            lowerBound,
+            upperBound,
+            dataType: 'BOOLEAN'
+        };
+    }
+
+    bindIsNullExpression(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        return {
+            type: 'BoundIsNullExpression',
+            left,
+            isNot: expr.isNot,
+            dataType: 'BOOLEAN'
+        };
+    }
+
+    bindCaseExpression(expr, context, aliases) {
+        const baseExpression = expr.baseExpression ? this.bindExpression(expr.baseExpression, context, aliases) : null;
+
+        const cases = expr.cases.map(c => ({
+            condition: this.bindExpression(c.condition, context, aliases),
+            result: this.bindExpression(c.result, context, aliases)
+        }));
+
+        const elseResult = expr.elseResult ? this.bindExpression(expr.elseResult, context, aliases) : null;
+
+        // Deduce overall data type from the first non-null THEN/ELSE result
+        let dataType = 'UNKNOWN';
+        for (const c of cases) {
+            if (c.result.dataType && c.result.dataType !== 'NULL' && c.result.dataType !== 'UNKNOWN') {
+                dataType = c.result.dataType;
+                break;
+            }
+        }
+        if (dataType === 'UNKNOWN' && elseResult && elseResult.dataType !== 'NULL' && elseResult.dataType !== 'UNKNOWN') {
+            dataType = elseResult.dataType;
+        }
+
+        return {
+            type: 'BoundCaseExpression',
+            baseExpression,
+            cases,
+            elseResult,
+            dataType
         };
     }
 

@@ -245,6 +245,51 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             return !right;
         }
     }
+    if (expression.type === 'BETWEEN_EXPRESSION' || expression.type === 'BoundBetweenExpression') {
+        const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        const lowerBound = evaluateExpression(tables, expression.lowerBound, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        const upperBound = evaluateExpression(tables, expression.upperBound, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+
+        if (left === null || lowerBound === null || upperBound === null) return null;
+
+        const cmpLower = compareValues(left, lowerBound);
+        const cmpUpper = compareValues(left, upperBound);
+        return cmpLower >= 0 && cmpUpper <= 0;
+    }
+
+    if (expression.type === 'IS_NULL_EXPRESSION' || expression.type === 'BoundIsNullExpression') {
+        const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        return expression.isNot ? left !== null : left === null;
+    }
+
+    if (expression.type === 'CASE_EXPRESSION' || expression.type === 'BoundCaseExpression') {
+        let baseValue = undefined;
+        if (expression.baseExpression) {
+            baseValue = evaluateExpression(tables, expression.baseExpression, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        }
+
+        for (const c of expression.cases) {
+            const condValue = evaluateExpression(tables, c.condition, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+
+            let matched = false;
+            if (expression.baseExpression) {
+                if (baseValue === null || condValue === null) matched = false;
+                else matched = compareValues(baseValue, condValue) === 0;
+            } else {
+                matched = condValue === true; // NULL evaluates to false
+            }
+
+            if (matched) {
+                return evaluateExpression(tables, c.result, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+            }
+        }
+
+        if (expression.elseResult) {
+            return evaluateExpression(tables, expression.elseResult, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        }
+
+        return null;
+    }
 
     if (expression.type === 'BINARY_EXPRESSION' || expression.type === 'BoundBinaryExpression') {
         const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
