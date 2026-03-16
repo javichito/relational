@@ -905,10 +905,16 @@ export default class Parser {
         let columns = null;
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER && this.currentToken.type !== TOKEN_TYPES.KEYWORD) {
+                throw new Error(`Expected column name, got ${this.currentToken.type} (${this.currentToken.value})`);
+            }
             columns = [this.currentToken.value];
             this.eat(this.currentToken.type);
             while (this.currentToken.type === TOKEN_TYPES.COMMA) {
                 this.eat(TOKEN_TYPES.COMMA);
+                if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER && this.currentToken.type !== TOKEN_TYPES.KEYWORD) {
+                    throw new Error(`Expected column name, got ${this.currentToken.type} (${this.currentToken.value})`);
+                }
                 columns.push(this.currentToken.value);
                 this.eat(this.currentToken.type);
             }

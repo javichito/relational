@@ -206,7 +206,25 @@ export class ExpressionBinder {
         const lowerBound = this.bindExpression(expr.lowerBound, context, aliases);
         const upperBound = this.bindExpression(expr.upperBound, context, aliases);
 
-        // For simplicity, we assume evaluateExpression will catch type-mismatches
+        const operands = [left, lowerBound, upperBound];
+        const concreteTypes = operands
+            .map(o => o.dataType)
+            .filter(t => t !== 'NULL' && t !== 'UNKNOWN');
+
+        if (concreteTypes.length >= 2) {
+            const first = concreteTypes[0];
+            for (let i = 1; i < concreteTypes.length; i++) {
+                const other = concreteTypes[i];
+                const bothNumeric = TypeSystem.isNumeric(first) && TypeSystem.isNumeric(other);
+                const bothText = TypeSystem.isText(first) && TypeSystem.isText(other);
+                const bothTemporal = TypeSystem.isTemporal(first) && TypeSystem.isTemporal(other) && first === other;
+                const sameType = first === other;
+                if (!bothNumeric && !bothText && !bothTemporal && !sameType) {
+                    throw new ValidationError(`Invalid operand types for BETWEEN: ${first} and ${other}`);
+                }
+            }
+        }
+
         return {
             type: 'BoundBetweenExpression',
             left,
@@ -229,10 +247,18 @@ export class ExpressionBinder {
     bindCaseExpression(expr, context, aliases) {
         const baseExpression = expr.baseExpression ? this.bindExpression(expr.baseExpression, context, aliases) : null;
 
-        const cases = expr.cases.map(c => ({
-            condition: this.bindExpression(c.condition, context, aliases),
-            result: this.bindExpression(c.result, context, aliases)
-        }));
+        const cases = expr.cases.map(c => {
+            const condition = this.bindExpression(c.condition, context, aliases);
+            if (!baseExpression) {
+                if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
+                    throw new ValidationError(`CASE WHEN condition must be BOOLEAN, got ${condition.dataType}`);
+                }
+            }
+            return {
+                condition,
+                result: this.bindExpression(c.result, context, aliases)
+            };
+        });
 
         const elseResult = expr.elseResult ? this.bindExpression(expr.elseResult, context, aliases) : null;
 

@@ -421,3 +421,10 @@ INSERT INTO t1 VALUES (3, 15);
 INSERT INTO t1 VALUES (4, 20);
 SELECT id FROM t1 WHERE val BETWEEN NULL AND 15 ORDER BY id;
 --- returns:
+
+--- BETWEEN with incompatible types raises error
+CREATE TABLE t1 (id INTEGER, val INTEGER);
+INSERT INTO t1 VALUES (1, 5);
+SELECT id FROM t1 WHERE val BETWEEN 'a' AND 'z';
+--- returns error:
+validation_error

@@ -63,3 +63,10 @@ SELECT id, CASE WHEN val > 25 THEN val * 2 ELSE val END AS computed FROM t1 ORDE
 5, NULL
 --- with columns:
 id, computed
+
+--- searched CASE WHEN with non-boolean condition raises error
+CREATE TABLE t1 (id INTEGER, val INTEGER);
+INSERT INTO t1 VALUES (1, 10);
+SELECT CASE WHEN val THEN 'yes' ELSE 'no' END FROM t1;
+--- returns error:
+validation_error
