@@ -3,21 +3,21 @@
 --- counts the number of rows in a group
 CREATE TABLE t1(a INTEGER);
 INSERT INTO t1 VALUES (7), (7), (7);
-SELECT COUNT(true) FROM t1 GROUP BY a;
+SELECT COUNT(*) FROM t1 GROUP BY a;
 --- returns:
 3
 
 --- counts the number of rows multiple groups
 CREATE TABLE t1(a INTEGER);
 INSERT INTO t1 VALUES (20), (20), (20), (10), (10);
-SELECT a, COUNT(true) FROM t1 GROUP BY a;
+SELECT a, COUNT(*) FROM t1 GROUP BY a;
 --- returns:
 20, 3
 10, 2
 
 --- returns no rows when there are no rows to count
 CREATE TABLE t1(a INTEGER);
-SELECT COUNT(true) FROM t1 GROUP BY a;
+SELECT COUNT(*) FROM t1 GROUP BY a;
 --- returns no rows
 
 --- returns 0 when COUNT expression is NULL
@@ -38,7 +38,7 @@ SELECT COUNT(a) FROM t1 GROUP BY a;
 --- can use multiple aggregate functions in the same query
 CREATE TABLE t1(a INTEGER);
 INSERT INTO t1 VALUES (1), (1), (NULL);
-SELECT COUNT(true), COUNT(a) FROM t1 GROUP BY a;
+SELECT COUNT(*), COUNT(a) FROM t1 GROUP BY a;
 --- returns:
 2, 2
 1, 0
@@ -98,7 +98,7 @@ SELECT COUNT(a), SUM(a) FROM t1 GROUP BY a;
 --- can use aggregate functions within an expression
 CREATE TABLE t1(a INTEGER);
 INSERT INTO t1 VALUES (1), (1);
-SELECT 10 + COUNT(true) FROM t1 GROUP BY a;
+SELECT 10 + COUNT(*) FROM t1 GROUP BY a;
 --- returns:
 12
 
@@ -127,9 +127,16 @@ SELECT SUM(a) FROM t1;
 --- returns error:
 validation_error
 
+--- returns a validation error when AVG used on a non-numeric column
+CREATE TABLE t1(a BOOLEAN);
+INSERT INTO t1 VALUES (true), (false);
+SELECT AVG(a) FROM t1;
+--- returns error:
+validation_error
+
 --- returns a validation error if using an a aggregate function on the result of an aggregate function
 CREATE TABLE t1(a INTEGER);
-SELECT COUNT(COUNT(true)) FROM t1 GROUP BY a;
+SELECT COUNT(COUNT(*)) FROM t1 GROUP BY a;
 --- returns error:
 validation_error
 
@@ -145,6 +152,30 @@ SELECT COUNT(a) FROM t1 GROUP BY a LIMIT COUNT(1);
 --- returns error:
 validation_error
 
+--- returns a validation error when SUM used with star
+CREATE TABLE t1(a INTEGER);
+SELECT SUM(*) FROM t1;
+--- returns error:
+validation_error
+
+--- returns a validation error when AVG used with star
+CREATE TABLE t1(a INTEGER);
+SELECT AVG(*) FROM t1;
+--- returns error:
+validation_error
+
+--- returns a validation error when SUM called with no arguments
+CREATE TABLE t1(a INTEGER);
+SELECT SUM() FROM t1;
+--- returns error:
+validation_error
+
+--- returns a validation error when SUM called with too many arguments
+CREATE TABLE t1(a INTEGER, b INTEGER);
+SELECT SUM(a, b) FROM t1;
+--- returns error:
+validation_error
+
 
 ---- Aggregation functions creating an implicit group ----
 
@@ -155,9 +186,22 @@ SELECT COUNT(a) FROM t1;
 --- returns:
 3
 
+--- can count all rows with COUNT(*)
+CREATE TABLE t1(a INTEGER);
+INSERT INTO t1 VALUES (10), (20), (30);
+SELECT COUNT(*) FROM t1;
+--- returns:
+3
+
 --- returns 0 if there are no rows to count
 CREATE TABLE t1(a INTEGER);
 SELECT COUNT(a) FROM t1;
+--- returns:
+0
+
+--- returns 0 if there are no rows to COUNT(*)
+CREATE TABLE t1(a INTEGER);
+SELECT COUNT(*) FROM t1;
 --- returns:
 0
 
@@ -215,6 +259,44 @@ INSERT INTO t1 VALUES(3.14), (1.41), (2.71);
 SELECT MAX(val) FROM t1;
 --- returns:
 3.14
+
+
+---- HAVING clause ----
+
+--- filters groups using HAVING
+CREATE TABLE t1(a INTEGER);
+INSERT INTO t1 VALUES (5), (5), (5), (6), (7), (7);
+SELECT a, COUNT(*) FROM t1 GROUP BY a HAVING COUNT(*) > 1;
+--- returns:
+5, 3
+7, 2
+
+--- HAVING with SUM
+CREATE TABLE t1(dept INTEGER, salary INTEGER);
+INSERT INTO t1 VALUES (1, 100), (1, 200), (2, 50), (2, 60), (3, 500);
+SELECT dept, SUM(salary) FROM t1 GROUP BY dept HAVING SUM(salary) > 200;
+--- returns:
+1, 300
+3, 500
+
+--- HAVING that filters all groups returns no rows
+CREATE TABLE t1(a INTEGER);
+INSERT INTO t1 VALUES (1), (2), (3);
+SELECT a, COUNT(*) FROM t1 GROUP BY a HAVING COUNT(*) > 10;
+--- returns no rows
+
+--- HAVING with no GROUP BY on implicit group
+CREATE TABLE t1(a INTEGER);
+INSERT INTO t1 VALUES (1), (2), (3);
+SELECT COUNT(*) FROM t1 HAVING COUNT(*) > 2;
+--- returns:
+3
+
+--- HAVING that rejects implicit group returns no rows
+CREATE TABLE t1(a INTEGER);
+INSERT INTO t1 VALUES (1);
+SELECT COUNT(*) FROM t1 HAVING COUNT(*) > 10;
+--- returns no rows
 
 
 ---- Putting it all together ----
