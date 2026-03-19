@@ -250,7 +250,7 @@ SELECT a, COUNT(*) FROM t1 GROUP BY a HAVING COUNT(*) > 1;
 --- HAVING with SUM
 CREATE TABLE t1(dept INTEGER, salary INTEGER);
 INSERT INTO t1 VALUES (1, 100), (1, 200), (2, 50), (2, 60), (3, 500);
-SELECT dept, SUM(salary) FROM t1 GROUP BY dept HAVING SUM(salary) > 100;
+SELECT dept, SUM(salary) FROM t1 GROUP BY dept HAVING SUM(salary) > 200;
 --- returns:
 1, 300
 3, 500
