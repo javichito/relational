@@ -190,11 +190,27 @@ export class ExpressionBinder {
             if (args.some(arg => this.hasAggregates(arg))) {
                 throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain aggregate function calls`);
             }
-            // SUM and AVG require numeric arguments per PostgreSQL spec
-            if (['SUM', 'AVG'].includes(funcName)) {
-                const argType = argTypes[0];
-                if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && !TypeSystem.isNumeric(argType)) {
-                    throw new ValidationError(`Function ${funcName} requires numeric argument, got ${argType}`);
+
+            const hasStar = args.some(a => a.type === 'BoundStar');
+
+            if (funcName === 'COUNT') {
+                if (args.length !== 1) {
+                    throw new ValidationError(`COUNT takes exactly one argument`);
+                }
+            } else {
+                // SUM, AVG, MIN, MAX: exactly one non-star argument
+                if (hasStar) {
+                    throw new ValidationError(`${funcName} does not accept * as an argument`);
+                }
+                if (args.length !== 1) {
+                    throw new ValidationError(`${funcName} takes exactly one argument`);
+                }
+                // SUM and AVG require numeric arguments per PostgreSQL spec
+                if (['SUM', 'AVG'].includes(funcName)) {
+                    const argType = argTypes[0];
+                    if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && !TypeSystem.isNumeric(argType)) {
+                        throw new ValidationError(`Function ${funcName} requires numeric argument, got ${argType}`);
+                    }
                 }
             }
         }

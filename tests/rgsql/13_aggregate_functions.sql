@@ -152,6 +152,30 @@ SELECT COUNT(a) FROM t1 GROUP BY a LIMIT COUNT(1);
 --- returns error:
 validation_error
 
+--- returns a validation error when SUM used with star
+CREATE TABLE t1(a INTEGER);
+SELECT SUM(*) FROM t1;
+--- returns error:
+validation_error
+
+--- returns a validation error when AVG used with star
+CREATE TABLE t1(a INTEGER);
+SELECT AVG(*) FROM t1;
+--- returns error:
+validation_error
+
+--- returns a validation error when SUM called with no arguments
+CREATE TABLE t1(a INTEGER);
+SELECT SUM() FROM t1;
+--- returns error:
+validation_error
+
+--- returns a validation error when SUM called with too many arguments
+CREATE TABLE t1(a INTEGER, b INTEGER);
+SELECT SUM(a, b) FROM t1;
+--- returns error:
+validation_error
+
 
 ---- Aggregation functions creating an implicit group ----
 
