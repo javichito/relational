@@ -108,6 +108,12 @@ export class Binder {
         if (ast.where) {
             const whereExpr = ast.where.type === 'WHERE_CLAUSE' ? ast.where.expression : ast.where;
             boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+            if (!TypeSystem.isBoolean(boundWhere.dataType) && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`);
+            }
+            if (this.expressionBinder.hasAggregates(boundWhere)) {
+                throw new ValidationError('Aggregate functions are not allowed in WHERE');
+            }
         }
 
         let boundGroupBy = null;
@@ -121,6 +127,9 @@ export class Binder {
         if (ast.having) {
             const havingExpr = ast.having.type === 'HAVING_CLAUSE' ? ast.having.expression : ast.having;
             boundHaving = this.expressionBinder.bindExpression(havingExpr, context);
+            if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`);
+            }
         }
 
         this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving);
@@ -137,11 +146,17 @@ export class Binder {
         let boundLimit = null;
         if (ast.limit) {
             boundLimit = this.expressionBinder.bindExpression(ast.limit, context);
+            if (!TypeSystem.isNumeric(boundLimit.dataType) && boundLimit.dataType !== 'NULL') {
+                throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`);
+            }
         }
 
         let boundOffset = null;
         if (ast.offset) {
             boundOffset = this.expressionBinder.bindExpression(ast.offset, context);
+            if (!TypeSystem.isNumeric(boundOffset.dataType) && boundOffset.dataType !== 'NULL') {
+                throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`);
+            }
         }
 
         return {

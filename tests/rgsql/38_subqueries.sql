@@ -257,3 +257,34 @@ INSERT INTO t3 VALUES (1);
 SELECT id FROM t1 WHERE id IN (SELECT ref_id FROM t2 WHERE ref_id IN (SELECT ref_id FROM t3)) ORDER BY id;
 --- returns:
 1
+
+--- nested no-FROM subquery
+SELECT (SELECT (SELECT 42));
+--- returns:
+42
+
+--- correlated no-FROM subquery in SELECT list
+CREATE TABLE t1 (id INTEGER);
+INSERT INTO t1 VALUES (7);
+INSERT INTO t1 VALUES (8);
+SELECT id, (SELECT t1.id) FROM t1 ORDER BY id;
+--- returns:
+7, 7
+8, 8
+
+
+---- Subquery binder validation ----
+
+--- subquery with non-boolean WHERE errors
+CREATE TABLE t1 (id INTEGER);
+INSERT INTO t1 VALUES (1);
+SELECT id FROM t1 WHERE id IN (SELECT id FROM t1 WHERE id);
+--- returns error:
+validation_error
+
+--- subquery with aggregate in WHERE errors
+CREATE TABLE t1 (id INTEGER);
+INSERT INTO t1 VALUES (1);
+SELECT id FROM t1 WHERE id IN (SELECT id FROM t1 WHERE COUNT(*) > 0);
+--- returns error:
+validation_error

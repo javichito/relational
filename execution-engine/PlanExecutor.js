@@ -79,10 +79,19 @@ export class PlanExecutor {
      */
     async executeSubquery(boundSelect, outerRow = null, outerColumns = []) {
         if (!boundSelect.from) {
-            // No FROM clause: evaluate the select list directly (e.g. SELECT 1)
-            const values = boundSelect.selectList.map(se =>
-                evaluateExpression(this.tables, se.boundExpression || se.expression)
-            );
+            // No FROM clause: use async evaluator to support nested subqueries
+            // and correlated outer-scope references (e.g. SELECT (SELECT t1.id) FROM t1)
+            const values = [];
+            for (const se of boundSelect.selectList) {
+                const expr = se.boundExpression || se.expression;
+                // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                const val = await evaluateExpressionAsync(
+                    this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
+                    (innerBoundSelect, innerRow, innerColumns) =>
+                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns)
+                );
+                values.push(val);
+            }
             return [values];
         }
 
