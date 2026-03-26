@@ -11,7 +11,7 @@ import * as TypeSystem from './TypeSystem.js';
 export class Binder {
     constructor(catalog) {
         this.catalog = catalog;
-        this.expressionBinder = new ExpressionBinder();
+        this.expressionBinder = new ExpressionBinder(this);
     }
 
     bind(ast) {
@@ -41,6 +41,122 @@ export class Binder {
                 // For DDL or unsupported types, pass AST as-is
                 return ast;
         }
+    }
+
+    /**
+     * Bind a subquery SELECT within a parent scope.
+     * Creates a child BindingContext so the subquery can see outer tables.
+     * @param {Object} ast - Raw SELECT_STATEMENT AST.
+     * @param {BindingContext} parentContext - The parent scope for column resolution.
+     * @returns {Object} BoundSelect node.
+     */
+    bindSubquerySelect(ast, parentContext) {
+        const context = new BindingContext(parentContext);
+
+        const boundFrom = this.bindFrom(ast.from, context);
+
+        const selectAliases = new Map();
+        const boundSelectList = [];
+        for (const col of ast.columns) {
+            const expr = col.expression;
+            if (expr.type === 'ASTERISK') {
+                const expanded = context.getAllColumns();
+                expanded.forEach(c => {
+                    boundSelectList.push({
+                        type: 'BoundSelectExpression',
+                        expression: expr,
+                        boundExpression: {
+                            type: 'BoundColumn',
+                            column: c.column,
+                            table: c.table,
+                            dataType: c.dataType
+                        },
+                        alias: null
+                    });
+                });
+            } else if (expr.type === 'QUALIFIED_ASTERISK') {
+                const expanded = context.getAllColumns(expr.table);
+                expanded.forEach(c => {
+                    boundSelectList.push({
+                        type: 'BoundSelectExpression',
+                        expression: expr,
+                        boundExpression: {
+                            type: 'BoundColumn',
+                            column: c.column,
+                            table: c.table,
+                            dataType: c.dataType
+                        },
+                        alias: null
+                    });
+                });
+            } else {
+                const boundExpr = this.expressionBinder.bindExpression(expr, context);
+                const result = {
+                    type: 'BoundSelectExpression',
+                    expression: expr,
+                    boundExpression: boundExpr,
+                    alias: col.alias ? col.alias.value : null
+                };
+                if (result.alias) {
+                    selectAliases.set(result.alias.toLowerCase(), boundExpr);
+                }
+                boundSelectList.push(result);
+            }
+        }
+
+        let boundWhere = null;
+        if (ast.where) {
+            const whereExpr = ast.where.type === 'WHERE_CLAUSE' ? ast.where.expression : ast.where;
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+        }
+
+        let boundGroupBy = null;
+        if (ast.groupBy) {
+            boundGroupBy = ast.groupBy.groupByExpressions.map(expr =>
+                this.expressionBinder.bindExpression(expr, context)
+            );
+        }
+
+        let boundHaving = null;
+        if (ast.having) {
+            const havingExpr = ast.having.type === 'HAVING_CLAUSE' ? ast.having.expression : ast.having;
+            boundHaving = this.expressionBinder.bindExpression(havingExpr, context);
+        }
+
+        this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving);
+
+        let boundOrderBy = null;
+        if (ast.orderBy) {
+            const orderItems = ast.orderBy.type === 'ORDER_BY_CLAUSE' ? ast.orderBy.orderByExpressions : ast.orderBy;
+            boundOrderBy = orderItems.map(item => ({
+                expression: this.expressionBinder.bindExpression(item.expression, context, selectAliases),
+                direction: item.direction || item.order || 'ASC'
+            }));
+        }
+
+        let boundLimit = null;
+        if (ast.limit) {
+            boundLimit = this.expressionBinder.bindExpression(ast.limit, context);
+        }
+
+        let boundOffset = null;
+        if (ast.offset) {
+            boundOffset = this.expressionBinder.bindExpression(ast.offset, context);
+        }
+
+        return {
+            type: 'BoundSelect',
+            from: boundFrom,
+            selectList: boundSelectList,
+            where: boundWhere,
+            groupBy: boundGroupBy,
+            having: boundHaving,
+            orderBy: boundOrderBy,
+            limit: boundLimit,
+            offset: boundOffset,
+            hasAggregates: boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
+                (boundHaving && this.expressionBinder.hasAggregates(boundHaving))
+        };
     }
 
     /**

@@ -7,6 +7,12 @@ import * as TypeSystem from './TypeSystem.js';
  */
 export class ExpressionBinder {
     /**
+     * @param {import('./Binder.js').Binder} binder - Parent binder for subquery delegation.
+     */
+    constructor(binder) {
+        this.binder = binder;
+    }
+    /**
      * Bind an AST expression to a bound representation.
      * @param {Object} expr - AST expression node.
      * @param {import('./BindingContext.js').BindingContext} context - Scope context.
@@ -91,6 +97,18 @@ export class ExpressionBinder {
 
         if (expr.type === 'CASE_EXPRESSION') {
             return this.bindCaseExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'SUBQUERY_EXISTS') {
+            return this.bindSubqueryExists(expr, context);
+        }
+
+        if (expr.type === 'SCALAR_SUBQUERY') {
+            return this.bindScalarSubquery(expr, context);
+        }
+
+        if (expr.type === 'SUBQUERY_IN') {
+            return this.bindSubqueryIn(expr, context, aliases);
         }
 
         return expr;
@@ -299,6 +317,67 @@ export class ExpressionBinder {
         };
     }
 
+    /**
+     * Bind an EXISTS (subquery) expression.
+     * @param {Object} expr - AST node with type SUBQUERY_EXISTS.
+     * @param {import('./BindingContext.js').BindingContext} context - Current scope.
+     * @returns {Object} BoundSubqueryExists node.
+     */
+    bindSubqueryExists(expr, context) {
+        const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
+        return {
+            type: 'BoundSubqueryExists',
+            subquery: boundSubquery,
+            dataType: 'BOOLEAN'
+        };
+    }
+
+    /**
+     * Bind a scalar subquery (SELECT ...) used as an expression value.
+     * @param {Object} expr - AST node with type SCALAR_SUBQUERY.
+     * @param {import('./BindingContext.js').BindingContext} context - Current scope.
+     * @returns {Object} BoundScalarSubquery node.
+     */
+    bindScalarSubquery(expr, context) {
+        const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
+
+        if (boundSubquery.selectList.length !== 1) {
+            throw new ValidationError(`Subquery must return only one column, but returns ${boundSubquery.selectList.length}`);
+        }
+
+        const innerType = boundSubquery.selectList[0].boundExpression?.dataType || 'UNKNOWN';
+
+        return {
+            type: 'BoundScalarSubquery',
+            subquery: boundSubquery,
+            dataType: innerType
+        };
+    }
+
+    /**
+     * Bind expr IN (subquery) or expr NOT IN (subquery).
+     * @param {Object} expr - AST node with type SUBQUERY_IN.
+     * @param {import('./BindingContext.js').BindingContext} context - Current scope.
+     * @param {Map} [aliases] - Optional select aliases.
+     * @returns {Object} BoundSubqueryIn node.
+     */
+    bindSubqueryIn(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
+
+        if (boundSubquery.selectList.length !== 1) {
+            throw new ValidationError(`Subquery in IN must return only one column, but returns ${boundSubquery.selectList.length}`);
+        }
+
+        return {
+            type: 'BoundSubqueryIn',
+            left,
+            subquery: boundSubquery,
+            negated: expr.negated,
+            dataType: 'BOOLEAN'
+        };
+    }
+
     promoteNumericTypes(leftType, rightType) {
         if (leftType === 'DOUBLE PRECISION' || rightType === 'DOUBLE PRECISION') return 'DOUBLE PRECISION';
         if (leftType === 'REAL' || rightType === 'REAL') return 'REAL';
@@ -310,6 +389,11 @@ export class ExpressionBinder {
     hasAggregates(expr) {
         if (!expr) return false;
         if (expr.type === 'BoundFunction' && expr.isAggregate) return true;
+
+        // Subquery nodes contain their own scope; aggregates inside don't leak out
+        if (expr.type === 'BoundSubqueryExists' || expr.type === 'BoundScalarSubquery' || expr.type === 'BoundSubqueryIn') {
+            return false;
+        }
 
         if (expr.left && this.hasAggregates(expr.left)) return true;
         if (expr.right && this.hasAggregates(expr.right)) return true;

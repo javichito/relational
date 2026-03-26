@@ -1,5 +1,6 @@
 
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { fromStorageRow, compareValues, encodePrimaryKey, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 
@@ -147,11 +148,45 @@ export class PhysicalFilter extends PhysicalNode {
 
     async *execute(ctx) {
         for await (const row of this.children[0].execute(ctx)) {
-            const conditionValue = evaluateExpression(
-                ctx.tables, this.condition, row, ctx.columns, ctx.selectExpressions, ctx.fromClause
-            );
+            // Build a row that includes outer-scope data for correlated subqueries
+            const evalRow = this._mergeOuterRow(row, ctx);
+            let conditionValue;
+            if (ctx.subqueryExecutor) {
+                conditionValue = await evaluateExpressionAsync(
+                    ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor
+                );
+            } else {
+                conditionValue = evaluateExpression(
+                    ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                );
+            }
             if (conditionValue) yield row;
         }
+    }
+
+    /**
+     * Merge outer row data into an inner row so correlated references resolve.
+     * @param {Array|Object} row - Inner row (flat array or keyed object).
+     * @param {Object} ctx - Execution context with optional outerRow.
+     * @returns {Array|Object} Row suitable for expression evaluation.
+     */
+    _mergeOuterRow(row, ctx) {
+        if (!ctx.outerRow) return row;
+
+        // If inner row is a flat array, key it by the inner table alias
+        if (Array.isArray(row)) {
+            const innerFrom = ctx.fromClause?.from || ctx.fromClause;
+            const innerAlias = innerFrom?.alias || innerFrom?.table || innerFrom?.tableName;
+            const merged = typeof ctx.outerRow === 'object' && !Array.isArray(ctx.outerRow)
+                ? { ...ctx.outerRow } : {};
+            if (innerAlias) {
+                merged[innerAlias] = row;
+            }
+            return merged;
+        }
+
+        // If inner row is already keyed (join), merge outer keys in
+        return { ...ctx.outerRow, ...row };
     }
 
     toString() {
@@ -167,9 +202,22 @@ export class PhysicalProject extends PhysicalNode {
 
     async *execute(ctx) {
         for await (const row of this.children[0].execute(ctx)) {
-            const projected = this.projections.map(exp =>
-                evaluateExpression(ctx.tables, exp.boundExpression || exp.expression, row, ctx.columns, ctx.selectExpressions, ctx.fromClause)
-            );
+            const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, row, ctx);
+            let projected;
+            if (ctx.subqueryExecutor) {
+                projected = [];
+                for (const exp of this.projections) {
+                    // eslint-disable-next-line no-await-in-loop -- subquery projections must be sequential
+                    const val = await evaluateExpressionAsync(
+                        ctx.tables, exp.boundExpression || exp.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor
+                    );
+                    projected.push(val);
+                }
+            } else {
+                projected = this.projections.map(exp =>
+                    evaluateExpression(ctx.tables, exp.boundExpression || exp.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause)
+                );
+            }
             yield { _projected: projected, _sourceRow: row };
         }
     }

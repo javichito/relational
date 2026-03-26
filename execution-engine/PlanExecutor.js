@@ -1,4 +1,4 @@
-import evaluateExpression from './evaluateExpression.js';
+import evaluateExpression, { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
 import { toOutputValue } from './ValueUtils.js';
 import processFromClause from './processFromClause.js';
@@ -49,7 +49,8 @@ export class PlanExecutor {
             indexManager: this.indexManager,
             columns,
             selectExpressions,
-            fromClause: boundNode
+            fromClause: boundNode,
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
         };
 
         // For JOINs, set up left/right column counts for NULL padding
@@ -64,6 +65,67 @@ export class PlanExecutor {
         }
 
         return this.formatResult(resultRows, selectExpressions, columns, fromClause);
+    }
+
+    /**
+     * Execute a BoundSelect subquery and return raw projected value arrays.
+     * For correlated subqueries, the outer row data and column metadata are
+     * merged into the inner execution context so expression evaluation can
+     * resolve references to outer-scope tables.
+     * @param {Object} boundSelect - A BoundSelect node from the binder.
+     * @param {Object} [outerRow] - The current outer row (for correlated subqueries).
+     * @param {Array} [outerColumns] - Column descriptors from the outer scope.
+     * @returns {Promise<Array<Array>>} Array of value tuples, one per result row.
+     */
+    async executeSubquery(boundSelect, outerRow = null, outerColumns = []) {
+        if (!boundSelect.from) {
+            // No FROM clause: evaluate the select list directly (e.g. SELECT 1)
+            const values = boundSelect.selectList.map(se =>
+                evaluateExpression(this.tables, se.boundExpression || se.expression)
+            );
+            return [values];
+        }
+
+        const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm);
+
+        // Merge outer-scope columns so BoundColumn resolution finds outer references
+        const mergedColumns = [...columns, ...outerColumns];
+        const selectExpressions = boundSelect.selectList;
+
+        const logicalPlan = this.logicalPlanner.plan(boundSelect);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+
+        const ctx = {
+            lsm: this.lsm,
+            tables: this.tables,
+            indexManager: this.indexManager,
+            columns: mergedColumns,
+            selectExpressions,
+            fromClause: boundSelect,
+            outerRow,
+            subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns)
+        };
+
+        if (boundSelect.from?.type === 'BoundJoin') {
+            this.setupJoinContext(ctx, boundSelect.from);
+        }
+
+        const resultRows = [];
+        for await (const row of physicalPlan.execute(ctx)) {
+            if (row._projected) {
+                resultRows.push(row._projected);
+            } else {
+                // Evaluate the select list against the row
+                const projected = selectExpressions.map(exp =>
+                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect)
+                );
+                resultRows.push(projected);
+            }
+        }
+
+        return resultRows;
     }
 
     explainStatement(boundNode) {
@@ -96,7 +158,8 @@ export class PlanExecutor {
             indexManager: this.indexManager,
             columns,
             selectExpressions,
-            fromClause: boundNode
+            fromClause: boundNode,
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
         };
 
         if (fromClause.type === 'BoundJoin') {
@@ -225,11 +288,18 @@ export class PlanExecutor {
         return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
     }
 
-    executeSelectNoFrom(boundNode) {
+    async executeSelectNoFrom(boundNode) {
         const selectExpressions = boundNode.selectList;
-        const values = selectExpressions.map(se =>
-            evaluateExpression(this.tables, se.boundExpression || se.expression)
-        );
+        const values = [];
+        for (const se of selectExpressions) {
+            const expr = se.boundExpression || se.expression;
+            // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+            const val = await evaluateExpressionAsync(
+                this.tables, expr, {}, [], [], null,
+                (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
+            );
+            values.push(val);
+        }
 
         const columnNames = selectExpressions.map(exp => {
             const alias = exp.alias;
@@ -278,7 +348,8 @@ export class PlanExecutor {
             session,
             columns,
             selectExpressions: [],
-            fromClause: null
+            fromClause: null,
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
         };
 
         if (fromClause) {
@@ -327,7 +398,8 @@ export class PlanExecutor {
             session,
             columns,
             selectExpressions: [],
-            fromClause: null
+            fromClause: null,
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
         };
 
         if (usingClause) {
