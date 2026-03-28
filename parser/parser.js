@@ -373,12 +373,29 @@ export default class Parser {
             if ([TOKEN_TYPES.LESS_THAN, TOKEN_TYPES.MORE_THAN, TOKEN_TYPES.LESS_THAN_OR_EQUAL, TOKEN_TYPES.GREATER_THAN_OR_EQUAL, TOKEN_TYPES.EQUAL, TOKEN_TYPES.NOT_EQUAL].includes(token.type)) {
                 this.eat(token.type);
                 node = { type: 'BINARY_EXPRESSION', left: node, operator: token.type, right: this.parseAdditive() };
+            } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'IN') {
+                this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                const subquery = this.parseSelectStatement();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                node = { type: 'SUBQUERY_IN', left: node, subquery, negated: false };
             } else if (token.type === TOKEN_TYPES.KEYWORD && (token.value === 'BETWEEN' || token.value === 'NOT')) {
                 let isNot = false;
                 if (token.value === 'NOT') {
                     this.eat(TOKEN_TYPES.KEYWORD); // EAT NOT
+
+                    // NOT IN (subquery)
+                    if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IN') {
+                        this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
+                        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                        const subquery = this.parseSelectStatement();
+                        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                        node = { type: 'SUBQUERY_IN', left: node, subquery, negated: true };
+                        continue;
+                    }
+
                     if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'BETWEEN')) {
-                        throw new Error(`Expected BETWEEN after NOT in comparison, got ${this.currentToken.value}`);
+                        throw new Error(`Expected BETWEEN or IN after NOT in comparison, got ${this.currentToken.value}`);
                     }
                     isNot = true;
                 }
@@ -444,6 +461,15 @@ export default class Parser {
                 operator: token.type,
                 right: this.parseFactor()
             };
+        }
+
+        // EXISTS (subquery)
+        if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'EXISTS') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const subquery = this.parseSelectStatement();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return { type: 'SUBQUERY_EXISTS', subquery };
         }
 
         if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'CASE') {
@@ -548,6 +574,12 @@ export default class Parser {
             }
         } else if (token.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            // Scalar subquery: (SELECT ...)
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+                const subquery = this.parseSelectStatement();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                return { type: 'SCALAR_SUBQUERY', subquery };
+            }
             const node = this.parseExpression();
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
             return node;

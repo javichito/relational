@@ -222,6 +222,17 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             }
         }
 
+        // Keyed-object rows from correlated subqueries: row is { tableAlias: [...], ... }
+        if (effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow)) {
+            const colDef = tableColumns[columnIndex];
+            const rowKey = colDef.tableAlias || colDef.tableName;
+            if (effectiveRow[rowKey]) {
+                const tableData = tables.get(colDef.tableName);
+                const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
+                return effectiveRow[rowKey][relativeIndex];
+            }
+        }
+
         return effectiveRow[columnIndex];
     }
 
@@ -508,6 +519,104 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
     }
 
     throw new Error(`Unknown expression type: ${expression.type}`);
+}
+
+/**
+ * Async wrapper around evaluateExpression that handles subquery node types.
+ * Physical plan nodes use this instead of the sync version when subqueries
+ * may appear in the expression tree.
+ * @param {Map} tables - Table metadata map.
+ * @param {Object} expression - Bound expression node.
+ * @param {*} row - Current row data.
+ * @param {Array} tableColumns - Column descriptors.
+ * @param {Array} selectExpressions - SELECT list expressions.
+ * @param {Object} fromClause - FROM clause info.
+ * @param {Function} subqueryExecutor - async (boundSelect) => Array<Array> — runs a BoundSelect and returns raw value rows.
+ * @param {boolean} [isOrderBy=false] - Whether evaluating an ORDER BY expression.
+ * @returns {Promise<*>} Evaluated value.
+ */
+export async function evaluateExpressionAsync(tables, expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy = false) {
+    if (!expression) return null;
+
+    // Build a keyed outer row for correlated subqueries so inner queries can
+    // resolve outer-scope column references via table alias keys
+    const buildKeyedOuterRow = (flatRow, cols) => {
+        if (!flatRow || (typeof flatRow === 'object' && !Array.isArray(flatRow))) return flatRow;
+        if (!Array.isArray(flatRow) || cols.length === 0) return flatRow;
+
+        const keyed = {};
+        for (const col of cols) {
+            const key = col.tableAlias || col.tableName;
+            if (key && !keyed[key]) {
+                const tableData = tables.get(col.tableName);
+                if (tableData) {
+                    const start = cols.findIndex(c => (c.tableAlias || c.tableName) === key);
+                    keyed[key] = flatRow.slice(start, start + tableData.columns.length);
+                }
+            }
+        }
+        return keyed;
+    };
+
+    if (expression.type === 'BoundSubqueryExists') {
+        const outerRow = buildKeyedOuterRow(row, tableColumns);
+        const rows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
+        return rows.length > 0;
+    }
+
+    if (expression.type === 'BoundScalarSubquery') {
+        const outerRow = buildKeyedOuterRow(row, tableColumns);
+        const rows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
+        if (rows.length > 1) {
+            throw new ValidationError('Subquery must return at most one row');
+        }
+        return rows.length === 0 ? null : rows[0][0];
+    }
+
+    if (expression.type === 'BoundSubqueryIn') {
+        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const outerRow = buildKeyedOuterRow(row, tableColumns);
+        const subRows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
+        const subValues = subRows.map(r => r[0]);
+
+        if (leftValue === null) return null;
+
+        // PostgreSQL NULL semantics: if any subquery value is NULL and no exact
+        // match is found, IN returns NULL rather than FALSE
+        let hasNull = false;
+        for (const val of subValues) {
+            if (val === null) { hasNull = true; continue; }
+            if (compareValues(leftValue, val) === 0) {
+                return !expression.negated;
+            }
+        }
+
+        if (hasNull) return null;
+        return expression.negated;
+    }
+
+    // For expression types that may contain nested subqueries, recurse async
+    if (expression.type === 'BoundBinaryExpression' || expression.type === 'BINARY_EXPRESSION') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        // Reconstruct a temporary node with literal values so the sync evaluator can compute the result
+        return evaluateExpression(tables, {
+            ...expression,
+            left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
+            right: { type: 'BoundLiteral', value: right, dataType: expression.right?.dataType || 'UNKNOWN' },
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+    }
+
+    if (expression.type === 'BoundUnaryExpression' || expression.type === 'UNARY_EXPRESSION') {
+        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        return evaluateExpression(tables, {
+            ...expression,
+            right: { type: 'BoundLiteral', value: right, dataType: expression.right?.dataType || 'UNKNOWN' },
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+    }
+
+    // No subquery nodes in this expression tree — delegate to the fast sync path
+    return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy);
 }
 
 export default evaluateExpression;

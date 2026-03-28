@@ -157,6 +157,18 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         return 'INTEGER';
     }
 
+    if (expression.type === 'BoundSubqueryExists') {
+        return 'BOOLEAN';
+    }
+
+    if (expression.type === 'BoundScalarSubquery') {
+        return expression.dataType || 'UNKNOWN';
+    }
+
+    if (expression.type === 'BoundSubqueryIn') {
+        return 'BOOLEAN';
+    }
+
     throw new Error(`Unknown expression type for data type evaluation: ${expression.type}`);
 }
 

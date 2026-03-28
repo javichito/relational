@@ -198,6 +198,7 @@ export default class Lexer {
             'EXPLAIN',
             'ANALYZE',
             'STATS',
+            'EXISTS',
         ]);
 
         if (keywordSet.has(upperValue)) {
