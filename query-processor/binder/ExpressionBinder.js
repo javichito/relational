@@ -446,9 +446,15 @@ export class ExpressionBinder {
         if (!expr) return false;
         if (expr.type === 'BoundFunction' && expr.isAggregate) return true;
 
-        // Subquery nodes contain their own scope; aggregates inside don't leak out
-        if (expr.type === 'BoundSubqueryExists' || expr.type === 'BoundScalarSubquery' || expr.type === 'BoundSubqueryIn' || expr.type === 'BoundSubqueryAny' || expr.type === 'BoundSubqueryAll') {
+        // Subquery nodes without outer operands have fully isolated scope
+        if (expr.type === 'BoundSubqueryExists' || expr.type === 'BoundScalarSubquery') {
             return false;
+        }
+
+        // IN, ANY, ALL have an outer-scope left operand that must be checked,
+        // but their inner subquery scope is isolated
+        if (expr.type === 'BoundSubqueryIn' || expr.type === 'BoundSubqueryAny' || expr.type === 'BoundSubqueryAll') {
+            return this.hasAggregates(expr.left);
         }
 
         if (expr.left && this.hasAggregates(expr.left)) return true;

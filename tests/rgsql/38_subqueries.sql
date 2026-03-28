@@ -595,3 +595,22 @@ SELECT id FROM t1 WHERE name = ANY (SELECT allowed FROM t2) ORDER BY id;
 3
 --- with columns:
 id
+
+--- aggregate in left operand of ANY in WHERE errors
+CREATE TABLE t1 (id INTEGER);
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+CREATE TABLE t2 (x INTEGER);
+INSERT INTO t2 VALUES (1);
+SELECT id FROM t1 WHERE SUM(id) = ANY (SELECT x FROM t2);
+--- returns error:
+validation_error
+
+--- aggregate in left operand of ALL in WHERE errors
+CREATE TABLE t1 (id INTEGER);
+INSERT INTO t1 VALUES (1);
+CREATE TABLE t2 (x INTEGER);
+INSERT INTO t2 VALUES (1);
+SELECT id FROM t1 WHERE SUM(id) = ALL (SELECT x FROM t2);
+--- returns error:
+validation_error
