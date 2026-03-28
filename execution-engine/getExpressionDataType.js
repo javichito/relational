@@ -169,6 +169,14 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         return 'BOOLEAN';
     }
 
+    if (expression.type === 'BoundSubqueryAny') {
+        return 'BOOLEAN';
+    }
+
+    if (expression.type === 'BoundSubqueryAll') {
+        return 'BOOLEAN';
+    }
+
     throw new Error(`Unknown expression type for data type evaluation: ${expression.type}`);
 }
 

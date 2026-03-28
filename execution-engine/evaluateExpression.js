@@ -8,6 +8,24 @@ import {
 } from "./ValueUtils.js";
 
 /**
+ * Applies a TOKEN_TYPE comparison operator to a compareValues() result.
+ * @param {string} operator - One of the TOKEN_TYPE comparison operator strings.
+ * @param {number} cmp - Result from compareValues (negative, zero, or positive).
+ * @returns {boolean} Whether the comparison holds.
+ */
+const applyComparisonOp = (operator, cmp) => {
+    switch (operator) {
+        case TOKEN_TYPES.LESS_THAN: return cmp < 0;
+        case TOKEN_TYPES.LESS_THAN_OR_EQUAL: return cmp <= 0;
+        case TOKEN_TYPES.MORE_THAN: return cmp > 0;
+        case TOKEN_TYPES.GREATER_THAN_OR_EQUAL: return cmp >= 0;
+        case TOKEN_TYPES.EQUAL: return cmp === 0;
+        case TOKEN_TYPES.NOT_EQUAL: return cmp !== 0;
+        default: return false;
+    }
+};
+
+/**
  * Converts a value to Decimal if needed for arithmetic.
  * @param {*} val - The value to convert.
  * @returns {Decimal|*} Decimal instance or original value.
@@ -593,6 +611,47 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
 
         if (hasNull) return null;
         return expression.negated;
+    }
+
+    if (expression.type === 'BoundSubqueryAny') {
+        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const outerRow = buildKeyedOuterRow(row, tableColumns);
+        const subRows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
+        const subValues = subRows.map(r => r[0]);
+
+        if (leftValue === null) {
+            return subValues.length === 0 ? false : null;
+        }
+
+        let hasNull = false;
+        for (const val of subValues) {
+            if (val === null) { hasNull = true; continue; }
+            const cmp = compareValues(leftValue, val);
+            if (applyComparisonOp(expression.operator, cmp)) return true;
+        }
+
+        return hasNull ? null : false;
+    }
+
+    if (expression.type === 'BoundSubqueryAll') {
+        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const outerRow = buildKeyedOuterRow(row, tableColumns);
+        const subRows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
+        const subValues = subRows.map(r => r[0]);
+
+        // ALL over empty set is TRUE per SQL spec
+        if (subValues.length === 0) return true;
+
+        if (leftValue === null) return null;
+
+        let hasNull = false;
+        for (const val of subValues) {
+            if (val === null) { hasNull = true; continue; }
+            const cmp = compareValues(leftValue, val);
+            if (!applyComparisonOp(expression.operator, cmp)) return false;
+        }
+
+        return hasNull ? null : true;
     }
 
     // For expression types that may contain nested subqueries, recurse async
