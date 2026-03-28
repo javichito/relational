@@ -275,9 +275,16 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
                             return combinedRow[leftKey][leftColIndex] === combinedRow[rightKey][rightColIndex];
                         });
                     } else {
-                        conditionResult = evaluateExpression(
-                            ctx.tables, this.condition, combinedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause
-                        );
+                        if (ctx.subqueryExecutor) {
+                            // eslint-disable-next-line no-await-in-loop -- sequential loop join requires await
+                            conditionResult = await evaluateExpressionAsync(
+                                ctx.tables, this.condition, combinedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor
+                            );
+                        } else {
+                            conditionResult = evaluateExpression(
+                                ctx.tables, this.condition, combinedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                            );
+                        }
                     }
                 } else {
                     // Cartesian product (CROSS JOIN)
@@ -327,27 +334,35 @@ export class PhysicalSort extends PhysicalNode {
     }
 
     async *execute(ctx) {
-        // Buffer all rows from child
-        const rows = [];
+        // Buffer all rows and pre-evaluate sort keys
+        const sortBuffer = [];
         for await (const row of this.children[0].execute(ctx)) {
-            rows.push(row);
+            const unwrappedRow = row._sourceRow || row;
+            const keys = [];
+            for (const order of this.sortExpressions) {
+                let val;
+                if (ctx.subqueryExecutor) {
+                    // eslint-disable-next-line no-await-in-loop -- sequential evaluation required for subqueries
+                    val = await evaluateExpressionAsync(ctx.tables, order.expression, unwrappedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, true);
+                } else {
+                    val = evaluateExpression(ctx.tables, order.expression, unwrappedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, true);
+                }
+                keys.push(val);
+            }
+            sortBuffer.push({ row, keys });
         }
 
-        rows.sort((a, b) => {
-            // Unwrap projected rows back to source for ORDER BY evaluation
-            const rowA = a._sourceRow || a;
-            const rowB = b._sourceRow || b;
-            for (const order of this.sortExpressions) {
-                const valA = evaluateExpression(ctx.tables, order.expression, rowA, ctx.columns, ctx.selectExpressions, ctx.fromClause, true);
-                const valB = evaluateExpression(ctx.tables, order.expression, rowB, ctx.columns, ctx.selectExpressions, ctx.fromClause, true);
-                const cmp = compareValues(valA, valB);
+        sortBuffer.sort((a, b) => {
+            for (let i = 0; i < this.sortExpressions.length; i++) {
+                const order = this.sortExpressions[i];
+                const cmp = compareValues(a.keys[i], b.keys[i]);
                 if (cmp !== 0) return (order.order === 'DESC' || order.direction === 'DESC') ? -cmp : cmp;
             }
             return 0;
         });
 
-        for (const row of rows) {
-            yield row;
+        for (const item of sortBuffer) {
+            yield item.row;
         }
     }
 
@@ -411,9 +426,17 @@ export class PhysicalAggregate extends PhysicalNode {
         for await (const row of this.children[0].execute(ctx)) {
             let groupKey = 'SINGLE_GROUP';
             if (this.groupByExprs) {
-                const keyValues = this.groupByExprs.map(expr =>
-                    evaluateExpression(ctx.tables, expr, row, ctx.columns, ctx.selectExpressions, ctx.fromClause)
-                );
+                const keyValues = [];
+                for (const expr of this.groupByExprs) {
+                    let val;
+                    if (ctx.subqueryExecutor) {
+                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation required for subqueries
+                        val = await evaluateExpressionAsync(ctx.tables, expr, row, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor);
+                    } else {
+                        val = evaluateExpression(ctx.tables, expr, row, ctx.columns, ctx.selectExpressions, ctx.fromClause);
+                    }
+                    keyValues.push(val);
+                }
                 groupKey = JSON.stringify(keyValues);
             }
             if (!groups.has(groupKey)) {
@@ -429,9 +452,15 @@ export class PhysicalAggregate extends PhysicalNode {
 
         for (const group of groups.values()) {
             if (this.havingExpr) {
-                const havingValue = evaluateExpression(
-                    ctx.tables, this.havingExpr, group, ctx.columns, ctx.selectExpressions, ctx.fromClause
-                );
+                let havingValue;
+                if (ctx.subqueryExecutor) {
+                    // eslint-disable-next-line no-await-in-loop -- sequential evaluation required for subqueries
+                    havingValue = await evaluateExpressionAsync(ctx.tables, this.havingExpr, group, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor);
+                } else {
+                    havingValue = evaluateExpression(
+                        ctx.tables, this.havingExpr, group, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                    );
+                }
                 if (!havingValue) continue;
             }
             yield group;
@@ -479,9 +508,16 @@ export class PhysicalUpdate extends PhysicalNode {
                 } else if (update.value.type === 'NULL') {
                     newValue = null;
                 } else {
-                    newValue = evaluateExpression(
-                        ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause
-                    );
+                    if (ctx.subqueryExecutor) {
+                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation required for updates
+                        newValue = await evaluateExpressionAsync(
+                            ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor
+                        );
+                    } else {
+                        newValue = evaluateExpression(
+                            ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                        );
+                    }
                 }
 
                 if (colIndex === pkColIndex && newRow[colIndex] !== newValue) {
