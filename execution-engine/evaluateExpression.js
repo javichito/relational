@@ -655,6 +655,133 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     // For expression types that may contain nested subqueries, recurse async
+    if (expression.type === 'BoundFunction' || expression.type === 'FUNCTION_CALL') {
+        const functionName = (expression.functionName || expression.name).toUpperCase();
+        const args = expression.arguments || expression.args || [];
+        
+        if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
+            if (!row.isGroup) {
+                throw new ValidationError(`Aggregate function ${functionName} must be used with GROUP BY or in an aggregate query.`);
+            }
+
+            const rows = row.rows;
+
+            if (functionName === 'COUNT') {
+                if (args.length === 0) {
+                    throw new ValidationError('COUNT requires an argument');
+                }
+                if (args[0].type === 'ASTERISK' || args[0].type === 'BoundStar') {
+                    return rows.length;
+                }
+                // COUNT(expression) - count non-null values
+                const values = await Promise.all(
+                    rows.map(r => evaluateExpressionAsync(tables, args[0], r, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy))
+                );
+                return values.filter(v => v !== null).length;
+            }
+
+            if (rows.length === 0) return null;
+
+            const values = await Promise.all(
+                rows.map(r => evaluateExpressionAsync(tables, args[0], r, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy))
+            );
+            const validValues = values.filter(v => v !== null);
+
+            if (functionName === 'SUM') {
+                if (validValues.length === 0) return null;
+                if (validValues.some(v => !isNumeric(v))) throw new ValidationError('SUM requires numeric values');
+                return validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
+            }
+
+            if (functionName === 'AVG') {
+                if (validValues.length === 0) return null;
+                if (validValues.some(v => !isNumeric(v))) throw new ValidationError('AVG requires numeric values');
+                const sum = validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
+                return sum.dividedBy(validValues.length);
+            }
+
+            if (functionName === 'MIN') {
+                if (validValues.length === 0) return null;
+                let min = validValues[0];
+                for (let i = 1; i < validValues.length; i++) {
+                    if (compareValues(validValues[i], min) < 0) min = validValues[i];
+                }
+                return min;
+            }
+
+            if (functionName === 'MAX') {
+                if (validValues.length === 0) return null;
+                let max = validValues[0];
+                for (let i = 1; i < validValues.length; i++) {
+                    if (compareValues(validValues[i], max) > 0) max = validValues[i];
+                }
+                return max;
+            }
+        }
+
+        const evaluatedArgs = await Promise.all(
+            args.map(arg => evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy))
+        );
+        
+        const dummyArgs = evaluatedArgs.map((val, i) => ({ type: 'BoundLiteral', value: val, dataType: args[i]?.dataType || 'UNKNOWN' }));
+        return evaluateExpression(tables, {
+            ...expression,
+            arguments: dummyArgs,
+            args: dummyArgs
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+    }
+
+    if (expression.type === 'BoundBetweenExpression' || expression.type === 'BETWEEN_EXPRESSION') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const lowerBound = await evaluateExpressionAsync(tables, expression.lowerBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const upperBound = await evaluateExpressionAsync(tables, expression.upperBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        return evaluateExpression(tables, {
+            ...expression,
+            left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
+            lowerBound: { type: 'BoundLiteral', value: lowerBound, dataType: expression.lowerBound?.dataType || 'UNKNOWN' },
+            upperBound: { type: 'BoundLiteral', value: upperBound, dataType: expression.upperBound?.dataType || 'UNKNOWN' },
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+    }
+
+    if (expression.type === 'BoundIsNullExpression' || expression.type === 'IS_NULL_EXPRESSION') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        return evaluateExpression(tables, {
+            ...expression,
+            left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+    }
+
+    if (expression.type === 'BoundCaseExpression' || expression.type === 'CASE_EXPRESSION') {
+        let baseValue = undefined;
+        if (expression.baseExpression) {
+            baseValue = await evaluateExpressionAsync(tables, expression.baseExpression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        }
+
+        for (const c of expression.cases) {
+            // eslint-disable-next-line no-await-in-loop -- sequential evaluation required for short-circuiting
+            const condValue = await evaluateExpressionAsync(tables, c.condition, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+
+            let matched = false;
+            if (expression.baseExpression) {
+                if (baseValue === null || condValue === null) matched = false;
+                else matched = compareValues(baseValue, condValue) === 0;
+            } else {
+                matched = condValue === true; // NULL evaluates to false
+            }
+
+            if (matched) {
+                // eslint-disable-next-line no-await-in-loop -- sequential evaluation required for short-circuiting
+                return await evaluateExpressionAsync(tables, c.result, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+            }
+        }
+
+        if (expression.elseResult) {
+            return await evaluateExpressionAsync(tables, expression.elseResult, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        }
+
+        return null;
+    }
+
     if (expression.type === 'BoundBinaryExpression' || expression.type === 'BINARY_EXPRESSION') {
         const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
         const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
