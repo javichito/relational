@@ -128,7 +128,7 @@ INSERT INTO t1 VALUES (1);
 INSERT INTO t1 VALUES (2);
 CREATE TABLE t2 (x INTEGER);
 SELECT id FROM t1 WHERE id IN (SELECT x FROM t2) ORDER BY id;
---- returns:
+--- returns no rows:
 
 
 --- IN subquery with multiple columns errors
