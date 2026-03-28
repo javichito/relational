@@ -301,7 +301,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (30);
 SELECT id FROM t1 WHERE val = ANY (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 3
@@ -315,7 +316,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (20);
 SELECT id FROM t1 WHERE val > ANY (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 2
 3
@@ -329,7 +331,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (20);
 SELECT id FROM t1 WHERE val < ANY (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 2
@@ -343,7 +346,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (15);
 INSERT INTO t2 VALUES (25);
 SELECT id FROM t1 WHERE val >= ANY (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 2
 3
@@ -357,7 +361,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (20);
 SELECT id FROM t1 WHERE val <= ANY (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 2
@@ -369,7 +374,8 @@ INSERT INTO t1 VALUES (2, 20);
 CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 SELECT id FROM t1 WHERE val <> ANY (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 2
 
@@ -382,7 +388,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (30);
 SELECT id FROM t1 WHERE val = SOME (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 3
@@ -393,7 +400,8 @@ INSERT INTO t1 VALUES (1);
 INSERT INTO t1 VALUES (2);
 CREATE TABLE t2 (x INTEGER);
 SELECT id FROM t1 WHERE id = ANY (SELECT x FROM t2);
---- with columns: id
+--- with columns:
+id
 --- returns no rows:
 
 --- ANY with NULL left-hand value and non-empty subquery returns NULL
@@ -401,7 +409,8 @@ CREATE TABLE t1 (id INTEGER);
 INSERT INTO t1 VALUES (1);
 INSERT INTO t1 VALUES (2);
 SELECT id FROM t1 WHERE NULL = ANY (SELECT id FROM t1);
---- with columns: id
+--- with columns:
+id
 --- returns no rows:
 
 --- ANY with NULL in subquery results and no match returns NULL (filters out row)
@@ -411,7 +420,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (NULL);
 SELECT id FROM t1 WHERE id = ANY (SELECT x FROM t2);
---- with columns: id
+--- with columns:
+id
 --- returns no rows:
 
 --- ANY with NULL in subquery results but a match found returns TRUE
@@ -421,7 +431,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (NULL);
 SELECT id FROM t1 WHERE id = ANY (SELECT x FROM t2);
---- with columns: id
+--- with columns:
+id
 --- returns:
 10
 
@@ -445,7 +456,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (10);
 SELECT id FROM t1 WHERE val = ALL (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 
@@ -458,7 +470,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (20);
 SELECT id FROM t1 WHERE val > ALL (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 3
 
@@ -471,7 +484,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (20);
 SELECT id FROM t1 WHERE val < ALL (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 
@@ -484,7 +498,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (25);
 SELECT id FROM t1 WHERE val >= ALL (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 3
 
@@ -497,7 +512,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (25);
 SELECT id FROM t1 WHERE val <= ALL (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 
@@ -509,7 +525,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (30);
 SELECT id FROM t1 WHERE val <> ALL (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 2
 
@@ -519,7 +536,8 @@ INSERT INTO t1 VALUES (1);
 INSERT INTO t1 VALUES (2);
 CREATE TABLE t2 (x INTEGER);
 SELECT id FROM t1 WHERE id > ALL (SELECT x FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 2
@@ -528,7 +546,8 @@ SELECT id FROM t1 WHERE id > ALL (SELECT x FROM t2) ORDER BY id;
 CREATE TABLE t1 (id INTEGER);
 INSERT INTO t1 VALUES (1);
 SELECT id FROM t1 WHERE NULL = ALL (SELECT id FROM t1);
---- with columns: id
+--- with columns:
+id
 --- returns no rows:
 
 --- ALL with NULL in subquery results and all non-null pass returns NULL (filters out)
@@ -538,7 +557,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (NULL);
 SELECT id FROM t1 WHERE id > ALL (SELECT x FROM t2);
---- with columns: id
+--- with columns:
+id
 --- returns no rows:
 
 --- ALL with NULL in subquery results and a non-null fails returns FALSE
@@ -548,7 +568,8 @@ CREATE TABLE t2 (x INTEGER);
 INSERT INTO t2 VALUES (10);
 INSERT INTO t2 VALUES (NULL);
 SELECT id FROM t1 WHERE id > ALL (SELECT x FROM t2);
---- with columns: id
+--- with columns:
+id
 --- returns no rows:
 
 --- ALL with multiple columns in subquery errors
@@ -569,7 +590,8 @@ CREATE TABLE t2 (allowed TEXT);
 INSERT INTO t2 VALUES ('Alice');
 INSERT INTO t2 VALUES ('Charlie');
 SELECT id FROM t1 WHERE name = ANY (SELECT allowed FROM t2) ORDER BY id;
---- with columns: id
+--- with columns:
+id
 --- returns:
 1
 3
