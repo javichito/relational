@@ -111,6 +111,14 @@ export class ExpressionBinder {
             return this.bindSubqueryIn(expr, context, aliases);
         }
 
+        if (expr.type === 'SUBQUERY_ANY') {
+            return this.bindSubqueryAny(expr, context, aliases);
+        }
+
+        if (expr.type === 'SUBQUERY_ALL') {
+            return this.bindSubqueryAll(expr, context, aliases);
+        }
+
         return expr;
     }
 
@@ -378,6 +386,54 @@ export class ExpressionBinder {
         };
     }
 
+    /**
+     * Bind expr operator ANY/SOME (subquery).
+     * @param {Object} expr - AST node with type SUBQUERY_ANY.
+     * @param {import('./BindingContext.js').BindingContext} context - Current scope.
+     * @param {Map} [aliases] - Optional select aliases.
+     * @returns {Object} BoundSubqueryAny node.
+     */
+    bindSubqueryAny(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
+
+        if (boundSubquery.selectList.length !== 1) {
+            throw new ValidationError(`Subquery in ANY must return only one column, but returns ${boundSubquery.selectList.length}`);
+        }
+
+        return {
+            type: 'BoundSubqueryAny',
+            left,
+            operator: expr.operator,
+            subquery: boundSubquery,
+            dataType: 'BOOLEAN'
+        };
+    }
+
+    /**
+     * Bind expr operator ALL (subquery).
+     * @param {Object} expr - AST node with type SUBQUERY_ALL.
+     * @param {import('./BindingContext.js').BindingContext} context - Current scope.
+     * @param {Map} [aliases] - Optional select aliases.
+     * @returns {Object} BoundSubqueryAll node.
+     */
+    bindSubqueryAll(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
+
+        if (boundSubquery.selectList.length !== 1) {
+            throw new ValidationError(`Subquery in ALL must return only one column, but returns ${boundSubquery.selectList.length}`);
+        }
+
+        return {
+            type: 'BoundSubqueryAll',
+            left,
+            operator: expr.operator,
+            subquery: boundSubquery,
+            dataType: 'BOOLEAN'
+        };
+    }
+
     promoteNumericTypes(leftType, rightType) {
         if (leftType === 'DOUBLE PRECISION' || rightType === 'DOUBLE PRECISION') return 'DOUBLE PRECISION';
         if (leftType === 'REAL' || rightType === 'REAL') return 'REAL';
@@ -391,7 +447,7 @@ export class ExpressionBinder {
         if (expr.type === 'BoundFunction' && expr.isAggregate) return true;
 
         // Subquery nodes contain their own scope; aggregates inside don't leak out
-        if (expr.type === 'BoundSubqueryExists' || expr.type === 'BoundScalarSubquery' || expr.type === 'BoundSubqueryIn') {
+        if (expr.type === 'BoundSubqueryExists' || expr.type === 'BoundScalarSubquery' || expr.type === 'BoundSubqueryIn' || expr.type === 'BoundSubqueryAny' || expr.type === 'BoundSubqueryAll') {
             return false;
         }
 

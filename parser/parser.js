@@ -372,7 +372,19 @@ export default class Parser {
             const token = this.currentToken;
             if ([TOKEN_TYPES.LESS_THAN, TOKEN_TYPES.MORE_THAN, TOKEN_TYPES.LESS_THAN_OR_EQUAL, TOKEN_TYPES.GREATER_THAN_OR_EQUAL, TOKEN_TYPES.EQUAL, TOKEN_TYPES.NOT_EQUAL].includes(token.type)) {
                 this.eat(token.type);
-                node = { type: 'BINARY_EXPRESSION', left: node, operator: token.type, right: this.parseAdditive() };
+
+                // Check for quantified subquery: operator ANY/SOME/ALL (subquery)
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['ANY', 'SOME', 'ALL'].includes(this.currentToken.value)) {
+                    const quantifier = this.currentToken.value;
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                    this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                    const subquery = this.parseSelectStatement();
+                    this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                    const nodeType = quantifier === 'ALL' ? 'SUBQUERY_ALL' : 'SUBQUERY_ANY';
+                    node = { type: nodeType, left: node, operator: token.type, subquery };
+                } else {
+                    node = { type: 'BINARY_EXPRESSION', left: node, operator: token.type, right: this.parseAdditive() };
+                }
             } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'IN') {
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                 this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
