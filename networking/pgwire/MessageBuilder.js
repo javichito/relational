@@ -1,0 +1,151 @@
+/**
+ * Utility for building PostgreSQL wire protocol response messages.
+ * All integers in the protocol are big-endian.
+ */
+
+export class MessageBuilder {
+    /**
+     * Builds an AuthenticationOk message.
+     * Format: 'R' (int32 length = 8) (int32 status = 0)
+     * @returns {Buffer}
+     */
+    static authenticationOk() {
+        const buffer = Buffer.alloc(9);
+        buffer.write('R', 0);
+        buffer.writeUInt32BE(8, 1);
+        buffer.writeUInt32BE(0, 5);
+        return buffer;
+    }
+
+    /**
+     * Builds a ReadyForQuery message.
+     * Format: 'Z' (int32 length = 5) (byte status)
+     * @param {string} status - 'I' for idle, 'T' mapped to transaction block, 'E' mapped to failed transaction
+     * @returns {Buffer}
+     */
+    static readyForQuery(status = 'I') {
+        const buffer = Buffer.alloc(6);
+        buffer.write('Z', 0);
+        buffer.writeUInt32BE(5, 1);
+        buffer.write(status, 5);
+        return buffer;
+    }
+
+    /**
+     * Builds a CommandComplete message.
+     * Format: 'C' (int32 length) (string tag) \0
+     * @param {string} tag 
+     * @returns {Buffer}
+     */
+    static commandComplete(tag) {
+        const tagLength = Buffer.byteLength(tag);
+        const length = 4 + tagLength + 1;
+        const buffer = Buffer.alloc(1 + length);
+        buffer.write('C', 0);
+        buffer.writeUInt32BE(length, 1);
+        buffer.write(tag, 5);
+        buffer.writeUInt8(0, 5 + tagLength);
+        return buffer;
+    }
+
+    /**
+     * Builds a RowDescription message.
+     * Format: 'T' (int32 length) (int16 numFields) then for each field: (string name \0) (int32 tableOid) (int16 columnAttrNum) (int32 typeOid) (int16 typeSize) (int32 typeModifier) (int16 formatCode)
+     * @param {Array<{name: string, typeOid?: number}>} fields 
+     * @returns {Buffer}
+     */
+    static rowDescription(fields) {
+        let length = 4 + 2; // length field + numFields field
+        const fieldBuffers = fields.map(field => {
+            const nameBuf = Buffer.from(field.name + '\0', 'utf8');
+            const infoBuf = Buffer.alloc(18);
+            infoBuf.writeUInt32BE(0, 0); // table OID (0 = not provided)
+            infoBuf.writeInt16BE(0, 4);  // column attr num
+            infoBuf.writeUInt32BE(field.typeOid || 25, 6); // type OID (default 25 = TEXT)
+            infoBuf.writeInt16BE(-1, 10); // type size (-1 = variable)
+            infoBuf.writeUInt32BE(0xFFFFFFFF, 12); // type modifier (-1)
+            infoBuf.writeInt16BE(0, 16); // format code (0 = text)
+            
+            length += nameBuf.length + infoBuf.length;
+            return Buffer.concat([nameBuf, infoBuf]);
+        });
+
+        const headerBuf = Buffer.alloc(7);
+        headerBuf.write('T', 0);
+        headerBuf.writeUInt32BE(length, 1);
+        headerBuf.writeInt16BE(fields.length, 5);
+
+        return Buffer.concat([headerBuf, ...fieldBuffers]);
+    }
+
+    /**
+     * Builds a DataRow message.
+     * Format: 'D' (int32 length) (int16 numColumns) then for each column: (int32 colLength) (bytes data)
+     * @param {Array<any>} values 
+     * @returns {Buffer}
+     */
+    static dataRow(values) {
+        let length = 4 + 2; // length field + numColumns field
+        const valBuffers = values.map(val => {
+            if (val === null || val === undefined) {
+                const nullBuf = Buffer.alloc(4);
+                nullBuf.writeInt32BE(-1, 0); // -1 length means NULL
+                length += 4;
+                return nullBuf;
+            } else {
+                const strVal = String(val); // In text mode, everything is a string
+                const dataBuf = Buffer.from(strVal, 'utf8');
+                const lenBuf = Buffer.alloc(4);
+                lenBuf.writeUInt32BE(dataBuf.length, 0);
+                length += 4 + dataBuf.length;
+                return Buffer.concat([lenBuf, dataBuf]);
+            }
+        });
+
+        const headerBuf = Buffer.alloc(7);
+        headerBuf.write('D', 0);
+        headerBuf.writeUInt32BE(length, 1);
+        headerBuf.writeInt16BE(values.length, 5);
+
+        return Buffer.concat([headerBuf, ...valBuffers]);
+    }
+
+    /**
+     * Builds an ErrorResponse message.
+     * Format: 'E' (int32 length) (byte fieldType) (string message) \0 ... \0
+     * @param {string} severity 
+     * @param {string} code 
+     * @param {string} message 
+     * @returns {Buffer}
+     */
+    static errorResponse(severity, code, message) {
+        // Construct the payload fields: 'S' severity \0 'C' code \0 'M' message \0 \0
+        const parts = [
+            Buffer.from('S' + severity + '\0', 'utf8'),
+            Buffer.from('C' + code + '\0', 'utf8'),
+            Buffer.from('M' + message + '\0', 'utf8'),
+            Buffer.from('\0') // Terminator
+        ];
+        const payload = Buffer.concat(parts);
+        const length = 4 + payload.length;
+
+        const headerBuf = Buffer.alloc(5);
+        headerBuf.write('E', 0);
+        headerBuf.writeUInt32BE(length, 1);
+
+        return Buffer.concat([headerBuf, payload]);
+    }
+
+    /**
+     * Builds a NoticeResponse message.
+     * @param {string} severity 
+     * @param {string} code 
+     * @param {string} message 
+     * @returns {Buffer}
+     */
+    static noticeResponse(severity, code, message) {
+        const errorBuf = this.errorResponse(severity, code, message);
+        errorBuf.write('N', 0); // Override 'E' with 'N'
+        return errorBuf;
+    }
+}
