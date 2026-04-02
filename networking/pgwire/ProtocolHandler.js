@@ -26,51 +26,74 @@ export class ProtocolHandler {
         this.buffer = Buffer.concat([this.buffer, data]);
 
         while (true) {
-            if (this.state === STATE_STARTUP) {
-                // Determine if we have at least 4 bytes for length
-                if (this.buffer.length < 4) return;
+            try {
+                if (this.state === STATE_STARTUP) {
+                    // Determine if we have at least 4 bytes for length
+                    if (this.buffer.length < 4) return;
 
-                const length = this.buffer.readUInt32BE(0);
-                if (this.buffer.length < length) return; // Wait for more data
+                    const length = this.buffer.readUInt32BE(0);
+                    // Deny bounds attacks: Length cannot be smaller than 8 (4 for length + 4 for protocol version)
+                    if (length < 8) {
+                        console.error('PGWire: Client specified an invalid startup length.');
+                        this.socket.end();
+                        return;
+                    }
+                    if (length > 16 * 1024 * 1024) { // Max 16MB frame
+                        console.error('PGWire: Payload exceeds max bounds.');
+                        this.socket.end();
+                        return;
+                    }
 
-                const payload = this.buffer.subarray(0, length);
-                this.buffer = this.buffer.subarray(length);
+                    if (this.buffer.length < length) return; // Wait for more data
 
-                const protocolVersion = payload.readUInt32BE(4);
-                
-                // SSL Request (1234 in high 16 bits, 5679 in low 16 bits -> 80877103)
-                if (protocolVersion === 80877103) {
-                    console.log('PGWire: SSL connection requested, denying.');
-                    this.socket.write(Buffer.from('N')); // Deny SSL
-                    // Stay in startup state to handle subsequent actual startup message
-                    continue;
+                    const payload = this.buffer.subarray(0, length);
+                    this.buffer = this.buffer.subarray(length);
+
+                    const protocolVersion = payload.readUInt32BE(4);
+                    
+                    // SSL Request (1234 in high 16 bits, 5679 in low 16 bits -> 80877103)
+                    if (protocolVersion === 80877103) {
+                        console.log('PGWire: SSL connection requested, denying.');
+                        this.socket.write(Buffer.from('N')); // Deny SSL
+                        // Stay in startup state to handle subsequent actual startup message
+                        continue;
+                    }
+
+                    // Process Startup Message parameters (user, database, etc. null terminated)
+                    // For now, we trust whatever comes in.
+                    console.log(`PGWire: StartupMessage received (Protocol version: ${protocolVersion})`);
+                    
+                    // Transition to Authenticated and send AuthenticationOk, then Ready
+                    this.state = STATE_AUTHENTICATED;
+                    this.socket.write(MessageBuilder.authenticationOk());
+                    // NoticeResponse: setting up session (optional, but good for client verbosity)
+                    // this.socket.write(MessageBuilder.noticeResponse('NOTICE', '00000', 'Connected to custom engine'));
+
+                    this.state = STATE_READY;
+                    this.socket.write(MessageBuilder.readyForQuery('I'));
+                } else {
+                    // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
+                    if (this.buffer.length < 5) return;
+
+                    const type = String.fromCharCode(this.buffer[0]);
+                    const length = this.buffer.readUInt32BE(1);
+                    if (length < 4 || length > 16 * 1024 * 1024) {
+                        console.error('PGWire: Client specified invalid message length.');
+                        this.socket.end();
+                        return;
+                    }
+                    
+                    if (this.buffer.length < 1 + length) return;
+
+                    const payload = this.buffer.subarray(5, 1 + length);
+                    this.buffer = this.buffer.subarray(1 + length);
+
+                    this.handleMessage(type, payload);
                 }
-
-                // Process Startup Message parameters (user, database, etc. null terminated)
-                // For now, we trust whatever comes in.
-                console.log(`PGWire: StartupMessage received (Protocol version: ${protocolVersion})`);
-                
-                // Transition to Authenticated and send AuthenticationOk, then Ready
-                this.state = STATE_AUTHENTICATED;
-                this.socket.write(MessageBuilder.authenticationOk());
-                // NoticeResponse: setting up session (optional, but good for client verbosity)
-                // this.socket.write(MessageBuilder.noticeResponse('NOTICE', '00000', 'Connected to custom engine'));
-
-                this.state = STATE_READY;
-                this.socket.write(MessageBuilder.readyForQuery('I'));
-            } else {
-                // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
-                if (this.buffer.length < 5) return;
-
-                const type = String.fromCharCode(this.buffer[0]);
-                const length = this.buffer.readUInt32BE(1);
-                
-                if (this.buffer.length < 1 + length) return;
-
-                const payload = this.buffer.subarray(5, 1 + length);
-                this.buffer = this.buffer.subarray(1 + length);
-
-                this.handleMessage(type, payload);
+            } catch (err) {
+                console.error(`PGWire: Frame evaluation fault: ${err.message}`);
+                this.socket.end();
+                return;
             }
         }
     }
