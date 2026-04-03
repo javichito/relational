@@ -2,7 +2,6 @@ import net from 'net';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
 import path from 'path';
-import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { startServer, stopServer } from './testUtils.js';
 
