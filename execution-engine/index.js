@@ -22,14 +22,13 @@ import { randomUUID } from 'crypto';
 
 
 
-
 export { ValidationError, DivisionByZeroError };
 
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const absoluteDataPath = path.join(__dirname, '..', 'data');
+const absoluteDataPath = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 
 // Initialize LSM Tree
 const lsm = new LSMTree(absoluteDataPath);
