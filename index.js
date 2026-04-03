@@ -75,7 +75,7 @@ server.listen(port, host, () => {
     console.log(`TPC server listening on ${host}:${port}`);
 });
 
-const pgWireServer = new PgWireServer(pgwirePort, host);
+const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout);
 pgWireServer.start();
 
 server.on('error', (error) => {

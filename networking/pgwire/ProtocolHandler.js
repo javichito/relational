@@ -8,10 +8,12 @@ export class ProtocolHandler {
     /**
      * @param {import('net').Socket} socket 
      * @param {(query: string, proxyCallback: (err, result) => void) => void} onQueryHandler 
+     * @param {{ transaction: object|null }} session - Shared session state for this connection
      */
-    constructor(socket, onQueryHandler) {
+    constructor(socket, onQueryHandler, session) {
         this.socket = socket;
         this.onQueryHandler = onQueryHandler;
+        this.session = session;
         this.state = STATE_STARTUP;
         this.buffer = Buffer.alloc(0);
 
@@ -20,6 +22,16 @@ export class ProtocolHandler {
         this.socket.on('error', (err) => {
             console.error(`Socket error from pgwire handler: ${err.message}`);
         });
+    }
+
+    /**
+     * Derives the ReadyForQuery status byte from current session state.
+     * 'I' = idle (no transaction), 'T' = in transaction, 'E' = failed transaction.
+     * @returns {string}
+     */
+    getTransactionStatus() {
+        if (!this.session || !this.session.transaction) return 'I';
+        return 'T';
     }
 
     handleData(data) {
@@ -70,7 +82,7 @@ export class ProtocolHandler {
                     // this.socket.write(MessageBuilder.noticeResponse('NOTICE', '00000', 'Connected to custom engine'));
 
                     this.state = STATE_READY;
-                    this.socket.write(MessageBuilder.readyForQuery('I'));
+                    this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                 } else {
                     // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
                     if (this.buffer.length < 5) return;
@@ -101,7 +113,12 @@ export class ProtocolHandler {
     handleMessage(type, payload) {
         switch (type) {
             case 'Q': {
-                // Simple Query: message string ends with \0
+                // Simple Query: the payload must be a null-terminated string
+                if (payload.length === 0 || payload[payload.length - 1] !== 0) {
+                    this.socket.write(MessageBuilder.errorResponse('ERROR', '08P01', 'Query message missing null terminator'));
+                    this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    break;
+                }
                 const query = payload.toString('utf8', 0, payload.length - 1);
                 console.log(`PGWire Query: ${query}`);
                 
@@ -110,7 +127,7 @@ export class ProtocolHandler {
                         if (error) {
                             const errCode = error.code || 'XX000';
                             this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
-                            this.socket.write(MessageBuilder.readyForQuery('I'));
+                            this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                         } else {
                             // Process result
                             this.sendResult(result);
@@ -119,7 +136,7 @@ export class ProtocolHandler {
                 } catch (e) {
                     console.error('Unhandled query error:', e);
                     this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
-                    this.socket.write(MessageBuilder.readyForQuery('I'));
+                    this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                 }
                 break;
             }
@@ -132,7 +149,7 @@ export class ProtocolHandler {
             default:
                 console.warn(`PGWire: Unhandled message type ${type}`);
                 this.socket.write(MessageBuilder.errorResponse('ERROR', '0A000', `Unsupported protocol message type: ${type}`));
-                this.socket.write(MessageBuilder.readyForQuery('I'));
+                this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                 break;
         }
     }
@@ -162,6 +179,6 @@ export class ProtocolHandler {
         }
 
         this.socket.write(MessageBuilder.commandComplete(tag));
-        this.socket.write(MessageBuilder.readyForQuery('I'));
+        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
     }
 }

@@ -11,10 +11,12 @@ export class PgWireServer {
      * Creates a new PgWireServer
      * @param {number} port 
      * @param {string} host 
+     * @param {number} socketTimeoutMs - Idle socket timeout in milliseconds
      */
-    constructor(port = 5432, host = '127.0.0.1') {
+    constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 30000) {
         this.port = port;
         this.host = host;
+        this.socketTimeoutMs = socketTimeoutMs;
         this.server = null;
     }
 
@@ -26,14 +28,13 @@ export class PgWireServer {
             const client = `${socket.remoteAddress}:${socket.remotePort}`;
             console.log(`[PgWire] Client connected: ${client}`);
 
-            if (!socket.session) {
-                socket.session = { transaction: null };
-            }
+            socket.setTimeout(this.socketTimeoutMs);
+
+            const session = { transaction: null };
 
             new ProtocolHandler(socket, (query, callback) => {
-                QueryProxy.execute(query, socket.session, callback);
-            });
-
+                QueryProxy.execute(query, session, callback);
+            }, session);
 
             socket.on('end', () => {
                 console.log(`[PgWire] Client disconnected: ${client}`);
@@ -41,6 +42,11 @@ export class PgWireServer {
 
             socket.on('error', (error) => {
                 console.error(`[PgWire] Socket error for client ${client}: ${error.message}`);
+            });
+
+            socket.on('timeout', () => {
+                console.error(`[PgWire] Client ${client} timed out after ${this.socketTimeoutMs} ms`);
+                socket.end();
             });
         });
 
