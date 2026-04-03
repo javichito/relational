@@ -75,7 +75,11 @@ server.listen(port, host, () => {
     console.log(`TPC server listening on ${host}:${port}`);
 });
 
-const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout);
+const pgAuthConfig = {
+    user: process.env.PG_USER || undefined,
+    password: process.env.PG_PASSWORD || undefined,
+};
+const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig);
 pgWireServer.start();
 
 server.on('error', (error) => {

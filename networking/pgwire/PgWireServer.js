@@ -1,6 +1,7 @@
 import net from 'net';
 import { ProtocolHandler } from './ProtocolHandler.js';
 import { QueryProxy } from './QueryProxy.js';
+import { Authenticator } from './Authenticator.js';
 
 /**
  * PostgreSQL Wire Protocol Server
@@ -12,12 +13,17 @@ export class PgWireServer {
      * @param {number} port 
      * @param {string} host 
      * @param {number} socketTimeoutMs - Idle socket timeout in milliseconds
+     * @param {{ user?: string, password?: string }} authConfig - Optional MD5 auth credentials; omit for trust mode
      */
-    constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 30000) {
+    constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 30000, authConfig = {}) {
         this.port = port;
         this.host = host;
         this.socketTimeoutMs = socketTimeoutMs;
         this.server = null;
+
+        this.authenticator = (authConfig.user && authConfig.password)
+            ? new Authenticator(authConfig.user, authConfig.password)
+            : null;
     }
 
     /**
@@ -34,7 +40,7 @@ export class PgWireServer {
 
             new ProtocolHandler(socket, (query, callback) => {
                 QueryProxy.execute(query, session, callback);
-            }, session);
+            }, session, this.authenticator);
 
             socket.on('end', () => {
                 console.log(`[PgWire] Client disconnected: ${client}`);
@@ -50,8 +56,9 @@ export class PgWireServer {
             });
         });
 
+        const mode = this.authenticator ? 'MD5' : 'trust';
         this.server.listen(this.port, this.host, () => {
-            console.log(`[PgWire] PostgreSQL Wire Protocol server listening on ${this.host}:${this.port}`);
+            console.log(`[PgWire] PostgreSQL Wire Protocol server listening on ${this.host}:${this.port} (auth: ${mode})`);
         });
 
         this.server.on('error', (error) => {
