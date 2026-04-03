@@ -52,6 +52,8 @@ export class Authenticator {
      * @returns {boolean} True if the client hash matches
      */
     verifyMD5Response(salt, username, clientHash) {
+        if (username !== this.user) return false;
+
         const inner = crypto
             .createHash('md5')
             .update(this.password + username)
