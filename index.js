@@ -1,8 +1,10 @@
 import net from 'net';
 import parseSql from './parser/index.js';
 import executeSql, { ValidationError, DivisionByZeroError, shutdown } from './execution-engine/index.js';
+import { PgWireServer } from './networking/pgwire/PgWireServer.js';
 
 const port = process.env.PORT || 3003;
+const pgwirePort = process.env.PG_WIRE_PORT || 5432;
 const host = process.env.HOST || "127.0.0.1";
 const socketTimeout = process.env.SOCKET_TIMEOUT_MS || 30000;
 
@@ -73,6 +75,9 @@ server.listen(port, host, () => {
     console.log(`TPC server listening on ${host}:${port}`);
 });
 
+const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout);
+pgWireServer.start();
+
 server.on('error', (error) => {
     if (error.code === 'EADDRINUSE') {
         console.error(`Port ${port} is already in use. Please choose a different port or stop the other process.`);
@@ -101,6 +106,7 @@ async function handleShutdown(signal) {
 
     console.log(`Received ${signal}, shutting down gracefully...`);
     server.close();
+    pgWireServer.close();
 
     try {
         await shutdown();
