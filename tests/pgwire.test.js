@@ -2,6 +2,8 @@ import net from 'net';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
 import path from 'path';
+import fs from 'fs';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import { startServer, stopServer } from './testUtils.js';
 
@@ -603,12 +605,14 @@ describe('PgWire Protocol Integration', () => {
     describe('P0: MD5 Authentication', () => {
         let authServer;
         let authPort;
+        let authDataDir;
         const TEST_USER = 'testuser';
         const TEST_PASSWORD = 'testpass123';
 
         beforeAll(async () => {
             authPort = Math.floor(Math.random() * 10000) + 26000;
             const tcpPort = Math.floor(Math.random() * 10000) + 37000;
+            authDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgsql-auth-'));
 
             authServer = spawn(NODE_PATH, [SERVER_PATH], {
                 env: {
@@ -617,6 +621,7 @@ describe('PgWire Protocol Integration', () => {
                     PG_WIRE_PORT: authPort.toString(),
                     PG_USER: TEST_USER,
                     PG_PASSWORD: TEST_PASSWORD,
+                    DATA_DIR: authDataDir,
                 },
                 stdio: ['ignore', 'pipe', 'pipe'],
             });
@@ -629,6 +634,7 @@ describe('PgWire Protocol Integration', () => {
 
         afterAll(() => {
             if (authServer) authServer.kill();
+            if (authDataDir) fs.rmSync(authDataDir, { recursive: true, force: true });
         });
 
         test('Should authenticate with correct MD5 credentials', async () => {
