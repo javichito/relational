@@ -23,14 +23,14 @@ statement ok
 INSERT INTO t1(c,d,b,e,a) VALUES(123,122,124,120,121)
 
 # Basic SELECT all
-query ?????
+query ????? rowsort
 SELECT * FROM t1
 ----
-115	118	119	116	117
-107	105	106	108	109
-121	124	123	122	120
-111	112	113	114	110
 104	100	102	101	103
+107	105	106	108	109
+111	112	113	114	110
+115	118	119	116	117
+121	124	123	122	120
 
 # Arithmetic expressions (nosort — positional ORDER BY on computed columns now fixed natively)
 query ??
