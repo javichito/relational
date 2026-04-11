@@ -1,47 +1,81 @@
 # Smoke test for sqllogictest integration via pgwire
 # Validates basic SQL features: DDL, DML, expressions, CASE, abs(), BETWEEN, ORDER BY
 
-statement error error connecting to server: Connection refused \(os error 61\)
+statement ok
 DROP TABLE IF EXISTS t1
 
-statement error error connecting to server: Connection refused \(os error 61\)
+statement ok
 CREATE TABLE t1(a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)
 
-statement error error connecting to server: Connection refused \(os error 61\)
+statement ok
 INSERT INTO t1(e,c,b,d,a) VALUES(103,102,100,101,104)
 
-statement error error connecting to server: Connection refused \(os error 61\)
+statement ok
 INSERT INTO t1(a,c,d,e,b) VALUES(107,106,108,109,105)
 
-statement error error connecting to server: Connection refused \(os error 61\)
+statement ok
 INSERT INTO t1(e,d,b,a,c) VALUES(110,114,112,111,113)
 
-statement error error connecting to server: Connection refused \(os error 61\)
+statement ok
 INSERT INTO t1(d,c,e,a,b) VALUES(116,119,117,115,118)
 
-statement error error connecting to server: Connection refused \(os error 61\)
+statement ok
 INSERT INTO t1(c,d,b,e,a) VALUES(123,122,124,120,121)
 
 # Basic SELECT all
-query error error connecting to server: Connection refused \(os error 61\)
+query ?????
 SELECT * FROM t1
+----
+115	118	119	116	117
+107	105	106	108	109
+121	124	123	122	120
+111	112	113	114	110
+104	100	102	101	103
 
 # Arithmetic expressions (nosort — positional ORDER BY on computed columns now fixed natively)
-query error error connecting to server: Connection refused \(os error 61\)
+query ??
 SELECT a + b, a - b FROM t1 ORDER BY 1, 2
+----
+204	4
+212	2
+223	-1
+233	-3
+245	-3
 
 # CASE WHEN expression
-query error error connecting to server: Connection refused \(os error 61\)
+query ?
 SELECT CASE WHEN a > b THEN 1 ELSE 0 END FROM t1 ORDER BY a
+----
+1
+1
+0
+0
+0
 
 # abs() function (nosort — same positional ORDER BY works natively now)
-query error error connecting to server: Connection refused \(os error 61\)
+query ?
 SELECT abs(a - b) FROM t1 ORDER BY 1
+----
+1
+2
+3
+3
+4
 
 # BETWEEN filter
-query error error connecting to server: Connection refused \(os error 61\)
+query ??
 SELECT a, b FROM t1 WHERE a BETWEEN 105 AND 115 ORDER BY a
+----
+107	105
+111	112
+115	118
 
 # Multi-column ORDER BY (by column name — works correctly)
-query error error connecting to server: Connection refused \(os error 61\)
+query ???
 SELECT a, b, c FROM t1 ORDER BY c, a
+----
+104	100	102
+107	105	106
+111	112	113
+115	118	119
+121	124	123
