@@ -730,6 +730,11 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     if (expression.type === 'FUNCTION_CALL' || expression.type === 'BoundFunctionCall' || expression.type === 'BoundFunction') {
+        const functionName = (expression.functionName || expression.name || '').toUpperCase();
+        if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
+            return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        }
+
         const resolvedArgs = [];
         const args = expression.arguments || expression.args || [];
         for (const arg of args) {
