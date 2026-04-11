@@ -21,7 +21,7 @@ jobs:
         run: |
           curl -sL -o /tmp/sqllogictest.tar.gz \
             "https://github.com/risinglightdb/sqllogictest-rs/releases/download/v0.29.1/sqllogictest-bin-v0.29.1-x86_64-unknown-linux-musl.tar.gz"
-          tar -xzf /tmp/sqllogictest.tar.gz -C /usr/local/bin/
+          sudo tar -xzf /tmp/sqllogictest.tar.gz -C /usr/local/bin/
 
       - name: Run SQL Logic Tests
         run: |
