@@ -1,5 +1,13 @@
 import net from 'net';
+import crypto from 'crypto';
+import { spawn } from 'child_process';
+import path from 'path';
+import fs from 'fs';
+import os from 'os';
+import { fileURLToPath } from 'url';
 import { startServer, stopServer } from './testUtils.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * PgWire protocol test client with proper TCP frame buffering.
@@ -17,14 +25,16 @@ class PgWireClient {
 
     /**
      * Connects to the pgwire server and performs the startup handshake.
+     * @param {string} user - Username for the startup message
+     * @param {string} database - Database name for the startup message
      * @returns {Promise<object[]>} The messages received during handshake (R, Z)
      */
-    async connect() {
+    async connect(user = 'postgres', database = 'test') {
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Connect timeout')), 5000);
 
             this.socket.connect(this.port, '127.0.0.1', () => {
-                this.socket.write(PgWireClient.buildStartupMessage());
+                this.socket.write(PgWireClient.buildStartupMessage(user, database));
             });
 
             this.socket.on('error', (err) => {
@@ -41,6 +51,98 @@ class PgWireClient {
             this._waitForMessages(2).then((msgs) => {
                 clearTimeout(timeout);
                 resolve(msgs);
+            });
+        });
+    }
+
+    /**
+     * Connects with MD5 authentication: sends StartupMessage, receives MD5 challenge,
+     * computes the hash, sends PasswordMessage, and waits for AuthOk + ReadyForQuery.
+     * @param {string} user - Username
+     * @param {string} password - Plaintext password
+     * @returns {Promise<object[]>} All handshake messages [MD5Challenge, AuthOk, ReadyForQuery]
+     */
+    async connectWithMD5(user, password) {
+        return new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('MD5 connect timeout')), 5000);
+
+            this.socket.connect(this.port, '127.0.0.1', () => {
+                this.socket.write(PgWireClient.buildStartupMessage(user, 'test'));
+            });
+
+            this.socket.on('error', (err) => {
+                clearTimeout(timeout);
+                reject(err);
+            });
+
+            this.socket.on('data', (data) => {
+                this.buffer = Buffer.concat([this.buffer, data]);
+                this._drainBuffer();
+            });
+
+            // First, wait for the MD5 challenge (R with authType=5)
+            this._waitForMessages(1).then((challengeMsgs) => {
+                const challenge = challengeMsgs[0];
+                if (challenge.type !== 'R' || challenge.authType !== 5) {
+                    clearTimeout(timeout);
+                    reject(new Error(`Expected MD5 challenge (R/5), got ${challenge.type}/${challenge.authType}`));
+                    return;
+                }
+
+                const salt = challenge.salt;
+                const hash = PgWireClient.computeMD5Hash(user, password, salt);
+                this.socket.write(PgWireClient.buildPasswordMessage(hash));
+
+                // Now wait for AuthOk + ReadyForQuery
+                this._waitForMessages(2).then((authMsgs) => {
+                    clearTimeout(timeout);
+                    resolve([challenge, ...authMsgs]);
+                });
+            });
+        });
+    }
+
+    /**
+     * Connects with MD5 but sends a wrong password, expecting an error.
+     * @param {string} user - Username
+     * @param {string} wrongPassword - A wrong password
+     * @returns {Promise<object[]>} Messages received (MD5 challenge + ErrorResponse)
+     */
+    async connectWithMD5WrongPassword(user, wrongPassword) {
+        return new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('MD5 wrong-password connect timeout')), 5000);
+
+            this.socket.connect(this.port, '127.0.0.1', () => {
+                this.socket.write(PgWireClient.buildStartupMessage(user, 'test'));
+            });
+
+            this.socket.on('error', (err) => {
+                clearTimeout(timeout);
+                reject(err);
+            });
+
+            this.socket.on('data', (data) => {
+                this.buffer = Buffer.concat([this.buffer, data]);
+                this._drainBuffer();
+            });
+
+            this._waitForMessages(1).then((challengeMsgs) => {
+                const challenge = challengeMsgs[0];
+                if (challenge.type !== 'R' || challenge.authType !== 5) {
+                    clearTimeout(timeout);
+                    reject(new Error(`Expected MD5 challenge (R/5), got ${challenge.type}/${challenge.authType}`));
+                    return;
+                }
+
+                const salt = challenge.salt;
+                const hash = PgWireClient.computeMD5Hash(user, wrongPassword, salt);
+                this.socket.write(PgWireClient.buildPasswordMessage(hash));
+
+                // Expect ErrorResponse (E)
+                this._waitForMessages(1).then((errorMsgs) => {
+                    clearTimeout(timeout);
+                    resolve([challenge, ...errorMsgs]);
+                });
             });
         });
     }
@@ -165,6 +267,9 @@ class PgWireClient {
         switch (msg.type) {
             case 'R': { // Authentication
                 msg.authType = msg.payload.readUInt32BE(0);
+                if (msg.authType === 5 && msg.payload.length >= 8) {
+                    msg.salt = msg.payload.subarray(4, 8);
+                }
                 break;
             }
             case 'Z': { // ReadyForQuery
@@ -257,8 +362,8 @@ class PgWireClient {
 
     // --- Message builders ---
 
-    static buildStartupMessage() {
-        const payload = Buffer.from("user\0postgres\0database\0test\0\0", 'utf8');
+    static buildStartupMessage(user = 'postgres', database = 'test') {
+        const payload = Buffer.from(`user\0${user}\0database\0${database}\0\0`, 'utf8');
         const length = 4 + 4 + payload.length;
         const buffer = Buffer.alloc(length);
         buffer.writeUInt32BE(length, 0);
@@ -276,6 +381,44 @@ class PgWireClient {
         payload.copy(buffer, 5);
         return buffer;
     }
+
+    /**
+     * Builds a PasswordMessage for MD5 authentication.
+     * Format: 'p' (int32 length) (string hash) \0
+     * @param {string} hash - The MD5 hash string (e.g. "md5abc123...")
+     * @returns {Buffer}
+     */
+    static buildPasswordMessage(hash) {
+        const payload = Buffer.from(hash + '\0', 'utf8');
+        const length = 4 + payload.length;
+        const buffer = Buffer.alloc(1 + length);
+        buffer.write('p', 0);
+        buffer.writeUInt32BE(length, 1);
+        payload.copy(buffer, 5);
+        return buffer;
+    }
+
+    /**
+     * Computes the PostgreSQL MD5 password hash.
+     * Algorithm: "md5" + md5(md5(password + user) + salt)
+     * @param {string} user - Username
+     * @param {string} password - Plaintext password
+     * @param {Buffer} salt - 4-byte salt from the server
+     * @returns {string} The MD5 hash string
+     */
+    static computeMD5Hash(user, password, salt) {
+        const inner = crypto
+            .createHash('md5')
+            .update(password + user)
+            .digest('hex');
+
+        const outer = 'md5' + crypto
+            .createHash('md5')
+            .update(Buffer.concat([Buffer.from(inner, 'utf8'), salt]))
+            .digest('hex');
+
+        return outer;
+    }
 }
 
 // --- Helper to extract messages by type ---
@@ -284,6 +427,33 @@ function findMsg(msgs, type) {
 }
 function findAllMsgs(msgs, type) {
     return msgs.filter(m => m.type === type);
+}
+
+const SERVER_PATH = path.resolve(__dirname, '../index.js');
+const NODE_PATH = process.execPath;
+
+/**
+ * Waits for a TCP port to accept connections.
+ * @param {number} port
+ * @param {number} maxRetries
+ */
+async function waitForPort(port, maxRetries = 20) {
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            const sock = new net.Socket();
+            await new Promise((resolve, reject) => {
+                sock.connect(port, '127.0.0.1', () => {
+                    sock.end();
+                    resolve();
+                });
+                sock.on('error', reject);
+            });
+            return;
+        } catch {
+            await new Promise(r => setTimeout(r, 200));
+        }
+    }
+    throw new Error(`Port ${port} did not become available`);
 }
 
 describe('PgWire Protocol Integration', () => {
@@ -423,6 +593,92 @@ describe('PgWire Protocol Integration', () => {
             const msgs2 = await client.query('SELECT 42');
             const dataRow = findMsg(msgs2, 'D');
             expect(dataRow.values[0]).toBe('42');
+
+            client.destroy();
+        });
+    });
+
+    // ======================================================================
+    // P0: MD5 Authentication
+    // ======================================================================
+
+    describe('P0: MD5 Authentication', () => {
+        let authServer;
+        let authPort;
+        let authDataDir;
+        const TEST_USER = 'testuser';
+        const TEST_PASSWORD = 'testpass123';
+
+        beforeAll(async () => {
+            authPort = Math.floor(Math.random() * 10000) + 26000;
+            const tcpPort = Math.floor(Math.random() * 10000) + 37000;
+            authDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgsql-auth-'));
+
+            authServer = spawn(NODE_PATH, [SERVER_PATH], {
+                env: {
+                    ...process.env,
+                    PORT: tcpPort.toString(),
+                    PG_WIRE_PORT: authPort.toString(),
+                    PG_USER: TEST_USER,
+                    PG_PASSWORD: TEST_PASSWORD,
+                    DATA_DIR: authDataDir,
+                },
+                stdio: ['ignore', 'pipe', 'pipe'],
+            });
+
+            authServer.stdout.on('data', () => {});
+            authServer.stderr.on('data', () => {});
+
+            await waitForPort(authPort);
+        }, 20000);
+
+        afterAll(() => {
+            if (authServer) authServer.kill();
+            if (authDataDir) fs.rmSync(authDataDir, { recursive: true, force: true });
+        });
+
+        test('Should authenticate with correct MD5 credentials', async () => {
+            const client = new PgWireClient(authPort);
+            const msgs = await client.connectWithMD5(TEST_USER, TEST_PASSWORD);
+
+            // msgs: [MD5Challenge, AuthOk, ReadyForQuery]
+            expect(msgs).toHaveLength(3);
+
+            // First message: MD5 challenge
+            expect(msgs[0].type).toBe('R');
+            expect(msgs[0].authType).toBe(5);
+            expect(msgs[0].salt).toHaveLength(4);
+
+            // Second message: AuthenticationOk
+            expect(msgs[1].type).toBe('R');
+            expect(msgs[1].authType).toBe(0);
+
+            // Third message: ReadyForQuery
+            expect(msgs[2].type).toBe('Z');
+            expect(msgs[2].transactionStatus).toBe('I');
+
+            // Verify the session is functional
+            const queryMsgs = await client.query('SELECT 1');
+            const dataRow = findMsg(queryMsgs, 'D');
+            expect(dataRow.values[0]).toBe('1');
+
+            client.destroy();
+        });
+
+        test('Should reject wrong password with ErrorResponse 28P01', async () => {
+            const client = new PgWireClient(authPort);
+            const msgs = await client.connectWithMD5WrongPassword(TEST_USER, 'wrongpassword');
+
+            // msgs: [MD5Challenge, ErrorResponse]
+            expect(msgs).toHaveLength(2);
+
+            // First message: MD5 challenge
+            expect(msgs[0].type).toBe('R');
+            expect(msgs[0].authType).toBe(5);
+
+            // Second message: ErrorResponse with SQLSTATE 28P01
+            expect(msgs[1].type).toBe('E');
+            expect(msgs[1].errorFields.C).toBe('28P01');
 
             client.destroy();
         });

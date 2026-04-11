@@ -1,24 +1,28 @@
 import { MessageBuilder } from './MessageBuilder.js';
 
 const STATE_STARTUP = 0;
-const STATE_AUTHENTICATED = 1;
-const STATE_READY = 2;
+const STATE_AWAITING_AUTH = 1;
+const STATE_AUTHENTICATED = 2;
+const STATE_READY = 3;
 
 export class ProtocolHandler {
     /**
      * @param {import('net').Socket} socket 
      * @param {(query: string, proxyCallback: (err, result) => void) => void} onQueryHandler 
      * @param {{ transaction: object|null }} session - Shared session state for this connection
+     * @param {import('./Authenticator.js').Authenticator|null} authenticator - Null for trust mode
      */
-    constructor(socket, onQueryHandler, session) {
+    constructor(socket, onQueryHandler, session, authenticator = null) {
         this.socket = socket;
         this.onQueryHandler = onQueryHandler;
         this.session = session;
+        this.authenticator = authenticator;
         this.state = STATE_STARTUP;
         this.buffer = Buffer.alloc(0);
+        this.startupParams = {};
+        this.authSalt = null;
 
         this.socket.on('data', this.handleData.bind(this));
-        // Error handling is managed by the server level, but we can log here
         this.socket.on('error', (err) => {
             console.error(`Socket error from pgwire handler: ${err.message}`);
         });
@@ -34,13 +38,37 @@ export class ProtocolHandler {
         return 'T';
     }
 
+    /**
+     * Parses null-terminated key-value pairs from a StartupMessage payload.
+     * The pairs start after the 8-byte header (length + protocol version).
+     * @param {Buffer} payload - The full startup message including length and version
+     * @returns {Object<string, string>} Parsed parameters (e.g. { user: 'postgres', database: 'test' })
+     */
+    parseStartupParams(payload) {
+        const params = {};
+        let offset = 8;
+        while (offset < payload.length) {
+            const keyEnd = payload.indexOf(0, offset);
+            if (keyEnd === -1 || keyEnd === offset) break;
+            const key = payload.toString('utf8', offset, keyEnd);
+            offset = keyEnd + 1;
+
+            const valEnd = payload.indexOf(0, offset);
+            if (valEnd === -1) break;
+            const value = payload.toString('utf8', offset, valEnd);
+            offset = valEnd + 1;
+
+            params[key] = value;
+        }
+        return params;
+    }
+
     handleData(data) {
         this.buffer = Buffer.concat([this.buffer, data]);
 
         while (true) {
             try {
                 if (this.state === STATE_STARTUP) {
-                    // Determine if we have at least 4 bytes for length
                     if (this.buffer.length < 4) return;
 
                     const length = this.buffer.readUInt32BE(0);
@@ -71,18 +99,61 @@ export class ProtocolHandler {
                         continue;
                     }
 
-                    // Process Startup Message parameters (user, database, etc. null terminated)
-                    // For now, we trust whatever comes in.
+                    this.startupParams = this.parseStartupParams(payload);
                     console.log(`PGWire: StartupMessage received (Protocol version: ${protocolVersion})`);
-                    
-                    // Transition to Authenticated and send AuthenticationOk, then Ready
-                    this.state = STATE_AUTHENTICATED;
-                    this.socket.write(MessageBuilder.authenticationOk());
-                    // NoticeResponse: setting up session (optional, but good for client verbosity)
-                    // this.socket.write(MessageBuilder.noticeResponse('NOTICE', '00000', 'Connected to custom engine'));
 
-                    this.state = STATE_READY;
-                    this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    if (this.authenticator) {
+                        this.authSalt = this.authenticator.generateSalt();
+                        this.socket.write(this.authenticator.buildMD5Challenge(this.authSalt));
+                        this.state = STATE_AWAITING_AUTH;
+                    } else {
+                        // Trust mode — no authentication required
+                        this.state = STATE_AUTHENTICATED;
+                        this.socket.write(MessageBuilder.authenticationOk());
+                        this.state = STATE_READY;
+                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    }
+                } else if (this.state === STATE_AWAITING_AUTH) {
+                    // Expecting a PasswordMessage: type(1) + length(4) + payload
+                    if (this.buffer.length < 5) return;
+
+                    const type = String.fromCharCode(this.buffer[0]);
+                    const length = this.buffer.readUInt32BE(1);
+
+                    if (type !== 'p') {
+                        console.error(`PGWire: Expected PasswordMessage ('p'), got '${type}' during auth.`);
+                        this.socket.write(MessageBuilder.errorResponse('FATAL', '08P01', 'Expected password response'));
+                        this.socket.end();
+                        return;
+                    }
+
+                    if (length < 4 || length > 16 * 1024 * 1024) {
+                        console.error('PGWire: Invalid PasswordMessage length.');
+                        this.socket.end();
+                        return;
+                    }
+
+                    if (this.buffer.length < 1 + length) return; // Wait for more data
+
+                    const payload = this.buffer.subarray(5, 1 + length);
+                    this.buffer = this.buffer.subarray(1 + length);
+
+                    // Password payload is a null-terminated string
+                    const clientHash = payload.toString('utf8', 0, payload.length - 1);
+                    const username = this.startupParams.user || '';
+
+                    if (this.authenticator.verifyMD5Response(this.authSalt, username, clientHash)) {
+                        console.log('PGWire: MD5 authentication successful.');
+                        this.state = STATE_AUTHENTICATED;
+                        this.socket.write(MessageBuilder.authenticationOk());
+                        this.state = STATE_READY;
+                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    } else {
+                        console.error('PGWire: MD5 authentication failed.');
+                        this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
+                        this.socket.end();
+                        return;
+                    }
                 } else {
                     // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
                     if (this.buffer.length < 5) return;
