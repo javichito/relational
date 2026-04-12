@@ -347,21 +347,34 @@ export class PhysicalSort extends PhysicalNode {
             return { ...order, expression: expr };
         });
 
-        rows.sort((a, b) => {
-            // Unwrap projected rows back to source for ORDER BY evaluation
-            const rowA = a._sourceRow || a;
-            const rowB = b._sourceRow || b;
+        // Pre-evaluate sort keys asynchronously for all rows to support subqueries and O(N) evaluation
+        const evaluatedRows = [];
+        for (const row of rows) {
+            const sourceRow = row._sourceRow || row;
+            const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, sourceRow, ctx);
+            const sortKeys = [];
             for (const order of resolvedSortExpressions) {
-                const valA = evaluateExpression(ctx.tables, order.expression, rowA, ctx.columns, ctx.selectExpressions, ctx.fromClause);
-                const valB = evaluateExpression(ctx.tables, order.expression, rowB, ctx.columns, ctx.selectExpressions, ctx.fromClause);
-                const cmp = compareValues(valA, valB);
-                if (cmp !== 0) return (order.order === 'DESC' || order.direction === 'DESC') ? -cmp : cmp;
+                const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor);
+                sortKeys.push(key);
+            }
+            evaluatedRows.push({ row, sortKeys });
+        }
+
+        evaluatedRows.sort((a, b) => {
+            const keysA = a.sortKeys;
+            const keysB = b.sortKeys;
+            for (let i = 0; i < resolvedSortExpressions.length; i++) {
+                const cmp = compareValues(keysA[i], keysB[i]);
+                if (cmp !== 0) {
+                    const dir = resolvedSortExpressions[i].order === 'DESC' || resolvedSortExpressions[i].direction === 'DESC';
+                    return dir ? -cmp : cmp;
+                }
             }
             return 0;
         });
 
-        for (const row of rows) {
-            yield row;
+        for (const item of evaluatedRows) {
+            yield item.row;
         }
     }
 
