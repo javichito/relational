@@ -704,14 +704,14 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     if (expression.type === 'BETWEEN_EXPRESSION' || expression.type === 'BoundBetweenExpression') {
-        const value = await evaluateExpressionAsync(tables, expression.value, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
-        const lower = await evaluateExpressionAsync(tables, expression.lower, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
-        const upper = await evaluateExpressionAsync(tables, expression.upper, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const lowerBound = await evaluateExpressionAsync(tables, expression.lowerBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const upperBound = await evaluateExpressionAsync(tables, expression.upperBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
         return evaluateExpression(tables, {
             ...expression,
-            value: { type: 'BoundLiteral', value: value, dataType: expression.value?.dataType || 'UNKNOWN' },
-            lower: { type: 'BoundLiteral', value: lower, dataType: expression.lower?.dataType || 'UNKNOWN' },
-            upper: { type: 'BoundLiteral', value: upper, dataType: expression.upper?.dataType || 'UNKNOWN' }
+            left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
+            lowerBound: { type: 'BoundLiteral', value: lowerBound, dataType: expression.lowerBound?.dataType || 'UNKNOWN' },
+            upperBound: { type: 'BoundLiteral', value: upperBound, dataType: expression.upperBound?.dataType || 'UNKNOWN' }
         }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
     }
 
