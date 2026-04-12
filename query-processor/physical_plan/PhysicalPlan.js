@@ -333,13 +333,27 @@ export class PhysicalSort extends PhysicalNode {
             rows.push(row);
         }
 
+        // Pre-resolve positional ORDER BY expressions (e.g., ORDER BY 1)
+        const resolvedSortExpressions = this.sortExpressions.map(order => {
+            let expr = order.expression;
+            if ((expr.type === 'LITERAL' || expr.type === 'BoundLiteral') && typeof expr.value === 'number') {
+                const index = expr.value - 1;
+                if (index >= 0 && index < ctx.selectExpressions.length) {
+                    expr = ctx.selectExpressions[index].boundExpression || ctx.selectExpressions[index].expression;
+                } else {
+                    throw new ValidationError(`ORDER BY position ${expr.value} is not in select list`);
+                }
+            }
+            return { ...order, expression: expr };
+        });
+
         rows.sort((a, b) => {
             // Unwrap projected rows back to source for ORDER BY evaluation
             const rowA = a._sourceRow || a;
             const rowB = b._sourceRow || b;
-            for (const order of this.sortExpressions) {
-                const valA = evaluateExpression(ctx.tables, order.expression, rowA, ctx.columns, ctx.selectExpressions, ctx.fromClause, true);
-                const valB = evaluateExpression(ctx.tables, order.expression, rowB, ctx.columns, ctx.selectExpressions, ctx.fromClause, true);
+            for (const order of resolvedSortExpressions) {
+                const valA = evaluateExpression(ctx.tables, order.expression, rowA, ctx.columns, ctx.selectExpressions, ctx.fromClause);
+                const valB = evaluateExpression(ctx.tables, order.expression, rowB, ctx.columns, ctx.selectExpressions, ctx.fromClause);
                 const cmp = compareValues(valA, valB);
                 if (cmp !== 0) return (order.order === 'DESC' || order.direction === 'DESC') ? -cmp : cmp;
             }
