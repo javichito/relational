@@ -9,7 +9,8 @@ import {
     LogicalAggregate,
     LogicalInsert,
     LogicalUpdate,
-    LogicalDelete
+    LogicalDelete,
+    LogicalSetOperation
 } from './LogicalPlan.js';
 
 /**
@@ -29,6 +30,8 @@ export class LogicalPlanner {
                 return this.planUpdate(boundNode);
             case 'BoundDelete':
                 return this.planDelete(boundNode);
+            case 'BoundSetOperation':
+                return this.planSetOperation(boundNode);
             default:
                 // Pass-through for nodes that don't need planning yet (DDL, etc.)
                 return boundNode;
@@ -111,5 +114,16 @@ export class LogicalPlanner {
         }
 
         return new LogicalDelete(root, node.table, node.returning);
+    }
+
+    /**
+     * Plans a bound set operation by recursively planning both operands.
+     * @param {Object} node - BoundSetOperation node.
+     * @returns {LogicalSetOperation}
+     */
+    planSetOperation(node) {
+        const left = this.plan(node.left);
+        const right = this.plan(node.right);
+        return new LogicalSetOperation(left, right, node.operator, node.all, node.selectList);
     }
 }

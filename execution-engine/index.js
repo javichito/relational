@@ -710,9 +710,9 @@ export default async (ast, session = null) => {
         }
         return planExecutor.explainStatement(innerBound);
 
-    } else if (ast.type === 'SELECT_STATEMENT' || (boundNode && boundNode.type === 'BoundSelect')) {
-        const isBoundSelect = boundNode && boundNode.type === 'BoundSelect';
-        if (isBoundSelect) {
+    } else if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION' || (boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation'))) {
+        const isBound = boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation');
+        if (isBound) {
             return await planExecutor.executeSelect(boundNode);
         }
         // Fallback for unbound SELECT (shouldn't happen since Binder handles SELECT_STATEMENT)

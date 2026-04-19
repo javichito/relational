@@ -76,10 +76,6 @@ export default class Parser {
             offset = limitClause.offset;
         }
 
-        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
-            this.eat(TOKEN_TYPES.SEMICOLON);
-        }
-
         return {
             type: 'SELECT_STATEMENT',
             columns,
@@ -91,6 +87,82 @@ export default class Parser {
             limit,
             offset
         };
+    }
+
+    /**
+     * Parses a SELECT statement followed by optional set operations (UNION, INTERSECT, EXCEPT).
+     * Implements PostgreSQL precedence: INTERSECT > UNION = EXCEPT, left-to-right.
+     * @returns {Object} AST node — either SELECT_STATEMENT or SET_OPERATION.
+     */
+    parseSelectOrSetOperation() {
+        let left = this.parseIntersectChain();
+
+        while (
+            this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+            (this.currentToken.value === 'UNION' || this.currentToken.value === 'EXCEPT')
+        ) {
+            const operator = this.currentToken.value;
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const all = this._parseSetOperationModifier();
+            const right = this.parseIntersectChain();
+            left = { type: 'SET_OPERATION', operator, all, left, right };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return left;
+    }
+
+    /**
+     * Parses a chain of INTERSECT operations (higher precedence than UNION/EXCEPT).
+     * @returns {Object} AST node.
+     */
+    parseIntersectChain() {
+        let left = this.parseSetOperand();
+
+        while (
+            this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+            this.currentToken.value === 'INTERSECT'
+        ) {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const all = this._parseSetOperationModifier();
+            const right = this.parseSetOperand();
+            left = { type: 'SET_OPERATION', operator: 'INTERSECT', all, left, right };
+        }
+
+        return left;
+    }
+
+    /**
+     * Parses a single set operand — either a SELECT statement or a parenthesized set expression.
+     * @returns {Object} AST node.
+     */
+    parseSetOperand() {
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const inner = this.parseSelectOrSetOperation();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return inner;
+        }
+        return this.parseSelectStatement();
+    }
+
+    /**
+     * Consumes optional ALL or DISTINCT modifier after a set operation keyword.
+     * @returns {boolean} True if ALL, false if DISTINCT or no modifier (default is DISTINCT).
+     */
+    _parseSetOperationModifier() {
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ALL') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return true;
+        }
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DISTINCT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return false;
+        }
+        return false;
     }
 
     parseLimitClause() {
@@ -1252,7 +1324,7 @@ export default class Parser {
 
         let statement;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
-            statement = this.parseSelectStatement();
+            statement = this.parseSelectOrSetOperation();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
             statement = this.parseUpdateStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
@@ -1280,7 +1352,9 @@ export default class Parser {
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'EXPLAIN') {
             ast = this.parseExplainStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
-            ast = this.parseSelectStatement();
+            ast = this.parseSelectOrSetOperation();
+        } else if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            ast = this.parseSelectOrSetOperation();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CREATE') {
             ast = this.parseCreateStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DROP') {

@@ -7,7 +7,8 @@ import {
     PhysicalLimit,
     PhysicalAggregate,
     PhysicalUpdate,
-    PhysicalDelete
+    PhysicalDelete,
+    PhysicalSetOperation
 } from '../physical_plan/PhysicalPlan.js';
 
 import { enumerateFilterScanPlans } from './PlanEnumerator.js';
@@ -93,6 +94,15 @@ export class Optimizer {
                     logicalNode.groupByExprs,
                     logicalNode.havingExpr,
                     logicalNode.hasAggregates
+                );
+
+            case 'LogicalSetOperation':
+                return new PhysicalSetOperation(
+                    optimizedChildren[0],
+                    optimizedChildren[1],
+                    logicalNode.operator,
+                    logicalNode.all,
+                    logicalNode.selectList
                 );
 
             default:

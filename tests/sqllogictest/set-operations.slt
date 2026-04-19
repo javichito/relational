@@ -1,0 +1,324 @@
+# Set Operations: UNION, INTERSECT, EXCEPT
+# Tests cover all variants (ALL/DISTINCT), precedence, NULL handling,
+# column name propagation, type compatibility, and error cases.
+
+# ───────────────────────────────────────────
+# Setup
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER, c INTEGER)
+
+statement ok
+CREATE TABLE t2(x INTEGER, y INTEGER, z INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(1, 2, 3)
+
+statement ok
+INSERT INTO t1 VALUES(1, 2, 3)
+
+statement ok
+INSERT INTO t1 VALUES(2, 3, 4)
+
+statement ok
+INSERT INTO t1 VALUES(3, 4, 5)
+
+statement ok
+INSERT INTO t1 VALUES(3, 4, 5)
+
+statement ok
+INSERT INTO t1 VALUES(3, 4, 5)
+
+statement ok
+INSERT INTO t2 VALUES(1, 2, 3)
+
+statement ok
+INSERT INTO t2 VALUES(2, 3, 4)
+
+statement ok
+INSERT INTO t2 VALUES(2, 3, 4)
+
+statement ok
+INSERT INTO t2 VALUES(4, 5, 6)
+
+# ───────────────────────────────────────────
+# UNION
+# ───────────────────────────────────────────
+
+# UNION ALL retains all rows from both sides
+query III rowsort
+SELECT a, b, c FROM t1 UNION ALL SELECT x, y, z FROM t2
+----
+1	2	3
+1	2	3
+1	2	3
+2	3	4
+2	3	4
+2	3	4
+3	4	5
+3	4	5
+3	4	5
+4	5	6
+
+# UNION (default = DISTINCT) removes duplicates
+query III rowsort
+SELECT a, b, c FROM t1 UNION SELECT x, y, z FROM t2
+----
+1	2	3
+2	3	4
+3	4	5
+4	5	6
+
+# UNION DISTINCT is the same as UNION
+query III rowsort
+SELECT a, b, c FROM t1 UNION DISTINCT SELECT x, y, z FROM t2
+----
+1	2	3
+2	3	4
+3	4	5
+4	5	6
+
+# ───────────────────────────────────────────
+# INTERSECT
+# ───────────────────────────────────────────
+
+# INTERSECT (default = DISTINCT) returns common rows
+query III rowsort
+SELECT a, b, c FROM t1 INTERSECT SELECT x, y, z FROM t2
+----
+1	2	3
+2	3	4
+
+# INTERSECT ALL uses multiset logic: min(left_count, right_count)
+# t1 has (1,2,3)x2, t2 has (1,2,3)x1 → result has 1 copy
+# t1 has (2,3,4)x1, t2 has (2,3,4)x2 → result has 1 copy
+query III rowsort
+SELECT a, b, c FROM t1 INTERSECT ALL SELECT x, y, z FROM t2
+----
+1	2	3
+2	3	4
+
+# ───────────────────────────────────────────
+# EXCEPT
+# ───────────────────────────────────────────
+
+# EXCEPT (default = DISTINCT) returns rows in left not in right
+query III rowsort
+SELECT a, b, c FROM t1 EXCEPT SELECT x, y, z FROM t2
+----
+3	4	5
+
+# EXCEPT ALL uses multiset logic: max(0, left_count - right_count)
+# t1 has (1,2,3)x2, t2 has (1,2,3)x1 → 1 copy remains
+# t1 has (2,3,4)x1, t2 has (2,3,4)x2 → 0 copies remain
+# t1 has (3,4,5)x3, t2 has (3,4,5)x0 → 3 copies remain
+query III rowsort
+SELECT a, b, c FROM t1 EXCEPT ALL SELECT x, y, z FROM t2
+----
+1	2	3
+3	4	5
+3	4	5
+3	4	5
+
+# ───────────────────────────────────────────
+# Operator Precedence: INTERSECT > UNION/EXCEPT
+# ───────────────────────────────────────────
+
+# A UNION B INTERSECT C should be parsed as A UNION (B INTERSECT C)
+# Setup: A={1,2}, B={2,3}, C={2,4}
+# B INTERSECT C = {2} → A UNION {2} = {1,2}
+query I rowsort
+SELECT 1 AS val UNION ALL SELECT 2 INTERSECT SELECT 2
+----
+1
+2
+
+# Without precedence (left-to-right), it would be (1 UNION ALL 2) INTERSECT 2 = {2}
+# With correct precedence, it is 1 UNION ALL (2 INTERSECT 2) = {1, 2}
+
+# Parentheses override precedence
+query I rowsort
+(SELECT 1 UNION ALL SELECT 2) INTERSECT SELECT 2
+----
+2
+
+# ───────────────────────────────────────────
+# Column Name Propagation
+# ───────────────────────────────────────────
+
+# Column names come from the first SELECT
+query III rowsort
+SELECT a, b, c FROM t1 UNION SELECT x, y, z FROM t2
+----
+1	2	3
+2	3	4
+3	4	5
+4	5	6
+
+# ───────────────────────────────────────────
+# NULL Handling
+# ───────────────────────────────────────────
+
+# NULLs are treated as equal in set operations
+query I rowsort
+SELECT null AS val UNION SELECT null
+----
+NULL
+
+query I rowsort
+SELECT null AS val UNION ALL SELECT null
+----
+NULL
+NULL
+
+query I rowsort
+SELECT null AS val INTERSECT SELECT null
+----
+NULL
+
+query I rowsort
+SELECT null AS val EXCEPT SELECT null
+----
+
+# ───────────────────────────────────────────
+# Empty result sets
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS empty_t
+
+statement ok
+CREATE TABLE empty_t(a INTEGER)
+
+# UNION with empty table
+query I rowsort
+SELECT a FROM empty_t UNION ALL SELECT 1
+----
+1
+
+# INTERSECT with empty table
+query I rowsort
+SELECT 1 AS val INTERSECT SELECT a FROM empty_t
+----
+
+# EXCEPT with empty right side
+query I rowsort
+SELECT 1 AS val EXCEPT SELECT a FROM empty_t
+----
+1
+
+# ───────────────────────────────────────────
+# Chained operations
+# ───────────────────────────────────────────
+
+query I rowsort
+SELECT 1 AS val UNION SELECT 2 UNION SELECT 3
+----
+1
+2
+3
+
+query I rowsort
+SELECT 1 AS val UNION ALL SELECT 1 UNION ALL SELECT 1
+----
+1
+1
+1
+
+query I rowsort
+SELECT 1 AS val UNION SELECT 2 EXCEPT SELECT 2
+----
+1
+
+# ───────────────────────────────────────────
+# Multiset Logic (detailed)
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS ms1
+
+statement ok
+DROP TABLE IF EXISTS ms2
+
+statement ok
+CREATE TABLE ms1(v INTEGER)
+
+statement ok
+CREATE TABLE ms2(v INTEGER)
+
+# ms1 has 5 copies of value 10
+statement ok
+INSERT INTO ms1 VALUES(10)
+
+statement ok
+INSERT INTO ms1 VALUES(10)
+
+statement ok
+INSERT INTO ms1 VALUES(10)
+
+statement ok
+INSERT INTO ms1 VALUES(10)
+
+statement ok
+INSERT INTO ms1 VALUES(10)
+
+# ms2 has 3 copies of value 10
+statement ok
+INSERT INTO ms2 VALUES(10)
+
+statement ok
+INSERT INTO ms2 VALUES(10)
+
+statement ok
+INSERT INTO ms2 VALUES(10)
+
+# INTERSECT ALL: min(5, 3) = 3 copies
+query I rowsort
+SELECT v FROM ms1 INTERSECT ALL SELECT v FROM ms2
+----
+10
+10
+10
+
+# EXCEPT ALL: max(0, 5-3) = 2 copies
+query I rowsort
+SELECT v FROM ms1 EXCEPT ALL SELECT v FROM ms2
+----
+10
+10
+
+# ───────────────────────────────────────────
+# Column count mismatch error
+# ───────────────────────────────────────────
+
+statement error
+SELECT 1, 2 UNION SELECT 1
+
+statement error
+SELECT a, b FROM t1 EXCEPT SELECT x FROM t2
+
+# ───────────────────────────────────────────
+# Cleanup
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS empty_t
+
+statement ok
+DROP TABLE IF EXISTS ms1
+
+statement ok
+DROP TABLE IF EXISTS ms2

@@ -26,6 +26,11 @@ export class PlanExecutor {
     }
 
     async executeSelect(boundNode) {
+        // Set operations are handled by a dedicated path
+        if (boundNode.type === 'BoundSetOperation') {
+            return this.executeSetOperation(boundNode);
+        }
+
         const fromClause = boundNode.from;
 
         // No FROM clause (e.g. SELECT 1, SELECT 1+2)
@@ -65,6 +70,233 @@ export class PlanExecutor {
         }
 
         return this.formatResult(resultRows, selectExpressions, columns, fromClause);
+    }
+
+    /**
+     * Execute a BoundSetOperation (UNION, INTERSECT, EXCEPT) and format results.
+     * Each operand is executed independently via recursive calls, then results are
+     * combined using the correct set algebra.
+     * Column names are taken from the leftmost SELECT per PostgreSQL spec.
+     * @param {Object} boundNode - A BoundSetOperation node from the binder.
+     * @returns {Promise<string>} Wire-protocol JSON result string.
+     */
+    async executeSetOperation(boundNode) {
+        const leftRows = await this._collectSetOperationRows(boundNode.left);
+        const rightRows = await this._collectSetOperationRows(boundNode.right);
+
+        const resultRows = this._applySetOperation(boundNode.operator, boundNode.all, leftRows, rightRows);
+
+        const leftSelectList = this._getLeftmostSelectList(boundNode);
+        return this.formatSetOperationResult(resultRows, leftSelectList);
+    }
+
+    /**
+     * Recursively collects projected row arrays from a BoundSelect or BoundSetOperation.
+     * @param {Object} node - A BoundSelect or BoundSetOperation node.
+     * @returns {Promise<Array<Array>>} Array of value arrays.
+     */
+    async _collectSetOperationRows(node) {
+        if (node.type === 'BoundSetOperation') {
+            const leftRows = await this._collectSetOperationRows(node.left);
+            const rightRows = await this._collectSetOperationRows(node.right);
+            return this._applySetOperation(node.operator, node.all, leftRows, rightRows);
+        }
+
+        // BoundSelect — execute as a standalone query and collect projected values
+        return this._executeSelectAsProjectedRows(node);
+    }
+
+    /**
+     * Executes a BoundSelect and returns raw projected value arrays.
+     * @param {Object} boundSelect - A BoundSelect node.
+     * @returns {Promise<Array<Array>>} Array of value arrays.
+     */
+    async _executeSelectAsProjectedRows(boundSelect) {
+        if (!boundSelect.from) {
+            const values = [];
+            for (const se of boundSelect.selectList) {
+                const expr = se.boundExpression || se.expression;
+                // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                const val = await evaluateExpressionAsync(
+                    this.tables, expr, {}, [], [], null,
+                    (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns)
+                );
+                values.push(val);
+            }
+            return [values];
+        }
+
+        const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm);
+        const selectExpressions = boundSelect.selectList;
+
+        const logicalPlan = this.logicalPlanner.plan(boundSelect);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+
+        const ctx = {
+            lsm: this.lsm,
+            tables: this.tables,
+            indexManager: this.indexManager,
+            columns,
+            selectExpressions,
+            fromClause: boundSelect,
+            subqueryExecutor: (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns)
+        };
+
+        if (boundSelect.from?.type === 'BoundJoin') {
+            this.setupJoinContext(ctx, boundSelect.from);
+        }
+
+        const rows = [];
+        for await (const row of physicalPlan.execute(ctx)) {
+            if (row._projected) {
+                rows.push(row._projected);
+            } else {
+                const projected = selectExpressions.map(exp =>
+                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, boundSelect)
+                );
+                rows.push(projected);
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * Applies a set operation (UNION, INTERSECT, EXCEPT) to two arrays of projected rows.
+     * Implements correct multiset semantics for ALL variants.
+     * @param {string} operator - 'UNION', 'INTERSECT', or 'EXCEPT'.
+     * @param {boolean} all - True for ALL, false for DISTINCT.
+     * @param {Array<Array>} leftRows - Projected rows from left operand.
+     * @param {Array<Array>} rightRows - Projected rows from right operand.
+     * @returns {Array<Array>} Result rows.
+     */
+    _applySetOperation(operator, all, leftRows, rightRows) {
+        const rowKey = (row) => JSON.stringify(row);
+
+        if (operator === 'UNION') {
+            if (all) {
+                return [...leftRows, ...rightRows];
+            }
+            const seen = new Set();
+            const result = [];
+            for (const row of [...leftRows, ...rightRows]) {
+                const key = rowKey(row);
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    result.push(row);
+                }
+            }
+            return result;
+        }
+
+        if (operator === 'INTERSECT') {
+            const rightCounts = new Map();
+            for (const row of rightRows) {
+                const key = rowKey(row);
+                rightCounts.set(key, (rightCounts.get(key) || 0) + 1);
+            }
+            if (all) {
+                const result = [];
+                for (const row of leftRows) {
+                    const key = rowKey(row);
+                    const count = rightCounts.get(key) || 0;
+                    if (count > 0) {
+                        rightCounts.set(key, count - 1);
+                        result.push(row);
+                    }
+                }
+                return result;
+            }
+            const emitted = new Set();
+            const result = [];
+            for (const row of leftRows) {
+                const key = rowKey(row);
+                if (rightCounts.has(key) && rightCounts.get(key) > 0 && !emitted.has(key)) {
+                    emitted.add(key);
+                    result.push(row);
+                }
+            }
+            return result;
+        }
+
+        if (operator === 'EXCEPT') {
+            const rightCounts = new Map();
+            for (const row of rightRows) {
+                const key = rowKey(row);
+                rightCounts.set(key, (rightCounts.get(key) || 0) + 1);
+            }
+            if (all) {
+                const result = [];
+                for (const row of leftRows) {
+                    const key = rowKey(row);
+                    const count = rightCounts.get(key) || 0;
+                    if (count > 0) {
+                        rightCounts.set(key, count - 1);
+                    } else {
+                        result.push(row);
+                    }
+                }
+                return result;
+            }
+            const emitted = new Set();
+            const rightKeys = new Set(rightCounts.keys());
+            const result = [];
+            for (const row of leftRows) {
+                const key = rowKey(row);
+                if (!rightKeys.has(key) && !emitted.has(key)) {
+                    emitted.add(key);
+                    result.push(row);
+                }
+            }
+            return result;
+        }
+
+        return [];
+    }
+
+    /**
+     * Recursively finds the leftmost BoundSelect's selectList for column metadata.
+     * @param {Object} node - A BoundSelect or BoundSetOperation node.
+     * @returns {Array} The selectList from the leftmost SELECT.
+     */
+    _getLeftmostSelectList(node) {
+        if (node.type === 'BoundSelect') return node.selectList;
+        if (node.type === 'BoundSetOperation') return this._getLeftmostSelectList(node.left);
+        return [];
+    }
+
+    /**
+     * Formats set operation results into the wire-protocol JSON string.
+     * @param {Array} resultRows - Arrays of projected value arrays.
+     * @param {Array} selectList - Select list from leftmost operand for column names/types.
+     * @returns {string} Wire-protocol JSON string.
+     */
+    formatSetOperationResult(resultRows, selectList) {
+        const formattedRows = resultRows.map(row => {
+            return '[' + row.map(value =>
+                (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
+            ).join(', ') + ']';
+        }).join(', ');
+
+        const columnNames = selectList.map(exp => {
+            if (exp.alias) {
+                return typeof exp.alias === 'object' ? exp.alias.value : exp.alias;
+            }
+            const inner = exp.boundExpression || exp.expression;
+            return inner.attribute || inner.name || inner.column || inner.value || 'column';
+        });
+        const colNamesStr = columnNames.map(name => `"${name}"`).join(', ');
+
+        const columnTypes = selectList.map(se => {
+            try {
+                return getExpressionDataType(se.boundExpression || se.expression, [], null, selectList, this.tables);
+            } catch {
+                return 'unknown';
+            }
+        });
+        const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
+
+        return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
     }
 
     /**
