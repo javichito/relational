@@ -142,3 +142,16 @@ export class LogicalDelete extends LogicalNode {
         return `LogicalDelete [${this.table}]`;
     }
 }
+
+export class LogicalSetOperation extends LogicalNode {
+    constructor(left, right, operator, all, selectList) {
+        super('LogicalSetOperation', [left, right]);
+        this.operator = operator;
+        this.all = all;
+        this.selectList = selectList;
+    }
+
+    toString() {
+        return `LogicalSetOperation [${this.operator}${this.all ? ' ALL' : ''}]`;
+    }
+}

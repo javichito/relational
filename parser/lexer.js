@@ -202,6 +202,10 @@ export default class Lexer {
             'ANY',
             'SOME',
             'ALL',
+            'UNION',
+            'INTERSECT',
+            'EXCEPT',
+            'DISTINCT',
         ]);
 
         if (keywordSet.has(upperValue)) {

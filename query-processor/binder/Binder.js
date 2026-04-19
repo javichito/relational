@@ -37,6 +37,8 @@ export class Binder {
                     analyze: ast.analyze,
                     statement: this.bind(ast.statement)
                 };
+            case 'SET_OPERATION':
+                return this.bindSetOperation(ast);
             default:
                 // For DDL or unsupported types, pass AST as-is
                 return ast;
@@ -546,5 +548,63 @@ export class Binder {
         }
 
         return false;
+    }
+
+    /**
+     * Bind a SET_OPERATION node (UNION, INTERSECT, EXCEPT).
+     * Validates that both sides produce the same number of columns with compatible types.
+     * @param {Object} node - Raw SET_OPERATION AST node.
+     * @returns {Object} BoundSetOperation node.
+     */
+    bindSetOperation(node) {
+        const boundLeft = this.bind(node.left);
+        const boundRight = this.bind(node.right);
+
+        const leftColumns = this._getSetOperationColumns(boundLeft);
+        const rightColumns = this._getSetOperationColumns(boundRight);
+
+        if (leftColumns.length !== rightColumns.length) {
+            throw new ValidationError(
+                `Each ${node.operator} query must have the same number of columns`
+            );
+        }
+
+        for (let i = 0; i < leftColumns.length; i++) {
+            const leftType = leftColumns[i].dataType;
+            const rightType = rightColumns[i].dataType;
+            if (!TypeSystem.isCompatible(leftType, rightType)) {
+                throw new ValidationError(
+                    `${node.operator} types ${leftType} and ${rightType} cannot be matched`
+                );
+            }
+        }
+
+        return {
+            type: 'BoundSetOperation',
+            operator: node.operator,
+            all: node.all,
+            left: boundLeft,
+            right: boundRight,
+            selectList: leftColumns
+        };
+    }
+
+    /**
+     * Extracts the effective select list from a bound node for set operation validation.
+     * @param {Object} boundNode - A BoundSelect or BoundSetOperation node.
+     * @returns {Array} Array of objects with at least a dataType property.
+     */
+    _getSetOperationColumns(boundNode) {
+        if (boundNode.type === 'BoundSelect') {
+            return boundNode.selectList.map(s => ({
+                dataType: s.boundExpression?.dataType || 'UNKNOWN',
+                alias: s.alias,
+                boundExpression: s.boundExpression
+            }));
+        }
+        if (boundNode.type === 'BoundSetOperation') {
+            return this._getSetOperationColumns(boundNode.left);
+        }
+        return [];
     }
 }
