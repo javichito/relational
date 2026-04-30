@@ -1,0 +1,258 @@
+# CAST expression and :: type cast operator tests
+# Covers CAST(expr AS type) function syntax, :: shorthand, chained casts, and all type pairs
+
+# ============================================================================
+# CAST function syntax: integers and text
+# ============================================================================
+
+query T nosort
+SELECT CAST(42 AS TEXT)
+----
+42
+
+query I nosort
+SELECT CAST('123' AS INTEGER)
+----
+123
+
+query T nosort
+SELECT CAST(TRUE AS TEXT)
+----
+true
+
+query T nosort
+SELECT CAST(FALSE AS TEXT)
+----
+false
+
+# ============================================================================
+# :: shorthand syntax
+# ============================================================================
+
+query T nosort
+SELECT 42::TEXT
+----
+42
+
+query I nosort
+SELECT '123'::INTEGER
+----
+123
+
+query R nosort
+SELECT '3.14'::NUMERIC
+----
+3.14
+
+# ============================================================================
+# NULL handling — NULL in, NULL out
+# ============================================================================
+
+query I nosort
+SELECT CAST(NULL AS INTEGER)
+----
+NULL
+
+query T nosort
+SELECT NULL::TEXT
+----
+NULL
+
+query R nosort
+SELECT NULL::NUMERIC
+----
+NULL
+
+# ============================================================================
+# Chained casts
+# ============================================================================
+
+query I nosort
+SELECT 42::TEXT::INTEGER
+----
+42
+
+query T nosort
+SELECT '3.14'::NUMERIC::TEXT
+----
+3.14
+
+query I nosort
+SELECT '99'::INTEGER::TEXT::INTEGER
+----
+99
+
+# ============================================================================
+# NUMERIC conversions
+# ============================================================================
+
+query R nosort
+SELECT CAST(42 AS NUMERIC)
+----
+42
+
+query I nosort
+SELECT CAST(3.14 AS INTEGER)
+----
+3
+
+query I nosort
+SELECT CAST(-7.9 AS INTEGER)
+----
+-7
+
+query R nosort
+SELECT 100::NUMERIC
+----
+100
+
+# ============================================================================
+# BOOLEAN conversions
+# ============================================================================
+
+query I nosort
+SELECT CAST(TRUE AS INTEGER)
+----
+1
+
+query I nosort
+SELECT CAST(FALSE AS INTEGER)
+----
+0
+
+query B nosort
+SELECT CAST(1 AS BOOLEAN)
+----
+true
+
+query B nosort
+SELECT CAST(0 AS BOOLEAN)
+----
+false
+
+query B nosort
+SELECT CAST('true' AS BOOLEAN)
+----
+true
+
+query B nosort
+SELECT CAST('false' AS BOOLEAN)
+----
+false
+
+query B nosort
+SELECT CAST('t' AS BOOLEAN)
+----
+true
+
+query B nosort
+SELECT CAST('f' AS BOOLEAN)
+----
+false
+
+query B nosort
+SELECT CAST('1' AS BOOLEAN)
+----
+true
+
+query B nosort
+SELECT CAST('0' AS BOOLEAN)
+----
+false
+
+# ============================================================================
+# DATE conversions
+# ============================================================================
+
+query T nosort
+SELECT CAST('2024-01-01' AS DATE)
+----
+2024-01-01
+
+query T nosort
+SELECT '2024-06-15'::DATE
+----
+2024-06-15
+
+# ============================================================================
+# Invalid cast errors
+# ============================================================================
+
+statement error
+SELECT CAST('abc' AS INTEGER)
+
+statement error
+SELECT 'not-a-number'::INTEGER
+
+statement error
+SELECT CAST('xyz' AS BOOLEAN)
+
+statement error
+SELECT CAST('bad-date' AS DATE)
+
+# ============================================================================
+# Cast used in expressions
+# ============================================================================
+
+query I nosort
+SELECT CAST(10 AS INTEGER) + 5
+----
+15
+
+query I nosort
+SELECT 1 + '2'::INTEGER
+----
+3
+
+query T nosort
+SELECT CAST(1 + 2 AS TEXT)
+----
+3
+
+# ============================================================================
+# Cast with table data
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS cast_test
+
+statement ok
+CREATE TABLE cast_test(id INTEGER, val TEXT, flag BOOLEAN)
+
+statement ok
+INSERT INTO cast_test VALUES(1, '42', TRUE)
+
+statement ok
+INSERT INTO cast_test VALUES(2, '3.14', FALSE)
+
+statement ok
+INSERT INTO cast_test VALUES(3, '99', TRUE)
+
+query I nosort
+SELECT CAST(val AS INTEGER) FROM cast_test WHERE id = 1
+----
+42
+
+query R nosort
+SELECT val::NUMERIC FROM cast_test WHERE id = 2
+----
+3.14
+
+query I nosort
+SELECT CAST(flag AS INTEGER) FROM cast_test WHERE id = 1
+----
+1
+
+query I nosort
+SELECT CAST(flag AS INTEGER) FROM cast_test WHERE id = 2
+----
+0
+
+query T nosort
+SELECT id::TEXT FROM cast_test WHERE id = 3
+----
+3
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS cast_test

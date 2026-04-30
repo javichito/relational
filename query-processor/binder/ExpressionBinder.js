@@ -119,6 +119,10 @@ export class ExpressionBinder {
             return this.bindSubqueryAll(expr, context, aliases);
         }
 
+        if (expr.type === 'CAST_EXPRESSION') {
+            return this.bindCastExpression(expr, context, aliases);
+        }
+
         return expr;
     }
 
@@ -434,6 +438,57 @@ export class ExpressionBinder {
         };
     }
 
+    /**
+     * Bind a CAST(expr AS type) or expr::type expression.
+     * Validates source→target compatibility at bind time; value validation deferred to runtime.
+     * @param {Object} expr - AST node with type CAST_EXPRESSION.
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context.
+     * @param {Map} [aliases] - Optional select aliases.
+     * @returns {Object} BoundCastExpression node.
+     */
+    bindCastExpression(expr, context, aliases) {
+        const boundExpr = this.bindExpression(expr.expression, context, aliases);
+        const targetType = expr.targetType.dataType;
+        const sourceType = boundExpr.dataType;
+
+        // Validate that the cast is structurally possible (bind-time rejection)
+        if (sourceType && sourceType !== 'NULL' && sourceType !== 'UNKNOWN' && sourceType !== 'ANY') {
+            const castable = this._isCastable(sourceType, targetType);
+            if (!castable) {
+                throw new ValidationError(`Cannot cast type ${sourceType} to ${targetType}`);
+            }
+        }
+
+        return {
+            type: 'BoundCastExpression',
+            expression: boundExpr,
+            targetType: expr.targetType,
+            dataType: targetType
+        };
+    }
+
+    /**
+     * Checks if a cast from sourceType to targetType is structurally valid.
+     * @param {string} sourceType - Source data type name.
+     * @param {string} targetType - Target data type name.
+     * @returns {boolean} True if the cast is allowed.
+     */
+    _isCastable(sourceType, targetType) {
+        // Any type can cast to TEXT/VARCHAR/CHAR (string representation)
+        if (TypeSystem.isText(targetType)) return true;
+        // TEXT can cast to anything (value validation at runtime)
+        if (TypeSystem.isText(sourceType)) return true;
+        // Numeric ↔ Numeric
+        if (TypeSystem.isNumeric(sourceType) && TypeSystem.isNumeric(targetType)) return true;
+        // Boolean ↔ Integer
+        if (TypeSystem.isBoolean(sourceType) && TypeSystem.isNumeric(targetType)) return true;
+        if (TypeSystem.isNumeric(sourceType) && TypeSystem.isBoolean(targetType)) return true;
+        // Same category
+        if (TypeSystem.isTemporal(sourceType) && TypeSystem.isTemporal(targetType)) return true;
+        if (sourceType === targetType) return true;
+        return false;
+    }
+
     promoteNumericTypes(leftType, rightType) {
         if (leftType === 'DOUBLE PRECISION' || rightType === 'DOUBLE PRECISION') return 'DOUBLE PRECISION';
         if (leftType === 'REAL' || rightType === 'REAL') return 'REAL';
@@ -455,6 +510,10 @@ export class ExpressionBinder {
         // but their inner subquery scope is isolated
         if (expr.type === 'BoundSubqueryIn' || expr.type === 'BoundSubqueryAny' || expr.type === 'BoundSubqueryAll') {
             return this.hasAggregates(expr.left);
+        }
+
+        if (expr.type === 'BoundCastExpression') {
+            return this.hasAggregates(expr.expression);
         }
 
         if (expr.left && this.hasAggregates(expr.left)) return true;

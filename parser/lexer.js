@@ -206,6 +206,7 @@ export default class Lexer {
             'INTERSECT',
             'EXCEPT',
             'DISTINCT',
+            'CAST',
         ]);
 
         if (keywordSet.has(upperValue)) {
@@ -319,6 +320,15 @@ export default class Lexer {
             if (this.currentChar === '=') {
                 this.advance();
                 return new Token(TOKEN_TYPES.EQUAL, '=');
+            }
+
+            if (this.currentChar === ':') {
+                if (this.input[this.position + 1] === ':') {
+                    this.advance();
+                    this.advance();
+                    return new Token(TOKEN_TYPES.DOUBLE_COLON, '::');
+                }
+                throw new Error(`Lexer error: Unexpected character ':' at position ${this.position}`);
             }
 
             if (this.currentChar === '.') {
