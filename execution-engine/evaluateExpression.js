@@ -773,6 +773,11 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
     }
 
+    if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
+        const inner = await evaluateExpressionAsync(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        return applyCast(inner, expression.targetType);
+    }
+
     // No subquery nodes in this expression tree — delegate to the fast sync path
     return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy);
 }
@@ -825,11 +830,11 @@ function applyCast(value, targetType) {
             } else if (isDecimal(value)) {
                 num = value.trunc().toNumber();
             } else if (typeof value === 'string') {
-                const parsed = Number(value);
-                if (isNaN(parsed)) {
+                const trimmed = value.trim();
+                if (!/^[+-]?\d+$/.test(trimmed)) {
                     throw new ValidationError(`Invalid input syntax for type ${target.toLowerCase()}: "${value}"`);
                 }
-                num = Math.trunc(parsed);
+                num = Number(trimmed);
             } else {
                 throw new ValidationError(`Cannot cast ${typeof value} to ${target}`);
             }
@@ -847,11 +852,11 @@ function applyCast(value, targetType) {
             if (typeof value === 'number') return BigInt(Math.trunc(value));
             if (isDecimal(value)) return BigInt(value.trunc().toString());
             if (typeof value === 'string') {
-                try {
-                    return BigInt(Math.trunc(Number(value)));
-                } catch {
+                const trimmed = value.trim();
+                if (!/^[+-]?\d+$/.test(trimmed)) {
                     throw new ValidationError(`Invalid input syntax for type bigint: "${value}"`);
                 }
+                return BigInt(trimmed);
             }
             throw new ValidationError(`Cannot cast ${typeof value} to BIGINT`);
         }

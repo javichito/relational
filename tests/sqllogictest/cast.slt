@@ -190,6 +190,20 @@ SELECT CAST('xyz' AS BOOLEAN)
 statement error
 SELECT CAST('bad-date' AS DATE)
 
+# TEXT with decimal to INTEGER must error (PostgreSQL rejects non-integer strings)
+statement error
+SELECT CAST('3.14' AS INTEGER)
+
+# TEXT with decimal to BIGINT must error
+statement error
+SELECT '3.14'::BIGINT
+
+# BIGINT must preserve precision for values > 2^53
+query T nosort
+SELECT CAST('9007199254740993' AS BIGINT)::TEXT
+----
+9007199254740993
+
 # ============================================================================
 # Cast used in expressions
 # ============================================================================
