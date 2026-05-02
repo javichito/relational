@@ -20,6 +20,7 @@ export const TOKEN_TYPES = {
     NOT_EQUAL: 'NOT_EQUAL',
     NULL: 'NULL',
     DOT: 'DOT',
+    DOUBLE_COLON: 'DOUBLE_COLON',
     EOF: 'EOF' // End of file
 };
 

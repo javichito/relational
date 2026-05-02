@@ -177,6 +177,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         return 'BOOLEAN';
     }
 
+    if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
+        return expression.targetType?.dataType || expression.dataType || 'UNKNOWN';
+    }
+
     throw new Error(`Unknown expression type for data type evaluation: ${expression.type}`);
 }
 

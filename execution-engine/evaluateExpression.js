@@ -4,7 +4,8 @@ import ValidationError from "./errors/ValidationError.js";
 import DivisionByZeroError from "./errors/DivisionByZeroError.js";
 import {
     Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
-    parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval
+    parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
+    isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
 } from "./ValueUtils.js";
 
 /**
@@ -545,6 +546,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         return null; // Should usually be handled by COUNT logic
     }
 
+    if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
+        const inner = evaluateExpression(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        return applyCast(inner, expression.targetType);
+    }
+
     throw new Error(`Unknown expression type: ${expression.type}`);
 }
 
@@ -767,8 +773,182 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
     }
 
+    if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
+        const inner = await evaluateExpressionAsync(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        return applyCast(inner, expression.targetType);
+    }
+
     // No subquery nodes in this expression tree — delegate to the fast sync path
     return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+}
+
+/**
+ * Applies a type cast to a runtime value.
+ * NULL input always returns NULL per SQL standard.
+ * @param {*} value - The runtime value to cast.
+ * @param {{ dataType: string, maxLength?: number }} targetType - Target type specification.
+ * @returns {*} The cast value.
+ * @throws {ValidationError} If the value cannot be converted to the target type.
+ */
+function applyCast(value, targetType) {
+    if (value === null || value === undefined) return null;
+
+    const target = targetType.dataType;
+
+    switch (target) {
+        case 'TEXT':
+        case 'VARCHAR':
+        case 'CHAR':
+        case 'STRING': {
+            let str;
+            if (isTemporal(value)) str = value.toString();
+            else if (isDecimal(value)) str = value.toString();
+            else if (typeof value === 'bigint') str = value.toString();
+            else str = String(value);
+
+            if (targetType.maxLength && str.length > targetType.maxLength) {
+                throw new ValidationError(`Value too long for type ${target}(${targetType.maxLength})`);
+            }
+            if (target === 'CHAR' && targetType.maxLength && str.length < targetType.maxLength) {
+                str = str.padEnd(targetType.maxLength, ' ');
+            }
+            return str;
+        }
+        case 'INTEGER':
+        case 'INT':
+        case 'SMALLINT': {
+            let num;
+            if (typeof value === 'boolean') {
+                num = value ? 1 : 0;
+            } else if (typeof value === 'number') {
+                num = Math.trunc(value);
+            } else if (typeof value === 'bigint') {
+                num = Number(value);
+                if (!Number.isSafeInteger(num)) {
+                    throw new ValidationError(`Value ${value} is out of range for ${target}`);
+                }
+            } else if (isDecimal(value)) {
+                num = value.trunc().toNumber();
+            } else if (typeof value === 'string') {
+                const trimmed = value.trim();
+                if (!/^[+-]?\d+$/.test(trimmed)) {
+                    throw new ValidationError(`Invalid input syntax for type ${target.toLowerCase()}: "${value}"`);
+                }
+                num = Number(trimmed);
+            } else {
+                throw new ValidationError(`Cannot cast ${typeof value} to ${target}`);
+            }
+            if (target === 'SMALLINT' && (num < -32768 || num > 32767)) {
+                throw new ValidationError(`Value ${num} is out of range for SMALLINT`);
+            }
+            if ((target === 'INTEGER' || target === 'INT') && (num < -2147483648 || num > 2147483647)) {
+                throw new ValidationError(`Value ${num} is out of range for INTEGER`);
+            }
+            return num;
+        }
+        case 'BIGINT': {
+            if (typeof value === 'bigint') return value;
+            if (typeof value === 'boolean') return value ? 1n : 0n;
+            if (typeof value === 'number') return BigInt(Math.trunc(value));
+            if (isDecimal(value)) return BigInt(value.trunc().toString());
+            if (typeof value === 'string') {
+                const trimmed = value.trim();
+                if (!/^[+-]?\d+$/.test(trimmed)) {
+                    throw new ValidationError(`Invalid input syntax for type bigint: "${value}"`);
+                }
+                return BigInt(trimmed);
+            }
+            throw new ValidationError(`Cannot cast ${typeof value} to BIGINT`);
+        }
+        case 'NUMERIC':
+        case 'DECIMAL': {
+            if (isDecimal(value)) return value;
+            if (typeof value === 'number' || typeof value === 'bigint') return new Decimal(value.toString());
+            if (typeof value === 'boolean') return new Decimal(value ? 1 : 0);
+            if (typeof value === 'string') {
+                try {
+                    return new Decimal(value);
+                } catch {
+                    throw new ValidationError(`Invalid input syntax for type numeric: "${value}"`);
+                }
+            }
+            throw new ValidationError(`Cannot cast ${typeof value} to NUMERIC`);
+        }
+        case 'REAL':
+        case 'DOUBLE PRECISION': {
+            if (typeof value === 'number') return value;
+            if (isDecimal(value)) return value.toNumber();
+            if (typeof value === 'bigint') return Number(value);
+            if (typeof value === 'string') {
+                const n = Number(value);
+                if (isNaN(n)) throw new ValidationError(`Invalid input syntax for type ${target.toLowerCase()}: "${value}"`);
+                return n;
+            }
+            throw new ValidationError(`Cannot cast ${typeof value} to ${target}`);
+        }
+        case 'BOOLEAN': {
+            if (typeof value === 'boolean') return value;
+            if (typeof value === 'number') return value !== 0;
+            if (typeof value === 'bigint') return value !== 0n;
+            if (isDecimal(value)) return !value.isZero();
+            if (typeof value === 'string') {
+                const lower = value.toLowerCase().trim();
+                if (['true', 't', '1', 'yes', 'on'].includes(lower)) return true;
+                if (['false', 'f', '0', 'no', 'off'].includes(lower)) return false;
+                throw new ValidationError(`Invalid input syntax for type boolean: "${value}"`);
+            }
+            throw new ValidationError(`Cannot cast ${typeof value} to BOOLEAN`);
+        }
+        case 'DATE': {
+            if (isDate(value)) return value;
+            if (typeof value === 'string') {
+                try { return parseDate(value); }
+                catch { throw new ValidationError(`Invalid input syntax for type date: "${value}"`); }
+            }
+            if (isTimestamp(value) || isTimestampTZ(value)) {
+                // Extract date part from timestamp
+                return parseDate(value.toString().substring(0, 10));
+            }
+            throw new ValidationError(`Cannot cast to DATE`);
+        }
+        case 'TIME': {
+            if (isTime(value)) return value;
+            if (typeof value === 'string') {
+                try { return parseTime(value); }
+                catch { throw new ValidationError(`Invalid input syntax for type time: "${value}"`); }
+            }
+            throw new ValidationError(`Cannot cast to TIME`);
+        }
+        case 'TIMESTAMP': {
+            if (isTimestamp(value)) return value;
+            if (typeof value === 'string') {
+                try { return parseTimestamp(value); }
+                catch { throw new ValidationError(`Invalid input syntax for type timestamp: "${value}"`); }
+            }
+            if (isDate(value)) {
+                return parseTimestamp(`${value.toString()} 00:00:00`);
+            }
+            throw new ValidationError(`Cannot cast to TIMESTAMP`);
+        }
+        case 'TIMESTAMPTZ': {
+            if (isTimestampTZ(value)) return value;
+            if (typeof value === 'string') {
+                try { return parseTimestampTZ(value); }
+                catch { throw new ValidationError(`Invalid input syntax for type timestamptz: "${value}"`); }
+            }
+            throw new ValidationError(`Cannot cast to TIMESTAMPTZ`);
+        }
+        case 'INTERVAL': {
+            if (isInterval(value)) return value;
+            if (typeof value === 'string') {
+                try { return parseInterval(value); }
+                catch { throw new ValidationError(`Invalid input syntax for type interval: "${value}"`); }
+            }
+            throw new ValidationError(`Cannot cast to INTERVAL`);
+        }
+        default:
+            throw new ValidationError(`Unsupported cast target type: ${target}`);
+    }
 }
 
 export default evaluateExpression;

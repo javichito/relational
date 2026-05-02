@@ -525,11 +525,26 @@ export default class Parser {
     }
 
     parseMultiplicative() {
-        let node = this.parseFactor();
+        let node = this.parsePostfixCast();
         while ([TOKEN_TYPES.ASTERISK, TOKEN_TYPES.SLASH].includes(this.currentToken.type)) {
             const operator = this.currentToken.type;
             this.eat(operator);
-            node = { type: 'BINARY_EXPRESSION', left: node, operator, right: this.parseFactor() };
+            node = { type: 'BINARY_EXPRESSION', left: node, operator, right: this.parsePostfixCast() };
+        }
+        return node;
+    }
+
+    /**
+     * Parses postfix :: type cast operators with highest expression precedence.
+     * Supports chaining: expr::type1::type2 (left-to-right).
+     * @returns {Object} AST node — original expression or CAST_EXPRESSION wrapper.
+     */
+    parsePostfixCast() {
+        let node = this.parseFactor();
+        while (this.currentToken.type === TOKEN_TYPES.DOUBLE_COLON) {
+            this.eat(TOKEN_TYPES.DOUBLE_COLON);
+            const targetType = this.parseColumnType();
+            node = { type: 'CAST_EXPRESSION', expression: node, targetType };
         }
         return node;
     }
@@ -545,6 +560,20 @@ export default class Parser {
                 operator: token.type,
                 right: this.parseFactor()
             };
+        }
+
+        // CAST(expression AS type)
+        if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'CAST') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const expression = this.parseExpression();
+            if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS')) {
+                throw new Error(`Parser error: Expected AS in CAST expression, got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const targetType = this.parseColumnType();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return { type: 'CAST_EXPRESSION', expression, targetType };
         }
 
         // EXISTS (subquery)
@@ -828,8 +857,9 @@ export default class Parser {
             columnType = 'NUMERIC';
         }
 
-        // Handle length specifier: VARCHAR(n), CHAR(n)
+        // Handle length/precision specifier: VARCHAR(n), CHAR(n), NUMERIC(p), NUMERIC(p,s)
         let maxLength = null;
+        let scale = null;
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
             if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
@@ -843,6 +873,20 @@ export default class Parser {
                 throw new Error(`Parser error: Length ${maxLength} exceeds maximum of ${MAX_STRING_LENGTH}`);
             }
             this.eat(TOKEN_TYPES.NUMBER);
+
+            // Handle optional scale for NUMERIC/DECIMAL: NUMERIC(precision, scale)
+            if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
+                    throw new Error('Parser error: Expected scale specifier in type definition');
+                }
+                scale = this.currentToken.value;
+                if (typeof scale !== 'number' || scale < 0 || !Number.isInteger(scale)) {
+                    throw new Error('Parser error: Scale specifier must be a non-negative integer');
+                }
+                this.eat(TOKEN_TYPES.NUMBER);
+            }
+
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
         }
 
@@ -851,7 +895,9 @@ export default class Parser {
             maxLength = 1;
         }
 
-        return { dataType: columnType, maxLength };
+        const result = { dataType: columnType, maxLength };
+        if (scale !== null) result.scale = scale;
+        return result;
     }
 
     parseCreateTableStatement() {
