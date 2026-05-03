@@ -476,15 +476,13 @@ export class ExpressionBinder {
     }
 
     bindCoalesceExpression(expr, context, aliases) {
-        const boundArgs = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
-        
-        let dataType = 'UNKNOWN';
-        for (const arg of boundArgs) {
-            if (arg.dataType && arg.dataType !== 'NULL' && arg.dataType !== 'UNKNOWN') {
-                dataType = arg.dataType;
-                break;
-            }
+        if (!expr.arguments || expr.arguments.length < 1) {
+            throw new ValidationError("COALESCE must have at least one argument");
         }
+
+        const boundArgs = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
+        const argTypes = boundArgs.map(arg => arg.dataType);
+        const dataType = this.inferCommonType(argTypes);
         
         return {
             type: 'BoundCoalesceExpression',
@@ -533,6 +531,31 @@ export class ExpressionBinder {
         if (['NUMERIC', 'DECIMAL'].includes(leftType) || ['NUMERIC', 'DECIMAL'].includes(rightType)) return 'NUMERIC';
         if (leftType === 'BIGINT' || rightType === 'BIGINT') return 'BIGINT';
         return 'INTEGER';
+    }
+
+    inferCommonType(types) {
+        const validTypes = types.filter(t => t && t !== 'NULL' && t !== 'UNKNOWN');
+        if (validTypes.length === 0) return 'UNKNOWN';
+
+        if (validTypes.every(t => t === validTypes[0])) return validTypes[0];
+
+        const allNumeric = validTypes.every(t => TypeSystem.isNumeric(t));
+        if (allNumeric) {
+            return validTypes.reduce((acc, curr) => this.promoteNumericTypes(acc, curr));
+        }
+
+        const allText = validTypes.every(t => TypeSystem.isText(t));
+        if (allText) return 'TEXT';
+
+        const allTemporal = validTypes.every(t => TypeSystem.isTemporal(t));
+        if (allTemporal) {
+            if (validTypes.includes('TIMESTAMPTZ')) return 'TIMESTAMPTZ';
+            if (validTypes.includes('TIMESTAMP')) return 'TIMESTAMP';
+            return validTypes[0];
+        }
+
+        const uniqueTypes = [...new Set(validTypes)];
+        throw new ValidationError(`COALESCE types ${uniqueTypes.join(' and ')} cannot be matched`);
     }
 
     hasAggregates(expr) {
