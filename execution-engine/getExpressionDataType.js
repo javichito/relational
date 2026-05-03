@@ -181,6 +181,14 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         return expression.targetType?.dataType || expression.dataType || 'UNKNOWN';
     }
 
+    if (expression.type === 'BoundCoalesceExpression' || expression.type === 'COALESCE_EXPRESSION') {
+        return expression.dataType || 'UNKNOWN';
+    }
+
+    if (expression.type === 'BoundNullIfExpression' || expression.type === 'NULLIF_EXPRESSION') {
+        return expression.dataType || 'UNKNOWN';
+    }
+
     throw new Error(`Unknown expression type for data type evaluation: ${expression.type}`);
 }
 

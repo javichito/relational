@@ -123,6 +123,14 @@ export class ExpressionBinder {
             return this.bindCastExpression(expr, context, aliases);
         }
 
+        if (expr.type === 'COALESCE_EXPRESSION') {
+            return this.bindCoalesceExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'NULLIF_EXPRESSION') {
+            return this.bindNullIfExpression(expr, context, aliases);
+        }
+
         return expr;
     }
 
@@ -467,6 +475,36 @@ export class ExpressionBinder {
         };
     }
 
+    bindCoalesceExpression(expr, context, aliases) {
+        const boundArgs = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
+        
+        let dataType = 'UNKNOWN';
+        for (const arg of boundArgs) {
+            if (arg.dataType && arg.dataType !== 'NULL' && arg.dataType !== 'UNKNOWN') {
+                dataType = arg.dataType;
+                break;
+            }
+        }
+        
+        return {
+            type: 'BoundCoalesceExpression',
+            arguments: boundArgs,
+            dataType
+        };
+    }
+
+    bindNullIfExpression(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const right = this.bindExpression(expr.right, context, aliases);
+        
+        return {
+            type: 'BoundNullIfExpression',
+            left,
+            right,
+            dataType: left.dataType
+        };
+    }
+
     /**
      * Checks if a cast from sourceType to targetType is structurally valid.
      * @param {string} sourceType - Source data type name.
@@ -516,6 +554,14 @@ export class ExpressionBinder {
             return this.hasAggregates(expr.expression);
         }
 
+        if (expr.type === 'BoundCoalesceExpression') {
+            return expr.arguments.some(arg => this.hasAggregates(arg));
+        }
+
+        if (expr.type === 'BoundNullIfExpression') {
+            return this.hasAggregates(expr.left) || this.hasAggregates(expr.right);
+        }
+
         if (expr.left && this.hasAggregates(expr.left)) return true;
         if (expr.right && this.hasAggregates(expr.right)) return true;
         if (expr.args && expr.args.some(arg => this.hasAggregates(arg))) return true;
@@ -553,6 +599,14 @@ export class ExpressionBinder {
             return a.name?.toUpperCase() === b.name?.toUpperCase() &&
                 a.args.length === b.args.length &&
                 a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
+        }
+        if (a.type === 'BoundCoalesceExpression') {
+            return a.arguments.length === b.arguments.length &&
+                a.arguments.every((arg, i) => this.areBoundExpressionsEqual(arg, b.arguments[i]));
+        }
+        if (a.type === 'BoundNullIfExpression') {
+            return this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundExpressionsEqual(a.right, b.right);
         }
         return false;
     }

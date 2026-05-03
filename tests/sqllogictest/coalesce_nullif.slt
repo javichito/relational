@@ -1,0 +1,90 @@
+statement ok
+CREATE TABLE test_coalesce(
+  id INTEGER,
+  val1 VARCHAR,
+  val2 VARCHAR,
+  val3 VARCHAR
+)
+
+statement ok
+INSERT INTO test_coalesce VALUES(1, 'A', 'B', 'C')
+
+statement ok
+INSERT INTO test_coalesce VALUES(2, NULL, 'B', 'C')
+
+statement ok
+INSERT INTO test_coalesce VALUES(3, NULL, NULL, 'C')
+
+statement ok
+INSERT INTO test_coalesce VALUES(4, NULL, NULL, NULL)
+
+query T
+SELECT COALESCE(val1, val2, val3) FROM test_coalesce ORDER BY id
+----
+A
+B
+C
+NULL
+
+query T
+SELECT COALESCE(NULL, val1, val2, val3, 'fallback') FROM test_coalesce ORDER BY id
+----
+A
+B
+C
+fallback
+
+query I
+SELECT COALESCE(NULL, NULL, 1, 2)
+----
+1
+
+query I
+SELECT COALESCE(1)
+----
+1
+
+query I
+SELECT NULLIF(1, 1)
+----
+NULL
+
+query I
+SELECT NULLIF(1, 2)
+----
+1
+
+query T
+SELECT NULLIF('A', 'A')
+----
+NULL
+
+query T
+SELECT NULLIF('A', 'B')
+----
+A
+
+# Test short-circuit behavior: division by zero should not be evaluated
+query I
+SELECT COALESCE(1, 1/0)
+----
+1
+
+# Test nested subqueries in COALESCE
+query I
+SELECT COALESCE(NULL, (SELECT 42))
+----
+42
+
+query I
+SELECT NULLIF((SELECT 1), (SELECT 1))
+----
+NULL
+
+query I
+SELECT NULLIF((SELECT 1), (SELECT 2))
+----
+1
+
+statement ok
+DROP TABLE test_coalesce

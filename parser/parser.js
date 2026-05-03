@@ -585,6 +585,34 @@ export default class Parser {
             return { type: 'SUBQUERY_EXISTS', subquery };
         }
 
+        if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'COALESCE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const args = [];
+            if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                args.push(this.parseExpression());
+                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    args.push(this.parseExpression());
+                }
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            if (args.length === 0) {
+                throw new Error("Parser error: COALESCE requires at least 1 argument");
+            }
+            return { type: 'COALESCE_EXPRESSION', arguments: args };
+        }
+
+        if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'NULLIF') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const left = this.parseExpression();
+            this.eat(TOKEN_TYPES.COMMA);
+            const right = this.parseExpression();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return { type: 'NULLIF_EXPRESSION', left, right };
+        }
+
         if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'CASE') {
             this.eat(TOKEN_TYPES.KEYWORD);
 
