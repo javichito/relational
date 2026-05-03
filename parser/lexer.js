@@ -207,6 +207,8 @@ export default class Lexer {
             'EXCEPT',
             'DISTINCT',
             'CAST',
+            'COALESCE',
+            'NULLIF',
         ]);
 
         if (keywordSet.has(upperValue)) {

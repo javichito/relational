@@ -123,6 +123,14 @@ export class ExpressionBinder {
             return this.bindCastExpression(expr, context, aliases);
         }
 
+        if (expr.type === 'COALESCE_EXPRESSION') {
+            return this.bindCoalesceExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'NULLIF_EXPRESSION') {
+            return this.bindNullIfExpression(expr, context, aliases);
+        }
+
         return expr;
     }
 
@@ -467,6 +475,34 @@ export class ExpressionBinder {
         };
     }
 
+    bindCoalesceExpression(expr, context, aliases) {
+        if (!expr.arguments || expr.arguments.length < 1) {
+            throw new ValidationError("COALESCE must have at least one argument");
+        }
+
+        const boundArgs = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
+        const argTypes = boundArgs.map(arg => arg.dataType);
+        const dataType = this.inferCommonType(argTypes);
+        
+        return {
+            type: 'BoundCoalesceExpression',
+            arguments: boundArgs,
+            dataType
+        };
+    }
+
+    bindNullIfExpression(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const right = this.bindExpression(expr.right, context, aliases);
+        
+        return {
+            type: 'BoundNullIfExpression',
+            left,
+            right,
+            dataType: left.dataType
+        };
+    }
+
     /**
      * Checks if a cast from sourceType to targetType is structurally valid.
      * @param {string} sourceType - Source data type name.
@@ -497,6 +533,31 @@ export class ExpressionBinder {
         return 'INTEGER';
     }
 
+    inferCommonType(types) {
+        const validTypes = types.filter(t => t && t !== 'NULL' && t !== 'UNKNOWN');
+        if (validTypes.length === 0) return 'UNKNOWN';
+
+        if (validTypes.every(t => t === validTypes[0])) return validTypes[0];
+
+        const allNumeric = validTypes.every(t => TypeSystem.isNumeric(t));
+        if (allNumeric) {
+            return validTypes.reduce((acc, curr) => this.promoteNumericTypes(acc, curr));
+        }
+
+        const allText = validTypes.every(t => TypeSystem.isText(t));
+        if (allText) return 'TEXT';
+
+        const allTemporal = validTypes.every(t => TypeSystem.isTemporal(t));
+        if (allTemporal) {
+            if (validTypes.includes('TIMESTAMPTZ')) return 'TIMESTAMPTZ';
+            if (validTypes.includes('TIMESTAMP')) return 'TIMESTAMP';
+            return validTypes[0];
+        }
+
+        const uniqueTypes = [...new Set(validTypes)];
+        throw new ValidationError(`COALESCE types ${uniqueTypes.join(' and ')} cannot be matched`);
+    }
+
     hasAggregates(expr) {
         if (!expr) return false;
         if (expr.type === 'BoundFunction' && expr.isAggregate) return true;
@@ -514,6 +575,14 @@ export class ExpressionBinder {
 
         if (expr.type === 'BoundCastExpression') {
             return this.hasAggregates(expr.expression);
+        }
+
+        if (expr.type === 'BoundCoalesceExpression') {
+            return expr.arguments.some(arg => this.hasAggregates(arg));
+        }
+
+        if (expr.type === 'BoundNullIfExpression') {
+            return this.hasAggregates(expr.left) || this.hasAggregates(expr.right);
         }
 
         if (expr.left && this.hasAggregates(expr.left)) return true;
@@ -553,6 +622,14 @@ export class ExpressionBinder {
             return a.name?.toUpperCase() === b.name?.toUpperCase() &&
                 a.args.length === b.args.length &&
                 a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
+        }
+        if (a.type === 'BoundCoalesceExpression') {
+            return a.arguments.length === b.arguments.length &&
+                a.arguments.every((arg, i) => this.areBoundExpressionsEqual(arg, b.arguments[i]));
+        }
+        if (a.type === 'BoundNullIfExpression') {
+            return this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundExpressionsEqual(a.right, b.right);
         }
         return false;
     }

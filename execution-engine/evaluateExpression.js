@@ -546,6 +546,21 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         return null; // Should usually be handled by COUNT logic
     }
 
+    if (expression.type === 'COALESCE_EXPRESSION' || expression.type === 'BoundCoalesceExpression') {
+        for (const arg of expression.arguments) {
+            const val = evaluateExpression(tables, arg, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+            if (val !== null) return val;
+        }
+        return null;
+    }
+
+    if (expression.type === 'NULLIF_EXPRESSION' || expression.type === 'BoundNullIfExpression') {
+        const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        const right = evaluateExpression(tables, expression.right, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        if (compareValues(left, right) === 0) return null;
+        return left;
+    }
+
     if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
         const inner = evaluateExpression(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, isOrderBy);
         return applyCast(inner, expression.targetType);
@@ -771,6 +786,21 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
             ...expression,
             right: { type: 'BoundLiteral', value: right, dataType: expression.right?.dataType || 'UNKNOWN' },
         }, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+    }
+
+    if (expression.type === 'COALESCE_EXPRESSION' || expression.type === 'BoundCoalesceExpression') {
+        for (const arg of expression.arguments) {
+            const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+            if (val !== null) return val;
+        }
+        return null;
+    }
+
+    if (expression.type === 'NULLIF_EXPRESSION' || expression.type === 'BoundNullIfExpression') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy);
+        if (compareValues(left, right) === 0) return null;
+        return left;
     }
 
     if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
