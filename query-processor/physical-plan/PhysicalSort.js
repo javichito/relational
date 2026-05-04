@@ -1,0 +1,68 @@
+import { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
+import { compareValues } from '../../execution-engine/ValueUtils.js';
+import ValidationError from '../../execution-engine/errors/ValidationError.js';
+import { PhysicalNode } from './PhysicalNode.js';
+import { PhysicalFilter } from './PhysicalFilter.js';
+
+export class PhysicalSort extends PhysicalNode {
+    constructor(input, sortExpressions) {
+        super('PhysicalSort', [input]);
+        this.sortExpressions = sortExpressions;
+    }
+
+    async *execute(ctx) {
+        // Buffer all rows from child
+        const rows = [];
+        for await (const row of this.children[0].execute(ctx)) {
+            rows.push(row);
+        }
+
+        // Pre-resolve positional ORDER BY expressions (e.g., ORDER BY 1)
+        const resolvedSortExpressions = this.sortExpressions.map(order => {
+            let expr = order.expression;
+            if ((expr.type === 'LITERAL' || expr.type === 'BoundLiteral') && typeof expr.value === 'number') {
+                const index = expr.value - 1;
+                if (index >= 0 && index < ctx.selectExpressions.length) {
+                    expr = ctx.selectExpressions[index].boundExpression || ctx.selectExpressions[index].expression;
+                } else {
+                    throw new ValidationError(`ORDER BY position ${expr.value} is not in select list`);
+                }
+            }
+            return { ...order, expression: expr };
+        });
+
+        // Pre-evaluate sort keys asynchronously for all rows to support subqueries and O(N) evaluation
+        const evaluatedRows = [];
+        for (const row of rows) {
+            const sourceRow = row._sourceRow || row;
+            const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, sourceRow, ctx);
+            const sortKeys = [];
+            for (const order of resolvedSortExpressions) {
+                const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor);
+                sortKeys.push(key);
+            }
+            evaluatedRows.push({ row, sortKeys });
+        }
+
+        evaluatedRows.sort((a, b) => {
+            const keysA = a.sortKeys;
+            const keysB = b.sortKeys;
+            for (let i = 0; i < resolvedSortExpressions.length; i++) {
+                const cmp = compareValues(keysA[i], keysB[i]);
+                if (cmp !== 0) {
+                    const dir = resolvedSortExpressions[i].order === 'DESC' || resolvedSortExpressions[i].direction === 'DESC';
+                    return dir ? -cmp : cmp;
+                }
+            }
+            return 0;
+        });
+
+        for (const item of evaluatedRows) {
+            yield item.row;
+        }
+    }
+
+    toString() {
+        return 'Sort';
+    }
+}

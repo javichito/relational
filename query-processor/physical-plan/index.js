@@ -1,0 +1,13 @@
+export { PhysicalNode } from './PhysicalNode.js';
+export { PhysicalSeqScan } from './PhysicalSeqScan.js';
+export { PhysicalIndexScan } from './PhysicalIndexScan.js';
+export { PhysicalFilter } from './PhysicalFilter.js';
+export { PhysicalProject } from './PhysicalProject.js';
+export { PhysicalNestedLoopJoin } from './PhysicalNestedLoopJoin.js';
+export { PhysicalHashJoin } from './PhysicalHashJoin.js';
+export { PhysicalSort } from './PhysicalSort.js';
+export { PhysicalLimit } from './PhysicalLimit.js';
+export { PhysicalAggregate } from './PhysicalAggregate.js';
+export { PhysicalUpdate } from './PhysicalUpdate.js';
+export { PhysicalDelete } from './PhysicalDelete.js';
+export { PhysicalSetOperation } from './PhysicalSetOperation.js';

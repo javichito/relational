@@ -9,7 +9,7 @@ import {
     PhysicalUpdate,
     PhysicalDelete,
     PhysicalSetOperation
-} from '../physical_plan/PhysicalPlan.js';
+} from '../physical-plan/index.js';
 
 import { enumerateFilterScanPlans } from './PlanEnumerator.js';
 import { annotateCosts } from './CostModel.js';
@@ -36,7 +36,7 @@ export class Optimizer {
      * Transform a logical plan tree into an optimized physical plan tree.
      *
      * @param {import('../planner/LogicalPlan.js').LogicalNode} logicalNode
-     * @returns {import('../physical_plan/PhysicalPlan.js').PhysicalNode}
+     * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
     optimize(logicalNode) {
         if (!logicalNode) return null;
@@ -113,7 +113,7 @@ export class Optimizer {
     /**
      * Annotate the physical plan tree with estimated costs for EXPLAIN display.
      *
-     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode} physicalPlan
+     * @param {import('../physical-plan/index.js').PhysicalNode} physicalPlan
      */
     annotatePlanCosts(physicalPlan) {
         annotateCosts(physicalPlan, this.catalog, this.classifyPredicate.bind(this));
@@ -129,7 +129,7 @@ export class Optimizer {
 
     /**
      * @param {import('../planner/LogicalPlan.js').LogicalJoin} node
-     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode[]} optimizedChildren
+     * @param {import('../physical-plan/index.js').PhysicalNode[]} optimizedChildren
      * @returns {PhysicalNestedLoopJoin}
      */
     optimizeJoin(node, optimizedChildren) {
@@ -147,7 +147,7 @@ export class Optimizer {
      *
      * @param {Object} condition - Filter condition
      * @param {Object} scanNode - LogicalScan node
-     * @returns {import('../physical_plan/PhysicalPlan.js').PhysicalNode}
+     * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
     _costBasedFilterScan(condition, scanNode) {
         const candidates = enumerateFilterScanPlans(
@@ -167,7 +167,7 @@ export class Optimizer {
      * Checks if a sort operation can be eliminated because the underlying index scan
      * already provides the requested ordering.
      *
-     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode} physicalNode
+     * @param {import('../physical-plan/index.js').PhysicalNode} physicalNode
      * @param {Array} sortExpressions
      * @returns {boolean}
      */
@@ -209,7 +209,7 @@ export class Optimizer {
     /**
      * Attempts to push down LIMIT and OFFSET values to the underlying scan nodes.
      *
-     * @param {import('../physical_plan/PhysicalPlan.js').PhysicalNode} physicalNode
+     * @param {import('../physical-plan/index.js').PhysicalNode} physicalNode
      * @param {*} limitExpr
      * @param {*} offsetExpr
      */
