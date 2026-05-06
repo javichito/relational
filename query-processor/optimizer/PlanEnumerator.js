@@ -12,7 +12,7 @@ import {
     PhysicalSeqScan,
     PhysicalFilter,
     PhysicalIndexScan
-} from '../physical_plan/PhysicalPlan.js';
+} from '../physical-plan/index.js';
 
 import {
     estimateSeqScanCost,
@@ -24,7 +24,7 @@ import { estimatePredicateSelectivity } from './SelectivityEstimator.js';
 
 /**
  * @typedef {Object} PlanCandidate
- * @property {import('../physical_plan/PhysicalPlan.js').PhysicalNode} node - Root of the physical subtree
+ * @property {import('../physical-plan/index.js').PhysicalNode} node - Root of the physical subtree
  * @property {number} cost - Estimated total cost
  */
 
