@@ -322,6 +322,31 @@ class PgWireClient {
                 }
                 break;
             }
+            case '1': { // ParseComplete — no payload fields
+                break;
+            }
+            case '2': { // BindComplete — no payload fields
+                break;
+            }
+            case '3': { // CloseComplete — no payload fields
+                break;
+            }
+            case 'n': { // NoData — no payload fields
+                break;
+            }
+            case 't': { // ParameterDescription
+                msg.paramCount = msg.payload.readInt16BE(0);
+                msg.paramOids = [];
+                let pOff = 2;
+                for (let i = 0; i < msg.paramCount; i++) {
+                    msg.paramOids.push(msg.payload.readUInt32BE(pOff));
+                    pOff += 4;
+                }
+                break;
+            }
+            case 'I': { // EmptyQueryResponse — no payload fields
+                break;
+            }
         }
     }
 
@@ -418,6 +443,182 @@ class PgWireClient {
             .digest('hex');
 
         return outer;
+    }
+
+    /**
+     * Builds a Parse message for the Extended Query protocol.
+     * Format: 'P' (int32 length) (string stmtName\0) (string sql\0) (int16 numParamTypes) [(int32 oid)...]
+     * @param {string} stmtName - Prepared statement name (empty string for unnamed)
+     * @param {string} sql - SQL query with $1, $2, ... placeholders
+     * @param {number[]} paramOids - Array of parameter type OIDs (typically empty)
+     * @returns {Buffer}
+     */
+    static buildParseMessage(stmtName = '', sql = '', paramOids = []) {
+        const stmtBuf = Buffer.from(stmtName + '\0', 'utf8');
+        const sqlBuf = Buffer.from(sql + '\0', 'utf8');
+        const paramCountBuf = Buffer.alloc(2);
+        paramCountBuf.writeInt16BE(paramOids.length, 0);
+
+        const oidBufs = paramOids.map(oid => {
+            const b = Buffer.alloc(4);
+            b.writeUInt32BE(oid, 0);
+            return b;
+        });
+
+        const payloadLen = stmtBuf.length + sqlBuf.length + 2 + (paramOids.length * 4);
+        const length = 4 + payloadLen;
+        const header = Buffer.alloc(5);
+        header.write('P', 0);
+        header.writeUInt32BE(length, 1);
+
+        return Buffer.concat([header, stmtBuf, sqlBuf, paramCountBuf, ...oidBufs]);
+    }
+
+    /**
+     * Builds a Bind message for the Extended Query protocol.
+     * Format: 'B' (int32 length) (string portal\0) (string stmt\0)
+     *         (int16 numFormatCodes) [(int16 code)...]
+     *         (int16 numParams) [(int32 len) (bytes data)]...
+     *         (int16 numResultFormatCodes) [(int16 code)...]
+     * @param {string} portal - Portal name (empty string for unnamed)
+     * @param {string} stmtName - Prepared statement name (empty string for unnamed)
+     * @param {(string|null)[]} params - Text-format parameter values
+     * @returns {Buffer}
+     */
+    static buildBindMessage(portal = '', stmtName = '', params = []) {
+        const portalBuf = Buffer.from(portal + '\0', 'utf8');
+        const stmtBuf = Buffer.from(stmtName + '\0', 'utf8');
+
+        // No parameter format codes (all text by default)
+        const formatCodesBuf = Buffer.alloc(2);
+        formatCodesBuf.writeInt16BE(0, 0);
+
+        // Parameter values
+        const paramCountBuf = Buffer.alloc(2);
+        paramCountBuf.writeInt16BE(params.length, 0);
+
+        const paramBufs = params.map(val => {
+            if (val === null) {
+                const b = Buffer.alloc(4);
+                b.writeInt32BE(-1, 0);
+                return b;
+            }
+            const dataBuf = Buffer.from(val, 'utf8');
+            const lenBuf = Buffer.alloc(4);
+            lenBuf.writeUInt32BE(dataBuf.length, 0);
+            return Buffer.concat([lenBuf, dataBuf]);
+        });
+
+        // No result format codes (all text)
+        const resultFormatBuf = Buffer.alloc(2);
+        resultFormatBuf.writeInt16BE(0, 0);
+
+        const payloadParts = [portalBuf, stmtBuf, formatCodesBuf, paramCountBuf, ...paramBufs, resultFormatBuf];
+        const payloadLen = payloadParts.reduce((sum, b) => sum + b.length, 0);
+        const length = 4 + payloadLen;
+
+        const header = Buffer.alloc(5);
+        header.write('B', 0);
+        header.writeUInt32BE(length, 1);
+
+        return Buffer.concat([header, ...payloadParts]);
+    }
+
+    /**
+     * Builds a Describe message for the Extended Query protocol.
+     * Format: 'D' (int32 length) (byte type) (string name\0)
+     * @param {'S'|'P'} descType - 'S' for statement, 'P' for portal
+     * @param {string} name - Name of statement or portal (empty string for unnamed)
+     * @returns {Buffer}
+     */
+    static buildDescribeMessage(descType = 'S', name = '') {
+        const nameBuf = Buffer.from(name + '\0', 'utf8');
+        const length = 4 + 1 + nameBuf.length;
+        const header = Buffer.alloc(5);
+        header.write('D', 0);
+        header.writeUInt32BE(length, 1);
+        const typeBuf = Buffer.from(descType);
+        return Buffer.concat([header, typeBuf, nameBuf]);
+    }
+
+    /**
+     * Builds an Execute message for the Extended Query protocol.
+     * Format: 'E' (int32 length) (string portal\0) (int32 maxRows)
+     * @param {string} portal - Portal name (empty string for unnamed)
+     * @param {number} maxRows - Maximum rows to return (0 = unlimited)
+     * @returns {Buffer}
+     */
+    static buildExecuteMessage(portal = '', maxRows = 0) {
+        const portalBuf = Buffer.from(portal + '\0', 'utf8');
+        const length = 4 + portalBuf.length + 4;
+        const header = Buffer.alloc(5);
+        header.write('E', 0);
+        header.writeUInt32BE(length, 1);
+        const maxRowsBuf = Buffer.alloc(4);
+        maxRowsBuf.writeUInt32BE(maxRows, 0);
+        return Buffer.concat([header, portalBuf, maxRowsBuf]);
+    }
+
+    /**
+     * Builds a Sync message for the Extended Query protocol.
+     * Format: 'S' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static buildSyncMessage() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('S', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
+
+    /**
+     * Builds a Close message for the Extended Query protocol.
+     * Format: 'C' (int32 length) (byte type) (string name\0)
+     * @param {'S'|'P'} closeType - 'S' for statement, 'P' for portal
+     * @param {string} name - Name of statement or portal (empty string for unnamed)
+     * @returns {Buffer}
+     */
+    static buildCloseMessage(closeType = 'S', name = '') {
+        const nameBuf = Buffer.from(name + '\0', 'utf8');
+        const length = 4 + 1 + nameBuf.length;
+        const header = Buffer.alloc(5);
+        // Extended Query Close uses 'C' as the type byte — same as CommandComplete
+        // but in context the server never sends Close; only the client does
+        header.write('C', 0);
+        header.writeUInt32BE(length, 1);
+        const typeBuf = Buffer.from(closeType);
+        return Buffer.concat([header, typeBuf, nameBuf]);
+    }
+
+    /**
+     * Builds a Flush message for the Extended Query protocol.
+     * Format: 'H' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static buildFlushMessage() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('H', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
+
+    /**
+     * Sends Parse/Bind/Execute/Sync and collects all responses until ReadyForQuery.
+     * Convenience method for the common extended query flow.
+     * @param {string} sql - SQL with $N placeholders
+     * @param {(string|null)[]} params - Parameter values
+     * @returns {Promise<object[]>} All response messages including Z
+     */
+    async sendExtendedQuery(sql, params = []) {
+        const buf = Buffer.concat([
+            PgWireClient.buildParseMessage('', sql),
+            PgWireClient.buildBindMessage('', '', params),
+            PgWireClient.buildExecuteMessage('', 0),
+            PgWireClient.buildSyncMessage()
+        ]);
+
+        this.socket.write(buf);
+        return this._collectUntilReadyForQuery();
     }
 }
 
@@ -818,6 +1019,184 @@ describe('PgWire Protocol Integration', () => {
             const errorMsg = findMsg(msgs, 'E');
             expect(errorMsg).toBeDefined();
             expect(errorMsg.errorFields.C).toBe('22012');
+
+            client.destroy();
+        });
+    });
+
+    // ======================================================================
+    // P0: Extended Query Protocol
+    // ======================================================================
+
+    describe('P0: Extended Query protocol', () => {
+        test('Should complete Parse/Bind/Execute/Sync flow for SELECT 1', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.sendExtendedQuery('SELECT 1');
+            const types = msgs.map(m => m.type);
+
+            // Expected: 1 (ParseComplete), 2 (BindComplete), T (RowDescription), D (DataRow), C (CommandComplete), Z (ReadyForQuery)
+            expect(types).toContain('1');
+            expect(types).toContain('2');
+            expect(types).toContain('T');
+            expect(types).toContain('D');
+            expect(types).toContain('C');
+            expect(types).toContain('Z');
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow.values[0]).toBe('1');
+
+            client.destroy();
+        });
+
+        test('Should execute parameterized query with $1 and $2', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_ext_params (id INTEGER, name TEXT)');
+            await client.query("INSERT INTO pgwire_ext_params VALUES (1, 'Alice')");
+            await client.query("INSERT INTO pgwire_ext_params VALUES (2, 'Bob')");
+
+            const msgs = await client.sendExtendedQuery(
+                'SELECT name FROM pgwire_ext_params WHERE id = $1',
+                ['1']
+            );
+
+            const types = msgs.map(m => m.type);
+            expect(types).toContain('D');
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow.values[0]).toBe('Alice');
+
+            await client.query('DROP TABLE pgwire_ext_params');
+            client.destroy();
+        });
+
+        test('Should execute DDL through extended protocol', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.sendExtendedQuery('CREATE TABLE pgwire_ext_ddl (id INTEGER, val TEXT)');
+            const types = msgs.map(m => m.type);
+
+            expect(types).toContain('1'); // ParseComplete
+            expect(types).toContain('2'); // BindComplete
+            expect(types).toContain('C'); // CommandComplete
+            expect(types).toContain('Z'); // ReadyForQuery
+
+            // Verify table was created by inserting and querying via simple query
+            await client.query("INSERT INTO pgwire_ext_ddl VALUES (42, 'test')");
+            const selectMsgs = await client.query('SELECT val FROM pgwire_ext_ddl WHERE id = 42');
+            const row = findMsg(selectMsgs, 'D');
+            expect(row.values[0]).toBe('test');
+
+            await client.query('DROP TABLE pgwire_ext_ddl');
+            client.destroy();
+        });
+
+        test('Should recover from error via Sync (discard until Sync)', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Send a bad query through extended protocol — nonexistent table
+            const errorMsgs = await client.sendExtendedQuery('SELECT * FROM this_table_does_not_exist_ext');
+            const errorMsg = findMsg(errorMsgs, 'E');
+            expect(errorMsg).toBeDefined();
+
+            // Verify ReadyForQuery was sent after Sync
+            const rfq = findMsg(errorMsgs, 'Z');
+            expect(rfq).toBeDefined();
+            expect(rfq.transactionStatus).toBe('I');
+
+            // Connection should still work — send a valid extended query
+            const validMsgs = await client.sendExtendedQuery('SELECT 42');
+            const dataRow = findMsg(validMsgs, 'D');
+            expect(dataRow.values[0]).toBe('42');
+
+            client.destroy();
+        });
+
+        test('Should return ParameterDescription and NoData for Describe statement', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Parse a parameterized statement, then Describe it
+            const parseBuf = PgWireClient.buildParseMessage('', 'SELECT $1', []);
+            const describeBuf = PgWireClient.buildDescribeMessage('S', '');
+            const syncBuf = PgWireClient.buildSyncMessage();
+
+            client.socket.write(Buffer.concat([parseBuf, describeBuf, syncBuf]));
+            const msgs = await client._collectUntilReadyForQuery();
+            const types = msgs.map(m => m.type);
+
+            expect(types).toContain('1'); // ParseComplete
+            expect(types).toContain('t'); // ParameterDescription
+            expect(types).toContain('n'); // NoData
+
+            const paramDesc = findMsg(msgs, 't');
+            expect(paramDesc.paramCount).toBe(1);
+
+            client.destroy();
+        });
+
+        test('Should return CloseComplete for Close statement', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Parse a statement first
+            const parseBuf = PgWireClient.buildParseMessage('', 'SELECT 1', []);
+            const closeBuf = PgWireClient.buildCloseMessage('S', '');
+            const syncBuf = PgWireClient.buildSyncMessage();
+
+            client.socket.write(Buffer.concat([parseBuf, closeBuf, syncBuf]));
+            const msgs = await client._collectUntilReadyForQuery();
+            const types = msgs.map(m => m.type);
+
+            expect(types).toContain('1'); // ParseComplete
+            expect(types).toContain('3'); // CloseComplete
+            expect(types).toContain('Z'); // ReadyForQuery
+
+            client.destroy();
+        });
+
+        test('Should handle multiple sequential extended query cycles', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Cycle 1
+            const msgs1 = await client.sendExtendedQuery('SELECT 1');
+            expect(findMsg(msgs1, 'D').values[0]).toBe('1');
+            expect(findMsg(msgs1, 'Z').transactionStatus).toBe('I');
+
+            // Cycle 2
+            const msgs2 = await client.sendExtendedQuery('SELECT 2');
+            expect(findMsg(msgs2, 'D').values[0]).toBe('2');
+            expect(findMsg(msgs2, 'Z').transactionStatus).toBe('I');
+
+            // Cycle 3
+            const msgs3 = await client.sendExtendedQuery('SELECT 3');
+            expect(findMsg(msgs3, 'D').values[0]).toBe('3');
+            expect(findMsg(msgs3, 'Z').transactionStatus).toBe('I');
+
+            client.destroy();
+        });
+
+        test('Should mix simple and extended queries on same connection', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Simple query
+            const simpleMsgs = await client.query('SELECT 10');
+            expect(findMsg(simpleMsgs, 'D').values[0]).toBe('10');
+
+            // Extended query
+            const extMsgs = await client.sendExtendedQuery('SELECT 20');
+            expect(findMsg(extMsgs, 'D').values[0]).toBe('20');
+
+            // Simple query again
+            const simpleMsgs2 = await client.query('SELECT 30');
+            expect(findMsg(simpleMsgs2, 'D').values[0]).toBe('30');
 
             client.destroy();
         });

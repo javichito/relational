@@ -21,7 +21,8 @@ export const TOKEN_TYPES = {
     NULL: 'NULL',
     DOT: 'DOT',
     DOUBLE_COLON: 'DOUBLE_COLON',
-    EOF: 'EOF' // End of file
+    PARAMETER: 'PARAMETER',
+    EOF: 'EOF'
 };
 
 export class Token {
