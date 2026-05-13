@@ -1,0 +1,20 @@
+{
+  "id": "Statistics",
+  "title": "Table Statistics",
+  "description": "This document describes table statistics and how they are used by the query planner.",
+  "source": "@site/../docs/Statistics.md",
+  "sourceDirName": ".",
+  "slug": "/Statistics",
+  "permalink": "/relational/docs/Statistics",
+  "draft": false,
+  "unlisted": false,
+  "editUrl": "https://github.com/javichito/relational/tree/main/../docs/Statistics.md",
+  "tags": [],
+  "version": "current",
+  "frontMatter": {},
+  "sidebar": "tutorialSidebar",
+  "previous": {
+    "title": "Secondary Indexes",
+    "permalink": "/relational/docs/Indexes"
+  }
+}

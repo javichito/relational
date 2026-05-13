@@ -1,0 +1,20 @@
+{
+  "id": "getting-started",
+  "title": "Getting Started",
+  "description": "Welcome to Relational, a Javascript implementation of an in-memory relational database. This guide will help you get up and running in minutes.",
+  "source": "@site/../docs/getting-started.md",
+  "sourceDirName": ".",
+  "slug": "/getting-started",
+  "permalink": "/relational/docs/getting-started",
+  "draft": false,
+  "unlisted": false,
+  "editUrl": "https://github.com/javichito/relational/tree/main/../docs/getting-started.md",
+  "tags": [],
+  "version": "current",
+  "frontMatter": {},
+  "sidebar": "tutorialSidebar",
+  "next": {
+    "title": "Data Types",
+    "permalink": "/relational/docs/DataTypes"
+  }
+}

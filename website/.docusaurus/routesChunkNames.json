@@ -1,0 +1,85 @@
+{
+  "/relational/__docusaurus/debug-c48": {
+    "__comp": "__comp---theme-debug-config-23-a-2ff",
+    "__context": {
+      "plugin": "plugin---relational-docusaurus-debugb-38-b68"
+    }
+  },
+  "/relational/__docusaurus/debug/config-386": {
+    "__comp": "__comp---theme-debug-config-23-a-2ff",
+    "__context": {
+      "plugin": "plugin---relational-docusaurus-debugb-38-b68"
+    }
+  },
+  "/relational/__docusaurus/debug/content-701": {
+    "__comp": "__comp---theme-debug-contentba-8-ce7",
+    "__context": {
+      "plugin": "plugin---relational-docusaurus-debugb-38-b68"
+    },
+    "__props": "__props---relational-docusaurus-debug-content-266-96d"
+  },
+  "/relational/__docusaurus/debug/globalData-894": {
+    "__comp": "__comp---theme-debug-global-dataede-0fa",
+    "__context": {
+      "plugin": "plugin---relational-docusaurus-debugb-38-b68"
+    }
+  },
+  "/relational/__docusaurus/debug/metadata-6d1": {
+    "__comp": "__comp---theme-debug-site-metadata-68-e-3d4",
+    "__context": {
+      "plugin": "plugin---relational-docusaurus-debugb-38-b68"
+    }
+  },
+  "/relational/__docusaurus/debug/registry-4e2": {
+    "__comp": "__comp---theme-debug-registry-679-501",
+    "__context": {
+      "plugin": "plugin---relational-docusaurus-debugb-38-b68"
+    }
+  },
+  "/relational/__docusaurus/debug/routes-13f": {
+    "__comp": "__comp---theme-debug-routes-946-699",
+    "__context": {
+      "plugin": "plugin---relational-docusaurus-debugb-38-b68"
+    }
+  },
+  "/relational/docs-569": {
+    "__comp": "__comp---theme-docs-root-5-e-9-0b6",
+    "__context": {
+      "plugin": "plugin---relational-docsaba-a3b"
+    }
+  },
+  "/relational/docs-ce8": {
+    "__comp": "__comp---theme-doc-version-roota-7-b-5de",
+    "__props": "__props---relational-docs-0-ff-138"
+  },
+  "/relational/docs-92a": {
+    "__comp": "__comp---theme-doc-roota-94-67a"
+  },
+  "/relational/docs/Constraints-161": {
+    "__comp": "__comp---theme-doc-item-178-a40",
+    "content": "content---relational-docs-constraints-8-f-2-cac"
+  },
+  "/relational/docs/DataTypes-892": {
+    "__comp": "__comp---theme-doc-item-178-a40",
+    "content": "content---relational-docs-data-types-28-f-f90"
+  },
+  "/relational/docs/getting-started-584": {
+    "__comp": "__comp---theme-doc-item-178-a40",
+    "content": "content---relational-docs-getting-started-8-d-0-22e"
+  },
+  "/relational/docs/Indexes-d65": {
+    "__comp": "__comp---theme-doc-item-178-a40",
+    "content": "content---relational-docs-indexes-9-fb-949"
+  },
+  "/relational/docs/Statistics-0c6": {
+    "__comp": "__comp---theme-doc-item-178-a40",
+    "content": "content---relational-docs-statistics-1-bf-aae"
+  },
+  "/relational/-09d": {
+    "__comp": "__comp---site-src-pages-index-jsc-4-f-f99",
+    "__context": {
+      "plugin": "plugin---relational-a-74-eb1"
+    },
+    "config": "config---relational-5-e-9-677"
+  }
+}
