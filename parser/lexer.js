@@ -333,6 +333,19 @@ export default class Lexer {
                 throw new Error(`Lexer error: Unexpected character ':' at position ${this.position}`);
             }
 
+            if (this.currentChar === '$') {
+                this.advance();
+                let paramIndex = '';
+                while (this.currentChar && /\d/.test(this.currentChar)) {
+                    paramIndex += this.currentChar;
+                    this.advance();
+                }
+                if (paramIndex.length === 0) {
+                    throw new Error(`Lexer error: Expected digit after '$' at position ${this.position}`);
+                }
+                return new Token(TOKEN_TYPES.PARAMETER, parseInt(paramIndex, 10));
+            }
+
             if (this.currentChar === '.') {
                 this.advance();
                 return new Token(TOKEN_TYPES.DOT, '.');

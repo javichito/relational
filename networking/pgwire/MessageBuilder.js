@@ -148,4 +148,83 @@ export class MessageBuilder {
         errorBuf.write('N', 0); // Override 'E' with 'N'
         return errorBuf;
     }
+
+    /**
+     * Builds a ParseComplete message (Extended Query protocol).
+     * Format: '1' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static parseComplete() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('1', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
+
+    /**
+     * Builds a BindComplete message (Extended Query protocol).
+     * Format: '2' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static bindComplete() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('2', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
+
+    /**
+     * Builds a CloseComplete message (Extended Query protocol).
+     * Format: '3' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static closeComplete() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('3', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
+
+    /**
+     * Builds a NoData message indicating the statement produces no rows.
+     * Format: 'n' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static noData() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('n', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
+
+    /**
+     * Builds a ParameterDescription message listing parameter type OIDs.
+     * Format: 't' (int32 length) (int16 paramCount) (int32 oid)...
+     * @param {number[]} oids - Array of parameter type OIDs
+     * @returns {Buffer}
+     */
+    static parameterDescription(oids) {
+        const paramCount = oids.length;
+        const length = 4 + 2 + (paramCount * 4);
+        const buffer = Buffer.alloc(1 + length);
+        buffer.write('t', 0);
+        buffer.writeUInt32BE(length, 1);
+        buffer.writeInt16BE(paramCount, 5);
+        for (let i = 0; i < paramCount; i++) {
+            buffer.writeUInt32BE(oids[i], 7 + (i * 4));
+        }
+        return buffer;
+    }
+
+    /**
+     * Builds an EmptyQueryResponse message for empty query strings.
+     * Format: 'I' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static emptyQueryResponse() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('I', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
 }

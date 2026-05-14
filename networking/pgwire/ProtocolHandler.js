@@ -22,6 +22,13 @@ export class ProtocolHandler {
         this.startupParams = {};
         this.authSalt = null;
 
+        /** @type {Map<string, { sql: string, paramCount: number }>} */
+        this.preparedStatements = new Map();
+        /** @type {Map<string, { sql: string, params: string[] }>} */
+        this.portals = new Map();
+        this.discardUntilSync = false;
+        this.pendingExecute = false;
+
         this.socket.on('data', this.handleData.bind(this));
         this.socket.on('error', (err) => {
             console.error(`Socket error from pgwire handler: ${err.message}`);
@@ -155,6 +162,9 @@ export class ProtocolHandler {
                         return;
                     }
                 } else {
+                    // Defer message processing while an Execute callback is in flight
+                    if (this.pendingExecute) return;
+
                     // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
                     if (this.buffer.length < 5) return;
 
@@ -182,6 +192,11 @@ export class ProtocolHandler {
     }
 
     handleMessage(type, payload) {
+        // Extended Query error recovery: discard all messages until Sync
+        if (this.discardUntilSync && type !== 'S') {
+            return;
+        }
+
         switch (type) {
             case 'Q': {
                 // Simple Query: the payload must be a null-terminated string
@@ -211,6 +226,34 @@ export class ProtocolHandler {
                 }
                 break;
             }
+            case 'P': {
+                this.handleParse(payload);
+                break;
+            }
+            case 'B': {
+                this.handleBind(payload);
+                break;
+            }
+            case 'D': {
+                this.handleDescribe(payload);
+                break;
+            }
+            case 'E': {
+                this.handleExecute(payload);
+                break;
+            }
+            case 'S': {
+                this.handleSync();
+                break;
+            }
+            case 'C': {
+                this.handleClose(payload);
+                break;
+            }
+            case 'H': {
+                // Flush: Node.js socket.write pushes data immediately, no buffering to flush
+                break;
+            }
             case 'X': {
                 // Terminate
                 console.log('PGWire: Terminate requested');
@@ -223,6 +266,319 @@ export class ProtocolHandler {
                 this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                 break;
         }
+    }
+
+    /**
+     * Reads a null-terminated string from a buffer at the given offset.
+     * @param {Buffer} buf
+     * @param {number} offset
+     * @returns {{ value: string, nextOffset: number }}
+     */
+    readCString(buf, offset) {
+        const nullIdx = buf.indexOf(0, offset);
+        if (nullIdx === -1) {
+            return { value: buf.toString('utf8', offset), nextOffset: buf.length };
+        }
+        return { value: buf.toString('utf8', offset, nullIdx), nextOffset: nullIdx + 1 };
+    }
+
+    /**
+     * Handles Parse message: stores a prepared statement (SQL + param count).
+     * Format: (string stmtName\0) (string sql\0) (int16 numParamTypes) (int32 paramOid)...
+     * @param {Buffer} payload
+     */
+    handleParse(payload) {
+        try {
+            let offset = 0;
+
+            const stmtName = this.readCString(payload, offset);
+            offset = stmtName.nextOffset;
+
+            const sql = this.readCString(payload, offset);
+            offset = sql.nextOffset;
+
+            let paramCount = 0;
+            if (offset + 2 <= payload.length) {
+                paramCount = payload.readInt16BE(offset);
+                // Skip over the parameter OID list (each OID is 4 bytes)
+                offset += 2 + (paramCount * 4);
+            }
+
+            // Count $N placeholders in the SQL to determine actual param count
+            // when the client didn't specify types explicitly
+            const placeholderCount = this.countParameters(sql.value);
+            const effectiveParamCount = Math.max(paramCount, placeholderCount);
+
+            this.preparedStatements.set(stmtName.value, {
+                sql: sql.value,
+                paramCount: effectiveParamCount
+            });
+
+            this.socket.write(MessageBuilder.parseComplete());
+        } catch (err) {
+            console.error('PGWire Parse error:', err.message);
+            this.discardUntilSync = true;
+            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+        }
+    }
+
+    /**
+     * Counts the highest $N parameter index referenced in a SQL string.
+     * @param {string} sql
+     * @returns {number}
+     */
+    countParameters(sql) {
+        let max = 0;
+        const regex = /\$(\d+)/g;
+        let match;
+        while ((match = regex.exec(sql)) !== null) {
+            const idx = parseInt(match[1], 10);
+            if (idx > max) max = idx;
+        }
+        return max;
+    }
+
+    /**
+     * Handles Bind message: substitutes parameters into SQL and creates a portal.
+     * Format: (string portalName\0) (string stmtName\0)
+     *         (int16 numFormatCodes) (int16 formatCode)...
+     *         (int16 numParams) (int32 paramLen, bytes paramData)...
+     *         (int16 numResultFormatCodes) (int16 formatCode)...
+     * @param {Buffer} payload
+     */
+    handleBind(payload) {
+        try {
+            let offset = 0;
+
+            const portalName = this.readCString(payload, offset);
+            offset = portalName.nextOffset;
+
+            const stmtName = this.readCString(payload, offset);
+            offset = stmtName.nextOffset;
+
+            const stmt = this.preparedStatements.get(stmtName.value);
+            if (!stmt) {
+                throw new Error(`Prepared statement "${stmtName.value}" does not exist`);
+            }
+
+            // Read parameter format codes (we only support text mode in Phase 1)
+            let numFormatCodes = 0;
+            if (offset + 2 <= payload.length) {
+                numFormatCodes = payload.readInt16BE(offset);
+                offset += 2;
+            }
+            // Skip format codes (each is int16)
+            offset += numFormatCodes * 2;
+
+            // Read parameter values
+            const params = [];
+            let numParams = 0;
+            if (offset + 2 <= payload.length) {
+                numParams = payload.readInt16BE(offset);
+                offset += 2;
+            }
+
+            for (let i = 0; i < numParams; i++) {
+                if (offset + 4 > payload.length) break;
+                const paramLen = payload.readInt32BE(offset);
+                offset += 4;
+
+                if (paramLen === -1) {
+                    // NULL parameter
+                    params.push(null);
+                } else {
+                    const paramValue = payload.toString('utf8', offset, offset + paramLen);
+                    offset += paramLen;
+                    params.push(paramValue);
+                }
+            }
+
+            // Substitute $N placeholders with actual parameter values
+            const boundSql = this.substituteParameters(stmt.sql, params);
+
+            this.portals.set(portalName.value, {
+                sql: boundSql,
+                params
+            });
+
+            this.socket.write(MessageBuilder.bindComplete());
+        } catch (err) {
+            console.error('PGWire Bind error:', err.message);
+            this.discardUntilSync = true;
+            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+        }
+    }
+
+    /**
+     * Replaces $N placeholders with parameter values using proper SQL quoting.
+     * Replaces in reverse order ($10 before $1) to avoid partial matches.
+     * @param {string} sql - SQL string with $1, $2, ... placeholders
+     * @param {(string|null)[]} params - Parameter values (null for SQL NULL)
+     * @returns {string} SQL with parameters substituted
+     */
+    substituteParameters(sql, params) {
+        if (params.length === 0) return sql;
+
+        let result = sql;
+        // Replace in reverse order so $10 is replaced before $1
+        for (let i = params.length; i >= 1; i--) {
+            const placeholder = '$' + i;
+            const value = params[i - 1];
+
+            if (value === null) {
+                result = result.split(placeholder).join('NULL');
+            } else if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value)) {
+                // Numeric literals are inlined without quotes so the engine
+                // sees them as numbers, not strings — critical for type matching
+                result = result.split(placeholder).join(value);
+            } else {
+                // Escape single quotes in the value to prevent SQL injection
+                const escaped = value.replace(/'/g, "''");
+                result = result.split(placeholder).join(`'${escaped}'`);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Handles Describe message: returns metadata about a statement or portal.
+     * Format: (byte type) (string name\0)  where type is 'S' (statement) or 'P' (portal)
+     * @param {Buffer} payload
+     */
+    handleDescribe(payload) {
+        try {
+            const descType = String.fromCharCode(payload[0]);
+            const name = this.readCString(payload, 1);
+
+            if (descType === 'S') {
+                const stmt = this.preparedStatements.get(name.value);
+                if (!stmt) {
+                    throw new Error(`Prepared statement "${name.value}" does not exist`);
+                }
+
+                // Send ParameterDescription with unspecified OIDs (Phase 1)
+                const oids = new Array(stmt.paramCount).fill(0);
+                this.socket.write(MessageBuilder.parameterDescription(oids));
+
+                // Phase 1: we don't know column types until execution, send NoData
+                this.socket.write(MessageBuilder.noData());
+            } else if (descType === 'P') {
+                const portal = this.portals.get(name.value);
+                if (!portal) {
+                    throw new Error(`Portal "${name.value}" does not exist`);
+                }
+                // Phase 1: send NoData since we don't pre-analyze result columns
+                this.socket.write(MessageBuilder.noData());
+            } else {
+                throw new Error(`Invalid Describe target type: ${descType}`);
+            }
+        } catch (err) {
+            console.error('PGWire Describe error:', err.message);
+            this.discardUntilSync = true;
+            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+        }
+    }
+
+    /**
+     * Handles Execute message: runs a portal's SQL and sends results.
+     * Format: (string portalName\0) (int32 maxRows)
+     * @param {Buffer} payload
+     */
+    handleExecute(payload) {
+        try {
+            const portalName = this.readCString(payload, 0);
+            // maxRows is at portalName.nextOffset (int32), 0 = no limit
+            // Phase 1: we ignore maxRows entirely (no portal suspension)
+
+            const portal = this.portals.get(portalName.value);
+            if (!portal) {
+                throw new Error(`Portal "${portalName.value}" does not exist`);
+            }
+
+            const sql = portal.sql;
+            console.log(`PGWire Execute: ${sql}`);
+
+            // Pause the message loop so Sync doesn't fire before results are sent
+            this.pendingExecute = true;
+            this.onQueryHandler(sql, (error, result) => {
+                this.pendingExecute = false;
+                if (error) {
+                    const errCode = error.code || 'XX000';
+                    this.discardUntilSync = true;
+                    this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
+                } else {
+                    this.sendExecuteResult(result);
+                }
+                // Resume processing buffered messages (e.g. the pending Sync)
+                this.handleData(Buffer.alloc(0));
+            });
+        } catch (e) {
+            this.pendingExecute = false;
+            console.error('PGWire Execute error:', e.message);
+            this.discardUntilSync = true;
+            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
+        }
+    }
+
+    /**
+     * Handles Sync message: ends the extended query sequence.
+     * Clears error state and sends ReadyForQuery.
+     */
+    handleSync() {
+        this.discardUntilSync = false;
+        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+    }
+
+    /**
+     * Handles Close message: removes a prepared statement or portal.
+     * Format: (byte type) (string name\0)  where type is 'S' or 'P'
+     * @param {Buffer} payload
+     */
+    handleClose(payload) {
+        try {
+            const closeType = String.fromCharCode(payload[0]);
+            const name = this.readCString(payload, 1);
+
+            if (closeType === 'S') {
+                this.preparedStatements.delete(name.value);
+            } else if (closeType === 'P') {
+                this.portals.delete(name.value);
+            } else {
+                throw new Error(`Invalid Close target type: ${closeType}`);
+            }
+
+            this.socket.write(MessageBuilder.closeComplete());
+        } catch (err) {
+            console.error('PGWire Close error:', err.message);
+            this.discardUntilSync = true;
+            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+        }
+    }
+
+    /**
+     * Sends result for an Execute command (no ReadyForQuery — that comes from Sync).
+     * @param {*} result
+     */
+    sendExecuteResult(result) {
+        let tag = 'SELECT 0';
+        if (result && Array.isArray(result.rows) && result.column_names) {
+            const fields = result.column_names.map(name => ({ name, typeOid: 25 }));
+            this.socket.write(MessageBuilder.rowDescription(fields));
+
+            for (const row of result.rows) {
+                this.socket.write(MessageBuilder.dataRow(row));
+            }
+
+            tag = `SELECT ${result.rows.length}`;
+        } else if (result && result.status === 'ok') {
+            tag = `SUCCESS`;
+        } else if (Array.isArray(result) && result.length === 0) {
+            // Empty query result
+            this.socket.write(MessageBuilder.emptyQueryResponse());
+            return;
+        }
+
+        this.socket.write(MessageBuilder.commandComplete(tag));
     }
 
     sendResult(result) {
