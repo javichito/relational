@@ -513,6 +513,7 @@ export class ProtocolHandler {
                 this.handleData(Buffer.alloc(0));
             });
         } catch (e) {
+            this.pendingExecute = false;
             console.error('PGWire Execute error:', e.message);
             this.discardUntilSync = true;
             this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
