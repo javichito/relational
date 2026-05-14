@@ -27,6 +27,7 @@ export class ProtocolHandler {
         /** @type {Map<string, { sql: string, params: string[] }>} */
         this.portals = new Map();
         this.discardUntilSync = false;
+        this.pendingExecute = false;
 
         this.socket.on('data', this.handleData.bind(this));
         this.socket.on('error', (err) => {
@@ -161,6 +162,9 @@ export class ProtocolHandler {
                         return;
                     }
                 } else {
+                    // Defer message processing while an Execute callback is in flight
+                    if (this.pendingExecute) return;
+
                     // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
                     if (this.buffer.length < 5) return;
 
@@ -423,6 +427,10 @@ export class ProtocolHandler {
 
             if (value === null) {
                 result = result.split(placeholder).join('NULL');
+            } else if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value)) {
+                // Numeric literals are inlined without quotes so the engine
+                // sees them as numbers, not strings — critical for type matching
+                result = result.split(placeholder).join(value);
             } else {
                 // Escape single quotes in the value to prevent SQL injection
                 const escaped = value.replace(/'/g, "''");
@@ -490,15 +498,19 @@ export class ProtocolHandler {
             const sql = portal.sql;
             console.log(`PGWire Execute: ${sql}`);
 
+            // Pause the message loop so Sync doesn't fire before results are sent
+            this.pendingExecute = true;
             this.onQueryHandler(sql, (error, result) => {
+                this.pendingExecute = false;
                 if (error) {
                     const errCode = error.code || 'XX000';
                     this.discardUntilSync = true;
                     this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
                 } else {
-                    // Send result rows and CommandComplete (without ReadyForQuery — that comes from Sync)
                     this.sendExecuteResult(result);
                 }
+                // Resume processing buffered messages (e.g. the pending Sync)
+                this.handleData(Buffer.alloc(0));
             });
         } catch (e) {
             console.error('PGWire Execute error:', e.message);
