@@ -287,8 +287,13 @@ class PgWireClient {
                 for (let i = 0; i < msg.fieldCount; i++) {
                     const nullIdx = msg.payload.indexOf(0, offset);
                     const name = msg.payload.toString('utf8', offset, nullIdx);
-                    offset = nullIdx + 1 + 18; // skip null byte + 18 byte field info
-                    msg.fields.push(name);
+                    // 18-byte field info starts after the null terminator
+                    const infoStart = nullIdx + 1;
+                    const typeOid = msg.payload.readUInt32BE(infoStart + 6);
+                    const typeLen = msg.payload.readInt16BE(infoStart + 10);
+                    const typeMod = msg.payload.readInt32BE(infoStart + 12);
+                    offset = infoStart + 18;
+                    msg.fields.push({ name, typeOid, typeLen, typeMod });
                 }
                 break;
             }
@@ -945,7 +950,10 @@ describe('PgWire Protocol Integration', () => {
             const rowDesc = findMsg(msgs, 'T');
 
             expect(rowDesc.fieldCount).toBe(3);
-            expect(rowDesc.fields).toEqual(['user_id', 'user_name', 'age']);
+            expect(rowDesc.fields.map(f => f.name)).toEqual(['user_id', 'user_name', 'age']);
+            expect(rowDesc.fields[0].typeOid).toBe(23);  // int4
+            expect(rowDesc.fields[1].typeOid).toBe(25);  // text
+            expect(rowDesc.fields[2].typeOid).toBe(23);  // int4
 
             const dataRow = findMsg(msgs, 'D');
             expect(dataRow.columnCount).toBe(3);
@@ -977,6 +985,97 @@ describe('PgWire Protocol Integration', () => {
             expect(cmdComplete.tag).toBe('SELECT 3');
 
             await client.query('DROP TABLE pgwire_rows');
+            client.destroy();
+        });
+    });
+
+    describe('P1: Column type OID mapping', () => {
+        test('Should report int4 OID (23) for integer literal', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.query('SELECT 42');
+            const rowDesc = findMsg(msgs, 'T');
+
+            expect(rowDesc.fieldCount).toBe(1);
+            expect(rowDesc.fields[0].typeOid).toBe(23);  // int4
+            expect(rowDesc.fields[0].typeLen).toBe(4);
+            expect(rowDesc.fields[0].typeMod).toBe(-1);
+
+            client.destroy();
+        });
+
+        test('Should report text OID (25) for string literal', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.query("SELECT 'hello'");
+            const rowDesc = findMsg(msgs, 'T');
+
+            expect(rowDesc.fieldCount).toBe(1);
+            expect(rowDesc.fields[0].typeOid).toBe(25);  // text
+
+            client.destroy();
+        });
+
+        test('Should report bool OID (16) for boolean literal', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.query('SELECT true');
+            const rowDesc = findMsg(msgs, 'T');
+
+            expect(rowDesc.fieldCount).toBe(1);
+            expect(rowDesc.fields[0].typeOid).toBe(16);  // bool
+            expect(rowDesc.fields[0].typeLen).toBe(1);
+
+            client.destroy();
+        });
+
+        test('Should report correct OIDs for expression results', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.query('SELECT 1 + 2');
+            const rowDesc = findMsg(msgs, 'T');
+
+            expect(rowDesc.fields[0].typeOid).toBe(23);  // int4 (integer arithmetic)
+
+            client.destroy();
+        });
+
+        test('Should report correct OIDs for table column types', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_oid_test (id BIGINT, active BOOLEAN, label VARCHAR, score REAL)');
+            await client.query("INSERT INTO pgwire_oid_test VALUES (1, true, 'test', 3.14)");
+
+            const msgs = await client.query('SELECT id, active, label, score FROM pgwire_oid_test');
+            const rowDesc = findMsg(msgs, 'T');
+
+            expect(rowDesc.fieldCount).toBe(4);
+            expect(rowDesc.fields[0].typeOid).toBe(20);   // int8 (BIGINT)
+            expect(rowDesc.fields[0].typeLen).toBe(8);
+            expect(rowDesc.fields[1].typeOid).toBe(16);   // bool
+            expect(rowDesc.fields[2].typeOid).toBe(1043);  // varchar
+            expect(rowDesc.fields[3].typeOid).toBe(700);   // float4 (REAL)
+            expect(rowDesc.fields[3].typeLen).toBe(4);
+
+            await client.query('DROP TABLE pgwire_oid_test');
+            client.destroy();
+        });
+
+        test('Should report correct OIDs via extended query protocol', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.sendExtendedQuery('SELECT 42');
+            const rowDesc = findMsg(msgs, 'T');
+
+            expect(rowDesc).toBeDefined();
+            expect(rowDesc.fields[0].typeOid).toBe(23);  // int4
+
             client.destroy();
         });
     });

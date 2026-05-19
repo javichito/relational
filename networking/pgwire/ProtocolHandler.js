@@ -1,4 +1,5 @@
 import { MessageBuilder } from './MessageBuilder.js';
+import { resolveFieldDescriptor } from './PgTypeOids.js';
 
 const STATE_STARTUP = 0;
 const STATE_AWAITING_AUTH = 1;
@@ -562,7 +563,11 @@ export class ProtocolHandler {
     sendExecuteResult(result) {
         let tag = 'SELECT 0';
         if (result && Array.isArray(result.rows) && result.column_names) {
-            const fields = result.column_names.map(name => ({ name, typeOid: 25 }));
+            const columnTypes = result.column_types || [];
+            const fields = result.column_names.map((name, i) => ({
+                name,
+                ...resolveFieldDescriptor(columnTypes[i])
+            }));
             this.socket.write(MessageBuilder.rowDescription(fields));
 
             for (const row of result.rows) {
@@ -587,8 +592,11 @@ export class ProtocolHandler {
         
         let tag = 'SELECT 0';
         if (result && Array.isArray(result.rows) && result.column_names) {
-            // It's a configured result object containing column_names and rows (arrays of values)
-            const fields = result.column_names.map(name => ({ name, typeOid: 25 /* TEXT by default */ }));
+            const columnTypes = result.column_types || [];
+            const fields = result.column_names.map((name, i) => ({
+                name,
+                ...resolveFieldDescriptor(columnTypes[i])
+            }));
             const fieldsBuf = MessageBuilder.rowDescription(fields);
             this.socket.write(fieldsBuf);
 

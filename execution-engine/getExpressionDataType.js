@@ -5,6 +5,11 @@ import { normalizeTypeName, isNumericType, isTemporalType } from "./TypeUtils.js
 
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
+    // Bound nodes from the Binder carry a pre-resolved dataType
+    if (expression.type?.startsWith('Bound') && expression.dataType) {
+        return expression.dataType;
+    }
+
     if (expression.type === 'LITERAL') {
         const val = expression.value;
         if (typeof val === 'bigint') return 'BIGINT';
