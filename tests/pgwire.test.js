@@ -47,8 +47,8 @@ class PgWireClient {
                 this._drainBuffer();
             });
 
-            // Wait for R + Z (AuthOk + ReadyForQuery)
-            this._waitForMessages(2).then((msgs) => {
+            // Collect all startup messages (R, S..., K, Z) until ReadyForQuery
+            this._collectUntilReadyForQuery().then((msgs) => {
                 clearTimeout(timeout);
                 resolve(msgs);
             });
@@ -93,8 +93,8 @@ class PgWireClient {
                 const hash = PgWireClient.computeMD5Hash(user, password, salt);
                 this.socket.write(PgWireClient.buildPasswordMessage(hash));
 
-                // Now wait for AuthOk + ReadyForQuery
-                this._waitForMessages(2).then((authMsgs) => {
+                // Collect AuthOk + ParameterStatus + BackendKeyData + ReadyForQuery
+                this._collectUntilReadyForQuery().then((authMsgs) => {
                     clearTimeout(timeout);
                     resolve([challenge, ...authMsgs]);
                 });
@@ -218,7 +218,7 @@ class PgWireClient {
                     });
 
                     this.socket.write(PgWireClient.buildStartupMessage());
-                    const handshake = await this._waitForMessages(2);
+                    const handshake = await this._collectUntilReadyForQuery();
                     clearTimeout(timeout);
                     resolve({ sslResponse, handshake });
                 } catch (err) {
@@ -350,6 +350,18 @@ class PgWireClient {
                 break;
             }
             case 'I': { // EmptyQueryResponse — no payload fields
+                break;
+            }
+            case 'S': { // ParameterStatus
+                const nullIdx = msg.payload.indexOf(0);
+                msg.paramName = msg.payload.toString('utf8', 0, nullIdx);
+                const valEnd = msg.payload.indexOf(0, nullIdx + 1);
+                msg.paramValue = msg.payload.toString('utf8', nullIdx + 1, valEnd);
+                break;
+            }
+            case 'K': { // BackendKeyData
+                msg.processId = msg.payload.readInt32BE(0);
+                msg.secretKey = msg.payload.readInt32BE(4);
                 break;
             }
         }
@@ -681,15 +693,47 @@ describe('PgWire Protocol Integration', () => {
     // ======================================================================
 
     describe('P0: Connection lifecycle', () => {
-        test('Should complete startup handshake with AuthOk and ReadyForQuery', async () => {
+        test('Should complete startup handshake with AuthOk, ParameterStatus, BackendKeyData, and ReadyForQuery', async () => {
             const client = new PgWireClient(pgWirePort);
             const handshake = await client.connect();
 
-            expect(handshake).toHaveLength(2);
+            // First message: AuthenticationOk
             expect(handshake[0].type).toBe('R');
-            expect(handshake[0].authType).toBe(0); // AuthenticationOk
-            expect(handshake[1].type).toBe('Z');
-            expect(handshake[1].transactionStatus).toBe('I'); // Idle
+            expect(handshake[0].authType).toBe(0);
+
+            // Last message: ReadyForQuery
+            const lastMsg = handshake[handshake.length - 1];
+            expect(lastMsg.type).toBe('Z');
+            expect(lastMsg.transactionStatus).toBe('I');
+
+            // ParameterStatus messages present with required keys
+            const paramMsgs = handshake.filter(m => m.type === 'S');
+            const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
+            expect(params.server_version).toBe('9.0');
+            expect(params.server_encoding).toBe('UTF8');
+            expect(params.client_encoding).toBe('UTF8');
+            expect(params.integer_datetimes).toBe('on');
+            expect(params.standard_conforming_strings).toBe('on');
+
+            // BackendKeyData present with numeric identifiers
+            const keyData = handshake.find(m => m.type === 'K');
+            expect(keyData).toBeDefined();
+            expect(typeof keyData.processId).toBe('number');
+            expect(typeof keyData.secretKey).toBe('number');
+
+            client.destroy();
+        });
+
+        test('Should send session_authorization matching the connected user', async () => {
+            const client = new PgWireClient(pgWirePort);
+            const handshake = await client.connect('myuser', 'mydb');
+
+            const paramMsgs = handshake.filter(m => m.type === 'S');
+            const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
+
+            expect(params.session_authorization).toBe('myuser');
+            expect(params.application_name).toBe('');
+            expect(params.relational_version).toBeDefined();
 
             client.destroy();
         });
@@ -847,9 +891,6 @@ describe('PgWire Protocol Integration', () => {
             const client = new PgWireClient(authPort);
             const msgs = await client.connectWithMD5(TEST_USER, TEST_PASSWORD);
 
-            // msgs: [MD5Challenge, AuthOk, ReadyForQuery]
-            expect(msgs).toHaveLength(3);
-
             // First message: MD5 challenge
             expect(msgs[0].type).toBe('R');
             expect(msgs[0].authType).toBe(5);
@@ -859,9 +900,17 @@ describe('PgWire Protocol Integration', () => {
             expect(msgs[1].type).toBe('R');
             expect(msgs[1].authType).toBe(0);
 
-            // Third message: ReadyForQuery
-            expect(msgs[2].type).toBe('Z');
-            expect(msgs[2].transactionStatus).toBe('I');
+            // ParameterStatus messages present
+            const paramMsgs = msgs.filter(m => m.type === 'S');
+            expect(paramMsgs.length).toBeGreaterThan(0);
+
+            // BackendKeyData present
+            expect(msgs.find(m => m.type === 'K')).toBeDefined();
+
+            // Last message: ReadyForQuery
+            const lastMsg = msgs[msgs.length - 1];
+            expect(lastMsg.type).toBe('Z');
+            expect(lastMsg.transactionStatus).toBe('I');
 
             // Verify the session is functional
             const queryMsgs = await client.query('SELECT 1');
@@ -902,7 +951,7 @@ describe('PgWire Protocol Integration', () => {
             expect(sslResponse).toBe('N');
             expect(handshake[0].type).toBe('R');
             expect(handshake[0].authType).toBe(0);
-            expect(handshake[1].type).toBe('Z');
+            expect(handshake[handshake.length - 1].type).toBe('Z');
 
             // Should be fully functional after SSL denial
             const msgs = await client.query('SELECT 1');
