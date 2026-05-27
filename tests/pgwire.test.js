@@ -27,14 +27,15 @@ class PgWireClient {
      * Connects to the pgwire server and performs the startup handshake.
      * @param {string} user - Username for the startup message
      * @param {string} database - Database name for the startup message
-     * @returns {Promise<object[]>} The messages received during handshake (R, Z)
+     * @param {Object<string, string>} extraParams - Additional startup parameters
+     * @returns {Promise<object[]>} The messages received during handshake (R, S..., K, Z)
      */
-    async connect(user = 'postgres', database = 'test') {
+    async connect(user = 'postgres', database = 'test', extraParams = {}) {
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Connect timeout')), 5000);
 
             this.socket.connect(this.port, '127.0.0.1', () => {
-                this.socket.write(PgWireClient.buildStartupMessage(user, database));
+                this.socket.write(PgWireClient.buildStartupMessage(user, database, extraParams));
             });
 
             this.socket.on('error', (err) => {
@@ -404,8 +405,13 @@ class PgWireClient {
 
     // --- Message builders ---
 
-    static buildStartupMessage(user = 'postgres', database = 'test') {
-        const payload = Buffer.from(`user\0${user}\0database\0${database}\0\0`, 'utf8');
+    static buildStartupMessage(user = 'postgres', database = 'test', extraParams = {}) {
+        let paramStr = `user\0${user}\0database\0${database}\0`;
+        for (const [key, value] of Object.entries(extraParams)) {
+            paramStr += `${key}\0${value}\0`;
+        }
+        paramStr += '\0';
+        const payload = Buffer.from(paramStr, 'utf8');
         const length = 4 + 4 + payload.length;
         const buffer = Buffer.alloc(length);
         buffer.writeUInt32BE(length, 0);
@@ -734,6 +740,18 @@ describe('PgWire Protocol Integration', () => {
             expect(params.session_authorization).toBe('myuser');
             expect(params.application_name).toBe('');
             expect(params.relational_version).toBeDefined();
+
+            client.destroy();
+        });
+
+        test('Should echo application_name from startup params', async () => {
+            const client = new PgWireClient(pgWirePort);
+            const handshake = await client.connect('postgres', 'test', { application_name: 'my_app' });
+
+            const paramMsgs = handshake.filter(m => m.type === 'S');
+            const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
+
+            expect(params.application_name).toBe('my_app');
 
             client.destroy();
         });
