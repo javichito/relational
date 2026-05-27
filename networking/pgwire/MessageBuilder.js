@@ -227,4 +227,38 @@ export class MessageBuilder {
         buffer.writeUInt32BE(4, 1);
         return buffer;
     }
+
+    /**
+     * Builds a ParameterStatus message sent during startup to inform clients
+     * about server configuration (encoding, date format, version, etc.).
+     * Format: 'S' (int32 length) (string name \0) (string value \0)
+     * @param {string} name - Parameter name
+     * @param {string} value - Parameter value
+     * @returns {Buffer}
+     */
+    static parameterStatus(name, value) {
+        const nameBuf = Buffer.from(name + '\0', 'utf8');
+        const valueBuf = Buffer.from(value + '\0', 'utf8');
+        const length = 4 + nameBuf.length + valueBuf.length;
+        const headerBuf = Buffer.alloc(5);
+        headerBuf.write('S', 0);
+        headerBuf.writeUInt32BE(length, 1);
+        return Buffer.concat([headerBuf, nameBuf, valueBuf]);
+    }
+
+    /**
+     * Builds a BackendKeyData message with identifiers needed for cancel requests.
+     * Format: 'K' (int32 length = 12) (int32 processId) (int32 secretKey)
+     * @param {number} processId - Server process ID
+     * @param {number} secretKey - Secret key for cancel requests
+     * @returns {Buffer}
+     */
+    static backendKeyData(processId, secretKey) {
+        const buffer = Buffer.alloc(13);
+        buffer.write('K', 0);
+        buffer.writeUInt32BE(12, 1);
+        buffer.writeInt32BE(processId, 5);
+        buffer.writeInt32BE(secretKey, 9);
+        return buffer;
+    }
 }

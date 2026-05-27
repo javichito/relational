@@ -1,5 +1,10 @@
+import { createRequire } from 'node:module';
+import crypto from 'node:crypto';
 import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor } from './PgTypeOids.js';
+
+const require = createRequire(import.meta.url);
+const { version: RELATIONAL_VERSION } = require('../../package.json');
 
 const STATE_STARTUP = 0;
 const STATE_AWAITING_AUTH = 1;
@@ -118,6 +123,7 @@ export class ProtocolHandler {
                         // Trust mode — no authentication required
                         this.state = STATE_AUTHENTICATED;
                         this.socket.write(MessageBuilder.authenticationOk());
+                        this.sendStartupMessages();
                         this.state = STATE_READY;
                         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                     }
@@ -154,6 +160,7 @@ export class ProtocolHandler {
                         console.log('PGWire: MD5 authentication successful.');
                         this.state = STATE_AUTHENTICATED;
                         this.socket.write(MessageBuilder.authenticationOk());
+                        this.sendStartupMessages();
                         this.state = STATE_READY;
                         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                     } else {
@@ -190,6 +197,29 @@ export class ProtocolHandler {
                 return;
             }
         }
+    }
+
+    /**
+     * Sends ParameterStatus and BackendKeyData messages between AuthenticationOk
+     * and ReadyForQuery, informing the client about server configuration.
+     */
+    sendStartupMessages() {
+        const ps = (name, value) => this.socket.write(MessageBuilder.parameterStatus(name, value));
+
+        // PG version 9.0: lowest baseline all modern clients handle without
+        // attempting features this server doesn't implement
+        ps('server_version', '9.0');
+        ps('server_encoding', 'UTF8');
+        ps('client_encoding', 'UTF8');
+        ps('integer_datetimes', 'on');
+        ps('standard_conforming_strings', 'on');
+        ps('is_superuser', 'on');
+        ps('session_authorization', this.startupParams.user || '');
+        ps('application_name', this.startupParams.application_name || '');
+        ps('relational_version', RELATIONAL_VERSION);
+
+        const secretKey = crypto.randomInt(0, 2 ** 31);
+        this.socket.write(MessageBuilder.backendKeyData(process.pid, secretKey));
     }
 
     handleMessage(type, payload) {
