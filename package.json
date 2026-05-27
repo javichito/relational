@@ -1,5 +1,6 @@
 {
     "name": "relational",
+    "version": "0.1.0",
     "description": "Relational database implementation in Javascript",
     "type": "module",
     "keywords": [

@@ -739,7 +739,7 @@ describe('PgWire Protocol Integration', () => {
 
             expect(params.session_authorization).toBe('myuser');
             expect(params.application_name).toBe('');
-            expect(params.relational_version).toBeDefined();
+            expect(params.relational_version).toMatch(/^\d+\.\d+\.\d+/);
 
             client.destroy();
         });
