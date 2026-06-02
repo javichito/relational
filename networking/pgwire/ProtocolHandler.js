@@ -606,7 +606,7 @@ export class ProtocolHandler {
 
             tag = `SELECT ${result.rows.length}`;
         } else if (result && result.status === 'ok') {
-            tag = `SUCCESS`;
+            tag = result.command || `SUCCESS`;
         } else if (Array.isArray(result) && result.length === 0) {
             // Empty query result
             this.socket.write(MessageBuilder.emptyQueryResponse());
