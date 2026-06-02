@@ -37,6 +37,27 @@ export class QueryProxy {
                 }
             }
 
+            // Populate command tags so the pgwire protocol handler can reply with standard response headers.
+            if (result && typeof result === 'object') {
+                const COMMAND_TAGS = {
+                    'BEGIN_TRANSACTION': 'BEGIN',
+                    'COMMIT_TRANSACTION': 'COMMIT',
+                    'ROLLBACK_TRANSACTION': 'ROLLBACK',
+                    'CREATE_TABLE_EXPRESSION': 'CREATE TABLE',
+                    'DROP_TABLE_EXPRESSION': 'DROP TABLE',
+                    'CREATE_INDEX_STATEMENT': 'CREATE INDEX',
+                    'DROP_INDEX_STATEMENT': 'DROP INDEX',
+                    'INSERT_INTO_EXPRESSION': 'INSERT',
+                    'UPDATE_STATEMENT': 'UPDATE',
+                    'DELETE_STATEMENT': 'DELETE',
+                    'CHECKPOINT_STATEMENT': 'CHECKPOINT',
+                    'ANALYZE_STATEMENT': 'ANALYZE'
+                };
+                if (ast && ast.type) {
+                    result.command = COMMAND_TAGS[ast.type] || ast.type;
+                }
+            }
+
             callback(null, result);
         } catch (e) {
             console.error('Error executing query via pgwire:', e);

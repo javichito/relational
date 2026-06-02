@@ -606,7 +606,7 @@ export class ProtocolHandler {
 
             tag = `SELECT ${result.rows.length}`;
         } else if (result && result.status === 'ok') {
-            tag = `SUCCESS`;
+            tag = result.command || `SUCCESS`;
         } else if (Array.isArray(result) && result.length === 0) {
             // Empty query result
             this.socket.write(MessageBuilder.emptyQueryResponse());
@@ -640,7 +640,7 @@ export class ProtocolHandler {
             // Probably INSERT, CREATE TABLE, UPDATE, or DELETE which just returns {"status":"ok"}
             // We can determine the tag based on context or just use a generic 'DO' if not tracked.
             // Ideally, the engine would return the command executed and affected rows.
-            tag = `SUCCESS`; // A generic tag if we don't track the command exactly
+            tag = result.command || `SUCCESS`; // A generic tag if we don't track the command exactly
         }
 
         this.socket.write(MessageBuilder.commandComplete(tag));

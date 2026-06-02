@@ -1,0 +1,22 @@
+# SQL case folding for unquoted identifiers
+# Validates case-insensitivity of unquoted table and column names
+
+statement ok
+DROP TABLE IF EXISTS casefoldtable
+
+# Create table with mixed case unquoted table/column names
+statement ok
+CREATE TABLE CaseFoldTable (ColId INT, ColName TEXT)
+
+# Insert using uppercase unquoted table name and columns
+statement ok
+INSERT INTO CASEFOLDTABLE (COLID, COLNAME) VALUES (42, 'test case')
+
+# Select using lowercase unquoted table and columns
+query IT nosort
+select colid, colname from casefoldtable
+----
+42	test case
+
+statement ok
+DROP TABLE CASEFOLDTABLE

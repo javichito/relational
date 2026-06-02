@@ -1,0 +1,20 @@
+# SQL string literal quote escaping
+# Validates parsing of double single-quotes inside text values
+
+statement ok
+DROP TABLE IF EXISTS escapedquotestable
+
+statement ok
+CREATE TABLE EscapedQuotesTable (val TEXT)
+
+# Insert a string literal containing double single-quotes representing an escaped quote
+statement ok
+INSERT INTO EscapedQuotesTable VALUES ('It''s working!')
+
+query T nosort
+SELECT val FROM EscapedQuotesTable
+----
+It's working!
+
+statement ok
+DROP TABLE EscapedQuotesTable

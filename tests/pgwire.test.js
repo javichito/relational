@@ -1367,4 +1367,29 @@ describe('PgWire Protocol Integration', () => {
             client.destroy();
         });
     });
+
+    describe('PgWire Transaction Command Tags', () => {
+        test('Should return correct transaction tags (BEGIN, COMMIT, ROLLBACK) in CommandComplete response', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Execute BEGIN and check for correct tag header response.
+            const beginMsgs = await client.query('BEGIN;');
+            const beginTag = findMsg(beginMsgs, 'C');
+            expect(beginTag.tag).toBe('BEGIN');
+
+            // Execute COMMIT and check for correct tag header response.
+            const commitMsgs = await client.query('COMMIT;');
+            const commitTag = findMsg(commitMsgs, 'C');
+            expect(commitTag.tag).toBe('COMMIT');
+
+            // Execute BEGIN + ROLLBACK and check for correct tag header response.
+            await client.query('BEGIN;');
+            const rollbackMsgs = await client.query('ROLLBACK;');
+            const rollbackTag = findMsg(rollbackMsgs, 'C');
+            expect(rollbackTag.tag).toBe('ROLLBACK');
+
+            client.destroy();
+        });
+    });
 });
