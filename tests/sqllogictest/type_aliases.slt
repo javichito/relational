@@ -1,0 +1,22 @@
+# PostgreSQL type aliases and casts
+# Validates int4, int8, int2, float4, float8 data types and cast expressions
+
+statement ok
+DROP TABLE IF EXISTS typealiasestable
+
+# Create table using PostgreSQL-specific type aliases
+statement ok
+CREATE TABLE TypeAliasesTable (a int4, b int8, c int2, d float4, e float8)
+
+# Cast values using the standard :: type casting syntax with pg aliases
+query IR nosort
+SELECT '123'::int4, '4.56'::float8
+----
+123	4.56
+
+statement ok
+DROP TABLE TypeAliasesTable
+
+# Validate that unknown type identifiers still fail to parse
+statement error
+CREATE TABLE UnknownTypeTable (a VEGETABLE)

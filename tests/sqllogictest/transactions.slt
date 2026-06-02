@@ -1,0 +1,14 @@
+# Transaction control statements
+# Validates execution of BEGIN, COMMIT, and ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+ROLLBACK
