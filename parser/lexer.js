@@ -79,9 +79,19 @@ export default class Lexer {
         let value = '';
         const quoteType = this.currentChar;
         this.advance();// Consume the opening quote
-        while (this.currentChar && this.currentChar !== quoteType) {
-            value += this.currentChar;
-            this.advance();
+        while (this.currentChar) {
+            if (this.currentChar === quoteType) {
+                if (this.input[this.position + 1] === quoteType) {
+                    value += quoteType;
+                    this.advance();
+                    this.advance();
+                } else {
+                    break;
+                }
+            } else {
+                value += this.currentChar;
+                this.advance();
+            }
         }
         if (this.currentChar === quoteType) {
             this.advance(); // Consume the closing quote
@@ -220,7 +230,8 @@ export default class Lexer {
         } else if (upperValue === 'NULL') {
             return new Token(TOKEN_TYPES.NULL, null);
         } else if (/[a-zA-Z][a-z-A-Z0-9]*/.test(value)) {
-            return new Token(TOKEN_TYPES.IDENTIFIER, value);
+            // Fold unquoted SQL identifiers to lowercase to match standard SQL and PostgreSQL behavior.
+            return new Token(TOKEN_TYPES.IDENTIFIER, value.toLowerCase());
         }
 
         throw new Error(`Unknown keyword: ${value}`);

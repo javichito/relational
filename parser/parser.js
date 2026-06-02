@@ -844,11 +844,21 @@ export default class Parser {
      * Parses a column type, handling compound types and length specifiers.
      * Supports: VARCHAR(n), CHAR(n), CHARACTER(n), CHARACTER VARYING(n), BPCHAR(n), TEXT, DOUBLE PRECISION
      * Date/Time: DATE, TIME, TIMESTAMP, TIMESTAMP WITH TIME ZONE, INTERVAL
+     * PostgreSQL specific aliases: INT4, INT8, INT2, FLOAT4, FLOAT8
      * @returns {{ dataType: string, maxLength?: number }}
      */
     parseColumnType() {
         let columnType = this.currentToken.value;
-        this.eat(TOKEN_TYPES.KEYWORD);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+        } else {
+            throw new Error(`Parser error: Expected type name (keyword or identifier), got ${this.currentToken.type} with value ${columnType}`);
+        }
+
+        // Normalize type names to uppercase to ensure compatibility with case-preserved identifiers.
+        columnType = columnType.toUpperCase();
 
         // Handle compound types: CHARACTER VARYING, DOUBLE PRECISION
         if (columnType === 'CHARACTER' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VARYING') {
@@ -879,10 +889,23 @@ export default class Parser {
             this.eat(TOKEN_TYPES.KEYWORD); // WITHOUT
             this.eat(TOKEN_TYPES.KEYWORD); // TIME
             this.eat(TOKEN_TYPES.KEYWORD); // ZONE
-        } else if (columnType === 'INT') {
+        } else if (columnType === 'INT' || columnType === 'INT4') {
+            // Map PG-specific int4 alias to standard INTEGER representation.
             columnType = 'INTEGER';
+        } else if (columnType === 'INT8') {
+            // Map PG-specific int8 alias to standard BIGINT representation.
+            columnType = 'BIGINT';
+        } else if (columnType === 'INT2') {
+            // Map PG-specific int2 alias to standard SMALLINT representation.
+            columnType = 'SMALLINT';
         } else if (columnType === 'DECIMAL') {
             columnType = 'NUMERIC';
+        } else if (columnType === 'FLOAT4') {
+            // Map PG-specific float4 alias to standard REAL representation.
+            columnType = 'REAL';
+        } else if (columnType === 'FLOAT8') {
+            // Map PG-specific float8 alias to standard DOUBLE PRECISION representation.
+            columnType = 'DOUBLE PRECISION';
         }
 
         // Handle length/precision specifier: VARCHAR(n), CHAR(n), NUMERIC(p), NUMERIC(p,s)
