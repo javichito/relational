@@ -852,7 +852,12 @@ export default class Parser {
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
             this.eat(TOKEN_TYPES.KEYWORD);
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const lowerType = columnType.toLowerCase();
+            if (lowerType === 'int4' || lowerType === 'int8' || lowerType === 'int2' || lowerType === 'float4' || lowerType === 'float8') {
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            } else {
+                throw new Error(`Parser error: Unknown column type: ${columnType}`);
+            }
         } else {
             throw new Error(`Parser error: Expected type name (keyword or identifier), got ${this.currentToken.type} with value ${columnType}`);
         }
