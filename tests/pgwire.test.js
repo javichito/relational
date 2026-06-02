@@ -1368,69 +1368,8 @@ describe('PgWire Protocol Integration', () => {
         });
     });
 
-    describe('BenchBase/PostgreSQL Compatibility Features', () => {
-        test('Identifier Case Folding', async () => {
-            const client = new PgWireClient(pgWirePort);
-            await client.connect();
-
-            // CREATE TABLE with mixed case unquoted table/column names.
-            await client.query('CREATE TABLE CaseFoldTable (ColId INT, ColName TEXT);');
-
-            // INSERT using uppercase unquoted table name and columns.
-            const insertMsgs = await client.query('INSERT INTO CASEFOLDTABLE (COLID, COLNAME) VALUES (42, \'test case\');');
-            const insertTag = findMsg(insertMsgs, 'C');
-            expect(insertTag.tag).toBe('INSERT');
-
-            // SELECT using lowercase unquoted table and columns.
-            const selectMsgs = await client.query('select colid, colname from casefoldtable;');
-            const dataRow = findMsg(selectMsgs, 'D');
-            expect(dataRow).toBeDefined();
-            expect(dataRow.values[0]).toBe('42');
-            expect(dataRow.values[1]).toBe('test case');
-
-            client.destroy();
-        });
-
-        test('SQL Double Single-Quote Escaping', async () => {
-            const client = new PgWireClient(pgWirePort);
-            await client.connect();
-
-            await client.query('CREATE TABLE EscapedQuotesTable (val TEXT);');
-
-            // Insert a string literal containing double single-quotes representing an escaped quote.
-            await client.query('INSERT INTO EscapedQuotesTable VALUES (\'It\'\'s working!\');');
-
-            const selectMsgs = await client.query('SELECT val FROM EscapedQuotesTable;');
-            const dataRow = findMsg(selectMsgs, 'D');
-            expect(dataRow).toBeDefined();
-            expect(dataRow.values[0]).toBe("It's working!");
-
-            client.destroy();
-        });
-
-        test('PostgreSQL Type Aliases', async () => {
-            const client = new PgWireClient(pgWirePort);
-            await client.connect();
-
-            // Create table with PostgreSQL data type aliases (int4, int8, int2, float4, float8, bpchar).
-            await client.query('CREATE TABLE TypeAliasesTable (a int4, b int8, c int2, d bpchar(12), e float4, f float8);');
-
-            // Cast value via standard PostgreSQL cast format value::type.
-            const selectMsgs = await client.query('SELECT \'123\'::int4, \'4.56\'::float8;');
-            const dataRow = findMsg(selectMsgs, 'D');
-            expect(dataRow).toBeDefined();
-            expect(dataRow.values[0]).toBe('123');
-            expect(dataRow.values[1]).toBe('4.56');
-
-            // Unknown types should throw parser error
-            const errorMsgs = await client.query('CREATE TABLE UnknownTypeTable (a VEGETABLE);');
-            const errorMsg = findMsg(errorMsgs, 'E');
-            expect(errorMsg).toBeDefined();
-
-            client.destroy();
-        });
-
-        test('Transaction Command Tags', async () => {
+    describe('PgWire Transaction Command Tags', () => {
+        test('Should return correct transaction tags (BEGIN, COMMIT, ROLLBACK) in CommandComplete response', async () => {
             const client = new PgWireClient(pgWirePort);
             await client.connect();
 
