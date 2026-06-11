@@ -198,6 +198,7 @@ export default class Lexer {
             'INCLUDE',
             'UNIQUE',
             'ONLY',
+            'NO',
             'FOR',
             'SHARE',
             'NOWAIT',
