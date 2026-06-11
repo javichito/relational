@@ -1,5 +1,6 @@
 import parseSql from '../../parser/index.js';
 import executeSql, { ValidationError, DivisionByZeroError } from '../../execution-engine/index.js';
+import { RELATIONAL_VERSION } from '../../utils/version.js';
 
 export class QueryProxy {
     /**
@@ -15,6 +16,40 @@ export class QueryProxy {
             if (!query) {
                 // Empty query string behavior in postgres returns empty result
                 return callback(null, []);
+            }
+
+            // PGWire compatibility: spoof PostgreSQL version for client drivers/ORMs
+            // that probe version() during connection initialization
+            if (/^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
+                const versionString = `PostgreSQL 13.0.0 (compatible; Relational v${RELATIONAL_VERSION})`;
+                return callback(null, {
+                    column_names: ['version'],
+                    column_types: ['TEXT'],
+                    rows: [[versionString]],
+                    command: 'SELECT 1'
+                });
+            }
+
+            // PGWire compatibility: silently accept SET commands that drivers send
+            // during connection negotiation (e.g. SET extra_float_digits, SET client_encoding)
+            if (/^\s*SET\s+/i.test(query)) {
+                return callback(null, { status: 'ok', command: 'SET' });
+            }
+
+            // PGWire compatibility: mock SHOW for session variables that ORMs query
+            // during startup (e.g. SHOW TRANSACTION ISOLATION LEVEL, SHOW server_version)
+            if (/^\s*SHOW\s+/i.test(query)) {
+                try {
+                    parseSql(query);
+                } catch {
+                    // Parser doesn't recognize this SHOW target — return an empty mock
+                    return callback(null, {
+                        column_names: ['setting'],
+                        column_types: ['TEXT'],
+                        rows: [['']],
+                        command: 'SHOW'
+                    });
+                }
             }
 
             const ast = parseSql(query);
@@ -51,7 +86,12 @@ export class QueryProxy {
                     'UPDATE_STATEMENT': 'UPDATE',
                     'DELETE_STATEMENT': 'DELETE',
                     'CHECKPOINT_STATEMENT': 'CHECKPOINT',
-                    'ANALYZE_STATEMENT': 'ANALYZE'
+                    'ANALYZE_STATEMENT': 'ANALYZE',
+                    'EXPLAIN_STATEMENT': 'EXPLAIN',
+                    'SHOW_STATEMENT': 'SHOW',
+                    'SHOW_COLUMN_STATS_STATEMENT': 'SHOW',
+                    'SHOW_TABLE_STATS_STATEMENT': 'SHOW',
+                    'DESCRIBE_STATEMENT': 'DESCRIBE'
                 };
                 if (ast && ast.type) {
                     result.command = COMMAND_TAGS[ast.type] || ast.type;

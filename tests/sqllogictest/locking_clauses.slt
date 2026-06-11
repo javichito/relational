@@ -1,0 +1,50 @@
+# TODO: Support for row-level locking (FOR UPDATE, FOR SHARE, etc.) still needs to be implemented.
+# Currently they are parsed successfully but ignored.
+
+statement ok
+DROP TABLE IF EXISTS lock_test
+
+statement ok
+CREATE TABLE lock_test (id INT, name TEXT)
+
+statement ok
+INSERT INTO lock_test VALUES (1, 'alice')
+
+# Validate FOR UPDATE parses and executes successfully
+query IT
+SELECT id, name FROM lock_test FOR UPDATE
+----
+1	alice
+
+# Validate FOR SHARE parses and executes successfully
+query IT
+SELECT id, name FROM lock_test FOR SHARE
+----
+1	alice
+
+# Validate FOR NO KEY UPDATE parses and executes successfully
+query IT
+SELECT id, name FROM lock_test FOR NO KEY UPDATE
+----
+1	alice
+
+# Validate FOR KEY SHARE parses and executes successfully
+query IT
+SELECT id, name FROM lock_test FOR KEY SHARE
+----
+1	alice
+
+# Validate NOWAIT parses and executes successfully
+query IT
+SELECT id, name FROM lock_test FOR UPDATE NOWAIT
+----
+1	alice
+
+# Validate SKIP LOCKED parses and executes successfully
+query IT
+SELECT id, name FROM lock_test FOR UPDATE SKIP LOCKED
+----
+1	alice
+
+statement ok
+DROP TABLE lock_test
