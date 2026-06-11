@@ -11,3 +11,9 @@ query B
 SELECT version() IS NOT NULL
 ----
 true
+
+# Query version() and verify exact non-spoofed engine version
+query T
+SELECT (version())
+----
+Relational v0.1.0

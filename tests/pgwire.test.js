@@ -1432,6 +1432,12 @@ describe('PgWire Protocol Integration', () => {
             expect(showTablesTag).toBeDefined();
             expect(showTablesTag.tag).toBe('SHOW');
 
+            // 6. Direct engine version check (without pgwire spoofing)
+            const engineVersionMsgs = await client.query("SELECT (version());");
+            const engineVersionRow = findMsg(engineVersionMsgs, 'D');
+            expect(engineVersionRow).toBeDefined();
+            expect(engineVersionRow.values[0]).toBe('Relational v0.1.0');
+
             client.destroy();
         });
     });
