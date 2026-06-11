@@ -604,7 +604,7 @@ export class ProtocolHandler {
                 this.socket.write(MessageBuilder.dataRow(row));
             }
 
-            tag = `SELECT ${result.rows.length}`;
+            tag = (result.command && !['SELECT_STATEMENT', 'SET_OPERATION'].includes(result.command)) ? result.command : `SELECT ${result.rows.length}`;
         } else if (result && result.status === 'ok') {
             tag = result.command || `SUCCESS`;
         } else if (Array.isArray(result) && result.length === 0) {
@@ -635,7 +635,7 @@ export class ProtocolHandler {
                 this.socket.write(MessageBuilder.dataRow(row));
             }
             
-            tag = `SELECT ${result.rows.length}`;
+            tag = (result.command && !['SELECT_STATEMENT', 'SET_OPERATION'].includes(result.command)) ? result.command : `SELECT ${result.rows.length}`;
         } else if (result && result.status === 'ok') {
             // Probably INSERT, CREATE TABLE, UPDATE, or DELETE which just returns {"status":"ok"}
             // We can determine the tag based on context or just use a generic 'DO' if not tracked.

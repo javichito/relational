@@ -2,6 +2,11 @@ import { TOKEN_TYPES } from "../parser/index.js";
 import findTable from "./findTable.js";
 import ValidationError from "./errors/ValidationError.js";
 import DivisionByZeroError from "./errors/DivisionByZeroError.js";
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+// Read project version from package.json to return in version()
+const { version: RELATIONAL_VERSION } = require('../package.json');
 import {
     Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
@@ -538,6 +543,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 return argsEvaluated[0] === null ? null : String(argsEvaluated[0]).toUpperCase();
             case 'LOWER':
                 return argsEvaluated[0] === null ? null : String(argsEvaluated[0]).toLowerCase();
+            case 'VERSION':
+                if (argsEvaluated.length > 0) {
+                    throw new ValidationError('VERSION takes no arguments');
+                }
+                return `Relational v${RELATIONAL_VERSION}`;
             default:
                 throw new Error(`Unknown function: ${functionName}`);
         }

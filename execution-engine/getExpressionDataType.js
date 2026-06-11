@@ -159,6 +159,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         }
+        if (expression.functionName?.toUpperCase() === 'VERSION') return 'TEXT';
         return 'INTEGER';
     }
 

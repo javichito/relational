@@ -1392,4 +1392,32 @@ describe('PgWire Protocol Integration', () => {
             client.destroy();
         });
     });
+
+    describe('PgWire ORM and Client Compatibility', () => {
+        test('Should handle SELECT version(), SET, and SHOW commands correctly', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // 1. SELECT version() spoofing
+            const versionMsgs = await client.query('SELECT version();');
+            const versionRow = findMsg(versionMsgs, 'D');
+            expect(versionRow).toBeDefined();
+            expect(versionRow.values[0]).toMatch(/^PostgreSQL 13\.0\.0 \(compatible; Relational v\d+\.\d+\.\d+\)$/);
+
+            // 2. SET command no-op interception
+            const setMsgs = await client.query('SET extra_float_digits = 3;');
+            const setTag = findMsg(setMsgs, 'C');
+            expect(setTag.tag).toBe('SET');
+
+            // 3. Unrecognized SHOW command mock interception
+            const showMsgs = await client.query('SHOW transaction_isolation;');
+            const showRow = findMsg(showMsgs, 'D');
+            expect(showRow).toBeDefined();
+            expect(showRow.values[0]).toBe('');
+            const showTag = findMsg(showMsgs, 'C');
+            expect(showTag.tag).toBe('SHOW');
+
+            client.destroy();
+        });
+    });
 });

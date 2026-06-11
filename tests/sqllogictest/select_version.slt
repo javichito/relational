@@ -1,0 +1,13 @@
+# Test for version() function compatibility
+
+# Directly query version() via pgwire
+query T
+SELECT version()
+----
+PostgreSQL 13.0.0 (compatible; Relational v0.1.0)
+
+# Query version() in an expression (evaluated by the engine)
+query B
+SELECT version() IS NOT NULL
+----
+true

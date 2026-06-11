@@ -76,6 +76,10 @@ export default class Parser {
             offset = limitClause.offset;
         }
 
+        // Locking clauses are parsed for ORM/driver compatibility but
+        // not enforced — row-level locking is not yet implemented
+        const forLock = this.parseLockingClause();
+
         return {
             type: 'SELECT_STATEMENT',
             columns,
@@ -85,7 +89,8 @@ export default class Parser {
             having,
             orderBy,
             limit,
-            offset
+            offset,
+            forLock
         };
     }
 
@@ -163,6 +168,69 @@ export default class Parser {
             return false;
         }
         return false;
+    }
+
+    /**
+     * Parses optional row-level locking clauses (FOR UPDATE, FOR SHARE, etc.).
+     * These are recognized for compatibility with ORMs and client drivers that
+     * emit them, but the clauses are not enforced since row-level locking is
+     * not yet implemented.
+     * @returns {{ lockMode: string, option: string|null } | null}
+     */
+    parseLockingClause() {
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'FOR') {
+            return null;
+        }
+        this.eat(TOKEN_TYPES.KEYWORD); // FOR
+
+        const validModes = ['UPDATE', 'SHARE'];
+        let lockMode;
+
+        // FOR NO KEY UPDATE / FOR KEY SHARE
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NO') {
+            this.eat(TOKEN_TYPES.KEYWORD); // NO
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                throw new Error(`Parse error: Expected KEY after FOR NO, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // KEY
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'UPDATE') {
+                throw new Error(`Parse error: Expected UPDATE after FOR NO KEY, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // UPDATE
+            lockMode = 'NO KEY UPDATE';
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'KEY') {
+            this.eat(TOKEN_TYPES.KEYWORD); // KEY
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'SHARE') {
+                throw new Error(`Parse error: Expected SHARE after FOR KEY, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // SHARE
+            lockMode = 'KEY SHARE';
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && validModes.includes(this.currentToken.value)) {
+            lockMode = this.currentToken.value;
+            this.eat(TOKEN_TYPES.KEYWORD);
+        } else {
+            throw new Error(`Parse error: Expected UPDATE, SHARE, NO KEY UPDATE, or KEY SHARE after FOR, but got ${this.currentToken.value}`);
+        }
+
+        // Optional NOWAIT or SKIP LOCKED modifier
+        let option = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOWAIT') {
+            option = 'NOWAIT';
+            this.eat(TOKEN_TYPES.KEYWORD);
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SKIP') {
+            this.eat(TOKEN_TYPES.KEYWORD); // SKIP
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'LOCKED') {
+                throw new Error(`Parse error: Expected LOCKED after SKIP, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // LOCKED
+            option = 'SKIP LOCKED';
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return { lockMode, option };
     }
 
     parseLimitClause() {
