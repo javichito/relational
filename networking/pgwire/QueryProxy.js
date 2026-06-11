@@ -89,7 +89,12 @@ export class QueryProxy {
                     'UPDATE_STATEMENT': 'UPDATE',
                     'DELETE_STATEMENT': 'DELETE',
                     'CHECKPOINT_STATEMENT': 'CHECKPOINT',
-                    'ANALYZE_STATEMENT': 'ANALYZE'
+                    'ANALYZE_STATEMENT': 'ANALYZE',
+                    'EXPLAIN_STATEMENT': 'EXPLAIN',
+                    'SHOW_STATEMENT': 'SHOW',
+                    'SHOW_COLUMN_STATS_STATEMENT': 'SHOW',
+                    'SHOW_TABLE_STATS_STATEMENT': 'SHOW',
+                    'DESCRIBE_STATEMENT': 'DESCRIBE'
                 };
                 if (ast && ast.type) {
                     result.command = COMMAND_TAGS[ast.type] || ast.type;

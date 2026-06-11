@@ -1417,6 +1417,21 @@ describe('PgWire Protocol Integration', () => {
             const showTag = findMsg(showMsgs, 'C');
             expect(showTag.tag).toBe('SHOW');
 
+            // 4. EXPLAIN command tag translation
+            await client.query('DROP TABLE IF EXISTS pgwire_explain;');
+            await client.query('CREATE TABLE pgwire_explain (id INT);');
+            const explainMsgs = await client.query('EXPLAIN SELECT id FROM pgwire_explain;');
+            const explainTag = findMsg(explainMsgs, 'C');
+            expect(explainTag).toBeDefined();
+            expect(explainTag.tag).toBe('EXPLAIN');
+            await client.query('DROP TABLE pgwire_explain;');
+
+            // 5. SHOW TABLES command tag translation
+            const showTablesMsgs = await client.query('SHOW TABLES;');
+            const showTablesTag = findMsg(showTablesMsgs, 'C');
+            expect(showTablesTag).toBeDefined();
+            expect(showTablesTag.tag).toBe('SHOW');
+
             client.destroy();
         });
     });
