@@ -2,11 +2,7 @@ import { TOKEN_TYPES } from "../parser/index.js";
 import findTable from "./findTable.js";
 import ValidationError from "./errors/ValidationError.js";
 import DivisionByZeroError from "./errors/DivisionByZeroError.js";
-import { createRequire } from 'node:module';
-
-const require = createRequire(import.meta.url);
-// Read project version from package.json to return in version()
-const { version: RELATIONAL_VERSION } = require('../package.json');
+import { RELATIONAL_VERSION } from "../utils/version.js";
 import {
     Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,

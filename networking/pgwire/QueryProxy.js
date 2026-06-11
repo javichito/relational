@@ -1,9 +1,6 @@
 import parseSql from '../../parser/index.js';
 import executeSql, { ValidationError, DivisionByZeroError } from '../../execution-engine/index.js';
-import { createRequire } from 'node:module';
-
-const require = createRequire(import.meta.url);
-const { version: RELATIONAL_VERSION } = require('../../package.json');
+import { RELATIONAL_VERSION } from '../../utils/version.js';
 
 export class QueryProxy {
     /**
