@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import crypto from 'node:crypto';
 import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor } from './PgTypeOids.js';
+import { readBinaryParam } from './BinaryParamReader.js';
 
 const require = createRequire(import.meta.url);
 const { version: RELATIONAL_VERSION } = require('../../package.json');
@@ -10,6 +11,22 @@ const STATE_STARTUP = 0;
 const STATE_AWAITING_AUTH = 1;
 const STATE_AUTHENTICATED = 2;
 const STATE_READY = 3;
+
+/**
+ * Resolves the format code for a specific parameter index according to
+ * the PostgreSQL Bind message semantics:
+ *   0 codes → all text (format 0)
+ *   1 code  → that code applies to every parameter
+ *   N codes → one code per parameter
+ * @param {number[]} formatCodes - Format codes from the Bind message
+ * @param {number} paramIndex - Zero-based parameter index
+ * @returns {number} 0 for text, 1 for binary
+ */
+function resolveParamFormatCode(formatCodes, paramIndex) {
+    if (formatCodes.length === 0) return 0;
+    if (formatCodes.length === 1) return formatCodes[0];
+    return formatCodes[paramIndex] ?? 0;
+}
 
 export class ProtocolHandler {
     /**
@@ -28,7 +45,7 @@ export class ProtocolHandler {
         this.startupParams = {};
         this.authSalt = null;
 
-        /** @type {Map<string, { sql: string, paramCount: number }>} */
+        /** @type {Map<string, { sql: string, paramCount: number, paramOids: number[] }>} */
         this.preparedStatements = new Map();
         /** @type {Map<string, { sql: string, params: string[] }>} */
         this.portals = new Map();
@@ -329,10 +346,14 @@ export class ProtocolHandler {
             offset = sql.nextOffset;
 
             let paramCount = 0;
+            const paramOids = [];
             if (offset + 2 <= payload.length) {
                 paramCount = payload.readInt16BE(offset);
-                // Skip over the parameter OID list (each OID is 4 bytes)
-                offset += 2 + (paramCount * 4);
+                offset += 2;
+                for (let i = 0; i < paramCount; i++) {
+                    paramOids.push(payload.readUInt32BE(offset));
+                    offset += 4;
+                }
             }
 
             // Count $N placeholders in the SQL to determine actual param count
@@ -342,7 +363,8 @@ export class ProtocolHandler {
 
             this.preparedStatements.set(stmtName.value, {
                 sql: sql.value,
-                paramCount: effectiveParamCount
+                paramCount: effectiveParamCount,
+                paramOids
             });
 
             this.socket.write(MessageBuilder.parseComplete());
@@ -392,14 +414,18 @@ export class ProtocolHandler {
                 throw new Error(`Prepared statement "${stmtName.value}" does not exist`);
             }
 
-            // Read parameter format codes (we only support text mode in Phase 1)
+            // Read parameter format codes per PG spec:
+            // 0 codes → all text, 1 code → applies to all, N codes → per-parameter
             let numFormatCodes = 0;
             if (offset + 2 <= payload.length) {
                 numFormatCodes = payload.readInt16BE(offset);
                 offset += 2;
             }
-            // Skip format codes (each is int16)
-            offset += numFormatCodes * 2;
+            const formatCodes = [];
+            for (let i = 0; i < numFormatCodes; i++) {
+                formatCodes.push(payload.readInt16BE(offset));
+                offset += 2;
+            }
 
             // Read parameter values
             const params = [];
@@ -415,10 +441,26 @@ export class ProtocolHandler {
                 offset += 4;
 
                 if (paramLen === -1) {
-                    // NULL parameter
                     params.push(null);
                 } else {
-                    const paramValue = payload.toString('utf8', offset, offset + paramLen);
+                    const fc = resolveParamFormatCode(formatCodes, i);
+                    let paramValue;
+                    if (fc === 1) {
+                        const oid = stmt.paramOids?.[i] ?? 0;
+                        if (oid === 0) {
+                            const err = new Error(
+                                `Parameter $${i + 1} uses binary format but has no type OID; ` +
+                                'specify parameter types in the Parse message'
+                            );
+                            err.code = '08P01';
+                            throw err;
+                        }
+                        paramValue = readBinaryParam(
+                            payload.subarray(offset, offset + paramLen), oid
+                        );
+                    } else {
+                        paramValue = payload.toString('utf8', offset, offset + paramLen);
+                    }
                     offset += paramLen;
                     params.push(paramValue);
                 }
@@ -436,7 +478,8 @@ export class ProtocolHandler {
         } catch (err) {
             console.error('PGWire Bind error:', err.message);
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+            const errCode = err.code || 'XX000';
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
         }
     }
 

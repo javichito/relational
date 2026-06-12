@@ -548,6 +548,63 @@ class PgWireClient {
     }
 
     /**
+     * Builds a Bind message with explicit per-parameter format codes (text or binary).
+     * Unlike buildBindMessage which assumes all-text, this allows mixing text and binary params.
+     * Format: 'B' (int32 length) (string portal\0) (string stmt\0)
+     *         (int16 numFormatCodes) [(int16 code)...]
+     *         (int16 numParams) [(int32 len) (bytes data)]...
+     *         (int16 numResultFormatCodes) [(int16 code)...]
+     * @param {string} portal - Portal name (empty string for unnamed)
+     * @param {string} stmtName - Prepared statement name (empty string for unnamed)
+     * @param {number[]} formatCodes - Per-parameter format codes (0=text, 1=binary)
+     * @param {(Buffer|string|null)[]} params - Parameter values as Buffer (binary) or string (text)
+     * @returns {Buffer}
+     */
+    static buildBindMessageBinary(portal = '', stmtName = '', formatCodes = [], params = []) {
+        const portalBuf = Buffer.from(portal + '\0', 'utf8');
+        const stmtBuf = Buffer.from(stmtName + '\0', 'utf8');
+
+        // Format codes section
+        const fcCountBuf = Buffer.alloc(2);
+        fcCountBuf.writeInt16BE(formatCodes.length, 0);
+        const fcBufs = formatCodes.map(fc => {
+            const b = Buffer.alloc(2);
+            b.writeInt16BE(fc, 0);
+            return b;
+        });
+
+        // Parameter values
+        const paramCountBuf = Buffer.alloc(2);
+        paramCountBuf.writeInt16BE(params.length, 0);
+
+        const paramBufs = params.map(val => {
+            if (val === null) {
+                const b = Buffer.alloc(4);
+                b.writeInt32BE(-1, 0);
+                return b;
+            }
+            const dataBuf = Buffer.isBuffer(val) ? val : Buffer.from(val, 'utf8');
+            const lenBuf = Buffer.alloc(4);
+            lenBuf.writeUInt32BE(dataBuf.length, 0);
+            return Buffer.concat([lenBuf, dataBuf]);
+        });
+
+        // No result format codes (all text)
+        const resultFormatBuf = Buffer.alloc(2);
+        resultFormatBuf.writeInt16BE(0, 0);
+
+        const payloadParts = [portalBuf, stmtBuf, fcCountBuf, ...fcBufs, paramCountBuf, ...paramBufs, resultFormatBuf];
+        const payloadLen = payloadParts.reduce((sum, b) => sum + b.length, 0);
+        const length = 4 + payloadLen;
+
+        const header = Buffer.alloc(5);
+        header.write('B', 0);
+        header.writeUInt32BE(length, 1);
+
+        return Buffer.concat([header, ...payloadParts]);
+    }
+
+    /**
      * Builds a Describe message for the Extended Query protocol.
      * Format: 'D' (int32 length) (byte type) (string name\0)
      * @param {'S'|'P'} descType - 'S' for statement, 'P' for portal
@@ -636,6 +693,27 @@ class PgWireClient {
         const buf = Buffer.concat([
             PgWireClient.buildParseMessage('', sql),
             PgWireClient.buildBindMessage('', '', params),
+            PgWireClient.buildExecuteMessage('', 0),
+            PgWireClient.buildSyncMessage()
+        ]);
+
+        this.socket.write(buf);
+        return this._collectUntilReadyForQuery();
+    }
+
+    /**
+     * Sends Parse/Bind(binary)/Execute/Sync and collects all responses until ReadyForQuery.
+     * Like sendExtendedQuery but with explicit format codes and binary parameter support.
+     * @param {string} sql - SQL with $N placeholders
+     * @param {number[]} paramOids - Parameter type OIDs for the Parse message
+     * @param {number[]} formatCodes - Per-parameter format codes (0=text, 1=binary)
+     * @param {(Buffer|string|null)[]} params - Parameter values
+     * @returns {Promise<object[]>} All response messages including Z
+     */
+    async sendExtendedQueryBinary(sql, paramOids, formatCodes, params) {
+        const buf = Buffer.concat([
+            PgWireClient.buildParseMessage('', sql, paramOids),
+            PgWireClient.buildBindMessageBinary('', '', formatCodes, params),
             PgWireClient.buildExecuteMessage('', 0),
             PgWireClient.buildSyncMessage()
         ]);
@@ -1363,6 +1441,319 @@ describe('PgWire Protocol Integration', () => {
             // Simple query again
             const simpleMsgs2 = await client.query('SELECT 30');
             expect(findMsg(simpleMsgs2, 'D').values[0]).toBe('30');
+
+            client.destroy();
+        });
+    });
+
+    describe('P1: Binary format parameters in Extended Query Protocol', () => {
+        test('Should deserialize INT4 binary parameter', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // 42 as 4-byte big-endian signed int
+            const buf = Buffer.alloc(4);
+            buf.writeInt32BE(42, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [23], [1], [buf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('42');
+
+            client.destroy();
+        });
+
+        test('Should deserialize INT2 binary parameter', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const buf = Buffer.alloc(2);
+            buf.writeInt16BE(7, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [21], [1], [buf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('7');
+
+            client.destroy();
+        });
+
+        test('Should deserialize INT8 binary parameter', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const buf = Buffer.alloc(8);
+            buf.writeBigInt64BE(9007199254740993n, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [20], [1], [buf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('9007199254740993');
+
+            client.destroy();
+        });
+
+        test('Should deserialize FLOAT4 binary parameter', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const buf = Buffer.alloc(4);
+            buf.writeFloatBE(3.140000104904175, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [700], [1], [buf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(parseFloat(dataRow.values[0])).toBeCloseTo(3.14, 1);
+
+            client.destroy();
+        });
+
+        test('Should deserialize FLOAT8 binary parameter', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const buf = Buffer.alloc(8);
+            buf.writeDoubleBE(3.141592653589793, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [701], [1], [buf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('3.141592653589793');
+
+            client.destroy();
+        });
+
+        test('Should deserialize BOOL binary parameter', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const trueBuf = Buffer.from([1]);
+            const falseBuf = Buffer.from([0]);
+
+            const msgsTrue = await client.sendExtendedQueryBinary(
+                'SELECT $1', [16], [1], [trueBuf]
+            );
+            expect(findMsg(msgsTrue, 'D').values[0]).toBe('t');
+
+            const msgsFalse = await client.sendExtendedQueryBinary(
+                'SELECT $1', [16], [1], [falseBuf]
+            );
+            expect(findMsg(msgsFalse, 'D').values[0]).toBe('f');
+
+            client.destroy();
+        });
+
+        test('Should deserialize TEXT binary parameter as UTF-8', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const textBuf = Buffer.from('hello world', 'utf8');
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [25], [1], [textBuf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('hello world');
+
+            client.destroy();
+        });
+
+        test('Should handle mixed format codes (binary and text params)', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // First param: binary INT4, second param: text string
+            const intBuf = Buffer.alloc(4);
+            intBuf.writeInt32BE(99, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1, $2',
+                [23, 25],
+                [1, 0],
+                [intBuf, 'hello']
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('99');
+            expect(dataRow.values[1]).toBe('hello');
+
+            client.destroy();
+        });
+
+        test('Should apply single format code to all parameters', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Single format code = 1 (binary) applies to both params
+            const int1 = Buffer.alloc(4);
+            int1.writeInt32BE(10, 0);
+            const int2 = Buffer.alloc(4);
+            int2.writeInt32BE(20, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1, $2',
+                [23, 23],
+                [1],
+                [int1, int2]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('10');
+            expect(dataRow.values[1]).toBe('20');
+
+            client.destroy();
+        });
+
+        test('Should handle NULL with binary format code', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [23], [1], [null]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBeNull();
+
+            client.destroy();
+        });
+
+        test('Should use binary INT4 parameter in a WHERE clause against a real table', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_bin_test (id INTEGER, name TEXT)');
+            await client.query("INSERT INTO pgwire_bin_test VALUES (1, 'Alice')");
+            await client.query("INSERT INTO pgwire_bin_test VALUES (2, 'Bob')");
+
+            const intBuf = Buffer.alloc(4);
+            intBuf.writeInt32BE(2, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT name FROM pgwire_bin_test WHERE id = $1',
+                [23], [1], [intBuf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('Bob');
+
+            await client.query('DROP TABLE pgwire_bin_test');
+            client.destroy();
+        });
+
+        test('Should handle negative INT4 binary parameter', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const buf = Buffer.alloc(4);
+            buf.writeInt32BE(-42, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [23], [1], [buf]
+            );
+
+            const dataRow = findMsg(msgs, 'D');
+            expect(dataRow).toBeDefined();
+            expect(dataRow.values[0]).toBe('-42');
+
+            client.destroy();
+        });
+
+        test('Should deserialize DATE, TIMESTAMP and TIMESTAMPTZ binary parameters', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Date: 9659 days since 2000-01-01 -> June 12, 2026
+            const dateBuf = Buffer.alloc(4);
+            dateBuf.writeInt32BE(9659, 0);
+
+            // Timestamp: 834580800000000 microseconds since 2000-01-01 -> 2026-06-12 12:00:00 UTC
+            const tsBuf = Buffer.alloc(8);
+            tsBuf.writeBigInt64BE(834580800000000n, 0);
+
+            // 1. DATE
+            const dateMsgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [1082], [1], [dateBuf]
+            );
+            const dateRow = findMsg(dateMsgs, 'D');
+            expect(dateRow).toBeDefined();
+            expect(dateRow.values[0]).toBe('2026-06-12');
+
+            // 2. TIMESTAMP
+            const tsMsgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [1114], [1], [tsBuf]
+            );
+            const tsRow = findMsg(tsMsgs, 'D');
+            expect(tsRow).toBeDefined();
+            expect(tsRow.values[0]).toBe('2026-06-12 12:00:00');
+
+            // 3. TIMESTAMPTZ (uses the new +00:00 suffix)
+            const tstzMsgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [1184], [1], [tsBuf]
+            );
+            const tstzRow = findMsg(tstzMsgs, 'D');
+            expect(tstzRow).toBeDefined();
+            expect(tstzRow.values[0]).toBe('2026-06-12 12:00:00+00:00');
+
+            client.destroy();
+        });
+
+        test('Should throw a protocol error when binary parameter has no type OID (OID = 0)', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const buf = Buffer.alloc(4);
+            buf.writeInt32BE(42, 0);
+
+            // OID = 0 (unspecified)
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [0], [1], [buf]
+            );
+
+            const errorMsg = findMsg(msgs, 'E');
+            expect(errorMsg).toBeDefined();
+            expect(errorMsg.errorFields.C).toBe('08P01');
+            expect(errorMsg.errorFields.M).toContain('uses binary format but has no type OID');
+
+            client.destroy();
+        });
+
+        test('Should throw an error when binary parameter has invalid length', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // INT4 (OID 23) expects 4 bytes, we send 2 bytes
+            const badBuf = Buffer.alloc(2);
+            badBuf.writeInt16BE(42, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [23], [1], [badBuf]
+            );
+
+            const errorMsg = findMsg(msgs, 'E');
+            expect(errorMsg).toBeDefined();
+            expect(errorMsg.errorFields.M).toContain('Invalid INT4 binary parameter: expected 4 bytes, got 2');
 
             client.destroy();
         });
