@@ -1679,6 +1679,84 @@ describe('PgWire Protocol Integration', () => {
 
             client.destroy();
         });
+
+        test('Should deserialize DATE, TIMESTAMP and TIMESTAMPTZ binary parameters', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Date: 9659 days since 2000-01-01 -> June 12, 2026
+            const dateBuf = Buffer.alloc(4);
+            dateBuf.writeInt32BE(9659, 0);
+
+            // Timestamp: 834580800000000 microseconds since 2000-01-01 -> 2026-06-12 12:00:00 UTC
+            const tsBuf = Buffer.alloc(8);
+            tsBuf.writeBigInt64BE(834580800000000n, 0);
+
+            // 1. DATE
+            const dateMsgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [1082], [1], [dateBuf]
+            );
+            const dateRow = findMsg(dateMsgs, 'D');
+            expect(dateRow).toBeDefined();
+            expect(dateRow.values[0]).toBe('2026-06-12');
+
+            // 2. TIMESTAMP
+            const tsMsgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [1114], [1], [tsBuf]
+            );
+            const tsRow = findMsg(tsMsgs, 'D');
+            expect(tsRow).toBeDefined();
+            expect(tsRow.values[0]).toBe('2026-06-12 12:00:00');
+
+            // 3. TIMESTAMPTZ (uses the new +00:00 suffix)
+            const tstzMsgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [1184], [1], [tsBuf]
+            );
+            const tstzRow = findMsg(tstzMsgs, 'D');
+            expect(tstzRow).toBeDefined();
+            expect(tstzRow.values[0]).toBe('2026-06-12 12:00:00+00:00');
+
+            client.destroy();
+        });
+
+        test('Should throw a protocol error when binary parameter has no type OID (OID = 0)', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const buf = Buffer.alloc(4);
+            buf.writeInt32BE(42, 0);
+
+            // OID = 0 (unspecified)
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [0], [1], [buf]
+            );
+
+            const errorMsg = findMsg(msgs, 'E');
+            expect(errorMsg).toBeDefined();
+            expect(errorMsg.errorFields.C).toBe('08P01');
+            expect(errorMsg.errorFields.M).toContain('uses binary format but has no type OID');
+
+            client.destroy();
+        });
+
+        test('Should throw an error when binary parameter has invalid length', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // INT4 (OID 23) expects 4 bytes, we send 2 bytes
+            const badBuf = Buffer.alloc(2);
+            badBuf.writeInt16BE(42, 0);
+
+            const msgs = await client.sendExtendedQueryBinary(
+                'SELECT $1', [23], [1], [badBuf]
+            );
+
+            const errorMsg = findMsg(msgs, 'E');
+            expect(errorMsg).toBeDefined();
+            expect(errorMsg.errorFields.M).toContain('Invalid INT4 binary parameter: expected 4 bytes, got 2');
+
+            client.destroy();
+        });
     });
 
     describe('PgWire Transaction Command Tags', () => {

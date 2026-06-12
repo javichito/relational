@@ -58,13 +58,28 @@ function readTimestamp(buf) {
 }
 
 /**
- * Converts a PostgreSQL binary TIMESTAMPTZ to ISO string with +00 suffix.
+ * Converts a PostgreSQL binary TIMESTAMPTZ to ISO string with +00:00 suffix.
  * PG stores timestamptz as UTC microseconds — identical wire format to timestamp.
  * @param {Buffer} buf - 8-byte buffer
- * @returns {string} "YYYY-MM-DD HH:MM:SS[.ssssss]+00"
+ * @returns {string} "YYYY-MM-DD HH:MM:SS[.ssssss]+00:00"
  */
 function readTimestampTz(buf) {
-    return readTimestamp(buf) + '+00';
+    return readTimestamp(buf) + '+00:00';
+}
+
+/**
+ * Validates that a binary parameter buffer has the expected byte length.
+ * @param {Buffer} buf - The parameter buffer
+ * @param {number} expected - Expected byte count
+ * @param {string} typeName - Human-readable type name for error messages
+ * @throws {Error} If buffer length doesn't match
+ */
+function assertLen(buf, expected, typeName) {
+    if (buf.length !== expected) {
+        throw new Error(
+            `Invalid ${typeName} binary parameter: expected ${expected} bytes, got ${buf.length}`
+        );
+    }
 }
 
 /**
@@ -74,36 +89,63 @@ function readTimestampTz(buf) {
  */
 const BINARY_DECODERS = new Map([
     // BOOL — 1 byte: 0 = false, 1 = true
-    [16,   (buf) => buf[0] === 0 ? 'f' : 't'],
+    [16,   (buf) => {
+        assertLen(buf, 1, 'BOOL');
+        return buf[0] === 0 ? 'f' : 't';
+    }],
 
     // INT2 — 2 bytes big-endian signed
-    [21,   (buf) => String(buf.readInt16BE(0))],
+    [21,   (buf) => {
+        assertLen(buf, 2, 'INT2');
+        return String(buf.readInt16BE(0));
+    }],
 
     // INT4 — 4 bytes big-endian signed
-    [23,   (buf) => String(buf.readInt32BE(0))],
+    [23,   (buf) => {
+        assertLen(buf, 4, 'INT4');
+        return String(buf.readInt32BE(0));
+    }],
 
     // INT8 — 8 bytes big-endian signed
-    [20,   (buf) => String(buf.readBigInt64BE(0))],
+    [20,   (buf) => {
+        assertLen(buf, 8, 'INT8');
+        return String(buf.readBigInt64BE(0));
+    }],
 
     // FLOAT4 — 4 bytes IEEE-754 big-endian
-    [700,  (buf) => String(buf.readFloatBE(0))],
+    [700,  (buf) => {
+        assertLen(buf, 4, 'FLOAT4');
+        return String(buf.readFloatBE(0));
+    }],
 
     // FLOAT8 — 8 bytes IEEE-754 big-endian
-    [701,  (buf) => String(buf.readDoubleBE(0))],
+    [701,  (buf) => {
+        assertLen(buf, 8, 'FLOAT8');
+        return String(buf.readDoubleBE(0));
+    }],
 
-    // TEXT / CHAR / VARCHAR — raw UTF-8
+    // TEXT / CHAR / VARCHAR — raw UTF-8 (variable length, no size check)
     [25,   (buf) => buf.toString('utf8')],
     [1042, (buf) => buf.toString('utf8')],
     [1043, (buf) => buf.toString('utf8')],
 
     // DATE — 4 bytes int32 (days since 2000-01-01)
-    [1082, readDate],
+    [1082, (buf) => {
+        assertLen(buf, 4, 'DATE');
+        return readDate(buf);
+    }],
 
     // TIMESTAMP — 8 bytes int64 (microseconds since 2000-01-01)
-    [1114, readTimestamp],
+    [1114, (buf) => {
+        assertLen(buf, 8, 'TIMESTAMP');
+        return readTimestamp(buf);
+    }],
 
-    // TIMESTAMPTZ — same wire format, output with +00 suffix
-    [1184, readTimestampTz],
+    // TIMESTAMPTZ — same wire format, output with +00:00 suffix
+    [1184, (buf) => {
+        assertLen(buf, 8, 'TIMESTAMPTZ');
+        return readTimestampTz(buf);
+    }],
 ]);
 
 /**

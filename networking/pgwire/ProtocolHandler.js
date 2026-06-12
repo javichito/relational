@@ -447,6 +447,14 @@ export class ProtocolHandler {
                     let paramValue;
                     if (fc === 1) {
                         const oid = stmt.paramOids?.[i] ?? 0;
+                        if (oid === 0) {
+                            const err = new Error(
+                                `Parameter $${i + 1} uses binary format but has no type OID; ` +
+                                'specify parameter types in the Parse message'
+                            );
+                            err.code = '08P01';
+                            throw err;
+                        }
                         paramValue = readBinaryParam(
                             payload.subarray(offset, offset + paramLen), oid
                         );
@@ -470,7 +478,8 @@ export class ProtocolHandler {
         } catch (err) {
             console.error('PGWire Bind error:', err.message);
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+            const errCode = err.code || 'XX000';
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
         }
     }
 
