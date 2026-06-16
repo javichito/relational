@@ -8,35 +8,22 @@ import { ConstraintDescriptor } from './ConstraintDescriptor.js';
  */
 export class SystemTables {
     /**
-     * List user tables.
+     * List user tables across all schemas.
      * @param {import('./Catalog.js').Catalog} catalog
-     * @param {boolean} [showSchemaName=false] - If true, returns schema_name and table_name. Otherwise, table_name only.
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static getTablesList(catalog, showSchemaName = false) {
+    static getTablesList(catalog) {
         const rows = [];
-        if (showSchemaName) {
-            for (const schemaName of catalog.listSchemas().sort()) {
-                for (const tableName of catalog.listTables(schemaName).sort()) {
-                    rows.push([schemaName, tableName]);
-                }
+        for (const schemaName of catalog.listSchemas().sort()) {
+            for (const tableName of catalog.listTables(schemaName).sort()) {
+                rows.push([schemaName, tableName]);
             }
-            return {
-                rows,
-                columnNames: ['schema_name', 'table_name'],
-                columnTypes: ['TEXT', 'TEXT']
-            };
-        } else {
-            // Default backward-compatible list from the default public schema
-            for (const tableName of catalog.listTables('public').sort()) {
-                rows.push([tableName]);
-            }
-            return {
-                rows,
-                columnNames: ['table_name'],
-                columnTypes: ['TEXT']
-            };
         }
+        return {
+            rows,
+            columnNames: ['schema_name', 'table_name'],
+            columnTypes: ['TEXT', 'TEXT']
+        };
     }
 
     /**

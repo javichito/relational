@@ -213,18 +213,22 @@ describe('Catalog Schema Unit Tests', () => {
 
         const view = catalog.getTablesView();
 
-        // Iteration via keys/values/entries should only return public tables
+        // Iteration via keys/values/entries should return qualified tables from all schemas
         const keys = [...view.keys()];
-        expect(keys).toContain('pub_table');
-        expect(keys).not.toContain('s1_table');
+        expect(keys).toContain('public.pub_table');
+        expect(keys).toContain('s1.s1_table');
 
         const values = [...view.values()];
         expect(values.map(t => t.name)).toContain('pub_table');
-        expect(values.map(t => t.name)).not.toContain('s1_table');
+        expect(values.map(t => t.name)).toContain('s1_table');
 
+        expect(view.has('public.pub_table')).toBe(true);
+        expect(view.has('s1.s1_table')).toBe(true);
+        expect(view.get('public.pub_table')).not.toBeNull();
+        expect(view.get('s1.s1_table')).not.toBeNull();
+        
+        // Unqualified lookup on view should fall back to public schema for compatibility
         expect(view.has('pub_table')).toBe(true);
-        expect(view.has('s1_table')).toBe(false);
         expect(view.get('pub_table')).not.toBeNull();
-        expect(view.get('s1_table')).toBeNull();
     });
 });

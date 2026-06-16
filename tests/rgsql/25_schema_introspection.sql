@@ -4,9 +4,9 @@
 CREATE TABLE t1(id INTEGER PRIMARY KEY);
 SHOW TABLES;
 --- returns:
-'t1'
+'public', 't1'
 --- with columns:
-table_name
+schema_name, table_name
 
 --- SHOW TABLES lists multiple tables sorted
 CREATE TABLE t1(id INTEGER PRIMARY KEY);
@@ -14,11 +14,11 @@ CREATE TABLE t2(id INTEGER PRIMARY KEY);
 CREATE TABLE t3(id INTEGER PRIMARY KEY);
 SHOW TABLES;
 --- returns:
-'t1'
-'t2'
-'t3'
+'public', 't1'
+'public', 't2'
+'public', 't3'
 --- with columns:
-table_name
+schema_name, table_name
 
 --- SHOW COLUMNS FROM a table with various column types
 CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);

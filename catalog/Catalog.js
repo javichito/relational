@@ -365,12 +365,11 @@ export class Catalog {
 
     // ==================== Table Operations ====================
 
-    /**
-     * Get table by name, resolving through default search path for backward compatibility.
-     * @param {string} name - Table name
-     * @returns {TableDescriptor|null}
-     */
     getTable(name) {
+        if (name.includes('.')) {
+            const [schema, table] = name.split('.');
+            return this.resolveTable(schema, table);
+        }
         const resolved = this.resolveTableBySearchPath(name, ['public']);
         return resolved ? resolved.table : null;
     }
@@ -589,12 +588,6 @@ export class Catalog {
         };
     }
 
-    /**
-     * Get a Map-compatible view for backward compatibility.
-     * Execution engine code can use tables.get(name), tables.has(name).
-     * Write operations should go through Catalog methods directly.
-     * @returns {Object} Map-like object
-     */
     getTablesView() {
         const catalog = this;
         return {
@@ -605,18 +598,30 @@ export class Catalog {
                 return catalog.hasTable(name);
             },
             keys() {
-                const schema = catalog.schemas.get('public');
-                const names = schema ? [...schema.tables.keys()] : [];
+                const names = [];
+                for (const schema of catalog.schemas.values()) {
+                    for (const tableName of schema.tables.keys()) {
+                        names.push(`${schema.name}.${tableName}`);
+                    }
+                }
                 return names[Symbol.iterator]();
             },
             values() {
-                const schema = catalog.schemas.get('public');
-                const vals = schema ? [...schema.tables.values()] : [];
+                const vals = [];
+                for (const schema of catalog.schemas.values()) {
+                    for (const table of schema.tables.values()) {
+                        vals.push(table);
+                    }
+                }
                 return vals[Symbol.iterator]();
             },
             entries() {
-                const schema = catalog.schemas.get('public');
-                const entries = schema ? [...schema.tables.entries()] : [];
+                const entries = [];
+                for (const schema of catalog.schemas.values()) {
+                    for (const [tableName, table] of schema.tables.entries()) {
+                        entries.push([`${schema.name}.${tableName}`, table]);
+                    }
+                }
                 return entries[Symbol.iterator]();
             },
             [Symbol.iterator]() {
