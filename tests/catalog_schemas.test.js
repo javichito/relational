@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Catalog, SchemaDescriptor, TableDescriptor, IndexDescriptor } from '../catalog/index.js';
+import { Catalog, SchemaDescriptor } from '../catalog/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, '../data_catalog_schema_test');

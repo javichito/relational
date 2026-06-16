@@ -304,6 +304,7 @@ export class Catalog {
 
         if (cascade) {
             for (const tableName of schema.tables.keys()) {
+                // eslint-disable-next-line no-await-in-loop
                 await this.dropTable(tableName, false, name);
             }
         }
