@@ -15,6 +15,16 @@ const MAX_STRING_BOUNDARY_LENGTH = 64;
 
 export { DEFAULT_NUM_BUCKETS, MAX_SAMPLE_SIZE, MAX_STRING_BOUNDARY_LENGTH };
 
+/**
+ * Format stats key to be schema-qualified. If tableName lacks a dot,
+ * defaults to public schema prefix for backward compatibility.
+ * @param {string} tableName - Table name
+ * @returns {string} Fully-qualified stats key
+ */
+function getStatsKey(tableName) {
+    return tableName.includes('.') ? tableName : `public.${tableName}`;
+}
+
 export class Statistics {
     constructor() {
         this._rowCounts = new Map();
@@ -25,47 +35,57 @@ export class Statistics {
     // ==================== Row Counts ====================
 
     /**
+     * Initialize row count for a table.
      * @param {string} tableName
      */
     initTable(tableName) {
-        if (!this._rowCounts.has(tableName)) {
-            this._rowCounts.set(tableName, 0);
+        const key = getStatsKey(tableName);
+        if (!this._rowCounts.has(key)) {
+            this._rowCounts.set(key, 0);
         }
     }
 
     /**
+     * Drop statistics for a table.
      * @param {string} tableName
      */
     dropTable(tableName) {
-        this._rowCounts.delete(tableName);
-        this._columnStats.delete(tableName);
+        const key = getStatsKey(tableName);
+        this._rowCounts.delete(key);
+        this._columnStats.delete(key);
     }
 
     /**
+     * Increment row count for a table.
      * @param {string} tableName
      * @param {number} n
      */
     increment(tableName, n) {
-        this._rowCounts.set(tableName, (this._rowCounts.get(tableName) ?? 0) + n);
+        const key = getStatsKey(tableName);
+        this._rowCounts.set(key, (this._rowCounts.get(key) ?? 0) + n);
     }
 
     // Floors at 0 — negative counts are nonsensical and indicate a bug upstream,
     // but clamping is safer than propagating a corrupt negative.
     /**
+     * Decrement row count for a table.
      * @param {string} tableName
      * @param {number} n
      */
     decrement(tableName, n) {
-        const current = this._rowCounts.get(tableName) ?? 0;
-        this._rowCounts.set(tableName, Math.max(0, current - n));
+        const key = getStatsKey(tableName);
+        const current = this._rowCounts.get(key) ?? 0;
+        this._rowCounts.set(key, Math.max(0, current - n));
     }
 
     /**
+     * Get row count for a table.
      * @param {string} tableName
      * @returns {number}
      */
     getRowCount(tableName) {
-        return this._rowCounts.get(tableName) ?? 0;
+        const key = getStatsKey(tableName);
+        return this._rowCounts.get(key) ?? 0;
     }
 
     /**
@@ -88,7 +108,8 @@ export class Statistics {
      */
     loadSnapshot(snapshot) {
         for (const [table, count] of Object.entries(snapshot)) {
-            this._rowCounts.set(table, count);
+            const key = table.includes('.') ? table : `public.${table}`;
+            this._rowCounts.set(key, count);
         }
     }
 
@@ -101,10 +122,11 @@ export class Statistics {
      * @param {{ nullFrac: number, nDistinct: number, histogram: Array<number|string> }} stats
      */
     setColumnStats(tableName, columnName, stats) {
-        if (!this._columnStats.has(tableName)) {
-            this._columnStats.set(tableName, new Map());
+        const key = getStatsKey(tableName);
+        if (!this._columnStats.has(key)) {
+            this._columnStats.set(key, new Map());
         }
-        this._columnStats.get(tableName).set(columnName, stats);
+        this._columnStats.get(key).set(columnName, stats);
     }
 
     /**
@@ -113,7 +135,8 @@ export class Statistics {
      * @returns {Map<string, { nullFrac: number, nDistinct: number, histogram: Array<number|string> }>}
      */
     getColumnStats(tableName) {
-        return this._columnStats.get(tableName) ?? new Map();
+        const key = getStatsKey(tableName);
+        return this._columnStats.get(key) ?? new Map();
     }
 
     /**
@@ -122,7 +145,8 @@ export class Statistics {
      * @param {string} tableName
      */
     clearColumnStats(tableName) {
-        this._columnStats.delete(tableName);
+        const key = getStatsKey(tableName);
+        this._columnStats.delete(key);
     }
 
     /**
@@ -150,6 +174,7 @@ export class Statistics {
      */
     loadColumnStatsSnapshot(snapshot) {
         for (const [table, columns] of Object.entries(snapshot)) {
+            const key = table.includes('.') ? table : `public.${table}`;
             const colMap = new Map();
             for (const [col, stats] of Object.entries(columns)) {
                 colMap.set(col, {
@@ -158,7 +183,7 @@ export class Statistics {
                     histogram: stats.histogram
                 });
             }
-            this._columnStats.set(table, colMap);
+            this._columnStats.set(key, colMap);
         }
     }
 }

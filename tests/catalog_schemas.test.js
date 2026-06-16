@@ -179,4 +179,52 @@ describe('Catalog Schema Unit Tests', () => {
 
         await catalogLegacy.close();
     });
+
+    test('Statistics do not collide across schemas for same-named tables', async () => {
+        await catalog.createSchema('s1');
+        await catalog.createSchema('s2');
+
+        await catalog.createTable('s1', 't1', [{ name: 'id', dataType: 'INTEGER' }]);
+        await catalog.createTable('s2', 't1', [{ name: 'id', dataType: 'INTEGER' }]);
+
+        // Initialize stats
+        catalog.stats.initTable('s1.t1');
+        catalog.stats.initTable('s2.t1');
+
+        catalog.stats.increment('s1.t1', 5);
+        catalog.stats.increment('s2.t1', 10);
+
+        // Stats should be distinct
+        expect(catalog.stats.getRowCount('s1.t1')).toBe(5);
+        expect(catalog.stats.getRowCount('s2.t1')).toBe(10);
+
+        // Drop s1.t1
+        await catalog.dropTable('t1', false, 's1');
+        
+        // stats of s2.t1 should still be present
+        expect(catalog.stats.getRowCount('s2.t1')).toBe(10);
+        expect(catalog.stats.getRowCount('s1.t1')).toBe(0);
+    });
+
+    test('Map-compatible getTablesView contract consistency', async () => {
+        await catalog.createSchema('s1');
+        await catalog.createTable('public', 'pub_table', [{ name: 'id', dataType: 'INTEGER' }]);
+        await catalog.createTable('s1', 's1_table', [{ name: 'id', dataType: 'INTEGER' }]);
+
+        const view = catalog.getTablesView();
+
+        // Iteration via keys/values/entries should only return public tables
+        const keys = [...view.keys()];
+        expect(keys).toContain('pub_table');
+        expect(keys).not.toContain('s1_table');
+
+        const values = [...view.values()];
+        expect(values.map(t => t.name)).toContain('pub_table');
+        expect(values.map(t => t.name)).not.toContain('s1_table');
+
+        expect(view.has('pub_table')).toBe(true);
+        expect(view.has('s1_table')).toBe(false);
+        expect(view.get('pub_table')).not.toBeNull();
+        expect(view.get('s1_table')).toBeNull();
+    });
 });

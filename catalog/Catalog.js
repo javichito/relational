@@ -116,7 +116,7 @@ export class Catalog {
                         for (const indexName of table.indexes.keys()) {
                             this.indexes.delete(indexName);
                         }
-                        this.stats.dropTable(table.name);
+                        this.stats.dropTable(`${edit.name}.${table.name}`);
                     }
                     this.schemas.delete(edit.name);
                 }
@@ -132,7 +132,7 @@ export class Catalog {
                 const columns = edit.columns.map(c => ColumnDescriptor.fromJSON(c));
                 const table = new TableDescriptor(edit.name, columns, edit.primaryKey, schemaName);
                 schema.tables.set(edit.name, table);
-                this.stats.initTable(edit.name);
+                this.stats.initTable(`${schemaName}.${edit.name}`);
                 break;
             }
             case 'DROP_TABLE': {
@@ -147,7 +147,7 @@ export class Catalog {
                         schema.tables.delete(edit.name);
                     }
                 }
-                this.stats.dropTable(edit.name);
+                this.stats.dropTable(`${schemaName}.${edit.name}`);
                 break;
             }
             case 'STATS_SNAPSHOT': {
@@ -605,30 +605,18 @@ export class Catalog {
                 return catalog.hasTable(name);
             },
             keys() {
-                const names = [];
-                for (const schema of catalog.schemas.values()) {
-                    for (const tableName of schema.tables.keys()) {
-                        names.push(tableName);
-                    }
-                }
+                const schema = catalog.schemas.get('public');
+                const names = schema ? [...schema.tables.keys()] : [];
                 return names[Symbol.iterator]();
             },
             values() {
-                const vals = [];
-                for (const schema of catalog.schemas.values()) {
-                    for (const table of schema.tables.values()) {
-                        vals.push(table);
-                    }
-                }
+                const schema = catalog.schemas.get('public');
+                const vals = schema ? [...schema.tables.values()] : [];
                 return vals[Symbol.iterator]();
             },
             entries() {
-                const entries = [];
-                for (const schema of catalog.schemas.values()) {
-                    for (const [tableName, table] of schema.tables.entries()) {
-                        entries.push([tableName, table]);
-                    }
-                }
+                const schema = catalog.schemas.get('public');
+                const entries = schema ? [...schema.tables.entries()] : [];
                 return entries[Symbol.iterator]();
             },
             [Symbol.iterator]() {
