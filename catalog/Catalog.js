@@ -32,7 +32,6 @@ export class Catalog {
         this.tables = this.getTablesView();
         this.indexes = new Map();
         this.pendingOps = new Map();  // Track incomplete DDL operations
-        this.migrations = new Set();
         this.stats = new Statistics();
         this._state = Catalog.State.CLOSED;
         this._manifestHandle = null;
@@ -197,10 +196,6 @@ export class Catalog {
             }
             case 'BEGIN_DROP_INDEX': {
                 this.pendingOps.set(edit.name, { type: 'DROP' });
-                break;
-            }
-            case 'KEY_MIGRATION_COMPLETE': {
-                this.migrations.add(edit.migration);
                 break;
             }
         }
@@ -560,31 +555,6 @@ export class Catalog {
             type: op.type,
             indexDef: op.indexDef
         }));
-    }
-
-    // ==================== Storage Migrations ====================
-
-    /**
-     * Check whether a storage migration has already been recorded in MANIFEST.
-     * @param {string} migrationId - Unique migration identifier
-     * @returns {boolean}
-     */
-    isMigrationComplete(migrationId) {
-        return this.migrations.has(migrationId);
-    }
-
-    /**
-     * Record completion of a storage migration in MANIFEST (idempotent).
-     * @param {string} migrationId - Unique migration identifier
-     * @returns {Promise<void>}
-     */
-    async markMigrationComplete(migrationId) {
-        if (this.migrations.has(migrationId)) {
-            return;
-        }
-        const edit = { type: 'KEY_MIGRATION_COMPLETE', migration: migrationId };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
     }
 
     // ==================== Introspection ====================

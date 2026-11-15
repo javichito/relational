@@ -11,7 +11,6 @@ import {
     parseRowKey,
     resolveSchemaAndName
 } from '../storage/lsm/keyUtils.js';
-import { migrateLegacyRowKeys, ROW_SCHEMA_MIGRATION_ID } from '../storage/lsm/keyMigration.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, '../data_storage_schema_test');
@@ -208,71 +207,6 @@ describe('Storage Layer Schema Namespacing (Phase 4)', () => {
                 }
                 await catalog.close();
                 await lsm.close();
-            }
-        });
-    });
-
-    describe('Legacy row key migration', () => {
-        test('migrates legacy keys in batches, records in MANIFEST, and is idempotent', async () => {
-            const lsm = new LSMTree(TEST_DIR);
-            await lsm.open();
-            const catalog = new Catalog(TEST_DIR);
-            await catalog.open();
-
-            try {
-                // Seed 120 legacy keys across both SSTable and MemTable, plus 1 already-namespaced key
-                for (let i = 0; i < 60; i++) {
-                    await lsm.put(`row:items:${String(i).padStart(4, '0')}`, [i, `item-${i}`]);
-                }
-                await lsm.checkpoint();
-
-                for (let i = 60; i < 120; i++) {
-                    await lsm.put(`row:items:${String(i).padStart(4, '0')}`, [i, `item-${i}`]);
-                }
-                await lsm.put('row:sales.orders:0001', [1, 'already-namespaced']);
-
-                expect(catalog.isMigrationComplete(ROW_SCHEMA_MIGRATION_ID)).toBe(false);
-
-                // First run with small batchSize to exercise multi-batch pagination
-                const res1 = await migrateLegacyRowKeys(lsm, catalog, { batchSize: 25 });
-                expect(res1).toEqual({ migratedCount: 120, skipped: false });
-                expect(catalog.isMigrationComplete(ROW_SCHEMA_MIGRATION_ID)).toBe(true);
-
-                // Verify old keys are gone and new keys exist
-                for (let i = 0; i < 120; i++) {
-                    const pk = String(i).padStart(4, '0');
-                    expect(await lsm.get(`row:items:${pk}`)).toBeNull();
-                    expect(await lsm.get(`row:public.items:${pk}`)).toEqual([i, `item-${i}`]);
-                }
-                // Namespaced key untouched
-                expect(await lsm.get('row:sales.orders:0001')).toEqual([1, 'already-namespaced']);
-
-                // Verify idempotency when forced
-                const resForced = await migrateLegacyRowKeys(lsm, catalog, { force: true });
-                expect(resForced).toEqual({ migratedCount: 0, skipped: false });
-
-                // Reopen catalog + LSM from disk: MANIFEST should skip migration immediately
-                await catalog.close();
-                await lsm.close();
-
-                const lsm2 = new LSMTree(TEST_DIR);
-                await lsm2.open();
-                const catalog2 = new Catalog(TEST_DIR);
-                await catalog2.open();
-
-                expect(catalog2.isMigrationComplete(ROW_SCHEMA_MIGRATION_ID)).toBe(true);
-                const res2 = await migrateLegacyRowKeys(lsm2, catalog2);
-                expect(res2).toEqual({ migratedCount: 0, skipped: true });
-                expect(await lsm2.get('row:public.items:0000')).toEqual([0, 'item-0']);
-                expect(await lsm2.get('row:public.items:0119')).toEqual([119, 'item-119']);
-
-                await catalog2.close();
-                await lsm2.close();
-            } finally {
-                if (catalog.state !== Catalog.State.CLOSED) {
-                    await catalog.close();
-                }
-                await lsm.close().catch(() => {});
             }
         });
     });

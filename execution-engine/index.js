@@ -18,7 +18,6 @@ import { SystemTables } from '../catalog/SystemTables.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
-import { migrateLegacyRowKeys } from '../storage/lsm/keyMigration.js';
 import { randomUUID } from 'crypto';
 
 
@@ -39,9 +38,6 @@ await lsm.open();
 // Initialize Catalog (replaces the old tables Map)
 const catalog = new Catalog(absoluteDataPath);
 await catalog.open();
-
-// One-time idempotent migration of legacy un-namespaced row keys
-await migrateLegacyRowKeys(lsm, catalog);
 
 // Backward-compatible view for code that uses tables.get()/has()
 const tables = catalog.getTablesView();
