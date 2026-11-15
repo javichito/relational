@@ -11,80 +11,110 @@ import ValidationError from "../../execution-engine/errors/ValidationError.js";
 export class BindingContext {
     constructor(parent = null) {
         this.parent = parent;
-        this.tables = new Map(); // alias -> TableDescriptor
+        // Store entries as an array so tables with the same name in different schemas can coexist in scope
+        this.tables = [];
     }
 
     /**
      * Register a table in the current scope.
      * @param {string} alias - The name to reference the table by (table name or alias)
      * @param {import('../../catalog/TableDescriptor.js').TableDescriptor} table - The table schema
+     * @param {string} [schemaName='public'] - Resolved schema name for the table
      */
-    registerTable(alias, table) {
+    registerTable(alias, table, schemaName = 'public') {
         const normalizedAlias = alias.toLowerCase();
-        if (this.tables.has(normalizedAlias)) {
+        const normalizedSchema = (schemaName || 'public').toLowerCase();
+        const duplicate = this.tables.some(
+            entry => entry.alias === normalizedAlias && entry.schema === normalizedSchema
+        );
+        if (duplicate) {
             throw new ValidationError(`Table name '${alias}' specified more than once`);
         }
-        this.tables.set(normalizedAlias, table);
+        this.tables.push({ alias: normalizedAlias, schema: normalizedSchema, table });
     }
 
     /**
-     * Resolve a table by name/alias.
-     * @param {string} name 
+     * Find matching table entries in the current scope by alias and optional schema.
+     * @param {string} name - Table name or alias
+     * @param {string|null} [schemaName=null] - Optional schema qualifier
+     * @returns {Array<{ alias: string, schema: string, table: import('../../catalog/TableDescriptor.js').TableDescriptor }>}
+     */
+    _findMatchingTables(name, schemaName = null) {
+        const normalizedName = name.toLowerCase();
+        const normalizedSchema = schemaName ? schemaName.toLowerCase() : null;
+        return this.tables.filter(
+            entry => entry.alias === normalizedName && (!normalizedSchema || entry.schema === normalizedSchema)
+        );
+    }
+
+    /**
+     * Resolve a table by name/alias and optional schema.
+     * @param {string} name - Table name or alias
+     * @param {string|null} [schemaName=null] - Optional schema qualifier
      * @returns {import('../../catalog/TableDescriptor.js').TableDescriptor|null}
      */
-    resolveTable(name) {
-        const normalizedName = name.toLowerCase();
-        if (this.tables.has(normalizedName)) {
-            return this.tables.get(normalizedName);
+    resolveTable(name, schemaName = null) {
+        const matches = this._findMatchingTables(name, schemaName);
+        if (matches.length > 1) {
+            throw new ValidationError(`Table reference '${name}' is ambiguous`);
         }
-        if (this.parent) {
-            if (typeof this.parent.resolveTable === 'function') {
-                return this.parent.resolveTable(name);
-            }
-            if (typeof this.parent.getTable === 'function') {
-                return this.parent.getTable(name);
-            }
+        if (matches.length === 1) {
+            return matches[0].table;
+        }
+        // Only delegate to parent when it is an enclosing BindingContext (subquery scope), not a Catalog
+        if (this.parent instanceof BindingContext) {
+            return this.parent.resolveTable(name, schemaName);
         }
         return null;
     }
 
     /**
      * Resolve a column reference.
-     * @param {string} columnName 
-     * @param {string|null} tableName - Optional table qualifier
-     * @returns {{ table: import('../../catalog/TableDescriptor.js').TableDescriptor, column: import('../../catalog/ColumnDescriptor.js').ColumnDescriptor }}
+     * @param {string} columnName - Column name
+     * @param {string|null} [tableName=null] - Optional table qualifier
+     * @param {string|null} [schemaName=null] - Optional schema qualifier
+     * @returns {{ table: import('../../catalog/TableDescriptor.js').TableDescriptor, column: import('../../catalog/ColumnDescriptor.js').ColumnDescriptor, alias: string, schema: string }}
      */
-    resolveColumn(columnName, tableName = null) {
+    resolveColumn(columnName, tableName = null, schemaName = null) {
         const normalizedColName = columnName.toLowerCase();
 
         if (tableName) {
-            const table = this.resolveTable(tableName);
-            if (!table) {
-                throw new ValidationError(`Unknown table: ${tableName}`);
+            const matches = this._findMatchingTables(tableName, schemaName);
+            if (matches.length > 1) {
+                throw new ValidationError(`Table reference '${tableName}' is ambiguous`);
             }
-            const column = table.columns.find(c => c.name.toLowerCase() === normalizedColName);
-            if (!column) {
-                throw new ValidationError(`Unknown column: ${columnName} in table ${tableName}`);
+            if (matches.length === 1) {
+                const { table, alias, schema } = matches[0];
+                const column = table.columns.find(c => c.name.toLowerCase() === normalizedColName);
+                if (!column) {
+                    const qualifiedTable = schemaName ? `${schemaName}.${tableName}` : tableName;
+                    throw new ValidationError(`Unknown column: ${columnName} in table ${qualifiedTable}`);
+                }
+                return { table, column, alias, schema };
             }
-            return { table, column, alias: tableName.toLowerCase() };
+            if (this.parent instanceof BindingContext) {
+                return this.parent.resolveColumn(columnName, tableName, schemaName);
+            }
+            const qualifiedTable = schemaName ? `${schemaName}.${tableName}` : tableName;
+            throw new ValidationError(`Unknown table: ${qualifiedTable}`);
         }
 
         // Unqualified lookup: search all tables in scope
         let match = null;
 
-        for (const [alias, table] of this.tables) {
+        for (const { alias, schema, table } of this.tables) {
             const column = table.columns.find(c => c.name.toLowerCase() === normalizedColName);
             if (column) {
                 if (match) {
                     throw new ValidationError(`Column reference '${columnName}' is ambiguous`);
                 }
-                match = { table, column, alias };
+                match = { table, column, alias, schema };
             }
         }
 
         if (match) return match;
 
-        if (this.parent && typeof this.parent.resolveColumn === 'function') {
+        if (this.parent instanceof BindingContext) {
             return this.parent.resolveColumn(columnName);
         }
 
@@ -92,28 +122,33 @@ export class BindingContext {
     }
 
     /**
-     * Get all columns in the current scope, optionally filtered by table alias.
+     * Get all columns in the current scope, optionally filtered by table alias and schema.
      * Used for SELECT * expansion.
-     * @param {string|null} targetTableAlias
-     * @returns {Array<{table: string, column: string, dataType: string}>}
+     * @param {string|null} [targetTableAlias=null] - Optional table alias or name
+     * @param {string|null} [targetSchemaName=null] - Optional schema qualifier
+     * @returns {Array<{table: string, schema: string, column: string, dataType: string}>}
      */
-    getAllColumns(targetTableAlias = null) {
+    getAllColumns(targetTableAlias = null, targetSchemaName = null) {
         const results = [];
 
         if (targetTableAlias) {
-            const normalizedAlias = targetTableAlias.toLowerCase();
-            const table = this.tables.get(normalizedAlias);
-
-            if (!table) {
-                if (this.parent && typeof this.parent.getAllColumns === 'function') {
-                    return this.parent.getAllColumns(targetTableAlias);
+            const matches = this._findMatchingTables(targetTableAlias, targetSchemaName);
+            if (matches.length > 1) {
+                throw new ValidationError(`Table reference '${targetTableAlias}' is ambiguous`);
+            }
+            if (matches.length === 0) {
+                if (this.parent instanceof BindingContext) {
+                    return this.parent.getAllColumns(targetTableAlias, targetSchemaName);
                 }
-                throw new ValidationError(`Unknown table: ${targetTableAlias}`);
+                const qualifiedTable = targetSchemaName ? `${targetSchemaName}.${targetTableAlias}` : targetTableAlias;
+                throw new ValidationError(`Unknown table: ${qualifiedTable}`);
             }
 
+            const { alias, schema, table } = matches[0];
             table.columns.forEach(col => {
                 results.push({
-                    table: normalizedAlias,
+                    table: alias,
+                    schema,
                     column: col.name,
                     dataType: col.dataType
                 });
@@ -122,10 +157,11 @@ export class BindingContext {
         }
 
         // All tables in the current scope
-        for (const [alias, table] of this.tables) {
+        for (const { alias, schema, table } of this.tables) {
             table.columns.forEach(col => {
                 results.push({
                     table: alias,
+                    schema,
                     column: col.name,
                     dataType: col.dataType
                 });
