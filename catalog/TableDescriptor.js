@@ -10,11 +10,13 @@ export class TableDescriptor {
      * @param {string} name - Table name
      * @param {ColumnDescriptor[]} columns - Column definitions
      * @param {string|null} primaryKey - Primary key column name
+     * @param {string} [schema='public'] - Schema name
      */
-    constructor(name, columns, primaryKey = null) {
+    constructor(name, columns, primaryKey = null, schema = 'public') {
         this.name = name;
         this.columns = columns;
         this.primaryKey = primaryKey;
+        this.schema = schema;
         this.indexes = new Map();
     }
 
@@ -58,7 +60,8 @@ export class TableDescriptor {
         return {
             name: this.name,
             columns: this.columns.map(c => c.toJSON()),
-            primaryKey: this.primaryKey
+            primaryKey: this.primaryKey,
+            schema: this.schema
         };
     }
 
@@ -69,6 +72,6 @@ export class TableDescriptor {
      */
     static fromJSON(json) {
         const columns = json.columns.map(c => ColumnDescriptor.fromJSON(c));
-        return new TableDescriptor(json.name, columns, json.primaryKey);
+        return new TableDescriptor(json.name, columns, json.primaryKey, json.schema ?? 'public');
     }
 }

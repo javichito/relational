@@ -8,27 +8,41 @@ import { ConstraintDescriptor } from './ConstraintDescriptor.js';
  */
 export class SystemTables {
     /**
-     * List all user tables.
+     * List user tables across all schemas.
      * @param {import('./Catalog.js').Catalog} catalog
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
     static getTablesList(catalog) {
-        const tableNames = catalog.listTables().sort();
+        const rows = [];
+        for (const schemaName of catalog.listSchemas().sort()) {
+            for (const tableName of catalog.listTables(schemaName).sort()) {
+                rows.push([schemaName, tableName]);
+            }
+        }
         return {
-            rows: tableNames.map(name => [name]),
-            columnNames: ['table_name'],
-            columnTypes: ['TEXT']
+            rows,
+            columnNames: ['schema_name', 'table_name'],
+            columnTypes: ['TEXT', 'TEXT']
         };
     }
 
     /**
      * List columns for a given table.
      * @param {import('./Catalog.js').Catalog} catalog
-     * @param {string} tableName
+     * @param {string} tableName - Table name, optionally schema-qualified (e.g. 'schema.table')
+     * @param {string} [schemaName='public'] - Default schema name
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static getColumnsList(catalog, tableName) {
-        const table = catalog.getTable(tableName);
+    static getColumnsList(catalog, tableName, schemaName = 'public') {
+        let schema = schemaName;
+        let tableOnly = tableName;
+        if (tableName.includes('.')) {
+            const parts = tableName.split('.');
+            schema = parts[0];
+            tableOnly = parts[1];
+        }
+
+        const table = catalog.resolveTable(schema, tableOnly);
         if (!table) return null;
 
         const rows = table.columns.map((col, idx) => [
@@ -49,16 +63,25 @@ export class SystemTables {
     /**
      * List indexes, optionally filtered by table.
      * @param {import('./Catalog.js').Catalog} catalog
-     * @param {string} [tableName] - Optional table name filter
+     * @param {string} [tableName] - Optional table name, optionally schema-qualified (e.g. 'schema.table')
+     * @param {string} [schemaName='public'] - Default schema name
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static getIndexesList(catalog, tableName = null) {
+    static getIndexesList(catalog, tableName = null, schemaName = 'public') {
         let indexes;
         if (tableName) {
-            const table = catalog.getTable(tableName);
+            let schema = schemaName;
+            let tableOnly = tableName;
+            if (tableName.includes('.')) {
+                const parts = tableName.split('.');
+                schema = parts[0];
+                tableOnly = parts[1];
+            }
+            const table = catalog.resolveTable(schema, tableOnly);
             if (!table) return null;
-            indexes = catalog.getIndexesForTable(tableName);
+            indexes = catalog.getIndexesForTable(tableOnly, schema);
         } else {
+            // If no table name is specified, list all indexes in the catalog
             indexes = [...catalog.indexes.values()];
         }
 
@@ -81,18 +104,28 @@ export class SystemTables {
     /**
      * List constraints, optionally filtered by table.
      * @param {import('./Catalog.js').Catalog} catalog
-     * @param {string} [tableName] - Optional table name filter
+     * @param {string} [tableName] - Optional table name, optionally schema-qualified (e.g. 'schema.table')
+     * @param {string} [schemaName='public'] - Default schema name
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static getConstraintsList(catalog, tableName = null) {
+    static getConstraintsList(catalog, tableName = null, schemaName = 'public') {
         let constraints = [];
         if (tableName) {
-            const table = catalog.getTable(tableName);
+            let schema = schemaName;
+            let tableOnly = tableName;
+            if (tableName.includes('.')) {
+                const parts = tableName.split('.');
+                schema = parts[0];
+                tableOnly = parts[1];
+            }
+            const table = catalog.resolveTable(schema, tableOnly);
             if (!table) return null;
             constraints = ConstraintDescriptor.deriveFromTable(table);
         } else {
-            for (const table of catalog.tables.values()) {
-                constraints.push(...ConstraintDescriptor.deriveFromTable(table));
+            for (const schema of catalog.schemas.values()) {
+                for (const table of schema.tables.values()) {
+                    constraints.push(...ConstraintDescriptor.deriveFromTable(table));
+                }
             }
         }
 
@@ -115,11 +148,20 @@ export class SystemTables {
     /**
      * Describe a table: combined columns, constraints, and indexes view.
      * @param {import('./Catalog.js').Catalog} catalog
-     * @param {string} tableName
+     * @param {string} tableName - Table name, optionally schema-qualified (e.g. 'schema.table')
+     * @param {string} [schemaName='public'] - Default schema name
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static describeTable(catalog, tableName) {
-        const table = catalog.getTable(tableName);
+    static describeTable(catalog, tableName, schemaName = 'public') {
+        let schema = schemaName;
+        let tableOnly = tableName;
+        if (tableName.includes('.')) {
+            const parts = tableName.split('.');
+            schema = parts[0];
+            tableOnly = parts[1];
+        }
+
+        const table = catalog.resolveTable(schema, tableOnly);
         if (!table) return null;
 
         const constraints = ConstraintDescriptor.deriveFromTable(table);
@@ -133,7 +175,7 @@ export class SystemTables {
             }
         }
 
-        const indexes = catalog.getIndexesForTable(tableName);
+        const indexes = catalog.getIndexesForTable(tableOnly, schema);
         const indexMap = new Map();
         for (const idx of indexes) {
             for (const col of idx.columns) {
@@ -160,6 +202,20 @@ export class SystemTables {
             rows,
             columnNames: ['column_name', 'data_type', 'is_not_null', 'constraints', 'indexes'],
             columnTypes: ['TEXT', 'TEXT', 'TEXT', 'TEXT', 'TEXT']
+        };
+    }
+
+    /**
+     * List all schemas in the catalog (for \dn equivalent).
+     * @param {import('./Catalog.js').Catalog} catalog
+     * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
+     */
+    static getSchemasList(catalog) {
+        const schemaNames = catalog.listSchemas().sort();
+        return {
+            rows: schemaNames.map(name => [name]),
+            columnNames: ['schema_name'],
+            columnTypes: ['TEXT']
         };
     }
 }

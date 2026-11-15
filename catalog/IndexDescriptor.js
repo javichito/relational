@@ -11,6 +11,7 @@ export class IndexDescriptor {
      * @param {string[]} def.columns - Indexed column names
      * @param {string[]} [def.includeColumns=[]] - INCLUDE columns (covering index)
      * @param {boolean} [def.unique=false] - UNIQUE constraint
+     * @param {string} [def.schema='public'] - Schema name
      */
     constructor(def) {
         this.name = def.name;
@@ -18,6 +19,7 @@ export class IndexDescriptor {
         this.columns = Object.freeze([...def.columns]);
         this.includeColumns = Object.freeze([...(def.includeColumns || [])]);
         this.unique = def.unique ?? false;
+        this.schema = def.schema ?? 'public';
         Object.freeze(this);
     }
 
@@ -27,7 +29,8 @@ export class IndexDescriptor {
             tableName: this.tableName,
             columns: [...this.columns],
             includeColumns: [...this.includeColumns],
-            unique: this.unique
+            unique: this.unique,
+            schema: this.schema
         };
     }
 
