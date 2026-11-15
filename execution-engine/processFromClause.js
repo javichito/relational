@@ -21,13 +21,15 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
     if (type === 'TABLE_REFERENCE' || type === 'BoundTable') {
         const tableName = fromNode.tableName || fromNode.table;
         const tableAlias = fromNode.alias;
+        const explicitSchema = fromNode.schema || fromNode.schemaName || null;
+        const lookupKey = explicitSchema ? `${explicitSchema}.${tableName}` : tableName;
 
-        if (!tables.has(tableName)) {
-            throw new ValidationError(`Table ${tableName} doesn't exist`);
+        if (!tables.has(lookupKey)) {
+            throw new ValidationError(`Table ${explicitSchema ? `${explicitSchema}.` : ''}${tableName} doesn't exist`);
         }
 
-        const table = tables.get(tableName);
-        const schemaName = table?.schema ?? 'public';
+        const table = tables.get(lookupKey);
+        const schemaName = explicitSchema ?? table?.schema ?? 'public';
 
         // Check if we can use index access
         if (indexAccess && indexAccess.index && indexAccess.index.indexDef.tableName === tableName) {
@@ -51,7 +53,7 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
             })();
 
             return {
-                columns: (fromNode.columns || table.columns).map(c => ({ ...c, tableName, tableAlias })),
+                columns: (fromNode.columns || table.columns).map(c => ({ ...c, schemaName, tableName, tableAlias })),
                 iterator: iterator,
                 usedIndex: indexAccess.index.indexDef.name
             };
@@ -71,7 +73,7 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
         })();
 
         return {
-            columns: (fromNode.columns || table.columns).map(c => ({ ...c, tableName, tableAlias })),
+            columns: (fromNode.columns || table.columns).map(c => ({ ...c, schemaName, tableName, tableAlias })),
             iterator: iterator
         };
     }

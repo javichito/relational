@@ -24,11 +24,17 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
         const matchedRightIndices = new Set();
         const joinNode = ctx.fromClause?.from || ctx.fromClause;
 
-        // Determine keys for combined row construction
-        const leftKey = joinNode?.left?.alias || joinNode?.left?.table || joinNode?.left?.tableName ||
-            leftChild.alias || leftChild.tableName;
-        const rightKey = joinNode?.right?.alias || joinNode?.right?.table || joinNode?.right?.tableName ||
-            rightChild.alias || rightChild.tableName;
+        // Determine keys for combined row construction; include schema when unaliased
+        // so cross-schema joins on same-named tables do not collide.
+        const makeRowKey = (node, child) => {
+            const alias = node?.alias || child?.alias;
+            if (alias) return alias;
+            const schema = node?.schema || child?.tableDescriptor?.schema;
+            const table = node?.table || node?.tableName || child?.tableName;
+            return schema ? `${schema}.${table}` : table;
+        };
+        const leftKey = makeRowKey(joinNode?.left, leftChild);
+        const rightKey = makeRowKey(joinNode?.right, rightChild);
 
         for await (const leftRow of leftChild.execute(ctx)) {
             let matchFound = false;

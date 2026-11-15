@@ -46,8 +46,10 @@ export function enumerateFilterScanPlans(
     matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, _classifyFn
 ) {
     const tableName = scanNode.tableName;
-    const rowCount = catalog.getRowCount(tableName);
-    const colStatsMap = catalog.getColumnStats(tableName);
+    const schemaName = scanNode.tableDescriptor?.schema ?? 'public';
+    const statsKey = `${schemaName}.${tableName}`;
+    const rowCount = catalog.getRowCount(statsKey);
+    const colStatsMap = catalog.getColumnStats(statsKey);
     const candidates = [];
 
     // Candidate 1: SeqScan + Filter (always available)
@@ -60,7 +62,7 @@ export function enumerateFilterScanPlans(
     if (!hasTopLevelOrFn(condition)) {
         const predicates = extractPredicatesFn(condition);
         if (predicates.length > 0) {
-            const indexes = catalog.getIndexesForTable(tableName);
+            const indexes = catalog.getIndexesForTable(tableName, schemaName);
             for (const indexDesc of (indexes || [])) {
                 const match = matchIndexFn(indexDesc, predicates, scanNode.tableDescriptor);
                 if (!match) continue;

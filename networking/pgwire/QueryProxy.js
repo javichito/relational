@@ -31,9 +31,14 @@ export class QueryProxy {
             }
 
             // PGWire compatibility: silently accept SET commands that drivers send
-            // during connection negotiation (e.g. SET extra_float_digits, SET client_encoding)
+            // during connection negotiation (e.g. SET extra_float_digits, SET client_encoding),
+            // while letting supported SET statements (such as SET search_path) execute normally.
             if (/^\s*SET\s+/i.test(query)) {
-                return callback(null, { status: 'ok', command: 'SET' });
+                try {
+                    parseSql(query);
+                } catch {
+                    return callback(null, { status: 'ok', command: 'SET' });
+                }
             }
 
             // PGWire compatibility: mock SHOW for session variables that ORMs query
@@ -78,6 +83,9 @@ export class QueryProxy {
                     'BEGIN_TRANSACTION': 'BEGIN',
                     'COMMIT_TRANSACTION': 'COMMIT',
                     'ROLLBACK_TRANSACTION': 'ROLLBACK',
+                    'CREATE_SCHEMA_STATEMENT': 'CREATE SCHEMA',
+                    'DROP_SCHEMA_STATEMENT': 'DROP SCHEMA',
+                    'SET_STATEMENT': 'SET',
                     'CREATE_TABLE_EXPRESSION': 'CREATE TABLE',
                     'DROP_TABLE_EXPRESSION': 'DROP TABLE',
                     'CREATE_INDEX_STATEMENT': 'CREATE INDEX',

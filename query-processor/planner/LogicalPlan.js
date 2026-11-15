@@ -119,11 +119,12 @@ export class LogicalInsert extends LogicalNode {
 }
 
 export class LogicalUpdate extends LogicalNode {
-    constructor(input, table, updates, returning) {
+    constructor(input, table, updates, returning, schema = 'public') {
         super('LogicalUpdate', [input]);
         this.table = table;
         this.updates = updates;
         this.returning = returning;
+        this.schema = schema ?? 'public';
     }
 
     toString() {
@@ -132,10 +133,11 @@ export class LogicalUpdate extends LogicalNode {
 }
 
 export class LogicalDelete extends LogicalNode {
-    constructor(input, table, returning) {
+    constructor(input, table, returning, schema = 'public') {
         super('LogicalDelete', [input]);
         this.table = table;
         this.returning = returning;
+        this.schema = schema ?? 'public';
     }
 
     toString() {

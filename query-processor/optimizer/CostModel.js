@@ -98,12 +98,14 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
 
     switch (physicalNode.type) {
         case 'PhysicalSeqScan': {
-            const rowCount = catalog.getRowCount(physicalNode.tableName);
+            const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
+            const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
             ownCost = estimateSeqScanCost(rowCount);
             break;
         }
         case 'PhysicalIndexScan': {
-            const rowCount = catalog.getRowCount(physicalNode.tableName);
+            const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
+            const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
             const selectivity = physicalNode.estimatedSelectivity || 0.1;
             ownCost = estimateIndexScanCost(rowCount, selectivity);
             break;
@@ -150,7 +152,8 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
 function _estimateInputRows(node, catalog) {
     if (!node) return 0;
     if (node.type === 'PhysicalSeqScan' || node.type === 'PhysicalIndexScan') {
-        return catalog.getRowCount(node.tableName);
+        const schemaName = node.tableDescriptor?.schema ?? 'public';
+        return catalog.getRowCount(`${schemaName}.${node.tableName}`);
     }
     // Filters reduce rows; conservative 33% passthrough
     if (node.type === 'PhysicalFilter') {

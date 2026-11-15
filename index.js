@@ -32,7 +32,7 @@ const server = net.createServer((socket) => {
                 });
 
                 if (!socket.session) {
-                    socket.session = { transaction: null };
+                    socket.session = { transaction: null, searchPath: ['public'] };
                 }
 
                 response = await executeSql(ast, socket.session);

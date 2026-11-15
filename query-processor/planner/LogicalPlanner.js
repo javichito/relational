@@ -99,7 +99,7 @@ export class LogicalPlanner {
             root = new LogicalFilter(root, node.where);
         }
 
-        return new LogicalUpdate(root, node.table, node.updates, node.returning);
+        return new LogicalUpdate(root, node.table, node.updates, node.returning, node.schema);
     }
 
     planDelete(node) {
@@ -113,7 +113,7 @@ export class LogicalPlanner {
             root = new LogicalFilter(root, node.where);
         }
 
-        return new LogicalDelete(root, node.table, node.returning);
+        return new LogicalDelete(root, node.table, node.returning, node.schema);
     }
 
     /**

@@ -1,14 +1,15 @@
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalDelete extends PhysicalNode {
-    constructor(input, tableName, returning) {
+    constructor(input, tableName, returning, schema = 'public') {
         super('PhysicalDelete', [input]);
         this.tableName = tableName;
         this.returning = returning;
+        this.schema = schema ?? 'public';
     }
 
     async *execute(ctx) {
-        const table = ctx.tables.get(this.tableName);
+        const table = ctx.tables.get(`${this.schema}.${this.tableName}`);
 
         const deletes = [];
         const pendingDeletes = [];
@@ -35,7 +36,7 @@ export class PhysicalDelete extends PhysicalNode {
                 for (const del of pendingDeletes) {
                     const { key, row, encodedPk } = del;
 
-                    const indexEntries = ctx.indexManager.buildDeleteEntriesGrouped(row, encodedPk, table, this.tableName);
+                    const indexEntries = ctx.indexManager.buildDeleteEntriesGrouped(row, encodedPk, table, this.tableName, this.schema);
                     for (const [indexName, entries] of indexEntries) {
                         if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
                         allIndexEntries.get(indexName).push(...entries);
@@ -51,12 +52,13 @@ export class PhysicalDelete extends PhysicalNode {
                 }
                 await ctx.unifiedWal.multiLSMBatch(lsmBatches);
             });
-            ctx.catalog.updateStats(this.tableName, -pendingDeletes.length);
+            ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -pendingDeletes.length);
         }
 
         if (ctx.session && ctx.session.transaction && deletes.length > 0) {
             ctx.session.transaction.writes.push({
                 type: 'DELETE',
+                schemaName: this.schema,
                 tableName: this.tableName,
                 deletes: deletes
             });

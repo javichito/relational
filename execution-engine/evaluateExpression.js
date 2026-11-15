@@ -146,10 +146,12 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
         if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
             const tableInfo = tableColumns[columnIndex];
-            const rowKey = tableInfo.tableAlias || tableInfo.tableName;
-            const tableData = tables.get(tableInfo.tableName);
+            const rowKey = tableInfo.tableAlias || (tableInfo.schemaName ? `${tableInfo.schemaName}.${tableInfo.tableName}` : tableInfo.tableName);
+            const lookupName = tableInfo.schemaName ? `${tableInfo.schemaName}.${tableInfo.tableName}` : tableInfo.tableName;
+            const tableData = tables.get(lookupName);
             const originalColumnIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === expression.value.toLowerCase());
-            return effectiveRow[rowKey][originalColumnIndex];
+            const rowArr = effectiveRow[rowKey] ?? effectiveRow[tableInfo.tableAlias || tableInfo.tableName];
+            return rowArr[originalColumnIndex];
         }
 
         return effectiveRow[columnIndex];
@@ -178,7 +180,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
 
         // Get the actual table data to find the column's index WITHIN that table
-        const tableData = tables.get(table.tableName);
+        const tableSchema = table.schema || table.schemaName;
+        const tableData = tables.get(tableSchema ? `${tableSchema}.${table.tableName}` : table.tableName);
         const columnIndexInTable = tableData.columns.findIndex(col =>
             col.name.toLowerCase() === expression.attribute.toLowerCase()
         );
@@ -209,7 +212,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         // Find matching column in tableColumns
         const columnIndex = tableColumns.findIndex(col =>
             col.name.toLowerCase() === columnName.toLowerCase() &&
-            (tableName ? (col.tableAlias === tableName || col.tableName === tableName) : true)
+            (tableName ? (col.tableAlias === tableName || col.tableName === tableName) : true) &&
+            (expression.schema ? col.schemaName === expression.schema : true)
         );
 
         if (columnIndex === -1) {
@@ -217,20 +221,25 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
 
         const effectiveRow = row.isGroup ? row.rows[0] : row;
+        const colDef = tableColumns[columnIndex];
+        const lookupTableData = (c) => tables.get(c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
+        const resolveRowKey = (c) => c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
 
         if (fromClause) {
             const isJoin = (fromClause.type === 'JOIN_CLAUSE' || fromClause.type === 'BoundJoin' ||
                 (fromClause.from && (fromClause.from.type === 'JOIN_CLAUSE' || fromClause.from.type === 'BoundJoin')));
 
             if (isJoin) {
-                const colDef = tableColumns[columnIndex];
-                const rowKey = colDef.tableAlias || colDef.tableName;
+                const rowKey = resolveRowKey(colDef);
+                const rowArr = effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow)
+                    ? (effectiveRow[rowKey] ?? effectiveRow[colDef.tableAlias || colDef.tableName])
+                    : null;
 
                 // If effectiveRow has the rowKey, it's a combined join row
-                if (effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow) && effectiveRow[rowKey]) {
-                    const tableData = tables.get(colDef.tableName);
+                if (rowArr) {
+                    const tableData = lookupTableData(colDef);
                     const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
-                    return effectiveRow[rowKey][relativeIndex];
+                    return rowArr[relativeIndex];
                 }
             }
         }
@@ -239,9 +248,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         if (fromClause && Array.isArray(effectiveRow)) {
             // Pushed down filters operate on flat table rows prior to materializing combined 
             // join rows, requiring resolution via table-specific relative indexing.
-            const colDef = tableColumns[columnIndex];
             if (colDef && colDef.tableName) {
-                const tableData = tables.get(colDef.tableName);
+                const tableData = lookupTableData(colDef);
                 if (tableData) {
                     const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
                     if (relativeIndex !== -1 && relativeIndex < effectiveRow.length) {
@@ -253,12 +261,12 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
         // Keyed-object rows from correlated subqueries: row is { tableAlias: [...], ... }
         if (effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow)) {
-            const colDef = tableColumns[columnIndex];
-            const rowKey = colDef.tableAlias || colDef.tableName;
-            if (effectiveRow[rowKey]) {
-                const tableData = tables.get(colDef.tableName);
+            const rowKey = resolveRowKey(colDef);
+            const rowArr = effectiveRow[rowKey] ?? effectiveRow[colDef.tableAlias || colDef.tableName];
+            if (rowArr) {
+                const tableData = lookupTableData(colDef);
                 const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
-                return effectiveRow[rowKey][relativeIndex];
+                return rowArr[relativeIndex];
             }
         }
 
@@ -610,11 +618,12 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
 
         const keyed = {};
         for (const col of cols) {
-            const key = col.tableAlias || col.tableName;
+            const key = col.tableAlias || (col.schemaName ? `${col.schemaName}.${col.tableName}` : col.tableName);
             if (key && !keyed[key]) {
-                const tableData = tables.get(col.tableName);
+                const lookupName = col.schemaName ? `${col.schemaName}.${col.tableName}` : col.tableName;
+                const tableData = tables.get(lookupName);
                 if (tableData) {
-                    const start = cols.findIndex(c => (c.tableAlias || c.tableName) === key);
+                    const start = cols.findIndex(c => (c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName)) === key);
                     keyed[key] = flatRow.slice(start, start + tableData.columns.length);
                 }
             }

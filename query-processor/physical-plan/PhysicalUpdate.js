@@ -5,15 +5,16 @@ import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalUpdate extends PhysicalNode {
-    constructor(input, tableName, updates, returning) {
+    constructor(input, tableName, updates, returning, schema = 'public') {
         super('PhysicalUpdate', [input]);
         this.tableName = tableName;
         this.updates = updates;
         this.returning = returning;
+        this.schema = schema ?? 'public';
     }
 
     async *execute(ctx) {
-        const table = ctx.tables.get(this.tableName);
+        const table = ctx.tables.get(`${this.schema}.${this.tableName}`);
         const pkColName = table?.primaryKey;
         const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
 
@@ -78,7 +79,7 @@ export class PhysicalUpdate extends PhysicalNode {
 
                 const pkDataType = table.columns[pkColIndex].dataType;
                 newEncodedPk = encodePrimaryKey(pkValue, pkDataType);
-                newKey = buildRowKey(this.tableName, newEncodedPk, table?.schema ?? 'public');
+                newKey = buildRowKey(this.tableName, newEncodedPk, this.schema);
             }
 
             if (ctx.session && ctx.session.transaction) {
@@ -106,12 +107,12 @@ export class PhysicalUpdate extends PhysicalNode {
                     const { key, newKey, row, newRow, encodedPk, newEncodedPk, pkWasUpdated, pkColName } = update;
 
                     // eslint-disable-next-line no-await-in-loop
-                    const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(newRow, table, this.tableName, encodedPk);
+                    const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(newRow, table, this.tableName, encodedPk, this.schema);
                     if (uniqueViolation.violated) {
                         throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
                     }
 
-                    const indexEntries = ctx.indexManager.buildUpdateEntriesGrouped(row, newRow, encodedPk, newEncodedPk, table, this.tableName);
+                    const indexEntries = ctx.indexManager.buildUpdateEntriesGrouped(row, newRow, encodedPk, newEncodedPk, table, this.tableName, this.schema);
                     for (const [indexName, entries] of indexEntries) {
                         if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
                         allIndexEntries.get(indexName).push(...entries);
@@ -142,6 +143,7 @@ export class PhysicalUpdate extends PhysicalNode {
         if (ctx.session && ctx.session.transaction && deletes.length > 0) {
             ctx.session.transaction.writes.push({
                 type: 'UPDATE',
+                schemaName: this.schema,
                 tableName: this.tableName,
                 updates: deletes
             });

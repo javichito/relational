@@ -81,20 +81,60 @@ import Mutex from '../utils/Mutex.js';
 import { Binder } from '../query-processor/binder/Binder.js';
 
 const commitMutex = new Mutex();
-const binder = new Binder(catalog);
 const planExecutor = new PlanExecutor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex);
 
-export default async (ast, session = null) => {
-    // Phase 1: Semantic Analysis (Binding)
-    let boundNode;
-    try {
-        boundNode = binder.bind(ast);
-    } catch (err) {
-        if (err instanceof ValidationError) throw err;
-        throw err;
+/**
+ * Resolve a table by explicit schema name or by searching the session's searchPath.
+ * @param {string|null|undefined} schemaName - Explicit schema name from AST
+ * @param {string} tableName - Table name
+ * @param {string[]} searchPath - Session search path
+ * @returns {{ schema: string, table: import('../catalog/TableDescriptor.js').TableDescriptor }|null}
+ */
+function resolveTableWithSchema(schemaName, tableName, searchPath) {
+    if (schemaName) {
+        const table = catalog.resolveTable(schemaName, tableName);
+        return table ? { schema: schemaName, table } : null;
     }
+    return catalog.resolveTableBySearchPath(tableName, searchPath);
+}
 
-    if (session && session.transaction && ['CREATE_TABLE_EXPRESSION', 'DROP_TABLE_EXPRESSION', 'CHECKPOINT_STATEMENT'].includes(ast.type)) {
+/**
+ * Delete all keys in the primary LSM within [startKey, endKey) in batches.
+ * @param {string} startKey - Inclusive start key
+ * @param {string} endKey - Exclusive end key
+ */
+async function deleteLsmKeysByRange(startKey, endKey) {
+    let deleteBatch = [];
+    const BATCH_SIZE = 1000;
+    for await (const entry of lsm.scan(startKey, endKey)) {
+        deleteBatch.push({ type: 'del', key: entry.key });
+        if (deleteBatch.length >= BATCH_SIZE) {
+            await lsm.batch(deleteBatch);
+            deleteBatch = [];
+        }
+    }
+    if (deleteBatch.length > 0) {
+        await lsm.batch(deleteBatch);
+    }
+}
+
+export default async (ast, session = null) => {
+    if (session && !session.searchPath) {
+        session.searchPath = ['public'];
+    }
+    const searchPath = session?.searchPath ?? ['public'];
+
+    // Phase 1: Semantic Analysis (Binding)
+    const binder = new Binder(catalog, searchPath);
+    const boundNode = binder.bind(ast);
+
+    if (session && session.transaction && [
+        'CREATE_SCHEMA_STATEMENT',
+        'DROP_SCHEMA_STATEMENT',
+        'CREATE_TABLE_EXPRESSION',
+        'DROP_TABLE_EXPRESSION',
+        'CHECKPOINT_STATEMENT'
+    ].includes(ast.type)) {
         throw new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
     }
 
@@ -117,9 +157,9 @@ export default async (ast, session = null) => {
             const allIndexEntries = new Map();
 
             for (const write of session.transaction.writes) {
+                const schemaName = write.schemaName ?? 'public';
                 if (write.type === 'INSERT') {
-                    const table = tables.get(write.tableName);
-                    const schemaName = table?.schema ?? 'public';
+                    const table = catalog.resolveTable(schemaName, write.tableName);
                     const pkColName = table?.primaryKey;
                     const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
 
@@ -149,7 +189,7 @@ export default async (ast, session = null) => {
 
                         // Check UNIQUE constraints on secondary indexes
                         // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, write.tableName);
+                        const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, write.tableName, null, schemaName);
                         if (uniqueViolation.violated) {
                             session.transaction = null;
                             throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
@@ -158,7 +198,7 @@ export default async (ast, session = null) => {
                         primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
 
                         // Build index entries for this row
-                        const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, write.tableName);
+                        const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, write.tableName, schemaName);
                         for (const [indexName, entries] of rowIndexEntries) {
                             if (!allIndexEntries.has(indexName)) {
                                 allIndexEntries.set(indexName, []);
@@ -167,7 +207,7 @@ export default async (ast, session = null) => {
                         }
                     }
                 } else if (write.type === 'UPDATE') {
-                    const table = tables.get(write.tableName);
+                    const table = catalog.resolveTable(schemaName, write.tableName);
                     const pkColName = table?.primaryKey;
                     const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
 
@@ -194,7 +234,7 @@ export default async (ast, session = null) => {
                             }
                             const pkDataType = table.columns[pkColIndex].dataType;
                             newEncodedPk = encodePrimaryKey(newPkValue, pkDataType);
-                            newKey = buildRowKey(write.tableName, newEncodedPk, table?.schema ?? 'public');
+                            newKey = buildRowKey(write.tableName, newEncodedPk, schemaName);
 
                             if (newKey !== update.key) {
                                 // eslint-disable-next-line no-await-in-loop
@@ -214,14 +254,14 @@ export default async (ast, session = null) => {
 
                         // Check UNIQUE constraints for the new row values
                         // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await indexManager.checkUniqueConstraints(update.newRow, table, write.tableName, oldEncodedPk);
+                        const uniqueViolation = await indexManager.checkUniqueConstraints(update.newRow, table, write.tableName, oldEncodedPk, schemaName);
                         if (uniqueViolation.violated) {
                             session.transaction = null;
                             throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
                         }
 
                         // Build index update entries (delete old + insert new)
-                        const rowIndexEntries = indexManager.buildUpdateEntriesGrouped(update.oldRow, update.newRow, oldEncodedPk, newEncodedPk, table, write.tableName);
+                        const rowIndexEntries = indexManager.buildUpdateEntriesGrouped(update.oldRow, update.newRow, oldEncodedPk, newEncodedPk, table, write.tableName, schemaName);
                         for (const [indexName, entries] of rowIndexEntries) {
                             if (!allIndexEntries.has(indexName)) {
                                 allIndexEntries.set(indexName, []);
@@ -230,7 +270,7 @@ export default async (ast, session = null) => {
                         }
                     }
                 } else if (write.type === 'DELETE') {
-                    const table = tables.get(write.tableName);
+                    const table = catalog.resolveTable(schemaName, write.tableName);
 
                     for (const del of write.deletes) {
                         // OCC Validation: ensure row hasn't changed since we read it
@@ -247,7 +287,7 @@ export default async (ast, session = null) => {
                         primaryEntries.push({ type: 'del', key: del.key });
 
                         // Build index delete entries
-                        const rowIndexEntries = indexManager.buildDeleteEntriesGrouped(del.oldRow, encodedPk, table, write.tableName);
+                        const rowIndexEntries = indexManager.buildDeleteEntriesGrouped(del.oldRow, encodedPk, table, write.tableName, schemaName);
                         for (const [indexName, entries] of rowIndexEntries) {
                             if (!allIndexEntries.has(indexName)) {
                                 allIndexEntries.set(indexName, []);
@@ -273,14 +313,15 @@ export default async (ast, session = null) => {
             // Update stats after the write is durable — counts changes per table
             const statDeltas = new Map();
             for (const write of session.transaction.writes) {
+                const qualifiedName = `${write.schemaName ?? 'public'}.${write.tableName}`;
                 if (write.type === 'INSERT') {
-                    statDeltas.set(write.tableName, (statDeltas.get(write.tableName) ?? 0) + write.rows.length);
+                    statDeltas.set(qualifiedName, (statDeltas.get(qualifiedName) ?? 0) + write.rows.length);
                 } else if (write.type === 'DELETE') {
-                    statDeltas.set(write.tableName, (statDeltas.get(write.tableName) ?? 0) - write.deletes.length);
+                    statDeltas.set(qualifiedName, (statDeltas.get(qualifiedName) ?? 0) - write.deletes.length);
                 }
             }
-            for (const [tableName, delta] of statDeltas) {
-                catalog.updateStats(tableName, delta);
+            for (const [qualifiedName, delta] of statDeltas) {
+                catalog.updateStats(qualifiedName, delta);
             }
 
             session.transaction = null;
@@ -296,45 +337,104 @@ export default async (ast, session = null) => {
         await catalog.flushStats();
         await lsm.checkpoint();
         return `{"status":"ok"}\0`;
+    } else if (ast.type === 'CREATE_SCHEMA_STATEMENT') {
+        if (ast.schemaName.startsWith('rel_')) {
+            throw new ValidationError(`Schema name cannot start with reserved prefix 'rel_'`);
+        }
+        if (catalog.getSchema(ast.schemaName)) {
+            if (ast.ifNotExists) {
+                return `{"status":"ok"}\0`;
+            }
+            throw new ValidationError(`Schema ${ast.schemaName} already exists`);
+        }
+        await catalog.createSchema(ast.schemaName);
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'DROP_SCHEMA_STATEMENT') {
+        const schema = catalog.getSchema(ast.schemaName);
+        if (!schema) {
+            if (ast.ifExists) {
+                return `{"status":"ok"}\0`;
+            }
+            throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`);
+        }
+        if (ast.schemaName.startsWith('rel_')) {
+            throw new ValidationError(`Cannot drop system schema ${ast.schemaName}`);
+        }
+        if (schema.tables.size > 0 && !ast.cascade) {
+            throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`);
+        }
+
+        const schemaIndexes = [];
+        for (const table of schema.tables.values()) {
+            for (const idx of table.indexes.values()) {
+                schemaIndexes.push(idx);
+            }
+        }
+
+        for (const idx of schemaIndexes) {
+            unifiedWal.unregister(`idx:${ast.schemaName}.${idx.name}`);
+        }
+
+        // Drop from catalog first for crash safety
+        await catalog.dropSchema(ast.schemaName, ast.cascade);
+
+        for (const idx of schemaIndexes) {
+            // eslint-disable-next-line no-await-in-loop
+            await indexManager.dropIndex(idx.name, true, ast.schemaName);
+        }
+
+        await deleteLsmKeysByRange(`row:${ast.schemaName}.`, `row:${ast.schemaName}.~`);
+        return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
-        if (catalog.hasTable(ast.tableName)) {
+        let targetSchema = ast.schemaName;
+        if (!targetSchema) {
+            targetSchema = searchPath.find(s => !s.startsWith('rel_') && catalog.getSchema(s));
+            if (!targetSchema) {
+                throw new ValidationError('No schema has been selected to create in');
+            }
+        }
+        if (!catalog.getSchema(targetSchema)) {
+            throw new ValidationError(`Schema ${targetSchema} doesn't exist`);
+        }
+        if (catalog.resolveTable(targetSchema, ast.tableName)) {
             throw new ValidationError(`Table ${ast.tableName} already exists`);
         }
         const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
-        await catalog.createTable(ast.tableName, columns);
+        await catalog.createTable(targetSchema, ast.tableName, columns);
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
-        if (catalog.hasTable(ast.tableName)) {
-            const table = catalog.getTable(ast.tableName);
-            const schemaName = table?.schema ?? 'public';
+        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        if (resolved) {
+            const { schema: schemaName } = resolved;
+            const tableIndexes = catalog.getIndexesForTable(ast.tableName, schemaName);
 
             // Drop from catalog first for crash safety: orphaned LSM data is
             // preferable to ghost tables (table exists but data is missing)
-            await catalog.dropTable(ast.tableName);
+            await catalog.dropTable(ast.tableName, ifExists, schemaName);
+
+            for (const idx of tableIndexes) {
+                unifiedWal.unregister(`idx:${schemaName}.${idx.name}`);
+                // eslint-disable-next-line no-await-in-loop
+                await indexManager.dropIndex(idx.name, true, schemaName);
+            }
 
             // Then clean up row data from LSM
-            let deleteBatch = [];
-            const BATCH_SIZE = 1000;
             const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
-            for await (const entry of lsm.scan(startKey, endKey)) {
-                deleteBatch.push({ type: 'del', key: entry.key });
-                if (deleteBatch.length >= BATCH_SIZE) {
-                    await lsm.batch(deleteBatch);
-                    deleteBatch = [];
-                }
-            }
-            if (deleteBatch.length > 0) await lsm.batch(deleteBatch);
+            await deleteLsmKeysByRange(startKey, endKey);
         } else if (!ifExists) {
-            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'INSERT_INTO_EXPRESSION' || (boundNode && boundNode.type === 'BoundInsert')) {
         const target = (boundNode && boundNode.type === 'BoundInsert') ? boundNode : ast;
         const tableName = target.table || target.tableName;
+        const schemaName = (boundNode && boundNode.type === 'BoundInsert')
+            ? boundNode.schema
+            : (ast.schemaName ?? 'public');
+        const table = catalog.resolveTable(schemaName, tableName);
 
-        if (tables.has(tableName)) {
-            const table = tables.get(tableName);
+        if (table) {
 
             let rows;
             if (boundNode && boundNode.type === 'BoundInsert') {
@@ -379,11 +479,12 @@ export default async (ast, session = null) => {
                 try {
                     if (pkColIndex >= 0) {
                         const pkDataType = table.columns[pkColIndex].dataType;
+                        const pkSetKey = `${schemaName}.${tableName}`;
                         // Get or create transaction-local Set for this table
-                        if (!session.transaction.pkSets.has(tableName)) {
-                            session.transaction.pkSets.set(tableName, new Set());
+                        if (!session.transaction.pkSets.has(pkSetKey)) {
+                            session.transaction.pkSets.set(pkSetKey, new Set());
                         }
-                        const txnPkSet = session.transaction.pkSets.get(tableName);
+                        const txnPkSet = session.transaction.pkSets.get(pkSetKey);
 
                         for (const row of rows) {
                             const pkValue = row[pkColIndex];
@@ -391,7 +492,7 @@ export default async (ast, session = null) => {
                                 throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
                             }
                             const encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            const storageKey = buildRowKey(ast.tableName, encodedPk, table?.schema ?? 'public');
+                            const storageKey = buildRowKey(tableName, encodedPk, schemaName);
 
                             // Check transaction-local Set first (catches duplicates within same txn)
                             if (txnPkSet.has(encodedPk)) {
@@ -410,7 +511,8 @@ export default async (ast, session = null) => {
 
                     session.transaction.writes.push({
                         type: 'INSERT',
-                        tableName: ast.tableName,
+                        schemaName,
+                        tableName,
                         rows: rows
                     });
                 } catch (e) {
@@ -441,7 +543,7 @@ export default async (ast, session = null) => {
                             // Type-specific encoding for storage efficiency
                             const pkDataType = table.columns[pkColIndex].dataType;
                             encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            key = buildRowKey(ast.tableName, encodedPk, table?.schema ?? 'public');
+                            key = buildRowKey(tableName, encodedPk, schemaName);
 
                             // Check batch-local Set first (catches duplicates within same INSERT)
                             if (batchPkSet.has(encodedPk)) {
@@ -456,12 +558,12 @@ export default async (ast, session = null) => {
                             batchPkSet.add(encodedPk);
                         } else {
                             encodedPk = randomUUID();
-                            key = buildRowKey(ast.tableName, encodedPk, table?.schema ?? 'public');
+                            key = buildRowKey(tableName, encodedPk, schemaName);
                         }
 
                         // Check UNIQUE constraints on secondary indexes
                         // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, ast.tableName);
+                        const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, tableName, null, schemaName);
                         if (uniqueViolation.violated) {
                             throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
                         }
@@ -469,7 +571,7 @@ export default async (ast, session = null) => {
                         primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
 
                         // Build index entries for this row
-                        const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, ast.tableName);
+                        const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, tableName, schemaName);
                         for (const [indexName, entries] of rowIndexEntries) {
                             if (!allIndexEntries.has(indexName)) {
                                 allIndexEntries.set(indexName, []);
@@ -485,11 +587,11 @@ export default async (ast, session = null) => {
                         lsmBatches.set(indexName, entries);
                     }
                     await unifiedWal.multiLSMBatch(lsmBatches);
-                    catalog.updateStats(ast.tableName, rows.length);
+                    catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
                 });
             }
         } else {
-            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+            throw new ValidationError(`Table ${tableName} doesn't exist`);
         }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'UPDATE_STATEMENT' || (boundNode && boundNode.type === 'BoundUpdate')) {
@@ -505,12 +607,15 @@ export default async (ast, session = null) => {
         }
         throw new ValidationError('DELETE statement was not bound');
     } else if (ast.type === 'CREATE_INDEX_STATEMENT') {
-        // Validate table exists
-        if (!tables.has(ast.tableName)) {
-            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) {
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
-        const table = tables.get(ast.tableName);
-        const schemaName = table?.schema ?? 'public';
+        const { schema: schemaName, table } = resolved;
+
+        if (catalog.hasIndex(ast.indexName)) {
+            throw new ValidationError(`Index ${ast.indexName} already exists`);
+        }
 
         // Build index definition from AST
         const indexDef = {
@@ -570,25 +675,62 @@ export default async (ast, session = null) => {
         await catalog.dropIndex(indexName, ifExists);
 
         return `{"status":"ok"}\0`;
+    } else if (ast.type === 'SET_STATEMENT') {
+        if (ast.variable !== 'search_path') {
+            throw new ValidationError(`Unsupported configuration parameter: ${ast.variable}`);
+        }
+        if (ast.isDefault) {
+            if (session) {
+                session.searchPath = ['public'];
+            }
+        } else {
+            for (const s of ast.schemas) {
+                if (!catalog.getSchema(s)) {
+                    throw new ValidationError(`Schema ${s} doesn't exist`);
+                }
+            }
+            if (session) {
+                session.searchPath = [...ast.schemas];
+            }
+        }
+        return `{"status":"ok"}\0`;
     } else if (ast.type === 'SHOW_STATEMENT') {
         let result;
         switch (ast.target) {
+            case 'SEARCH_PATH':
+                result = {
+                    rows: [[searchPath.join(', ')]],
+                    columnNames: ['search_path'],
+                    columnTypes: ['TEXT']
+                };
+                break;
             case 'TABLES':
                 result = SystemTables.getTablesList(catalog);
                 break;
             case 'COLUMNS': {
-                result = SystemTables.getColumnsList(catalog, ast.tableName);
-                if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+                const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+                if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                result = SystemTables.getColumnsList(catalog, ast.tableName, resolved.schema);
                 break;
             }
             case 'INDEXES': {
-                result = SystemTables.getIndexesList(catalog, ast.tableName);
-                if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+                if (ast.tableName) {
+                    const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                    result = SystemTables.getIndexesList(catalog, ast.tableName, resolved.schema);
+                } else {
+                    result = SystemTables.getIndexesList(catalog);
+                }
                 break;
             }
             case 'CONSTRAINTS': {
-                result = SystemTables.getConstraintsList(catalog, ast.tableName);
-                if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+                if (ast.tableName) {
+                    const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                    result = SystemTables.getConstraintsList(catalog, ast.tableName, resolved.schema);
+                } else {
+                    result = SystemTables.getConstraintsList(catalog);
+                }
                 break;
             }
             default:
@@ -603,19 +745,22 @@ export default async (ast, session = null) => {
         return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
     } else if (ast.type === 'SHOW_TABLE_STATS_STATEMENT') {
-        if (!catalog.hasTable(ast.tableName)) {
-            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) {
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
-        const rowCount = catalog.getRowCount(ast.tableName);
+        const rowCount = catalog.getRowCount(`${resolved.schema}.${ast.tableName}`);
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
 
     } else if (ast.type === 'ANALYZE_STATEMENT') {
-        if (!catalog.hasTable(ast.tableName)) {
-            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) {
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
 
-        const table = tables.get(ast.tableName);
-        const indexes = catalog.getIndexesForTable(ast.tableName);
+        const { schema: schemaName, table } = resolved;
+        const statsKey = `${schemaName}.${ast.tableName}`;
+        const indexes = catalog.getIndexesForTable(ast.tableName, schemaName);
 
         // Collect the set of columns that have indexes
         const indexedColNames = new Set();
@@ -626,16 +771,16 @@ export default async (ast, session = null) => {
         }
 
         // Reservoir sampling: collect at most MAX_SAMPLE_SIZE rows
-        const { startKey, endKey } = buildRowScanRange(ast.tableName, table?.schema ?? 'public');
+        const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
         const scanStream = lsm.scan(startKey, endKey);
         const { sample, totalCount } = await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
 
         // Reset the in-memory row count to the true count
-        const currentCount = catalog.getRowCount(ast.tableName);
-        catalog.updateStats(ast.tableName, totalCount - currentCount);
+        const currentCount = catalog.getRowCount(statsKey);
+        catalog.updateStats(statsKey, totalCount - currentCount);
 
         // Wipe previous column stats so dropped-index columns don't linger
-        catalog.stats.clearColumnStats(ast.tableName);
+        catalog.stats.clearColumnStats(statsKey);
 
         // Build per-column statistics for each indexed column
         for (const colName of indexedColNames) {
@@ -670,7 +815,7 @@ export default async (ast, session = null) => {
             const rawBoundaries = buildEquiDepthHistogram(values, DEFAULT_NUM_BUCKETS);
             const histogram = rawBoundaries.map(truncateBoundary);
 
-            catalog.stats.setColumnStats(ast.tableName, colName, {
+            catalog.stats.setColumnStats(statsKey, colName, {
                 nullFrac,
                 nDistinct,
                 histogram
@@ -680,10 +825,11 @@ export default async (ast, session = null) => {
         return `{"status":"ok"}\0`;
 
     } else if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
-        if (!catalog.hasTable(ast.tableName)) {
-            throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) {
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
-        const colStats = catalog.getColumnStats(ast.tableName);
+        const colStats = catalog.getColumnStats(`${resolved.schema}.${ast.tableName}`);
         const rows = [];
         for (const [colName, stats] of [...colStats].sort((a, b) => a[0].localeCompare(b[0]))) {
             rows.push([
@@ -703,8 +849,10 @@ export default async (ast, session = null) => {
         return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
     } else if (ast.type === 'DESCRIBE_STATEMENT') {
-        const result = SystemTables.describeTable(catalog, ast.tableName);
-        if (!result) throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
+        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+        const result = SystemTables.describeTable(catalog, ast.tableName, resolved.schema);
+        if (!result) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
 
         const rowsStr = result.rows.map(row =>
             '[' + row.map(v => v === null ? 'null' : JSON.stringify(v)).join(', ') + ']'
