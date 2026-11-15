@@ -1,6 +1,7 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { encodePrimaryKey, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
+import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalUpdate extends PhysicalNode {
@@ -77,7 +78,7 @@ export class PhysicalUpdate extends PhysicalNode {
 
                 const pkDataType = table.columns[pkColIndex].dataType;
                 newEncodedPk = encodePrimaryKey(pkValue, pkDataType);
-                newKey = `row:${this.tableName}:${newEncodedPk}`;
+                newKey = buildRowKey(this.tableName, newEncodedPk, table?.schema ?? 'public');
             }
 
             if (ctx.session && ctx.session.transaction) {

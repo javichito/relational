@@ -2,6 +2,7 @@ import ValidationError from "./errors/ValidationError.js";
 import getExpressionDataType from "./getExpressionDataType.js";
 import evaluateExpression from "./evaluateExpression.js";
 import { fromStorageRow } from "./ValueUtils.js";
+import { buildRowScanRange } from "../storage/lsm/keyUtils.js";
 
 /**
  * Process FROM clause and return an iterator over rows.
@@ -26,6 +27,7 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
         }
 
         const table = tables.get(tableName);
+        const schemaName = table?.schema ?? 'public';
 
         // Check if we can use index access
         if (indexAccess && indexAccess.index && indexAccess.index.indexDef.tableName === tableName) {
@@ -37,7 +39,8 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
                         indexAccess.value,
                         table,
                         tableName,
-                        lsm
+                        lsm,
+                        schemaName
                     )) {
                         yield fromStorageRow(row);
                     }
@@ -55,9 +58,10 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
         }
 
         // Default: full table scan
+        const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
         const iterator = (async function* () {
             try {
-                for await (const entry of lsm.scan(`row:${tableName}:`, `row:${tableName}:~`)) {
+                for await (const entry of lsm.scan(startKey, endKey)) {
                     yield fromStorageRow(entry.value);
                 }
             } catch (e) {

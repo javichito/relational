@@ -17,6 +17,8 @@ import { Catalog } from '../catalog/Catalog.js';
 import { SystemTables } from '../catalog/SystemTables.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
+import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
+import { migrateLegacyRowKeys } from '../storage/lsm/keyMigration.js';
 import { randomUUID } from 'crypto';
 
 
@@ -38,6 +40,9 @@ await lsm.open();
 const catalog = new Catalog(absoluteDataPath);
 await catalog.open();
 
+// One-time idempotent migration of legacy un-namespaced row keys
+await migrateLegacyRowKeys(lsm, catalog);
+
 // Backward-compatible view for code that uses tables.get()/has()
 const tables = catalog.getTablesView();
 
@@ -49,22 +54,26 @@ unifiedWal.register('primary', lsm);
 const indexManager = new IndexManager(absoluteDataPath);
 await indexManager.init(catalog.tables);
 for (const index of indexManager.getAllIndexes()) {
-    unifiedWal.register(`idx:${index.indexDef.name}`, index.lsm);
+    const idxSchema = index.indexDef.schema ?? 'public';
+    unifiedWal.register(`idx:${idxSchema}.${index.indexDef.name}`, index.lsm);
 }
 
 // Startup recovery: clean up incomplete DDL operations
 for (const pending of catalog.getPendingOps()) {
     if (pending.type === 'CREATE') {
         // Incomplete create: delete orphaned index files, clear pending
+        const idxSchema = pending.indexDef?.schema ?? 'public';
         // eslint-disable-next-line no-await-in-loop
-        await indexManager.cleanupOrphanedIndex(pending.name);
+        await indexManager.cleanupOrphanedIndex(pending.name, idxSchema);
         // eslint-disable-next-line no-await-in-loop
         await catalog.dropIndex(pending.name, true);
     } else if (pending.type === 'DROP') {
         // Incomplete drop: finish deletion
-        unifiedWal.unregister(`idx:${pending.name}`);
+        const existingIdx = catalog.getIndex(pending.name);
+        const idxSchema = existingIdx?.schema ?? 'public';
+        unifiedWal.unregister(`idx:${idxSchema}.${pending.name}`);
         // eslint-disable-next-line no-await-in-loop
-        await indexManager.dropIndex(pending.name, true);
+        await indexManager.dropIndex(pending.name, true, idxSchema);
         // eslint-disable-next-line no-await-in-loop
         await catalog.dropIndex(pending.name, true);
     }
@@ -114,6 +123,7 @@ export default async (ast, session = null) => {
             for (const write of session.transaction.writes) {
                 if (write.type === 'INSERT') {
                     const table = tables.get(write.tableName);
+                    const schemaName = table?.schema ?? 'public';
                     const pkColName = table?.primaryKey;
                     const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
 
@@ -128,7 +138,7 @@ export default async (ast, session = null) => {
                             }
                             const pkDataType = table.columns[pkColIndex].dataType;
                             encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            key = `row:${write.tableName}:${encodedPk}`;
+                            key = buildRowKey(write.tableName, encodedPk, schemaName);
                             // Check for duplicate PK at commit time
                             // eslint-disable-next-line no-await-in-loop
                             const existing = await lsm.get(key);
@@ -138,7 +148,7 @@ export default async (ast, session = null) => {
                             }
                         } else {
                             encodedPk = randomUUID();
-                            key = `row:${write.tableName}:${encodedPk}`;
+                            key = buildRowKey(write.tableName, encodedPk, schemaName);
                         }
 
                         // Check UNIQUE constraints on secondary indexes
@@ -188,7 +198,7 @@ export default async (ast, session = null) => {
                             }
                             const pkDataType = table.columns[pkColIndex].dataType;
                             newEncodedPk = encodePrimaryKey(newPkValue, pkDataType);
-                            newKey = `row:${write.tableName}:${newEncodedPk}`;
+                            newKey = buildRowKey(write.tableName, newEncodedPk, table?.schema ?? 'public');
 
                             if (newKey !== update.key) {
                                 // eslint-disable-next-line no-await-in-loop
@@ -300,6 +310,9 @@ export default async (ast, session = null) => {
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
         if (catalog.hasTable(ast.tableName)) {
+            const table = catalog.getTable(ast.tableName);
+            const schemaName = table?.schema ?? 'public';
+
             // Drop from catalog first for crash safety: orphaned LSM data is
             // preferable to ghost tables (table exists but data is missing)
             await catalog.dropTable(ast.tableName);
@@ -307,7 +320,8 @@ export default async (ast, session = null) => {
             // Then clean up row data from LSM
             let deleteBatch = [];
             const BATCH_SIZE = 1000;
-            for await (const entry of lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`)) {
+            const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
+            for await (const entry of lsm.scan(startKey, endKey)) {
                 deleteBatch.push({ type: 'del', key: entry.key });
                 if (deleteBatch.length >= BATCH_SIZE) {
                     await lsm.batch(deleteBatch);
@@ -381,7 +395,7 @@ export default async (ast, session = null) => {
                                 throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
                             }
                             const encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            const storageKey = `row:${ast.tableName}:${encodedPk}`;
+                            const storageKey = buildRowKey(ast.tableName, encodedPk, table?.schema ?? 'public');
 
                             // Check transaction-local Set first (catches duplicates within same txn)
                             if (txnPkSet.has(encodedPk)) {
@@ -431,7 +445,7 @@ export default async (ast, session = null) => {
                             // Type-specific encoding for storage efficiency
                             const pkDataType = table.columns[pkColIndex].dataType;
                             encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            key = `row:${ast.tableName}:${encodedPk}`;
+                            key = buildRowKey(ast.tableName, encodedPk, table?.schema ?? 'public');
 
                             // Check batch-local Set first (catches duplicates within same INSERT)
                             if (batchPkSet.has(encodedPk)) {
@@ -446,7 +460,7 @@ export default async (ast, session = null) => {
                             batchPkSet.add(encodedPk);
                         } else {
                             encodedPk = randomUUID();
-                            key = `row:${ast.tableName}:${encodedPk}`;
+                            key = buildRowKey(ast.tableName, encodedPk, table?.schema ?? 'public');
                         }
 
                         // Check UNIQUE constraints on secondary indexes
@@ -500,11 +514,13 @@ export default async (ast, session = null) => {
             throw new ValidationError(`Table ${ast.tableName} doesn't exist`);
         }
         const table = tables.get(ast.tableName);
+        const schemaName = table?.schema ?? 'public';
 
         // Build index definition from AST
         const indexDef = {
             name: ast.indexName,
             tableName: ast.tableName,
+            schema: schemaName,
             columns: ast.columns,
             includeColumns: ast.includeColumns || [],
             unique: ast.unique || false
@@ -518,13 +534,13 @@ export default async (ast, session = null) => {
             const index = await indexManager.createIndex(indexDef, table, lsm);
 
             // Register with UnifiedWal for atomic writes
-            unifiedWal.register(`idx:${indexDef.name}`, index.lsm);
+            unifiedWal.register(`idx:${schemaName}.${indexDef.name}`, index.lsm);
 
             // Persist to catalog (clears pending)
             await catalog.createIndex(indexDef);
         } catch (err) {
             // Cleanup orphaned index files and catalog pending marker
-            await indexManager.cleanupOrphanedIndex(indexDef.name);
+            await indexManager.cleanupOrphanedIndex(indexDef.name, schemaName);
             await catalog.dropIndex(indexDef.name, true);
             throw err;
         }
@@ -542,14 +558,17 @@ export default async (ast, session = null) => {
             return `{"status":"ok"}\0`;
         }
 
+        const existingIndex = catalog.getIndex(indexName);
+        const schemaName = existingIndex?.schema ?? 'public';
+
         // Mark pending for crash recovery - ensures drop completes on restart
         await catalog.markIndexPending(indexName, 'DROP');
 
         // Unregister from UnifiedWal first (prevent new writes)
-        unifiedWal.unregister(`idx:${indexName}`);
+        unifiedWal.unregister(`idx:${schemaName}.${indexName}`);
 
         // Drop from IndexManager (closes LSM, cleans up files)
-        await indexManager.dropIndex(indexName, ifExists);
+        await indexManager.dropIndex(indexName, ifExists, schemaName);
 
         // Drop from catalog (clears pending)
         await catalog.dropIndex(indexName, ifExists);
@@ -611,7 +630,8 @@ export default async (ast, session = null) => {
         }
 
         // Reservoir sampling: collect at most MAX_SAMPLE_SIZE rows
-        const scanStream = lsm.scan(`row:${ast.tableName}:`, `row:${ast.tableName}:~`);
+        const { startKey, endKey } = buildRowScanRange(ast.tableName, table?.schema ?? 'public');
+        const scanStream = lsm.scan(startKey, endKey);
         const { sample, totalCount } = await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
 
         // Reset the in-memory row count to the true count
