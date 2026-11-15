@@ -41,7 +41,7 @@ validation_error
 
 --- returns a validation error when there are more qualifiers than expected
 CREATE TABLE t1(a INTEGER);
-SELECT t1.a.z FROM t1;
+SELECT db.t1.a.z FROM t1;
 --- returns error:
 parsing_error
 
