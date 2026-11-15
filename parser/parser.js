@@ -353,10 +353,27 @@ export default class Parser {
         };
     }
 
-    parseFromTable() {
-        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+    /**
+     * Parses an optional schema-qualified table identifier (`[schema.]table`).
+     * @returns {{ schemaName: string | null, tableName: string }} Parsed schema and table names.
+     */
+    parseQualifiedTableName() {
+        const firstIdentifier = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        if (this.currentToken.type === TOKEN_TYPES.DOT) {
+            this.eat(TOKEN_TYPES.DOT);
             const tableName = this.currentToken.value;
             this.eat(TOKEN_TYPES.IDENTIFIER);
+            return { schemaName: firstIdentifier, tableName };
+        }
+
+        return { schemaName: null, tableName: firstIdentifier };
+    }
+
+    parseFromTable() {
+        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+            const { schemaName, tableName } = this.parseQualifiedTableName();
             let alias = null;
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
                 this.eat(TOKEN_TYPES.KEYWORD);
@@ -368,6 +385,7 @@ export default class Parser {
             }
             return {
                 type: 'TABLE_REFERENCE',
+                schemaName,
                 tableName,
                 alias
             };
@@ -844,7 +862,50 @@ export default class Parser {
             return this.parseCreateIndexStatement(isUnique);
         }
 
-        throw new Error(`Expected 'TABLE' or 'INDEX' but got ${this.currentToken.value}`);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SCHEMA') {
+            if (isUnique) {
+                throw new Error("Parser error: UNIQUE cannot be used with CREATE SCHEMA");
+            }
+            return this.parseCreateSchemaStatement();
+        }
+
+        throw new Error(`Expected 'TABLE', 'INDEX', or 'SCHEMA' but got ${this.currentToken.value}`);
+    }
+
+    /**
+     * Parses CREATE SCHEMA statement.
+     * Syntax: CREATE SCHEMA [IF NOT EXISTS] schema_name;
+     * @returns {Object} AST node for CREATE_SCHEMA_STATEMENT
+     */
+    parseCreateSchemaStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT SCHEMA
+
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD); // IF
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'NOT') {
+                throw new Error("Parser error: Expected 'NOT' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // NOT
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+            ifNotExists = true;
+        }
+
+        const schemaName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'CREATE_SCHEMA_STATEMENT',
+            schemaName,
+            ifNotExists
+        };
     }
 
     /**
@@ -864,8 +925,7 @@ export default class Parser {
         }
         this.eat(TOKEN_TYPES.KEYWORD); // EAT ON
 
-        const tableName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const { schemaName, tableName } = this.parseQualifiedTableName();
 
         // Parse indexed columns: (col1, col2, ...)
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
@@ -901,6 +961,7 @@ export default class Parser {
         return {
             type: 'CREATE_INDEX_STATEMENT',
             indexName,
+            schemaName,
             tableName,
             unique: isUnique,
             columns,
@@ -1026,8 +1087,7 @@ export default class Parser {
 
     parseCreateTableStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
-        const tableName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const { schemaName, tableName } = this.parseQualifiedTableName();
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
 
         const columns = new Set();
@@ -1112,6 +1172,7 @@ export default class Parser {
         return {
             type: 'CREATE_TABLE_EXPRESSION',
             expressions,
+            schemaName,
             tableName
         };
     }
@@ -1131,8 +1192,7 @@ export default class Parser {
                 });
             }
 
-            const tableName = this.currentToken.value;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const { schemaName, tableName } = this.parseQualifiedTableName();
 
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
@@ -1141,6 +1201,7 @@ export default class Parser {
             return {
                 type: 'DROP_TABLE_EXPRESSION',
                 expressions,
+                schemaName,
                 tableName
             };
         }
@@ -1169,7 +1230,46 @@ export default class Parser {
             };
         }
 
-        throw new Error(`Expected 'TABLE' or 'INDEX' but got ${this.currentToken.value}`);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SCHEMA') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT SCHEMA
+
+            let ifExists = false;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                    throw new Error("Parser error: Expected 'EXISTS' after 'IF'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifExists = true;
+            }
+
+            const schemaName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+
+            let cascade = false;
+            if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'cascade') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CASCADE')) {
+                this.eat(this.currentToken.type);
+                cascade = true;
+            } else if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'restrict') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RESTRICT')) {
+                this.eat(this.currentToken.type);
+                cascade = false;
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'DROP_SCHEMA_STATEMENT',
+                schemaName,
+                ifExists,
+                cascade
+            };
+        }
+
+        throw new Error(`Expected 'TABLE', 'INDEX', or 'SCHEMA' but got ${this.currentToken.value}`);
     }
 
     parseInsertStatement() {
@@ -1185,8 +1285,7 @@ export default class Parser {
     // INSERT INTO identifier [(col1, col2, ...)] VALUES(1), (2)?;
     parseInsertIntoStatement() {
         this.eat(TOKEN_TYPES.KEYWORD);// EAT INTO
-        const tableName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const { schemaName, tableName } = this.parseQualifiedTableName();
 
         let columns = null;
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
@@ -1224,6 +1323,7 @@ export default class Parser {
             type: 'INSERT_INTO_EXPRESSION',
             columns,
             expressions,
+            schemaName,
             tableName
         };
     }
@@ -1298,6 +1398,7 @@ export default class Parser {
         return {
             type: 'UPDATE_STATEMENT',
             table,
+            schemaName: table.schemaName,
             updates,
             from, // can be null
             where, // can be null
@@ -1382,6 +1483,7 @@ export default class Parser {
         return {
             type: 'DELETE_STATEMENT',
             table,
+            schemaName: table.schemaName,
             using,
             where,
             returning
@@ -1420,6 +1522,14 @@ export default class Parser {
 
         const target = this.currentToken.value;
 
+        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && target === 'search_path') {
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'SEARCH_PATH' };
+        }
+
         if (target === 'TABLES') {
             this.eat(TOKEN_TYPES.KEYWORD);
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
@@ -1434,12 +1544,11 @@ export default class Parser {
                 throw new Error(`Parse error: Expected FROM after ${target}`);
             }
             this.eat(TOKEN_TYPES.KEYWORD); // FROM
-            const tableName = this.currentToken.value;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const { schemaName, tableName } = this.parseQualifiedTableName();
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }
-            return { type: 'SHOW_STATEMENT', target, tableName };
+            return { type: 'SHOW_STATEMENT', target, schemaName, tableName };
         }
 
         if (target === 'COLUMN') {
@@ -1448,12 +1557,11 @@ export default class Parser {
                 throw new Error(`Parse error: Expected STATS after SHOW COLUMN, but got ${this.currentToken.value}`);
             }
             this.eat(TOKEN_TYPES.KEYWORD); // STATS
-            const tableName = this.currentToken.value;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const { schemaName, tableName } = this.parseQualifiedTableName();
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }
-            return { type: 'SHOW_COLUMN_STATS_STATEMENT', tableName };
+            return { type: 'SHOW_COLUMN_STATS_STATEMENT', schemaName, tableName };
         }
 
         if (target === 'TABLE') {
@@ -1462,25 +1570,23 @@ export default class Parser {
                 throw new Error(`Parse error: Expected STATS after SHOW TABLE, but got ${this.currentToken.value}`);
             }
             this.eat(TOKEN_TYPES.KEYWORD); // STATS
-            const tableName = this.currentToken.value;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const { schemaName, tableName } = this.parseQualifiedTableName();
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }
-            return { type: 'SHOW_TABLE_STATS_STATEMENT', tableName };
+            return { type: 'SHOW_TABLE_STATS_STATEMENT', schemaName, tableName };
         }
 
-        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, CONSTRAINTS, COLUMN STATS, or TABLE STATS after SHOW, but got ${target}`);
+        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, CONSTRAINTS, COLUMN STATS, TABLE STATS, or search_path after SHOW, but got ${target}`);
     }
 
     parseDescribeStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // DESCRIBE
-        const tableName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const { schemaName, tableName } = this.parseQualifiedTableName();
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
-        return { type: 'DESCRIBE_STATEMENT', tableName };
+        return { type: 'DESCRIBE_STATEMENT', schemaName, tableName };
     }
 
     parseExplainStatement() {
@@ -1508,12 +1614,66 @@ export default class Parser {
 
     parseAnalyzeStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // ANALYZE
-        const tableName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const { schemaName, tableName } = this.parseQualifiedTableName();
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
-        return { type: 'ANALYZE_STATEMENT', tableName };
+        return { type: 'ANALYZE_STATEMENT', schemaName, tableName };
+    }
+
+    /**
+     * Parses SET session variable statement.
+     * Syntax: SET variable_name (TO | =) (DEFAULT | value1, value2, ...);
+     * @returns {Object} AST node for SET_STATEMENT
+     */
+    parseSetStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT SET
+
+        const variable = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        const isTo = (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'to') ||
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TO');
+        const isEqual = this.currentToken.type === TOKEN_TYPES.EQUAL;
+
+        if (!isTo && !isEqual) {
+            throw new Error(`Parse error: Expected 'TO' or '=' after SET ${variable}, but got ${this.currentToken.value}`);
+        }
+        this.eat(this.currentToken.type);
+
+        let isDefault = false;
+        let schemas = null;
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            isDefault = true;
+        } else {
+            const parseSchemaItem = () => {
+                if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER || this.currentToken.type === TOKEN_TYPES.STRING) {
+                    const name = this.currentToken.value;
+                    this.eat(this.currentToken.type);
+                    return name;
+                }
+                throw new Error(`Parse error: Expected schema name in SET ${variable}, but got ${this.currentToken.value}`);
+            };
+
+            schemas = [parseSchemaItem()];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                schemas.push(parseSchemaItem());
+            }
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'SET_STATEMENT',
+            variable,
+            schemas,
+            isDefault
+        };
     }
 
     parse() {
@@ -1553,6 +1713,8 @@ export default class Parser {
             ast = this.parseDescribeStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ANALYZE') {
             ast = this.parseAnalyzeStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SET') {
+            ast = this.parseSetStatement();
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }
