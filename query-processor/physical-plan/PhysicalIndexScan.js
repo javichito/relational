@@ -1,5 +1,6 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { fromStorageRow } from '../../execution-engine/ValueUtils.js';
+import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalIndexScan extends PhysicalNode {
@@ -21,7 +22,9 @@ export class PhysicalIndexScan extends PhysicalNode {
     }
 
     async *execute(ctx) {
-        const secondaryIndex = ctx.indexManager.getIndex(this.indexDescriptor.name);
+        const tableSchema = this.tableDescriptor?.schema ?? 'public';
+        const indexSchema = this.indexDescriptor?.schema ?? tableSchema;
+        const secondaryIndex = ctx.indexManager.getIndex(this.indexDescriptor.name, indexSchema);
         const { startValues, endValues, startColumnDefs, endColumnDefs, exactMatch } = this.scanBounds;
 
         let maxYields = null;
@@ -50,10 +53,11 @@ export class PhysicalIndexScan extends PhysicalNode {
             if (maxYields !== null && yielded >= maxYields) break;
 
             const encodedPK = secondaryIndex.extractPKFromKey(entry.key);
-            const rowData = await ctx.lsm.get(`row:${this.tableName}:${encodedPK}`);
+            const rowKey = buildRowKey(this.tableName, encodedPK, tableSchema);
+            const rowData = await ctx.lsm.get(rowKey);
             if (rowData !== null) {
                 const row = fromStorageRow(rowData);
-                row._meta = { key: `row:${this.tableName}:${encodedPK}` };
+                row._meta = { key: rowKey };
                 yield row;
                 yielded++;
             }

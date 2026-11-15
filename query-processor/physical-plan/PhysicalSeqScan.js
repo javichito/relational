@@ -1,5 +1,6 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { fromStorageRow } from '../../execution-engine/ValueUtils.js';
+import { buildRowScanRange } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalSeqScan extends PhysicalNode {
@@ -34,8 +35,11 @@ export class PhysicalSeqScan extends PhysicalNode {
             }
         }
 
+        const schemaName = this.tableDescriptor?.schema ?? 'public';
+        const { startKey, endKey } = buildRowScanRange(this.tableName, schemaName);
+
         let yielded = 0;
-        for await (const entry of ctx.lsm.scan(`row:${this.tableName}:`, `row:${this.tableName}:~`)) {
+        for await (const entry of ctx.lsm.scan(startKey, endKey)) {
             if (maxYields !== null && yielded >= maxYields) break;
 
             const row = fromStorageRow(entry.value);

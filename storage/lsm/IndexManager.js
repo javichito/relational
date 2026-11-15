@@ -1,4 +1,5 @@
 import { SecondaryIndex } from './SecondaryIndex.js';
+import { buildRowKey, buildRowScanRange, resolveSchemaAndName } from './keyUtils.js';
 import { mkdir, rm } from 'node:fs/promises';
 import path from 'path';
 
@@ -45,11 +46,20 @@ export class IndexManager {
             await mkdir(this.indexesDir, { recursive: true });
 
             // Load indexes from table schemas
-            for (const [tableName, tableSchema] of tables) {
-                if (tableSchema.indexes && tableSchema.indexes.length > 0) {
-                    for (const indexDef of tableSchema.indexes) {
+            for (const [tableKey, tableSchema] of tables) {
+                const tableIndexes = tableSchema.indexes instanceof Map
+                    ? Array.from(tableSchema.indexes.values())
+                    : (tableSchema.indexes || []);
+                if (tableIndexes.length > 0) {
+                    const schemaName = tableSchema.schema ?? 'public';
+                    const rawTableName = tableSchema.name ?? resolveSchemaAndName(tableKey, schemaName).name;
+                    for (const indexDef of tableIndexes) {
                         // eslint-disable-next-line no-await-in-loop
-                        await this.loadIndex({ ...indexDef, tableName });
+                        await this.loadIndex({
+                            ...indexDef,
+                            tableName: rawTableName,
+                            schema: indexDef.schema ?? schemaName
+                        });
                     }
                 }
             }
@@ -68,15 +78,25 @@ export class IndexManager {
      * @param {Object} indexDef - Index definition
      */
     async loadIndex(indexDef) {
-        const index = new SecondaryIndex(this.dataDir, indexDef);
+        const schemaName = indexDef.schema ?? 'public';
+        const { name: rawTableName, qualifiedName: qualifiedTableName } = resolveSchemaAndName(indexDef.tableName, schemaName);
+        const { name: rawIndexName, qualifiedName: qualifiedIndexName } = resolveSchemaAndName(indexDef.name, schemaName);
+        const normalizedDef = {
+            ...indexDef,
+            name: rawIndexName,
+            tableName: rawTableName,
+            schema: schemaName
+        };
+
+        const index = new SecondaryIndex(this.dataDir, normalizedDef);
         await index.open();
 
-        this.indexes.set(indexDef.name, index);
+        this.indexes.set(qualifiedIndexName, index);
 
-        if (!this.tableIndexes.has(indexDef.tableName)) {
-            this.tableIndexes.set(indexDef.tableName, new Set());
+        if (!this.tableIndexes.has(qualifiedTableName)) {
+            this.tableIndexes.set(qualifiedTableName, new Set());
         }
-        this.tableIndexes.get(indexDef.tableName).add(indexDef.name);
+        this.tableIndexes.get(qualifiedTableName).add(qualifiedIndexName);
     }
 
     /**
@@ -107,23 +127,34 @@ export class IndexManager {
             }
         }
 
-        // Check for duplicate index name
-        if (this.indexes.has(indexDef.name)) {
-            throw new Error(`Index ${indexDef.name} already exists`);
+        const schemaName = indexDef.schema ?? table?.schema ?? 'public';
+        const { name: rawTableName, qualifiedName: qualifiedTableName } = resolveSchemaAndName(indexDef.tableName, schemaName);
+        const { name: rawIndexName, qualifiedName: qualifiedIndexName } = resolveSchemaAndName(indexDef.name, schemaName);
+        const normalizedDef = {
+            ...indexDef,
+            name: rawIndexName,
+            tableName: rawTableName,
+            schema: schemaName
+        };
+
+        // Check for duplicate index name within schema
+        if (this.indexes.has(qualifiedIndexName)) {
+            throw new Error(`Index ${rawIndexName} already exists`);
         }
 
-        const index = new SecondaryIndex(this.dataDir, indexDef);
+        const index = new SecondaryIndex(this.dataDir, normalizedDef);
         await index.open();
 
         try {
             // For unique indexes, track seen values in memory during backfill
             // This is O(n) instead of O(n²) for the duplicate check
-            const seenValues = indexDef.unique ? new Set() : null;
+            const seenValues = normalizedDef.unique ? new Set() : null;
 
             const BATCH_SIZE = 1000;
             let batch = [];
 
-            for await (const entry of lsm.scan(`row:${indexDef.tableName}:`, `row:${indexDef.tableName}:~`)) {
+            const { startKey, endKey } = buildRowScanRange(rawTableName, schemaName);
+            for await (const entry of lsm.scan(startKey, endKey)) {
                 const row = entry.value;
 
                 // Extract encoded PK from storage key
@@ -131,8 +162,8 @@ export class IndexManager {
                 const encodedPK = keyParts.slice(2).join(':');
 
                 // Check unique constraint during backfill (O(1) with Set)
-                if (indexDef.unique) {
-                    const indexedValues = indexDef.columns.map(colName => {
+                if (normalizedDef.unique) {
+                    const indexedValues = normalizedDef.columns.map(colName => {
                         const colIdx = table.columns.findIndex(c => c.name === colName);
                         return colIdx >= 0 ? row[colIdx] : null;
                     });
@@ -162,11 +193,11 @@ export class IndexManager {
             }
 
             // Register index
-            this.indexes.set(indexDef.name, index);
-            if (!this.tableIndexes.has(indexDef.tableName)) {
-                this.tableIndexes.set(indexDef.tableName, new Set());
+            this.indexes.set(qualifiedIndexName, index);
+            if (!this.tableIndexes.has(qualifiedTableName)) {
+                this.tableIndexes.set(qualifiedTableName, new Set());
             }
-            this.tableIndexes.get(indexDef.tableName).add(indexDef.name);
+            this.tableIndexes.get(qualifiedTableName).add(qualifiedIndexName);
 
             return index;
         } catch (err) {
@@ -179,15 +210,17 @@ export class IndexManager {
 
     /**
      * Drop an index.
-     * @param {string} indexName - Name of index to drop
-     * @param {boolean} ifExists - Don't error if index doesn't exist
+     * @param {string} indexName - Name of index to drop (bare or schema-qualified)
+     * @param {boolean} [ifExists=false] - Don't error if index doesn't exist
+     * @param {string} [schemaName='public'] - Schema name when indexName is unqualified
      */
-    async dropIndex(indexName, ifExists = false) {
+    async dropIndex(indexName, ifExists = false, schemaName = 'public') {
         if (this.#state !== 'OPEN') {
             throw new Error(`Cannot drop index: IndexManager state is ${this.#state}`);
         }
 
-        const index = this.indexes.get(indexName);
+        const { qualifiedName: qualifiedIndexName } = resolveSchemaAndName(indexName, schemaName);
+        const index = this.indexes.get(qualifiedIndexName);
         if (!index) {
             if (ifExists) {
                 return;
@@ -201,36 +234,42 @@ export class IndexManager {
         await rm(index.directory, { recursive: true, force: true });
 
         // Unregister
-        this.indexes.delete(indexName);
-        const tableName = index.indexDef.tableName;
-        if (this.tableIndexes.has(tableName)) {
-            this.tableIndexes.get(tableName).delete(indexName);
+        this.indexes.delete(qualifiedIndexName);
+        const idxSchema = index.indexDef.schema ?? schemaName;
+        const qualifiedTableName = `${idxSchema}.${index.indexDef.tableName}`;
+        if (this.tableIndexes.has(qualifiedTableName)) {
+            this.tableIndexes.get(qualifiedTableName).delete(qualifiedIndexName);
         }
     }
 
     /**
      * Clean up orphaned index files (from incomplete CREATE).
-     * @param {string} indexName - Name of orphaned index
+     * @param {string} indexName - Name of orphaned index (bare or schema-qualified)
+     * @param {string} [schemaName='public'] - Schema name when indexName is unqualified
      */
-    async cleanupOrphanedIndex(indexName) {
+    async cleanupOrphanedIndex(indexName, schemaName = 'public') {
+        const { qualifiedName: qualifiedIndexName } = resolveSchemaAndName(indexName, schemaName);
+
         // If index is loaded, drop it normally
-        if (this.indexes.has(indexName)) {
-            await this.dropIndex(indexName, true);
+        if (this.indexes.has(qualifiedIndexName)) {
+            await this.dropIndex(qualifiedIndexName, true);
             return;
         }
 
         // Otherwise just delete the directory
-        const indexDir = path.join(this.indexesDir, indexName);
+        const indexDir = path.join(this.indexesDir, qualifiedIndexName);
         await rm(indexDir, { recursive: true, force: true });
     }
 
     /**
      * Get all indexes for a table.
-     * @param {string} tableName - Table name
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName='public'] - Schema name when tableName is unqualified
      * @returns {SecondaryIndex[]} Array of indexes
      */
-    getIndexesForTable(tableName) {
-        const indexNames = this.tableIndexes.get(tableName);
+    getIndexesForTable(tableName, schemaName = 'public') {
+        const { qualifiedName: qualifiedTableName } = resolveSchemaAndName(tableName, schemaName);
+        const indexNames = this.tableIndexes.get(qualifiedTableName);
         if (!indexNames || indexNames.size === 0) {
             return [];
         }
@@ -244,12 +283,13 @@ export class IndexManager {
      * @param {Array} row - Row being inserted
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
      * @returns {Object[]} Batch entries for all indexes (flat array)
      */
-    buildInsertEntries(row, encodedPK, table, tableName) {
+    buildInsertEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
         const entries = [];
-        for (const index of this.getIndexesForTable(tableName)) {
+        for (const index of this.getIndexesForTable(tableName, schemaName)) {
             entries.push(index.buildInsertEntry(row, encodedPK, table));
         }
         return entries;
@@ -260,14 +300,16 @@ export class IndexManager {
      * @param {Array} row - Row being inserted
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
-     * @returns {Map<string, Object[]>} Map of index name to entries
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @returns {Map<string, Object[]>} Map of qualified index key to entries
      */
-    buildInsertEntriesGrouped(row, encodedPK, table, tableName) {
+    buildInsertEntriesGrouped(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
         const grouped = new Map();
-        for (const index of this.getIndexesForTable(tableName)) {
+        for (const index of this.getIndexesForTable(tableName, schemaName)) {
             const entry = index.buildInsertEntry(row, encodedPK, table);
-            const key = `idx:${index.indexDef.name}`;
+            const idxSchema = index.indexDef.schema ?? 'public';
+            const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);
             grouped.get(key).push(entry);
         }
@@ -279,12 +321,13 @@ export class IndexManager {
      * @param {Array} row - Row being deleted
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
      * @returns {Object[]} Batch entries for all indexes (flat array)
      */
-    buildDeleteEntries(row, encodedPK, table, tableName) {
+    buildDeleteEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
         const entries = [];
-        for (const index of this.getIndexesForTable(tableName)) {
+        for (const index of this.getIndexesForTable(tableName, schemaName)) {
             entries.push(index.buildDeleteEntry(row, encodedPK, table));
         }
         return entries;
@@ -295,14 +338,16 @@ export class IndexManager {
      * @param {Array} row - Row being deleted
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
-     * @returns {Map<string, Object[]>} Map of index name to entries
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @returns {Map<string, Object[]>} Map of qualified index key to entries
      */
-    buildDeleteEntriesGrouped(row, encodedPK, table, tableName) {
+    buildDeleteEntriesGrouped(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
         const grouped = new Map();
-        for (const index of this.getIndexesForTable(tableName)) {
+        for (const index of this.getIndexesForTable(tableName, schemaName)) {
             const entry = index.buildDeleteEntry(row, encodedPK, table);
-            const key = `idx:${index.indexDef.name}`;
+            const idxSchema = index.indexDef.schema ?? 'public';
+            const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);
             grouped.get(key).push(entry);
         }
@@ -316,12 +361,13 @@ export class IndexManager {
      * @param {string} oldEncodedPK - Old encoded primary key
      * @param {string} newEncodedPK - New encoded primary key
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
      * @returns {Object[]} Batch entries for all indexes (flat array)
      */
-    buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName) {
+    buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
         const entries = [];
-        for (const index of this.getIndexesForTable(tableName)) {
+        for (const index of this.getIndexesForTable(tableName, schemaName)) {
             entries.push(...index.buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table));
         }
         return entries;
@@ -334,14 +380,16 @@ export class IndexManager {
      * @param {string} oldEncodedPK - Old encoded primary key
      * @param {string} newEncodedPK - New encoded primary key
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
-     * @returns {Map<string, Object[]>} Map of index name to entries
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @returns {Map<string, Object[]>} Map of qualified index key to entries
      */
-    buildUpdateEntriesGrouped(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName) {
+    buildUpdateEntriesGrouped(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
         const grouped = new Map();
-        for (const index of this.getIndexesForTable(tableName)) {
+        for (const index of this.getIndexesForTable(tableName, schemaName)) {
             const entries = index.buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table);
-            const key = `idx:${index.indexDef.name}`;
+            const idxSchema = index.indexDef.schema ?? 'public';
+            const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);
             grouped.get(key).push(...entries);
         }
@@ -352,12 +400,13 @@ export class IndexManager {
      * Check unique constraints on all unique indexes for a table.
      * @param {Array} row - Row to check
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
-     * @param {string} excludePK - PK to exclude (for UPDATE)
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [excludePK=null] - PK to exclude (for UPDATE)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
      * @returns {Promise<{violated: boolean, indexName: string|null}>}
      */
-    async checkUniqueConstraints(row, table, tableName, excludePK = null) {
-        for (const index of this.getIndexesForTable(tableName)) {
+    async checkUniqueConstraints(row, table, tableName, excludePK = null, schemaName = table?.schema ?? 'public') {
+        for (const index of this.getIndexesForTable(tableName, schemaName)) {
             if (index.indexDef.unique) {
                 // eslint-disable-next-line no-await-in-loop
                 const hasViolation = await index.hasUniqueViolation(row, table, excludePK);
@@ -376,11 +425,12 @@ export class IndexManager {
      * @param {Array} row - Original row data we read
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
+     * @param {string} tableName - Table name (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
      * @returns {Promise<{valid: boolean, indexName: string|null}>}
      */
-    async validateOldIndexEntries(row, encodedPK, table, tableName) {
-        const indexes = this.getIndexesForTable(tableName);
+    async validateOldIndexEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+        const indexes = this.getIndexesForTable(tableName, schemaName);
         for (const index of indexes) {
             const indexKey = index.buildInsertEntry(row, encodedPK, table).key;
             // eslint-disable-next-line no-await-in-loop -- Sequential validation required for OCC
@@ -394,11 +444,13 @@ export class IndexManager {
 
     /**
      * Get an index by name.
-     * @param {string} indexName - Index name
+     * @param {string} indexName - Index name (bare or schema-qualified)
+     * @param {string} [schemaName='public'] - Schema name when indexName is unqualified
      * @returns {SecondaryIndex|undefined}
      */
-    getIndex(indexName) {
-        return this.indexes.get(indexName);
+    getIndex(indexName, schemaName = 'public') {
+        const { qualifiedName: qualifiedIndexName } = resolveSchemaAndName(indexName, schemaName);
+        return this.indexes.get(qualifiedIndexName);
     }
 
     /**
@@ -411,12 +463,14 @@ export class IndexManager {
 
     /**
      * Find an index that can satisfy an equality condition on a single column.
-     * @param {string} tableName - Table name
+     * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} columnName - Column in the equality condition
+     * @param {string} [schemaName='public'] - Schema name when tableName is unqualified
      * @returns {SecondaryIndex|null} Matching index or null
      */
-    findIndexForEquality(tableName, columnName) {
-        const tableIndexNames = this.tableIndexes.get(tableName);
+    findIndexForEquality(tableName, columnName, schemaName = 'public') {
+        const { qualifiedName: qualifiedTableName } = resolveSchemaAndName(tableName, schemaName);
+        const tableIndexNames = this.tableIndexes.get(qualifiedTableName);
         if (!tableIndexNames) return null;
 
         // Find index where the first indexed column matches
@@ -435,11 +489,12 @@ export class IndexManager {
      * @param {SecondaryIndex} index - Index to scan
      * @param {any} value - Value to match
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table name
+     * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {import('./LSMTree.js').LSMTree} primaryLsm - Primary data LSM
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
      * @yields {Array} Rows matching the condition
      */
-    async *lookupByIndex(index, value, table, tableName, primaryLsm) {
+    async *lookupByIndex(index, value, table, tableName, primaryLsm, schemaName = table?.schema ?? 'public') {
         if (this.#state !== 'OPEN') {
             throw new Error(`Cannot lookup: IndexManager state is ${this.#state}`);
         }
@@ -457,7 +512,7 @@ export class IndexManager {
             const encodedPK = index.extractPKFromKey(entry.key);
 
             // Lookup full row from primary LSM
-            const rowKey = `row:${tableName}:${encodedPK}`;
+            const rowKey = buildRowKey(tableName, encodedPK, schemaName);
             const rowData = await primaryLsm.get(rowKey);
 
             // Filter out deleted rows (tombstones return null)
@@ -471,10 +526,11 @@ export class IndexManager {
      * Analyze a WHERE clause to find index-eligible conditions.
      * @param {Object} whereExpression - WHERE clause expression (AST node)
      * @param {Object} table - Table schema
-     * @param {string} tableName - Table being queried
+     * @param {string} tableName - Table being queried (bare or schema-qualified)
+     * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
      * @returns {Object|null} { index, column, value } or null if not applicable
      */
-    analyzeWhereForIndex(whereExpression, table, tableName) {
+    analyzeWhereForIndex(whereExpression, table, tableName, schemaName = table?.schema ?? 'public') {
         // Only handle simple equality for now: column = literal
         if (!whereExpression || whereExpression.type !== 'BINARY_EXPRESSION') return null;
         if (whereExpression.operator !== '=') return null;
@@ -494,7 +550,7 @@ export class IndexManager {
 
         if (!columnName) return null;
 
-        const index = this.findIndexForEquality(tableName, columnName);
+        const index = this.findIndexForEquality(tableName, columnName, schemaName);
         if (!index) return null;
 
         return { index, column: columnName, value: literalValue };

@@ -26,10 +26,12 @@ export class SecondaryIndex {
      * @param {string[]} indexDef.columns - Indexed columns (search key)
      * @param {string[]} indexDef.includeColumns - Covering columns (payload only)
      * @param {boolean} indexDef.unique - Whether this is a unique index
+     * @param {string} [indexDef.schema='public'] - Schema name
      */
     constructor(baseDir, indexDef) {
         this.indexDef = indexDef;
-        this.directory = path.join(baseDir, 'indexes', indexDef.name);
+        const schemaName = indexDef.schema ?? 'public';
+        this.directory = path.join(baseDir, 'indexes', `${schemaName}.${indexDef.name}`);
         this.lsm = new LSMTree(this.directory);
     }
 
