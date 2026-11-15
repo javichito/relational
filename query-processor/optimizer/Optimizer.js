@@ -49,13 +49,15 @@ export class Optimizer {
                     optimizedChildren[0],
                     logicalNode.table,
                     logicalNode.updates,
-                    logicalNode.returning
+                    logicalNode.returning,
+                    logicalNode.schema
                 );
             case 'LogicalDelete':
                 return new PhysicalDelete(
                     optimizedChildren[0],
                     logicalNode.table,
-                    logicalNode.returning
+                    logicalNode.returning,
+                    logicalNode.schema
                 );
             case 'LogicalScan':
                 return this.optimizeScan(logicalNode);

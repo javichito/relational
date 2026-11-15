@@ -567,9 +567,10 @@ export class PlanExecutor {
 
     async executeUpdate(boundNode, session) {
         const fromClause = boundNode.from;
+        const schemaName = boundNode.schema ?? 'public';
 
-        const table = this.tables.get(boundNode.table);
-        let columns = table.columns.map(c => ({ ...c, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
+        const table = boundNode.tableDescriptor || this.tables.get(`${schemaName}.${boundNode.table}`);
+        let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
         if (fromClause) {
             const fromData = await processFromClause(fromClause, this.tables, this.lsm);
             columns = [...columns, ...fromData.columns];
@@ -596,11 +597,11 @@ export class PlanExecutor {
         if (fromClause) {
             ctx.fromClause = {
                 type: 'JOIN_CLAUSE',
-                left: { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table },
+                left: { type: 'BoundTable', schema: schemaName, table: boundNode.table, alias: boundNode.alias || boundNode.table },
                 right: fromClause
             };
         } else {
-            ctx.fromClause = { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table };
+            ctx.fromClause = { type: 'BoundTable', schema: schemaName, table: boundNode.table, alias: boundNode.alias || boundNode.table };
         }
 
         const resultRows = [];
@@ -617,9 +618,10 @@ export class PlanExecutor {
 
     async executeDelete(boundNode, session) {
         const usingClause = boundNode.using;
+        const schemaName = boundNode.schema ?? 'public';
 
-        const table = this.tables.get(boundNode.table);
-        let columns = table.columns.map(c => ({ ...c, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
+        const table = boundNode.tableDescriptor || this.tables.get(`${schemaName}.${boundNode.table}`);
+        let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
         if (usingClause) {
             const usingData = await processFromClause(usingClause, this.tables, this.lsm);
             columns = [...columns, ...usingData.columns];
@@ -646,11 +648,11 @@ export class PlanExecutor {
         if (usingClause) {
             ctx.fromClause = {
                 type: 'JOIN_CLAUSE',
-                left: { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table },
+                left: { type: 'BoundTable', schema: schemaName, table: boundNode.table, alias: boundNode.alias || boundNode.table },
                 right: usingClause
             };
         } else {
-            ctx.fromClause = { type: 'BoundTable', table: boundNode.table, alias: boundNode.alias || boundNode.table };
+            ctx.fromClause = { type: 'BoundTable', schema: schemaName, table: boundNode.table, alias: boundNode.alias || boundNode.table };
         }
 
         const resultRows = [];
