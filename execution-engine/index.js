@@ -23,7 +23,7 @@ import { randomUUID } from 'crypto';
 
 
 
-export { ValidationError, DivisionByZeroError };
+export { ValidationError, DivisionByZeroError, catalog };
 
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -760,6 +760,9 @@ export default async (ast, session = null) => {
                     columnNames: ['search_path'],
                     columnTypes: ['TEXT']
                 };
+                break;
+            case 'SCHEMAS':
+                result = SystemTables.getSchemasList(catalog);
                 break;
             case 'TABLES':
                 result = SystemTables.getTablesList(catalog);

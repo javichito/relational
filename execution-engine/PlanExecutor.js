@@ -5,6 +5,7 @@ import processFromClause from './processFromClause.js';
 import { LogicalPlanner } from '../query-processor/planner/LogicalPlanner.js';
 import { Optimizer } from '../query-processor/optimizer/Optimizer.js';
 import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdown.js';
+import { computeTableOid } from '../catalog/oid.js';
 
 /**
  * Executes a physical plan tree produced by the planner pipeline and formats
@@ -526,7 +527,30 @@ export class PlanExecutor {
         });
         const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
 
-        return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
+        const tableOids = [];
+        const columnAttrNums = [];
+        for (const se of selectExpressions) {
+            const inner = se.boundExpression || se.expression;
+            if (inner && inner.type === 'BoundColumn') {
+                const colMeta = columns.find(c =>
+                    c.name === inner.column &&
+                    (c.tableAlias === inner.table || c.tableName === inner.table) &&
+                    (!inner.schema || c.schemaName === inner.schema)
+                );
+                if (colMeta && colMeta.tableName) {
+                    const schemaName = colMeta.schemaName || 'public';
+                    tableOids.push(computeTableOid(schemaName, colMeta.tableName));
+                    const tableDesc = this.catalog.resolveTable(schemaName, colMeta.tableName);
+                    const attrIdx = tableDesc ? tableDesc.columns.findIndex(tc => tc.name === colMeta.name) : -1;
+                    columnAttrNums.push(attrIdx >= 0 ? attrIdx + 1 : 0);
+                    continue;
+                }
+            }
+            tableOids.push(0);
+            columnAttrNums.push(0);
+        }
+
+        return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${tableOids.join(', ')}],"column_attr_nums":[${columnAttrNums.join(', ')}]}\0`;
     }
 
     async executeSelectNoFrom(boundNode) {

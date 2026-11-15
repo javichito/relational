@@ -51,7 +51,7 @@ export class MessageBuilder {
     /**
      * Builds a RowDescription message.
      * Format: 'T' (int32 length) (int16 numFields) then for each field: (string name \0) (int32 tableOid) (int16 columnAttrNum) (int32 typeOid) (int16 typeSize) (int32 typeModifier) (int16 formatCode)
-     * @param {Array<{name: string, typeOid?: number, typeLen?: number, typeMod?: number}>} fields 
+     * @param {Array<{name: string, tableOid?: number, columnAttrNum?: number, typeOid?: number, typeLen?: number, typeMod?: number}>} fields 
      * @returns {Buffer}
      */
     static rowDescription(fields) {
@@ -59,8 +59,8 @@ export class MessageBuilder {
         const fieldBuffers = fields.map(field => {
             const nameBuf = Buffer.from(field.name + '\0', 'utf8');
             const infoBuf = Buffer.alloc(18);
-            infoBuf.writeUInt32BE(0, 0); // table OID (0 = not provided)
-            infoBuf.writeInt16BE(0, 4);  // column attr num
+            infoBuf.writeUInt32BE(field.tableOid ?? 0, 0);
+            infoBuf.writeInt16BE(field.columnAttrNum ?? 0, 4);
             infoBuf.writeUInt32BE(field.typeOid ?? 25, 6);
             infoBuf.writeInt16BE(field.typeLen ?? -1, 10);
             infoBuf.writeInt32BE(field.typeMod ?? -1, 12);

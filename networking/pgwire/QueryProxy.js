@@ -1,6 +1,7 @@
 import parseSql from '../../parser/index.js';
-import executeSql, { ValidationError, DivisionByZeroError } from '../../execution-engine/index.js';
+import executeSql, { ValidationError, DivisionByZeroError, catalog } from '../../execution-engine/index.js';
 import { RELATIONAL_VERSION } from '../../utils/version.js';
+import { IntrospectionHandler } from './IntrospectionHandler.js';
 
 export class QueryProxy {
     /**
@@ -11,11 +12,20 @@ export class QueryProxy {
      */
     static async execute(query, session, callback) {
         try {
+            if (session && !Array.isArray(session.searchPath)) {
+                session.searchPath = ['public'];
+            }
+
             // Trim any trailing null bytes or whitespace just in case
             query = query.replace(/\0$/, '').trim();
             if (!query) {
                 // Empty query string behavior in postgres returns empty result
                 return callback(null, []);
+            }
+
+            const introspectionResult = IntrospectionHandler.handle(query, session, catalog);
+            if (introspectionResult) {
+                return callback(null, introspectionResult);
             }
 
             // PGWire compatibility: spoof PostgreSQL version for client drivers/ORMs
