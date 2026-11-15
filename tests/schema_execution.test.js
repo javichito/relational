@@ -274,4 +274,56 @@ describe('Execution Engine Schema Integration Tests (Phase 5)', () => {
         await query('SET search_path TO DEFAULT;');
         await query('DROP SCHEMA reporting CASCADE;');
     });
+
+    test('5.5 Cross-schema ROLLBACK, EXPLAIN stats, and transactional DDL guards', async () => {
+        await query('CREATE SCHEMA tx_s1;');
+        await query('CREATE SCHEMA tx_s2;');
+        await query('CREATE TABLE tx_s1.items (id INTEGER PRIMARY KEY, val INTEGER);');
+        await query('CREATE TABLE tx_s2.items (id INTEGER PRIMARY KEY, val INTEGER);');
+        await query('CREATE INDEX idx_tx_s1_val ON tx_s1.items (val);');
+
+        // Seed rows and ANALYZE for EXPLAIN
+        await query('INSERT INTO tx_s1.items VALUES (1, 10), (2, 20), (3, 30);');
+        await query('ANALYZE tx_s1.items;');
+        const explainRes = await query('EXPLAIN SELECT * FROM tx_s1.items WHERE val = 20;');
+        expect(explainRes.rows.length).toBeGreaterThan(0);
+
+        // Transaction ROLLBACK across schemas discards writes and pkSets
+        await query('BEGIN TRANSACTION;');
+        await query('INSERT INTO tx_s1.items VALUES (4, 40);');
+        await query('INSERT INTO tx_s2.items VALUES (1, 100);');
+        await expect(query('CREATE INDEX idx_bad ON tx_s1.items (id);')).rejects.toThrow(/inside a transaction/);
+        await expect(query('DROP INDEX idx_tx_s1_val;')).rejects.toThrow(/inside a transaction/);
+        await query('ROLLBACK TRANSACTION;');
+
+        const s1AfterRollback = await query('SELECT id FROM tx_s1.items ORDER BY id;');
+        expect(s1AfterRollback.rows).toEqual([[1], [2], [3]]);
+        const s2AfterRollback = await query('SELECT id FROM tx_s2.items;');
+        expect(s2AfterRollback.rows).toEqual([]);
+
+        // Re-inserting PK=4 after rollback must succeed (pkSets cleared)
+        await query('INSERT INTO tx_s1.items VALUES (4, 40);');
+        const s1Final = await query('SELECT id FROM tx_s1.items ORDER BY id;');
+        expect(s1Final.rows).toEqual([[1], [2], [3], [4]]);
+
+        // System schema protections
+        await expect(query('SET search_path TO rel_catalog;')).rejects.toThrow(/system schema/);
+
+        await query('DROP SCHEMA tx_s1 CASCADE;');
+        await query('DROP SCHEMA tx_s2 CASCADE;');
+    });
+
+    test('5.6 QueryProxy never swallows SET search_path errors while allowing driver negotiation SET', async () => {
+        const { QueryProxy } = await import('../networking/pgwire/QueryProxy.js');
+        const execProxy = (sql, sess = { searchPath: ['public'] }) => new Promise((resolve, reject) => {
+            QueryProxy.execute(sql, sess, (err, res) => (err ? reject(err) : resolve(res)));
+        });
+
+        // Known driver-negotiation SET is accepted
+        const driverSet = await execProxy('SET extra_float_digits = 3;');
+        expect(driverSet).toEqual({ status: 'ok', command: 'SET' });
+
+        // Unknown/unsupported SET search_path syntax must throw rather than silently returning ok
+        await expect(execProxy('SET search_path TO ;')).rejects.toThrow();
+    });
 });

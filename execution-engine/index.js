@@ -54,6 +54,26 @@ for (const index of indexManager.getAllIndexes()) {
     unifiedWal.register(`idx:${idxSchema}.${index.indexDef.name}`, index.lsm);
 }
 
+/**
+ * Delete all keys in the primary LSM within [startKey, endKey) in batches.
+ * @param {string} startKey - Inclusive start key
+ * @param {string} endKey - Exclusive end key
+ */
+async function deleteLsmKeysByRange(startKey, endKey) {
+    let deleteBatch = [];
+    const BATCH_SIZE = 1000;
+    for await (const entry of lsm.scan(startKey, endKey)) {
+        deleteBatch.push({ type: 'del', key: entry.key });
+        if (deleteBatch.length >= BATCH_SIZE) {
+            await lsm.batch(deleteBatch);
+            deleteBatch = [];
+        }
+    }
+    if (deleteBatch.length > 0) {
+        await lsm.batch(deleteBatch);
+    }
+}
+
 // Startup recovery: clean up incomplete DDL operations
 for (const pending of catalog.getPendingOps()) {
     if (pending.type === 'CREATE') {
@@ -72,6 +92,21 @@ for (const pending of catalog.getPendingOps()) {
         await indexManager.dropIndex(pending.name, true, idxSchema);
         // eslint-disable-next-line no-await-in-loop
         await catalog.dropIndex(pending.name, true);
+    } else if (pending.type === 'DROP_SCHEMA') {
+        const schemaName = pending.schemaName;
+        for (const idxName of pending.indexNames || []) {
+            unifiedWal.unregister(`idx:${schemaName}.${idxName}`);
+            // eslint-disable-next-line no-await-in-loop
+            await indexManager.dropIndex(idxName, true, schemaName);
+        }
+        if (catalog.getSchema(schemaName)) {
+            // eslint-disable-next-line no-await-in-loop
+            await catalog.dropSchema(schemaName, true);
+        }
+        // eslint-disable-next-line no-await-in-loop
+        await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`);
+        // eslint-disable-next-line no-await-in-loop
+        await catalog.clearSchemaDropPending(schemaName);
     }
 }
 
@@ -99,22 +134,12 @@ function resolveTableWithSchema(schemaName, tableName, searchPath) {
 }
 
 /**
- * Delete all keys in the primary LSM within [startKey, endKey) in batches.
- * @param {string} startKey - Inclusive start key
- * @param {string} endKey - Exclusive end key
+ * Guard against mutating reserved system schemas (rel_*).
+ * @param {string} schemaName - Schema name to check
  */
-async function deleteLsmKeysByRange(startKey, endKey) {
-    let deleteBatch = [];
-    const BATCH_SIZE = 1000;
-    for await (const entry of lsm.scan(startKey, endKey)) {
-        deleteBatch.push({ type: 'del', key: entry.key });
-        if (deleteBatch.length >= BATCH_SIZE) {
-            await lsm.batch(deleteBatch);
-            deleteBatch = [];
-        }
-    }
-    if (deleteBatch.length > 0) {
-        await lsm.batch(deleteBatch);
+function assertWritableSchema(schemaName) {
+    if (schemaName && schemaName.startsWith('rel_')) {
+        throw new ValidationError(`Cannot modify system schema ${schemaName}`);
     }
 }
 
@@ -133,6 +158,8 @@ export default async (ast, session = null) => {
         'DROP_SCHEMA_STATEMENT',
         'CREATE_TABLE_EXPRESSION',
         'DROP_TABLE_EXPRESSION',
+        'CREATE_INDEX_STATEMENT',
+        'DROP_INDEX_STATEMENT',
         'CHECKPOINT_STATEMENT'
     ].includes(ast.type)) {
         throw new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
@@ -341,97 +368,116 @@ export default async (ast, session = null) => {
         if (ast.schemaName.startsWith('rel_')) {
             throw new ValidationError(`Schema name cannot start with reserved prefix 'rel_'`);
         }
-        if (catalog.getSchema(ast.schemaName)) {
-            if (ast.ifNotExists) {
-                return `{"status":"ok"}\0`;
+        return await commitMutex.runExclusive(async () => {
+            if (catalog.getSchema(ast.schemaName)) {
+                if (ast.ifNotExists) {
+                    return `{"status":"ok"}\0`;
+                }
+                throw new ValidationError(`Schema ${ast.schemaName} already exists`);
             }
-            throw new ValidationError(`Schema ${ast.schemaName} already exists`);
-        }
-        await catalog.createSchema(ast.schemaName);
-        return `{"status":"ok"}\0`;
+            await catalog.createSchema(ast.schemaName);
+            return `{"status":"ok"}\0`;
+        });
     } else if (ast.type === 'DROP_SCHEMA_STATEMENT') {
-        const schema = catalog.getSchema(ast.schemaName);
-        if (!schema) {
-            if (ast.ifExists) {
-                return `{"status":"ok"}\0`;
-            }
-            throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`);
-        }
         if (ast.schemaName.startsWith('rel_')) {
             throw new ValidationError(`Cannot drop system schema ${ast.schemaName}`);
         }
-        if (schema.tables.size > 0 && !ast.cascade) {
-            throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`);
-        }
-
-        const schemaIndexes = [];
-        for (const table of schema.tables.values()) {
-            for (const idx of table.indexes.values()) {
-                schemaIndexes.push(idx);
+        return await commitMutex.runExclusive(async () => {
+            const schema = catalog.getSchema(ast.schemaName);
+            if (!schema) {
+                if (ast.ifExists) {
+                    return `{"status":"ok"}\0`;
+                }
+                throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`);
             }
-        }
+            if (schema.tables.size > 0 && !ast.cascade) {
+                throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`);
+            }
 
-        for (const idx of schemaIndexes) {
-            unifiedWal.unregister(`idx:${ast.schemaName}.${idx.name}`);
-        }
+            const schemaIndexes = [];
+            for (const table of schema.tables.values()) {
+                for (const idx of table.indexes.values()) {
+                    schemaIndexes.push(idx);
+                }
+            }
 
-        // Drop from catalog first for crash safety
-        await catalog.dropSchema(ast.schemaName, ast.cascade);
+            // Record pending drop in MANIFEST before mutating catalog/storage for crash safety
+            await catalog.markSchemaDropPending(ast.schemaName, schemaIndexes.map(i => i.name));
 
-        for (const idx of schemaIndexes) {
-            // eslint-disable-next-line no-await-in-loop
-            await indexManager.dropIndex(idx.name, true, ast.schemaName);
-        }
+            for (const idx of schemaIndexes) {
+                unifiedWal.unregister(`idx:${ast.schemaName}.${idx.name}`);
+            }
 
-        await deleteLsmKeysByRange(`row:${ast.schemaName}.`, `row:${ast.schemaName}.~`);
-        return `{"status":"ok"}\0`;
+            await catalog.dropSchema(ast.schemaName, ast.cascade);
+
+            for (const idx of schemaIndexes) {
+                // eslint-disable-next-line no-await-in-loop
+                await indexManager.dropIndex(idx.name, true, ast.schemaName);
+            }
+
+            // '/' (ASCII 47) is the exact successor of '.' (ASCII 46)
+            await deleteLsmKeysByRange(`row:${ast.schemaName}.`, `row:${ast.schemaName}/`);
+            await catalog.clearSchemaDropPending(ast.schemaName);
+            return `{"status":"ok"}\0`;
+        });
     } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
-        let targetSchema = ast.schemaName;
-        if (!targetSchema) {
-            targetSchema = searchPath.find(s => !s.startsWith('rel_') && catalog.getSchema(s));
+        return await commitMutex.runExclusive(async () => {
+            let targetSchema = ast.schemaName;
             if (!targetSchema) {
-                throw new ValidationError('No schema has been selected to create in');
+                targetSchema = searchPath.find(s => !s.startsWith('rel_') && catalog.getSchema(s));
+                if (!targetSchema) {
+                    throw new ValidationError('No schema has been selected to create in');
+                }
             }
-        }
-        if (!catalog.getSchema(targetSchema)) {
-            throw new ValidationError(`Schema ${targetSchema} doesn't exist`);
-        }
-        if (catalog.resolveTable(targetSchema, ast.tableName)) {
-            throw new ValidationError(`Table ${ast.tableName} already exists`);
-        }
-        const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
-        await catalog.createTable(targetSchema, ast.tableName, columns);
-        return `{"status":"ok"}\0`;
+            assertWritableSchema(targetSchema);
+            if (!catalog.getSchema(targetSchema)) {
+                throw new ValidationError(`Schema ${targetSchema} doesn't exist`);
+            }
+            if (catalog.resolveTable(targetSchema, ast.tableName)) {
+                throw new ValidationError(`Table ${ast.tableName} already exists`);
+            }
+            const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
+            await catalog.createTable(targetSchema, ast.tableName, columns);
+            return `{"status":"ok"}\0`;
+        });
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
-        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
-        if (resolved) {
-            const { schema: schemaName } = resolved;
-            const tableIndexes = catalog.getIndexesForTable(ast.tableName, schemaName);
+        return await commitMutex.runExclusive(async () => {
+            const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+            if (resolved) {
+                const { schema: schemaName } = resolved;
+                assertWritableSchema(schemaName);
+                const tableIndexes = catalog.getIndexesForTable(ast.tableName, schemaName);
 
-            // Drop from catalog first for crash safety: orphaned LSM data is
-            // preferable to ghost tables (table exists but data is missing)
-            await catalog.dropTable(ast.tableName, ifExists, schemaName);
+                // Drop from catalog first for crash safety: orphaned LSM data is
+                // preferable to ghost tables (table exists but data is missing)
+                await catalog.dropTable(ast.tableName, ifExists, schemaName);
 
-            for (const idx of tableIndexes) {
-                unifiedWal.unregister(`idx:${schemaName}.${idx.name}`);
-                // eslint-disable-next-line no-await-in-loop
-                await indexManager.dropIndex(idx.name, true, schemaName);
+                for (const idx of tableIndexes) {
+                    unifiedWal.unregister(`idx:${schemaName}.${idx.name}`);
+                    // eslint-disable-next-line no-await-in-loop
+                    await indexManager.dropIndex(idx.name, true, schemaName);
+                }
+
+                // Then clean up row data from LSM
+                const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
+                await deleteLsmKeysByRange(startKey, endKey);
+            } else if (!ifExists) {
+                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
             }
-
-            // Then clean up row data from LSM
-            const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
-            await deleteLsmKeysByRange(startKey, endKey);
-        } else if (!ifExists) {
-            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
-        }
-        return `{"status":"ok"}\0`;
+            return `{"status":"ok"}\0`;
+        });
     } else if (ast.type === 'INSERT_INTO_EXPRESSION' || (boundNode && boundNode.type === 'BoundInsert')) {
         const target = (boundNode && boundNode.type === 'BoundInsert') ? boundNode : ast;
         const tableName = target.table || target.tableName;
-        const schemaName = (boundNode && boundNode.type === 'BoundInsert')
-            ? boundNode.schema
-            : (ast.schemaName ?? 'public');
+        let schemaName;
+        if (boundNode && boundNode.type === 'BoundInsert') {
+            schemaName = boundNode.schema;
+        } else {
+            const resolved = resolveTableWithSchema(ast.schemaName, tableName, searchPath);
+            schemaName = resolved ? resolved.schema : (ast.schemaName ?? 'public');
+        }
+        assertWritableSchema(schemaName);
         const table = catalog.resolveTable(schemaName, tableName);
 
         if (table) {
@@ -597,84 +643,92 @@ export default async (ast, session = null) => {
     } else if (ast.type === 'UPDATE_STATEMENT' || (boundNode && boundNode.type === 'BoundUpdate')) {
         const isBoundUpdate = boundNode && boundNode.type === 'BoundUpdate';
         if (isBoundUpdate) {
+            assertWritableSchema(boundNode.schema);
             return await planExecutor.executeUpdate(boundNode, session);
         }
         throw new ValidationError('UPDATE statement was not bound');
     } else if (ast.type === 'DELETE_STATEMENT' || (boundNode && boundNode.type === 'BoundDelete')) {
         const isBoundDelete = boundNode && boundNode.type === 'BoundDelete';
         if (isBoundDelete) {
+            assertWritableSchema(boundNode.schema);
             return await planExecutor.executeDelete(boundNode, session);
         }
         throw new ValidationError('DELETE statement was not bound');
     } else if (ast.type === 'CREATE_INDEX_STATEMENT') {
-        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
-        if (!resolved) {
-            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
-        }
-        const { schema: schemaName, table } = resolved;
+        return await commitMutex.runExclusive(async () => {
+            const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+            if (!resolved) {
+                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+            }
+            const { schema: schemaName, table } = resolved;
+            assertWritableSchema(schemaName);
 
-        if (catalog.hasIndex(ast.indexName)) {
-            throw new ValidationError(`Index ${ast.indexName} already exists`);
-        }
+            if (catalog.hasIndex(ast.indexName)) {
+                throw new ValidationError(`Index ${ast.indexName} already exists`);
+            }
 
-        // Build index definition from AST
-        const indexDef = {
-            name: ast.indexName,
-            tableName: ast.tableName,
-            schema: schemaName,
-            columns: ast.columns,
-            includeColumns: ast.includeColumns || [],
-            unique: ast.unique || false
-        };
+            // Build index definition from AST
+            const indexDef = {
+                name: ast.indexName,
+                tableName: ast.tableName,
+                schema: schemaName,
+                columns: ast.columns,
+                includeColumns: ast.includeColumns || [],
+                unique: ast.unique || false
+            };
 
-        // Mark pending FIRST for crash recovery
-        await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef);
+            // Mark pending FIRST for crash recovery
+            await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef);
 
-        try {
-            // Create index and backfill from existing data
-            const index = await indexManager.createIndex(indexDef, table, lsm);
+            try {
+                // Create index and backfill from existing data
+                const index = await indexManager.createIndex(indexDef, table, lsm);
 
-            // Register with UnifiedWal for atomic writes
-            unifiedWal.register(`idx:${schemaName}.${indexDef.name}`, index.lsm);
+                // Register with UnifiedWal for atomic writes
+                unifiedWal.register(`idx:${schemaName}.${indexDef.name}`, index.lsm);
 
-            // Persist to catalog (clears pending)
-            await catalog.createIndex(indexDef);
-        } catch (err) {
-            // Cleanup orphaned index files and catalog pending marker
-            await indexManager.cleanupOrphanedIndex(indexDef.name, schemaName);
-            await catalog.dropIndex(indexDef.name, true);
-            throw err;
-        }
+                // Persist to catalog (clears pending)
+                await catalog.createIndex(indexDef);
+            } catch (err) {
+                // Cleanup orphaned index files and catalog pending marker
+                await indexManager.cleanupOrphanedIndex(indexDef.name, schemaName);
+                await catalog.dropIndex(indexDef.name, true);
+                throw err;
+            }
 
-        return `{"status":"ok"}\0`;
+            return `{"status":"ok"}\0`;
+        });
     } else if (ast.type === 'DROP_INDEX_STATEMENT') {
         const ifExists = ast.ifExists || false;
         const indexName = ast.indexName;
 
-        // Check if index exists
-        if (!catalog.hasIndex(indexName)) {
-            if (!ifExists) {
-                throw new ValidationError(`Index ${indexName} doesn't exist`);
+        return await commitMutex.runExclusive(async () => {
+            // Check if index exists
+            if (!catalog.hasIndex(indexName)) {
+                if (!ifExists) {
+                    throw new ValidationError(`Index ${indexName} doesn't exist`);
+                }
+                return `{"status":"ok"}\0`;
             }
+
+            const existingIndex = catalog.getIndex(indexName);
+            const schemaName = existingIndex?.schema ?? 'public';
+            assertWritableSchema(schemaName);
+
+            // Mark pending for crash recovery - ensures drop completes on restart
+            await catalog.markIndexPending(indexName, 'DROP');
+
+            // Unregister from UnifiedWal first (prevent new writes)
+            unifiedWal.unregister(`idx:${schemaName}.${indexName}`);
+
+            // Drop from IndexManager (closes LSM, cleans up files)
+            await indexManager.dropIndex(indexName, ifExists, schemaName);
+
+            // Drop from catalog (clears pending)
+            await catalog.dropIndex(indexName, ifExists);
+
             return `{"status":"ok"}\0`;
-        }
-
-        const existingIndex = catalog.getIndex(indexName);
-        const schemaName = existingIndex?.schema ?? 'public';
-
-        // Mark pending for crash recovery - ensures drop completes on restart
-        await catalog.markIndexPending(indexName, 'DROP');
-
-        // Unregister from UnifiedWal first (prevent new writes)
-        unifiedWal.unregister(`idx:${schemaName}.${indexName}`);
-
-        // Drop from IndexManager (closes LSM, cleans up files)
-        await indexManager.dropIndex(indexName, ifExists, schemaName);
-
-        // Drop from catalog (clears pending)
-        await catalog.dropIndex(indexName, ifExists);
-
-        return `{"status":"ok"}\0`;
+        });
     } else if (ast.type === 'SET_STATEMENT') {
         if (ast.variable !== 'search_path') {
             throw new ValidationError(`Unsupported configuration parameter: ${ast.variable}`);
@@ -685,6 +739,9 @@ export default async (ast, session = null) => {
             }
         } else {
             for (const s of ast.schemas) {
+                if (s.startsWith('rel_')) {
+                    throw new ValidationError(`Cannot set search_path to system schema ${s}`);
+                }
                 if (!catalog.getSchema(s)) {
                     throw new ValidationError(`Schema ${s} doesn't exist`);
                 }

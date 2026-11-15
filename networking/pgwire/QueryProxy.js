@@ -30,14 +30,33 @@ export class QueryProxy {
                 });
             }
 
-            // PGWire compatibility: silently accept SET commands that drivers send
-            // during connection negotiation (e.g. SET extra_float_digits, SET client_encoding),
-            // while letting supported SET statements (such as SET search_path) execute normally.
+            // PGWire compatibility: silently accept only known driver-negotiation
+            // SET commands (never swallow parse errors for SET search_path).
             if (/^\s*SET\s+/i.test(query)) {
                 try {
                     parseSql(query);
-                } catch {
-                    return callback(null, { status: 'ok', command: 'SET' });
+                } catch (err) {
+                    const match = query.match(/^\s*SET\s+(?:SESSION\s+|LOCAL\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|TO)\s*/i);
+                    const paramName = match ? match[1].toLowerCase() : null;
+                    const DRIVER_NEGOTIATION_PARAMS = new Set([
+                        'extra_float_digits',
+                        'client_encoding',
+                        'application_name',
+                        'timezone',
+                        'datestyle',
+                        'standard_conforming_strings',
+                        'integer_datetimes',
+                        'intervalstyle',
+                        'statement_timeout',
+                        'lock_timeout',
+                        'idle_in_transaction_session_timeout',
+                        'default_transaction_isolation',
+                        'transaction_isolation'
+                    ]);
+                    if (paramName && DRIVER_NEGOTIATION_PARAMS.has(paramName)) {
+                        return callback(null, { status: 'ok', command: 'SET' });
+                    }
+                    throw err;
                 }
             }
 

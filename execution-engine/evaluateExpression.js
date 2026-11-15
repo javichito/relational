@@ -68,6 +68,14 @@ const doArithmetic = (left, right, op) => {
     }
 };
 
+const getTableLookupKey = (schemaName, tableName) => (
+    schemaName ? `${schemaName}.${tableName}` : tableName
+);
+
+const resolveRowKey = (entry) => (
+    entry.tableAlias || entry.alias || getTableLookupKey(entry.schemaName || entry.schema, entry.tableName || entry.table)
+);
+
 const evaluateExpression = (tables, expression, row, tableColumns = [], selectExpressions = [], fromClause = null, isOrderBy = false) => {
     if (expression.type === 'LITERAL' || expression.type === 'BoundLiteral') {
         if (isOrderBy && typeof expression.value === 'number') {
@@ -146,8 +154,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
         if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
             const tableInfo = tableColumns[columnIndex];
-            const rowKey = tableInfo.tableAlias || (tableInfo.schemaName ? `${tableInfo.schemaName}.${tableInfo.tableName}` : tableInfo.tableName);
-            const lookupName = tableInfo.schemaName ? `${tableInfo.schemaName}.${tableInfo.tableName}` : tableInfo.tableName;
+            const rowKey = resolveRowKey(tableInfo);
+            const lookupName = getTableLookupKey(tableInfo.schemaName, tableInfo.tableName);
             const tableData = tables.get(lookupName);
             const originalColumnIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === expression.value.toLowerCase());
             const rowArr = effectiveRow[rowKey] ?? effectiveRow[tableInfo.tableAlias || tableInfo.tableName];
@@ -166,9 +174,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
         // Look up the column in the provided tableColumns (which has correct metadata)
         const tableKey = table.alias || table.tableName;
+        const exprSchema = expression.schema || null;
         const matchingColumns = tableColumns.filter(col =>
             col.name.toLowerCase() === expression.attribute.toLowerCase() &&
-            (col.tableAlias ? col.tableAlias === tableKey : col.tableName === tableKey)
+            (col.tableAlias ? col.tableAlias === tableKey : col.tableName === tableKey) &&
+            (!exprSchema || !col.schemaName || col.schemaName === exprSchema)
         );
 
         if (matchingColumns.length === 0) {
@@ -180,8 +190,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
 
         // Get the actual table data to find the column's index WITHIN that table
-        const tableSchema = table.schema || table.schemaName;
-        const tableData = tables.get(tableSchema ? `${tableSchema}.${table.tableName}` : table.tableName);
+        const tableSchema = exprSchema || table.schema || table.schemaName;
+        const tableData = tables.get(getTableLookupKey(tableSchema, table.tableName));
         const columnIndexInTable = tableData.columns.findIndex(col =>
             col.name.toLowerCase() === expression.attribute.toLowerCase()
         );
@@ -190,12 +200,14 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`Unknown column: ${expression.attribute}`);
         }
 
-        const rowKey = table.alias || table.tableName;
+        const rowKey = resolveRowKey({ ...table, schemaName: tableSchema });
+        const fallbackKey = table.alias || table.tableName;
         const effectiveRow = row.isGroup ? row.rows[0] : row;
+        const rowArr = effectiveRow[rowKey] ?? effectiveRow[fallbackKey];
 
-        if (effectiveRow[rowKey]) {
+        if (rowArr) {
             // Use the table-relative column index, not the global combined columns index
-            return effectiveRow[rowKey][columnIndexInTable];
+            return rowArr[columnIndexInTable];
         }
 
         if (fromClause.from.type === 'TABLE_REFERENCE') {

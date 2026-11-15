@@ -32,7 +32,12 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
         const schemaName = explicitSchema ?? table?.schema ?? 'public';
 
         // Check if we can use index access
-        if (indexAccess && indexAccess.index && indexAccess.index.indexDef.tableName === tableName) {
+        if (
+            indexAccess &&
+            indexAccess.index &&
+            indexAccess.index.indexDef.tableName === tableName &&
+            (indexAccess.index.indexDef.schema ?? 'public') === schemaName
+        ) {
             // Use index scan instead of table scan
             const iterator = (async function* () {
                 try {
@@ -118,6 +123,15 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
         const matchedRightIndices = new Set();
         const joinType = fromNode.joinType;
 
+        const getJoinRowKey = (n) => {
+            if (n.alias) return n.alias;
+            const name = n.table || n.tableName;
+            const schema = n.schema || n.schemaName;
+            return schema ? `${schema}.${name}` : name;
+        };
+        const leftKey = getJoinRowKey(leftNode);
+        const rightKey = getJoinRowKey(rightNode);
+
         const iterator = (async function* () {
             const leftDataIter = leftData.iterator;
             for await (const leftRow of leftDataIter) {
@@ -126,8 +140,6 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
                 for (let i = 0; i < rightRows.length; i++) {
                     const rightRow = rightRows[i];
 
-                    const leftKey = leftNode.alias || leftNode.table || leftNode.tableName;
-                    const rightKey = rightNode.alias || rightNode.table || rightNode.tableName;
                     const combinedRow = { [leftKey]: leftRow, [rightKey]: rightRow };
 
                     let conditionResult = false;
@@ -182,10 +194,8 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
 
                 if (!matchFound) {
                     if (joinType === 'LEFT' || joinType === 'FULL') {
-                        const rightTableName = rightNode.alias || rightNode.table || rightNode.tableName;
-                        const nullRightRow = { [rightTableName]: new Array(rightData.columns.length).fill(null) };
-                        const leftTableName = leftNode.alias || leftNode.table || leftNode.tableName;
-                        yield { [leftTableName]: leftRow, ...nullRightRow };
+                        const nullRightRow = { [rightKey]: new Array(rightData.columns.length).fill(null) };
+                        yield { [leftKey]: leftRow, ...nullRightRow };
                     }
                 }
             }
@@ -194,10 +204,8 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
                 for (let i = 0; i < rightRows.length; i++) {
                     if (!matchedRightIndices.has(i)) {
                         const rightRow = rightRows[i];
-                        const leftTableName = leftNode.alias || leftNode.table || leftNode.tableName;
-                        const nullLeftRow = { [leftTableName]: new Array(leftData.columns.length).fill(null) };
-                        const rightTableName = rightNode.alias || rightNode.table || rightNode.tableName;
-                        yield { ...nullLeftRow, [rightTableName]: rightRow };
+                        const nullLeftRow = { [leftKey]: new Array(leftData.columns.length).fill(null) };
+                        yield { ...nullLeftRow, [rightKey]: rightRow };
                     }
                 }
             }

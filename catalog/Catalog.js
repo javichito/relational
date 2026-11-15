@@ -198,6 +198,18 @@ export class Catalog {
                 this.pendingOps.set(edit.name, { type: 'DROP' });
                 break;
             }
+            case 'BEGIN_DROP_SCHEMA': {
+                this.pendingOps.set(`schema:${edit.name}`, {
+                    type: 'DROP_SCHEMA',
+                    schemaName: edit.name,
+                    indexNames: edit.indexNames || []
+                });
+                break;
+            }
+            case 'END_DROP_SCHEMA': {
+                this.pendingOps.delete(`schema:${edit.name}`);
+                break;
+            }
         }
     }
 
@@ -546,14 +558,40 @@ export class Catalog {
     }
 
     /**
+     * Mark a schema drop operation as pending (for crash recovery).
+     * @param {string} name - Schema name
+     * @param {string[]} [indexNames] - Index names belonging to the schema
+     */
+    async markSchemaDropPending(name, indexNames = []) {
+        const edit = { type: 'BEGIN_DROP_SCHEMA', name, indexNames };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * Clear a pending schema drop marker once storage cleanup finishes.
+     * @param {string} name - Schema name
+     */
+    async clearSchemaDropPending(name) {
+        if (!this.pendingOps.has(`schema:${name}`)) {
+            return;
+        }
+        const edit = { type: 'END_DROP_SCHEMA', name };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
      * Get all pending (incomplete) DDL operations.
-     * @returns {Array<{name: string, type: 'CREATE'|'DROP', indexDef?: Object}>}
+     * @returns {Array<{name: string, type: 'CREATE'|'DROP'|'DROP_SCHEMA', indexDef?: Object, schemaName?: string, indexNames?: string[]}>}
      */
     getPendingOps() {
         return [...this.pendingOps.entries()].map(([name, op]) => ({
             name,
             type: op.type,
-            indexDef: op.indexDef
+            indexDef: op.indexDef,
+            schemaName: op.schemaName,
+            indexNames: op.indexNames
         }));
     }
 
