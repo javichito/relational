@@ -1,0 +1,24 @@
+{
+  "id": "DataTypes",
+  "title": "Data Types",
+  "description": "PostgreSQL-compatible data types supported by this database.",
+  "source": "@site/../docs/DataTypes.md",
+  "sourceDirName": ".",
+  "slug": "/DataTypes",
+  "permalink": "/relational/docs/DataTypes",
+  "draft": false,
+  "unlisted": false,
+  "editUrl": "https://github.com/javichito/relational/tree/main/../docs/DataTypes.md",
+  "tags": [],
+  "version": "current",
+  "frontMatter": {},
+  "sidebar": "tutorialSidebar",
+  "previous": {
+    "title": "🚀 Getting Started",
+    "permalink": "/relational/docs/getting-started"
+  },
+  "next": {
+    "title": "Constraints",
+    "permalink": "/relational/docs/Constraints"
+  }
+}

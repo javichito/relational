@@ -1,0 +1,24 @@
+{
+  "id": "Indexes",
+  "title": "Secondary Indexes",
+  "description": "This document describes secondary indexes in the database.",
+  "source": "@site/../docs/Indexes.md",
+  "sourceDirName": ".",
+  "slug": "/Indexes",
+  "permalink": "/relational/docs/Indexes",
+  "draft": false,
+  "unlisted": false,
+  "editUrl": "https://github.com/javichito/relational/tree/main/../docs/Indexes.md",
+  "tags": [],
+  "version": "current",
+  "frontMatter": {},
+  "sidebar": "tutorialSidebar",
+  "previous": {
+    "title": "Constraints",
+    "permalink": "/relational/docs/Constraints"
+  },
+  "next": {
+    "title": "Table Statistics",
+    "permalink": "/relational/docs/Statistics"
+  }
+}

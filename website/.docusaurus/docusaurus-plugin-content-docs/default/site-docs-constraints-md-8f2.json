@@ -1,0 +1,24 @@
+{
+  "id": "Constraints",
+  "title": "Constraints",
+  "description": "This document describes the constraint types supported by the database.",
+  "source": "@site/../docs/Constraints.md",
+  "sourceDirName": ".",
+  "slug": "/Constraints",
+  "permalink": "/relational/docs/Constraints",
+  "draft": false,
+  "unlisted": false,
+  "editUrl": "https://github.com/javichito/relational/tree/main/../docs/Constraints.md",
+  "tags": [],
+  "version": "current",
+  "frontMatter": {},
+  "sidebar": "tutorialSidebar",
+  "previous": {
+    "title": "Data Types",
+    "permalink": "/relational/docs/DataTypes"
+  },
+  "next": {
+    "title": "Secondary Indexes",
+    "permalink": "/relational/docs/Indexes"
+  }
+}
