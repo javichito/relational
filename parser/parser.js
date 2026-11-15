@@ -462,11 +462,15 @@ export default class Parser {
 
         const expression = this.parseExpression();
 
-        // Handle table.* qualified wildcard syntax
+        // Handle table.* and schema.table.* qualified wildcard syntax
         if (expression.type === 'SCOPED_IDENTIFIER' && expression.attribute === '*') {
+            const qualifiedAsterisk = { type: 'QUALIFIED_ASTERISK', table: expression.table };
+            if (expression.schema) {
+                qualifiedAsterisk.schema = expression.schema;
+            }
             return {
                 type: 'SELECT_EXPRESSION',
-                expression: { type: 'QUALIFIED_ASTERISK', table: expression.table }
+                expression: qualifiedAsterisk
             };
         }
 
@@ -787,9 +791,20 @@ export default class Parser {
                     this.eat(TOKEN_TYPES.ASTERISK);
                     return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute: '*' };
                 }
-                const attribute = this.currentToken.value;
+                const secondPart = this.currentToken.value;
                 this.eat(TOKEN_TYPES.IDENTIFIER);
-                return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute };
+                if (this.currentToken.type === TOKEN_TYPES.DOT) {
+                    this.eat(TOKEN_TYPES.DOT);
+                    // Support schema.table.* qualified wildcard syntax
+                    if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
+                        this.eat(TOKEN_TYPES.ASTERISK);
+                        return { type: 'SCOPED_IDENTIFIER', schema: identifierOrFunctionName, table: secondPart, attribute: '*' };
+                    }
+                    const attribute = this.currentToken.value;
+                    this.eat(TOKEN_TYPES.IDENTIFIER);
+                    return { type: 'SCOPED_IDENTIFIER', schema: identifierOrFunctionName, table: secondPart, attribute };
+                }
+                return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute: secondPart };
             }
 
             if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {

@@ -9,9 +9,37 @@ import * as TypeSystem from './TypeSystem.js';
  * It resolves table and column names, validates types, and produces a bound logical plan.
  */
 export class Binder {
-    constructor(catalog) {
+    /**
+     * Create a new Binder.
+     * @param {import('../../catalog/Catalog.js').Catalog} catalog - The database catalog.
+     * @param {string[]} [searchPath=['public']] - Schema search path for unqualified table resolution.
+     */
+    constructor(catalog, searchPath = ['public']) {
         this.catalog = catalog;
+        this.searchPath = Array.isArray(searchPath) ? searchPath : ['public'];
         this.expressionBinder = new ExpressionBinder(this);
+    }
+
+    /**
+     * Resolve a table by explicit schema name or by iterating the search path.
+     * @param {string|null} schemaName - Explicit schema name, or null for search path resolution.
+     * @param {string} tableName - Table name to resolve.
+     * @returns {{ schema: string, table: import('../../catalog/TableDescriptor.js').TableDescriptor }}
+     */
+    resolveTable(schemaName, tableName) {
+        if (schemaName) {
+            const table = this.catalog.resolveTable(schemaName, tableName);
+            if (!table) {
+                throw new ValidationError(`Table ${schemaName}.${tableName} doesn't exist`);
+            }
+            return { schema: schemaName, table };
+        }
+
+        const resolved = this.catalog.resolveTableBySearchPath(tableName, this.searchPath);
+        if (!resolved) {
+            throw new ValidationError(`Table ${tableName} doesn't exist`);
+        }
+        return resolved;
     }
 
     bind(ast) {
@@ -71,13 +99,14 @@ export class Binder {
                             type: 'BoundColumn',
                             column: c.column,
                             table: c.table,
+                            schema: c.schema,
                             dataType: c.dataType
                         },
                         alias: null
                     });
                 });
             } else if (expr.type === 'QUALIFIED_ASTERISK') {
-                const expanded = context.getAllColumns(expr.table);
+                const expanded = context.getAllColumns(expr.table, expr.schema || null);
                 expanded.forEach(c => {
                     boundSelectList.push({
                         type: 'BoundSelectExpression',
@@ -86,6 +115,7 @@ export class Binder {
                             type: 'BoundColumn',
                             column: c.column,
                             table: c.table,
+                            schema: c.schema,
                             dataType: c.dataType
                         },
                         alias: null
@@ -202,13 +232,14 @@ export class Binder {
                             type: 'BoundColumn',
                             column: c.column,
                             table: c.table,
+                            schema: c.schema,
                             dataType: c.dataType
                         },
                         alias: null
                     });
                 });
             } else if (expr.type === 'QUALIFIED_ASTERISK') {
-                const expanded = context.getAllColumns(expr.table);
+                const expanded = context.getAllColumns(expr.table, expr.schema || null);
                 expanded.forEach(c => {
                     boundSelectList.push({
                         type: 'BoundSelectExpression',
@@ -217,6 +248,7 @@ export class Binder {
                             type: 'BoundColumn',
                             column: c.column,
                             table: c.table,
+                            schema: c.schema,
                             dataType: c.dataType
                         },
                         alias: null
@@ -314,8 +346,7 @@ export class Binder {
     }
 
     bindInsert(node) {
-        const table = this.catalog.getTable(node.tableName);
-        if (!table) throw new ValidationError(`Table ${node.tableName} doesn't exist`);
+        const { schema, table } = this.resolveTable(node.schemaName || null, node.tableName);
 
         const hasExplicitColumns = !!node.columns;
         const rawRows = node.values || (node.expressions || []).filter(e => e.type === 'ROW_DEFINITION').map(e => e.expressions);
@@ -359,6 +390,7 @@ export class Binder {
 
         return {
             type: 'BoundInsert',
+            schema,
             table: node.tableName,
             values
         };
@@ -367,12 +399,12 @@ export class Binder {
     bindUpdate(node) {
         const context = new BindingContext(this.catalog);
         const tableRef = typeof node.table === 'string' ? { tableName: node.table } : (node.table || {});
+        const schemaName = node.schemaName || tableRef.schemaName || null;
         const name = node.tableName || tableRef.tableName;
         const alias = tableRef.alias || null;
-        const table = this.catalog.getTable(name);
-        if (!table) throw new ValidationError(`Table ${name} doesn't exist`);
+        const { schema, table } = this.resolveTable(schemaName, name);
 
-        context.registerTable(alias || name, table);
+        context.registerTable(alias || name, table, schema);
 
         // Bind FROM/JOIN if exists (for UPDATE ... FROM)
         let boundFrom = null;
@@ -411,6 +443,7 @@ export class Binder {
 
         return {
             type: 'BoundUpdate',
+            schema,
             table: name,
             alias,
             tableDescriptor: table,
@@ -424,12 +457,12 @@ export class Binder {
     bindDelete(node) {
         const context = new BindingContext(this.catalog);
         const tableRef = typeof node.table === 'string' ? { tableName: node.table } : (node.table || {});
+        const schemaName = node.schemaName || tableRef.schemaName || null;
         const name = node.tableName || tableRef.tableName;
         const alias = tableRef.alias || null;
-        const table = this.catalog.getTable(name);
-        if (!table) throw new ValidationError(`Table ${name} doesn't exist`);
+        const { schema, table } = this.resolveTable(schemaName, name);
 
-        context.registerTable(alias || name, table);
+        context.registerTable(alias || name, table, schema);
 
         let boundUsing = null;
         if (node.using) {
@@ -456,6 +489,7 @@ export class Binder {
 
         return {
             type: 'BoundDelete',
+            schema,
             table: name,
             alias,
             tableDescriptor: table,
@@ -473,11 +507,11 @@ export class Binder {
         }
 
         if (node.type === 'TABLE_REFERENCE') {
-            const table = this.catalog.getTable(node.tableName);
-            if (!table) throw new ValidationError(`Table ${node.tableName} doesn't exist`);
-            context.registerTable(node.alias || node.tableName, table);
+            const { schema, table } = this.resolveTable(node.schemaName || null, node.tableName);
+            context.registerTable(node.alias || node.tableName, table, schema);
             return {
                 type: 'BoundTable',
+                schema,
                 table: node.tableName,
                 alias: node.alias,
                 tableDescriptor: table

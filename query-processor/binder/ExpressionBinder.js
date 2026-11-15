@@ -56,21 +56,23 @@ export class ExpressionBinder {
                 return aliases.get(expr.value.toLowerCase());
             }
 
-            const { table, column, alias } = context.resolveColumn(expr.value);
+            const { table, column, alias, schema } = context.resolveColumn(expr.value);
             return {
                 type: 'BoundColumn',
                 column: column.name,
                 table: alias || table.name,
+                schema,
                 dataType: column.dataType
             };
         }
 
         if (expr.type === 'SCOPED_IDENTIFIER') {
-            const { table, column, alias } = context.resolveColumn(expr.attribute, expr.table);
+            const { table, column, alias, schema } = context.resolveColumn(expr.attribute, expr.table, expr.schema || null);
             return {
                 type: 'BoundColumn',
                 column: column.name,
                 table: alias || table.name,
+                schema,
                 dataType: column.dataType
             };
         }
@@ -604,7 +606,8 @@ export class ExpressionBinder {
 
         if (a.type === 'BoundColumn') {
             return a.column?.toLowerCase() === b.column?.toLowerCase() &&
-                a.table?.toLowerCase() === b.table?.toLowerCase();
+                a.table?.toLowerCase() === b.table?.toLowerCase() &&
+                (a.schema?.toLowerCase() ?? null) === (b.schema?.toLowerCase() ?? null);
         }
         if (a.type === 'BoundLiteral') {
             return a.value === b.value && a.dataType === b.dataType;
