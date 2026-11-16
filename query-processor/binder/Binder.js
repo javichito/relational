@@ -111,13 +111,17 @@ export class Binder {
     }
 
     /**
-     * Bind a subquery SELECT within a parent scope.
+     * Bind a subquery SELECT or SET_OPERATION within a parent scope.
      * Creates a child BindingContext so the subquery can see outer tables.
-     * @param {Object} ast - Raw SELECT_STATEMENT AST.
+     * @param {Object} ast - Raw SELECT_STATEMENT or SET_OPERATION AST.
      * @param {BindingContext} parentContext - The parent scope for column resolution.
-     * @returns {Object} BoundSelect node.
+     * @returns {Object} BoundSelect or BoundSetOperation node.
      */
     bindSubquerySelect(ast, parentContext) {
+        if (ast.type === 'SET_OPERATION') {
+            return this.bindSetOperation(ast, parentContext);
+        }
+
         const context = new BindingContext(parentContext);
 
         const boundFrom = this.bindFrom(ast.from, context);
@@ -212,21 +216,8 @@ export class Binder {
             }));
         }
 
-        let boundLimit = null;
-        if (ast.limit) {
-            boundLimit = this.expressionBinder.bindExpression(ast.limit, context);
-            if (!TypeSystem.isNumeric(boundLimit.dataType) && boundLimit.dataType !== 'NULL') {
-                throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`);
-            }
-        }
-
-        let boundOffset = null;
-        if (ast.offset) {
-            boundOffset = this.expressionBinder.bindExpression(ast.offset, context);
-            if (!TypeSystem.isNumeric(boundOffset.dataType) && boundOffset.dataType !== 'NULL') {
-                throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`);
-            }
-        }
+        const { boundLimit, boundOffset } = this._bindLimitOffset(ast.limit, ast.offset, context);
+        const boundOuterModifiers = this._bindOuterModifiers(ast.outerModifiers, boundSelectList);
 
         return {
             type: 'BoundSelect',
@@ -238,6 +229,7 @@ export class Binder {
             orderBy: boundOrderBy,
             limit: boundLimit,
             offset: boundOffset,
+            ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {}),
             hasAggregates: boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
                 (boundHaving && this.expressionBinder.hasAggregates(boundHaving))
         };
@@ -351,21 +343,8 @@ export class Binder {
         }
 
         // 9. Bind Limit / Offset
-        let boundLimit = null;
-        if (node.limit) {
-            boundLimit = this.expressionBinder.bindExpression(node.limit, context);
-            if (!TypeSystem.isNumeric(boundLimit.dataType) && boundLimit.dataType !== 'NULL') {
-                throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`);
-            }
-        }
-
-        let boundOffset = null;
-        if (node.offset) {
-            boundOffset = this.expressionBinder.bindExpression(node.offset, context);
-            if (!TypeSystem.isNumeric(boundOffset.dataType) && boundOffset.dataType !== 'NULL') {
-                throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`);
-            }
-        }
+        const { boundLimit, boundOffset } = this._bindLimitOffset(node.limit, node.offset, context);
+        const boundOuterModifiers = this._bindOuterModifiers(node.outerModifiers, boundSelectList);
 
         return {
             type: 'BoundSelect',
@@ -377,6 +356,7 @@ export class Binder {
             orderBy: boundOrderBy,
             limit: boundLimit,
             offset: boundOffset,
+            ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {}),
             hasAggregates: boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
                 (boundHaving && this.expressionBinder.hasAggregates(boundHaving))
         };
@@ -631,14 +611,15 @@ export class Binder {
     }
 
     /**
-     * Bind a SET_OPERATION node (UNION, INTERSECT, EXCEPT).
+     * Bind a SET_OPERATION node (UNION, INTERSECT, EXCEPT) and any trailing ORDER BY / LIMIT / OFFSET.
      * Validates that both sides produce the same number of columns with compatible types.
      * @param {Object} node - Raw SET_OPERATION AST node.
+     * @param {BindingContext|null} [parentContext=null] - Enclosing scope when inside a subquery.
      * @returns {Object} BoundSetOperation node.
      */
-    bindSetOperation(node) {
-        const boundLeft = this.bind(node.left);
-        const boundRight = this.bind(node.right);
+    bindSetOperation(node, parentContext = null) {
+        const boundLeft = parentContext ? this.bindSubquerySelect(node.left, parentContext) : this.bind(node.left);
+        const boundRight = parentContext ? this.bindSubquerySelect(node.right, parentContext) : this.bind(node.right);
 
         const leftColumns = this._getSetOperationColumns(boundLeft);
         const rightColumns = this._getSetOperationColumns(boundRight);
@@ -659,14 +640,187 @@ export class Binder {
             }
         }
 
+        const boundOrderBy = node.orderBy
+            ? this._bindSetOperationOrderBy(node.orderBy, leftColumns)
+            : null;
+
+        // Combined set operation LIMIT/OFFSET cannot reference table columns
+        const limitContext = new BindingContext(this.catalog);
+        const { boundLimit, boundOffset } = this._bindLimitOffset(node.limit, node.offset, limitContext);
+        const boundOuterModifiers = this._bindOuterModifiers(node.outerModifiers, leftColumns);
+
         return {
             type: 'BoundSetOperation',
             operator: node.operator,
             all: node.all,
             left: boundLeft,
             right: boundRight,
-            selectList: leftColumns
+            selectList: leftColumns,
+            orderBy: boundOrderBy,
+            limit: boundLimit,
+            offset: boundOffset,
+            ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {})
         };
+    }
+
+    /**
+     * Bind outer modifier clauses attached to a parenthesized query that already had inner clauses.
+     * @param {Array<Object>|undefined} outerModifiers - Raw outer modifier objects.
+     * @param {Array<Object>} outputColumns - Output column list from the query.
+     * @returns {Array<Object>|null} Bound outer modifiers or null.
+     */
+    _bindOuterModifiers(outerModifiers, outputColumns) {
+        if (!outerModifiers || outerModifiers.length === 0) {
+            return null;
+        }
+        const limitContext = new BindingContext(this.catalog);
+        return outerModifiers.map(mod => {
+            const orderBy = mod.orderBy ? this._bindSetOperationOrderBy(mod.orderBy, outputColumns) : null;
+            const { boundLimit: limit, boundOffset: offset } = this._bindLimitOffset(mod.limit, mod.offset, limitContext);
+            return { orderBy, limit, offset };
+        });
+    }
+
+    /**
+     * Bind LIMIT and OFFSET expressions, validating numeric types and rejecting negative constants.
+     * @param {Object|null} limitNode - Raw LIMIT expression AST.
+     * @param {Object|null} offsetNode - Raw OFFSET expression AST.
+     * @param {BindingContext} context - Binding scope.
+     * @returns {{ boundLimit: Object|null, boundOffset: Object|null }}
+     */
+    _bindLimitOffset(limitNode, offsetNode, context) {
+        let boundLimit = null;
+        if (limitNode) {
+            boundLimit = this.expressionBinder.bindExpression(limitNode, context);
+            if (!TypeSystem.isNumeric(boundLimit.dataType) && boundLimit.dataType !== 'NULL') {
+                throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`);
+            }
+            if (this._isNegativeConstant(boundLimit)) {
+                throw new ValidationError('LIMIT must not be negative');
+            }
+        }
+
+        let boundOffset = null;
+        if (offsetNode) {
+            boundOffset = this.expressionBinder.bindExpression(offsetNode, context);
+            if (!TypeSystem.isNumeric(boundOffset.dataType) && boundOffset.dataType !== 'NULL') {
+                throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`);
+            }
+            if (this._isNegativeConstant(boundOffset)) {
+                throw new ValidationError('OFFSET must not be negative');
+            }
+        }
+
+        return { boundLimit, boundOffset };
+    }
+
+    /**
+     * Returns true if a bound expression is an obvious negative numeric constant.
+     * @param {Object} expr - Bound expression node.
+     * @returns {boolean}
+     */
+    _isNegativeConstant(expr) {
+        if (!expr) return false;
+        if (expr.type === 'BoundLiteral' && typeof expr.value === 'number') {
+            return expr.value < 0;
+        }
+        if (expr.type === 'BoundUnaryExpression' && (expr.operator === '-' || expr.operator === 'MINUS')) {
+            if (expr.right?.type === 'BoundLiteral' && typeof expr.right.value === 'number') {
+                return expr.right.value > 0;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Bind ORDER BY clauses on a set operation against the leftmost SELECT's output columns.
+     * Supports 1-based ordinal positions and output column names/aliases.
+     * @param {Object|Array} orderByNode - Raw ORDER_BY_CLAUSE AST or items array.
+     * @param {Array<Object>} outputColumns - Output columns from the leftmost SELECT.
+     * @returns {Array<{ columnIndex: number, expression: Object, direction: string }>}
+     */
+    _bindSetOperationOrderBy(orderByNode, outputColumns) {
+        const orderItems = orderByNode.type === 'ORDER_BY_CLAUSE' ? orderByNode.orderByExpressions : orderByNode;
+        return orderItems.map(item => {
+            const expr = item.expression;
+            const direction = item.direction || item.order || 'ASC';
+
+            if (expr.type === 'LITERAL' && expr.dataType === 'NUMBER') {
+                const pos = expr.value;
+                if (!Number.isInteger(pos) || pos < 1 || pos > outputColumns.length) {
+                    throw new ValidationError(`ORDER BY position ${pos} is not in select list`);
+                }
+                return {
+                    columnIndex: pos - 1,
+                    expression: {
+                        type: 'BoundLiteral',
+                        dataType: 'INTEGER',
+                        value: pos
+                    },
+                    direction
+                };
+            }
+
+            if (
+                expr.type === 'UNARY_EXPRESSION' &&
+                expr.operator === 'MINUS' &&
+                expr.right?.type === 'LITERAL' &&
+                expr.right?.dataType === 'NUMBER'
+            ) {
+                throw new ValidationError(`ORDER BY position -${expr.right.value} is not in select list`);
+            }
+
+            if (expr.type === 'IDENTIFIER') {
+                const targetName = expr.value.toLowerCase();
+                const matches = [];
+                for (let i = 0; i < outputColumns.length; i++) {
+                    if (this._getOutputColumnName(outputColumns[i]) === targetName) {
+                        matches.push(i);
+                    }
+                }
+                if (matches.length === 0) {
+                    throw new ValidationError(`Unknown column: ${expr.value}`);
+                }
+                if (matches.length > 1) {
+                    throw new ValidationError(`ORDER BY '${expr.value}' is ambiguous`);
+                }
+                const columnIndex = matches[0];
+                return {
+                    columnIndex,
+                    expression: outputColumns[columnIndex].boundExpression || {
+                        type: 'BoundColumn',
+                        column: expr.value,
+                        table: null,
+                        schema: null,
+                        dataType: outputColumns[columnIndex].dataType
+                    },
+                    direction
+                };
+            }
+
+            throw new ValidationError('ORDER BY on set operation can only reference output column names or positions');
+        });
+    }
+
+    /**
+     * Extracts the lowercase output column name or alias for a select list entry.
+     * @param {Object} col - Select list entry with alias and/or boundExpression.
+     * @returns {string|null}
+     */
+    _getOutputColumnName(col) {
+        if (col.alias) {
+            const alias = typeof col.alias === 'object' ? col.alias.value : col.alias;
+            return alias.toLowerCase();
+        }
+        const expr = col.boundExpression;
+        if (!expr) return null;
+        if (expr.type === 'BoundColumn') {
+            return expr.column.toLowerCase();
+        }
+        if (expr.type === 'BoundFunction') {
+            return expr.name.toLowerCase();
+        }
+        return null;
     }
 
     /**

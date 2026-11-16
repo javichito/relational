@@ -60,14 +60,35 @@ export class LogicalPlanner {
             root = new LogicalProject(root, node.selectList);
         }
 
-        // 5. Sort: ORDER BY
+        // 5. Sort & Limit/Offset (including any outer modifiers from parenthesized expressions)
+        return this._applySortLimitModifiers(root, node);
+    }
+
+    /**
+     * Wraps a logical plan node with LogicalSort and LogicalLimit nodes for
+     * ORDER BY / LIMIT / OFFSET and any outerModifiers.
+     * @param {import('./LogicalPlan.js').LogicalNode} root - Base logical plan node.
+     * @param {Object} node - BoundSelect or BoundSetOperation node.
+     * @returns {import('./LogicalPlan.js').LogicalNode}
+     */
+    _applySortLimitModifiers(root, node) {
         if (node.orderBy && node.orderBy.length > 0) {
             root = new LogicalSort(root, node.orderBy);
         }
 
-        // 6. Limit/Offset
         if (node.limit !== null || node.offset !== null) {
             root = new LogicalLimit(root, node.limit, node.offset);
+        }
+
+        if (node.outerModifiers) {
+            for (const mod of node.outerModifiers) {
+                if (mod.orderBy && mod.orderBy.length > 0) {
+                    root = new LogicalSort(root, mod.orderBy);
+                }
+                if (mod.limit !== null || mod.offset !== null) {
+                    root = new LogicalLimit(root, mod.limit, mod.offset);
+                }
+            }
         }
 
         return root;
@@ -121,13 +142,15 @@ export class LogicalPlanner {
     }
 
     /**
-     * Plans a bound set operation by recursively planning both operands.
+     * Plans a bound set operation by recursively planning both operands and
+     * applying any trailing ORDER BY / LIMIT / OFFSET clauses.
      * @param {Object} node - BoundSetOperation node.
-     * @returns {LogicalSetOperation}
+     * @returns {import('./LogicalPlan.js').LogicalNode}
      */
     planSetOperation(node) {
         const left = this.plan(node.left);
         const right = this.plan(node.right);
-        return new LogicalSetOperation(left, right, node.operator, node.all, node.selectList);
+        const root = new LogicalSetOperation(left, right, node.operator, node.all, node.selectList);
+        return this._applySortLimitModifiers(root, node);
     }
 }

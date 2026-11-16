@@ -305,6 +305,112 @@ statement error
 SELECT a, b FROM t1 EXCEPT SELECT x FROM t2
 
 # ───────────────────────────────────────────
+# ORDER BY / LIMIT / OFFSET on Set Operations
+# ───────────────────────────────────────────
+
+# UNION with ordinal ORDER BY sorts the combined result
+query III
+SELECT a, b, c FROM t1 UNION SELECT x, y, z FROM t2 ORDER BY 1 DESC, 2 DESC
+----
+4	5	6
+3	4	5
+2	3	4
+1	2	3
+
+# Confirms ORDER BY sorts the combined result rather than just the right operand
+# Left has (3), Right has (1, 2) -> combined ascending must put 1, 2 before 3
+query I
+SELECT a FROM t1 WHERE a = 3 UNION SELECT x FROM t2 WHERE x < 3 ORDER BY 1 ASC
+----
+1
+2
+3
+
+# UNION ALL with column name DESC, LIMIT, and OFFSET
+query III
+SELECT a, b, c FROM t1 UNION ALL SELECT x, y, z FROM t2 ORDER BY a DESC LIMIT 4 OFFSET 2
+----
+3	4	5
+3	4	5
+2	3	4
+2	3	4
+
+# UNION with alias from leftmost SELECT
+query I
+SELECT a AS val FROM t1 UNION SELECT x AS other FROM t2 ORDER BY val DESC LIMIT 2 OFFSET 1
+----
+3
+2
+
+# INTERSECT with ORDER BY and LIMIT
+query III
+SELECT a, b, c FROM t1 INTERSECT SELECT x, y, z FROM t2 ORDER BY a DESC LIMIT 1
+----
+2	3	4
+
+# INTERSECT ALL with ORDER BY and OFFSET
+query III
+SELECT a, b, c FROM t1 INTERSECT ALL SELECT x, y, z FROM t2 ORDER BY 1 ASC LIMIT 1 OFFSET 1
+----
+2	3	4
+
+# EXCEPT with ORDER BY and LIMIT
+query III
+SELECT x, y, z FROM t2 EXCEPT SELECT a, b, c FROM t1 ORDER BY x DESC LIMIT 1
+----
+4	5	6
+
+# EXCEPT ALL with ORDER BY DESC, LIMIT, OFFSET
+query III
+SELECT a, b, c FROM t1 EXCEPT ALL SELECT x, y, z FROM t2 ORDER BY 1 DESC LIMIT 2 OFFSET 1
+----
+3	4	5
+3	4	5
+
+# Parenthesized per-branch ORDER BY / LIMIT combined with outer ORDER BY / LIMIT
+query I
+(SELECT a FROM t1 ORDER BY a DESC LIMIT 2) UNION ALL (SELECT x FROM t2 ORDER BY x ASC LIMIT 2) ORDER BY 1 ASC LIMIT 3 OFFSET 1
+----
+2
+3
+3
+
+# Parenthesized set operation followed by ORDER BY / LIMIT
+query I
+(SELECT 3 UNION SELECT 1 UNION SELECT 2) ORDER BY 1 DESC LIMIT 2
+----
+3
+2
+
+# NULL handling in ORDER BY on set operations (ASC -> NULLS LAST, DESC -> NULLS FIRST)
+query I
+SELECT 2 AS val UNION ALL SELECT null UNION ALL SELECT 1 ORDER BY val ASC
+----
+1
+2
+NULL
+
+query I
+SELECT 2 AS val UNION ALL SELECT null UNION ALL SELECT 1 ORDER BY val DESC
+----
+NULL
+2
+1
+
+# Error cases for ORDER BY / LIMIT / OFFSET on set operations
+statement error
+SELECT a FROM t1 UNION SELECT x FROM t2 ORDER BY x
+
+statement error
+SELECT a FROM t1 UNION SELECT x FROM t2 ORDER BY 2
+
+statement error
+SELECT a FROM t1 UNION SELECT x FROM t2 LIMIT -1
+
+statement error
+SELECT a FROM t1 ORDER BY a UNION SELECT x FROM t2
+
+# ───────────────────────────────────────────
 # Cleanup
 # ───────────────────────────────────────────
 
