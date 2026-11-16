@@ -1,0 +1,536 @@
+import ValidationError from './errors/ValidationError.js';
+import { RELATIONAL_VERSION } from '../utils/version.js';
+
+const VALID_CLIENT_ENCODINGS = new Set([
+    'UTF8', 'SQL_ASCII',
+    'LATIN1', 'LATIN2', 'LATIN3', 'LATIN4', 'LATIN5', 'LATIN6', 'LATIN7', 'LATIN8', 'LATIN9', 'LATIN10',
+    'WIN1250', 'WIN1251', 'WIN1252', 'WIN1253', 'WIN1254', 'WIN1255', 'WIN1256', 'WIN1257', 'WIN1258',
+    'ISO_8859_5', 'ISO_8859_6', 'ISO_8859_7', 'ISO_8859_8',
+    'EUC_JP', 'EUC_CN', 'EUC_KR', 'EUC_TW'
+]);
+
+const ISOLATION_LEVELS = new Set([
+    'read uncommitted',
+    'read committed',
+    'repeatable read',
+    'serializable'
+]);
+
+const INTERVAL_STYLES = new Set([
+    'postgres',
+    'postgres_verbose',
+    'sql_standard',
+    'iso_8601'
+]);
+
+const DATESTYLE_FORMATS = new Map([
+    ['ISO', 'ISO'],
+    ['SQL', 'SQL'],
+    ['POSTGRES', 'Postgres'],
+    ['GERMAN', 'German']
+]);
+
+const DATESTYLE_ORDERS = new Set(['MDY', 'DMY', 'YMD']);
+
+/**
+ * Validates and normalizes a PostgreSQL boolean GUC value.
+ * @param {string|boolean|number} raw - Input value
+ * @param {string} paramName - Parameter name for error messages
+ * @returns {string} 'on' or 'off'
+ */
+function validateBoolean(raw, paramName) {
+    if (typeof raw === 'boolean') {
+        return raw ? 'on' : 'off';
+    }
+    const str = String(raw).trim().toLowerCase();
+    if (str === 'on' || str === 'true' || str === 'yes' || str === '1') {
+        return 'on';
+    }
+    if (str === 'off' || str === 'false' || str === 'no' || str === '0') {
+        return 'off';
+    }
+    throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+}
+
+/**
+ * Validates and normalizes a non-negative millisecond timeout GUC value.
+ * Supports plain integers (ms) or values with units: ms, s, min, h, d.
+ * @param {string|number} raw - Input value
+ * @param {string} paramName - Parameter name for error messages
+ * @returns {string} Non-negative integer milliseconds as string
+ */
+function validateTimeoutMs(raw, paramName) {
+    const str = String(raw).trim().toLowerCase();
+    const match = str.match(/^(\d+)\s*(ms|s|min|h|d)?$/);
+    if (!match) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+    }
+    const num = Number(match[1]);
+    const unit = match[2] || 'ms';
+    const multipliers = {
+        ms: 1,
+        s: 1000,
+        min: 60 * 1000,
+        h: 60 * 60 * 1000,
+        d: 24 * 60 * 60 * 1000
+    };
+    const ms = num * multipliers[unit];
+    if (!Number.isSafeInteger(ms) || ms < 0 || ms > 2147483647) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+    }
+    return String(ms);
+}
+
+/**
+ * Validates and normalizes an enum GUC value.
+ * @param {string} raw - Input value
+ * @param {Set<string>} allowed - Allowed lowercase values
+ * @param {string} paramName - Parameter name for error messages
+ * @returns {string} Normalized lowercase value
+ */
+function validateEnum(raw, allowed, paramName) {
+    const normalized = String(raw).trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!allowed.has(normalized)) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+    }
+    return normalized;
+}
+
+/**
+ * Validates and normalizes the search_path GUC value.
+ * @param {string|string[]} raw - Schema list or comma-separated string
+ * @param {{ catalog?: object }} [context] - Optional execution context for schema existence checks
+ * @returns {string} Normalized comma-separated search_path string
+ */
+function validateSearchPath(raw, context = {}) {
+    const parts = Array.isArray(raw) ? raw : [raw];
+    const schemas = [];
+    for (const part of parts) {
+        for (const item of String(part).split(',')) {
+            const cleaned = item.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+            if (cleaned) {
+                schemas.push(cleaned);
+            }
+        }
+    }
+    if (schemas.length === 0) {
+        throw new ValidationError('search_path cannot be empty');
+    }
+    for (const s of schemas) {
+        if (s.startsWith('rel_')) {
+            throw new ValidationError(`Cannot set search_path to system schema ${s}`);
+        }
+        if (context.catalog && !context.catalog.getSchema(s)) {
+            throw new ValidationError(`Schema ${s} doesn't exist`);
+        }
+    }
+    return schemas.join(', ');
+}
+
+/**
+ * Validates and normalizes client_encoding.
+ * @param {string} raw - Encoding name
+ * @returns {string} Canonical uppercase encoding name
+ */
+function validateClientEncoding(raw) {
+    let normalized = String(raw).trim().toUpperCase();
+    if (normalized === 'UTF-8' || normalized === 'UNICODE') {
+        normalized = 'UTF8';
+    }
+    if (!VALID_CLIENT_ENCODINGS.has(normalized)) {
+        throw new ValidationError(`invalid value for parameter "client_encoding": "${raw}"`);
+    }
+    return normalized;
+}
+
+/**
+ * Validates and normalizes extra_float_digits (-15 to 3).
+ * @param {string|number} raw - Input value
+ * @returns {string} Normalized integer string
+ */
+function validateExtraFloatDigits(raw) {
+    const str = String(raw).trim();
+    if (!/^[+-]?\d+$/.test(str)) {
+        throw new ValidationError(`invalid value for parameter "extra_float_digits": "${raw}"`);
+    }
+    const num = Number(str);
+    if (!Number.isInteger(num) || num < -15 || num > 3) {
+        throw new ValidationError(`invalid value for parameter "extra_float_digits": "${raw}" (must be between -15 and 3)`);
+    }
+    return String(num);
+}
+
+/**
+ * Validates and normalizes TimeZone.
+ * @param {string} raw - Timezone name or offset
+ * @returns {string} Normalized timezone string
+ */
+function validateTimeZone(raw) {
+    const str = String(raw).trim();
+    if (!str) {
+        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`);
+    }
+    const upper = str.toUpperCase();
+    if (upper === 'UTC' || upper === 'GMT') {
+        return upper;
+    }
+    if (str.toLowerCase() === 'localtime') {
+        return 'localtime';
+    }
+    // Accept numeric/POSIX offsets such as +02:00, -05:00, +2, -5, 0
+    if (/^[+-]?\d{1,2}(:\d{2})?$/.test(str)) {
+        return str;
+    }
+    try {
+        Intl.DateTimeFormat(undefined, { timeZone: str });
+        return str;
+    } catch {
+        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`);
+    }
+}
+
+/**
+ * Validates and normalizes DateStyle.
+ * @param {string} raw - DateStyle specification (e.g. 'ISO, MDY', 'Postgres, DMY')
+ * @returns {string} Normalized DateStyle string
+ */
+function validateDateStyle(raw) {
+    const tokens = String(raw)
+        .split(',')
+        .map(t => t.trim())
+        .filter(Boolean);
+
+    if (tokens.length === 0 || tokens.length > 2) {
+        throw new ValidationError(`invalid value for parameter "DateStyle": "${raw}"`);
+    }
+
+    let format = null;
+    let order = null;
+
+    for (const token of tokens) {
+        const upper = token.toUpperCase();
+        if (DATESTYLE_FORMATS.has(upper) && !format) {
+            format = DATESTYLE_FORMATS.get(upper);
+        } else if (DATESTYLE_ORDERS.has(upper) && !order) {
+            order = upper;
+        } else {
+            throw new ValidationError(`invalid value for parameter "DateStyle": "${raw}"`);
+        }
+    }
+
+    return `${format || 'ISO'}, ${order || 'MDY'}`;
+}
+
+/**
+ * Registry of all supported GUC parameters keyed by lowercase name.
+ */
+export const GUC_DEFINITIONS = Object.freeze({
+    search_path: {
+        name: 'search_path',
+        type: 'string',
+        defaultValue: 'public',
+        readOnly: false,
+        description: 'Sets the schema search order for names that are not schema-qualified.',
+        validate: validateSearchPath
+    },
+    client_encoding: {
+        name: 'client_encoding',
+        type: 'string',
+        defaultValue: 'UTF8',
+        readOnly: false,
+        description: "Sets the client's character set encoding.",
+        validate: validateClientEncoding
+    },
+    server_encoding: {
+        name: 'server_encoding',
+        type: 'string',
+        defaultValue: 'UTF8',
+        readOnly: true,
+        description: 'Sets the server (database) character set encoding.'
+    },
+    server_version: {
+        name: 'server_version',
+        type: 'string',
+        defaultValue: '9.0',
+        readOnly: true,
+        description: 'Shows the server version.'
+    },
+    relational_version: {
+        name: 'relational_version',
+        type: 'string',
+        defaultValue: RELATIONAL_VERSION,
+        readOnly: true,
+        description: 'Shows the Relational engine version.'
+    },
+    extra_float_digits: {
+        name: 'extra_float_digits',
+        type: 'integer',
+        defaultValue: '0',
+        readOnly: false,
+        description: 'Sets the number of digits displayed for floating-point values.',
+        validate: validateExtraFloatDigits
+    },
+    application_name: {
+        name: 'application_name',
+        type: 'string',
+        defaultValue: '',
+        readOnly: false,
+        description: 'Sets the application name to be reported in statistics and logs.',
+        validate: (raw) => String(raw)
+    },
+    timezone: {
+        name: 'TimeZone',
+        type: 'string',
+        defaultValue: 'UTC',
+        readOnly: false,
+        description: 'Sets the time zone for displaying and interpreting time stamps.',
+        validate: validateTimeZone
+    },
+    datestyle: {
+        name: 'DateStyle',
+        type: 'string',
+        defaultValue: 'ISO, MDY',
+        readOnly: false,
+        description: 'Sets the display format for date and time values.',
+        validate: validateDateStyle
+    },
+    standard_conforming_strings: {
+        name: 'standard_conforming_strings',
+        type: 'boolean',
+        defaultValue: 'on',
+        readOnly: false,
+        description: "Causes '...' strings to treat backslashes literally.",
+        validate: (raw) => validateBoolean(raw, 'standard_conforming_strings')
+    },
+    integer_datetimes: {
+        name: 'integer_datetimes',
+        type: 'boolean',
+        defaultValue: 'on',
+        readOnly: true,
+        description: 'Shows whether datetimes are integer based.'
+    },
+    is_superuser: {
+        name: 'is_superuser',
+        type: 'boolean',
+        defaultValue: 'on',
+        readOnly: true,
+        description: 'Shows whether the current user is a superuser.'
+    },
+    session_authorization: {
+        name: 'session_authorization',
+        type: 'string',
+        defaultValue: '',
+        readOnly: false,
+        description: 'Sets the session user name.',
+        validate: (raw) => String(raw)
+    },
+    intervalstyle: {
+        name: 'intervalstyle',
+        type: 'enum',
+        defaultValue: 'postgres',
+        readOnly: false,
+        description: 'Sets the display format for interval values.',
+        validate: (raw) => validateEnum(raw, INTERVAL_STYLES, 'intervalstyle')
+    },
+    statement_timeout: {
+        name: 'statement_timeout',
+        type: 'integer',
+        defaultValue: '0',
+        readOnly: false,
+        description: 'Sets the maximum allowed duration of any statement (in milliseconds).',
+        validate: (raw) => validateTimeoutMs(raw, 'statement_timeout')
+    },
+    lock_timeout: {
+        name: 'lock_timeout',
+        type: 'integer',
+        defaultValue: '0',
+        readOnly: false,
+        description: 'Sets the maximum allowed duration of any wait for a lock (in milliseconds).',
+        validate: (raw) => validateTimeoutMs(raw, 'lock_timeout')
+    },
+    idle_in_transaction_session_timeout: {
+        name: 'idle_in_transaction_session_timeout',
+        type: 'integer',
+        defaultValue: '0',
+        readOnly: false,
+        description: 'Sets the maximum allowed idle time between queries, when in a transaction (in milliseconds).',
+        validate: (raw) => validateTimeoutMs(raw, 'idle_in_transaction_session_timeout')
+    },
+    default_transaction_isolation: {
+        name: 'default_transaction_isolation',
+        type: 'enum',
+        defaultValue: 'read committed',
+        readOnly: false,
+        description: 'Sets the transaction isolation level of each new transaction.',
+        validate: (raw) => validateEnum(raw, ISOLATION_LEVELS, 'default_transaction_isolation')
+    },
+    transaction_isolation: {
+        name: 'transaction_isolation',
+        type: 'enum',
+        defaultValue: 'read committed',
+        readOnly: false,
+        description: "Sets the current transaction's isolation level.",
+        validate: (raw) => validateEnum(raw, ISOLATION_LEVELS, 'transaction_isolation')
+    }
+});
+
+/**
+ * Per-session Grand Unified Configuration (GUC) registry.
+ */
+export class GucRegistry {
+    /**
+     * Creates a new GucRegistry initialized with default parameter values.
+     * @param {Object.<string, *>} [initialValues] - Optional startup overrides
+     */
+    constructor(initialValues = {}) {
+        this.values = new Map();
+        for (const [key, def] of Object.entries(GUC_DEFINITIONS)) {
+            this.values.set(key, def.defaultValue);
+        }
+        for (const [name, value] of Object.entries(initialValues)) {
+            const key = String(name).toLowerCase();
+            const def = GUC_DEFINITIONS[key];
+            if (def && !def.readOnly && value !== undefined && value !== null) {
+                this.values.set(key, def.validate ? def.validate(value, {}) : String(value));
+            }
+        }
+    }
+
+    /**
+     * Ensures a session object has an initialized GucRegistry and synchronized searchPath.
+     * @param {object|null} session - Session object
+     * @returns {GucRegistry} The session's GucRegistry (or a fresh default registry if session is null)
+     */
+    static ensureSession(session) {
+        if (!session) {
+            return new GucRegistry();
+        }
+        if (!(session.gucs instanceof GucRegistry)) {
+            session.gucs = new GucRegistry();
+            if (Array.isArray(session.searchPath) && session.searchPath.length > 0) {
+                session.gucs.values.set('search_path', session.searchPath.join(', '));
+            }
+        }
+        if (!session.settings) {
+            session.settings = session.gucs;
+        }
+        if (!Array.isArray(session.searchPath) || session.searchPath.length === 0) {
+            session.searchPath = session.gucs.getSearchPathArray();
+        }
+        return session.gucs;
+    }
+
+    /**
+     * Checks whether a parameter name is registered (case-insensitive).
+     * @param {string} name - Parameter name
+     * @returns {boolean}
+     */
+    has(name) {
+        return Object.hasOwn(GUC_DEFINITIONS, String(name).toLowerCase());
+    }
+
+    /**
+     * Returns the definition for a parameter (case-insensitive), or null if unknown.
+     * @param {string} name - Parameter name
+     * @returns {object|null}
+     */
+    getDefinition(name) {
+        const key = String(name).toLowerCase();
+        return Object.hasOwn(GUC_DEFINITIONS, key) ? GUC_DEFINITIONS[key] : null;
+    }
+
+    /**
+     * Gets the current string value of a parameter.
+     * Throws ValidationError if the parameter is unrecognized.
+     * @param {string} name - Parameter name
+     * @returns {string}
+     */
+    get(name) {
+        const key = String(name).toLowerCase();
+        if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+        }
+        return this.values.get(key);
+    }
+
+    /**
+     * Gets the current string value of a parameter, or null if unrecognized.
+     * @param {string} name - Parameter name
+     * @returns {string|null}
+     */
+    getOrNull(name) {
+        const key = String(name).toLowerCase();
+        if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
+            return null;
+        }
+        return this.values.get(key);
+    }
+
+    /**
+     * Sets a parameter to a validated value.
+     * Throws ValidationError if unrecognized, read-only, or invalid value.
+     * @param {string} name - Parameter name
+     * @param {*} value - Raw value (or array of values for list-like parameters)
+     * @param {{ catalog?: object }} [context] - Optional validation context
+     * @returns {string} Normalized stored value
+     */
+    set(name, value, context = {}) {
+        const key = String(name).toLowerCase();
+        if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+        }
+        const def = GUC_DEFINITIONS[key];
+        if (def.readOnly) {
+            throw new ValidationError(`parameter "${def.name}" cannot be changed`);
+        }
+        const normalized = def.validate ? def.validate(value, context) : String(value);
+        this.values.set(key, normalized);
+        return normalized;
+    }
+
+    /**
+     * Resets a parameter to its default value.
+     * Throws ValidationError if unrecognized or read-only.
+     * @param {string} name - Parameter name
+     * @returns {string} Default value
+     */
+    reset(name) {
+        const key = String(name).toLowerCase();
+        if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+        }
+        const def = GUC_DEFINITIONS[key];
+        if (def.readOnly) {
+            throw new ValidationError(`parameter "${def.name}" cannot be changed`);
+        }
+        this.values.set(key, def.defaultValue);
+        return def.defaultValue;
+    }
+
+    /**
+     * Returns all registered parameters sorted alphabetically by name.
+     * @returns {Array<{ name: string, setting: string, description: string }>}
+     */
+    getAll() {
+        return Object.keys(GUC_DEFINITIONS)
+            .sort()
+            .map(key => ({
+                name: GUC_DEFINITIONS[key].name,
+                setting: this.values.get(key),
+                description: GUC_DEFINITIONS[key].description
+            }));
+    }
+
+    /**
+     * Returns the current search_path as an array of schema names.
+     * @returns {string[]}
+     */
+    getSearchPathArray() {
+        return this.get('search_path')
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean);
+    }
+}
+
+export const defaultGucRegistry = new GucRegistry();

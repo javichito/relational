@@ -1553,6 +1553,14 @@ export default class Parser {
             return { type: 'SHOW_STATEMENT', target: 'SCHEMAS' };
         }
 
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && target === 'ALL') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'ALL' };
+        }
+
         if (target === 'TABLES') {
             this.eat(TOKEN_TYPES.KEYWORD);
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
@@ -1600,7 +1608,44 @@ export default class Parser {
             return { type: 'SHOW_TABLE_STATS_STATEMENT', schemaName, tableName };
         }
 
-        throw new Error(`Parse error: Expected SCHEMAS, TABLES, COLUMNS, INDEXES, CONSTRAINTS, COLUMN STATS, TABLE STATS, or search_path after SHOW, but got ${target}`);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && target === 'TRANSACTION') {
+            this.eat(TOKEN_TYPES.KEYWORD); // TRANSACTION
+            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER || this.currentToken.value !== 'isolation') {
+                throw new Error(`Parse error: Expected ISOLATION after SHOW TRANSACTION, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.IDENTIFIER); // isolation
+            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER || this.currentToken.value !== 'level') {
+                throw new Error(`Parse error: Expected LEVEL after SHOW TRANSACTION ISOLATION, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.IDENTIFIER); // level
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'GUC', variable: 'transaction_isolation' };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && target === 'TIME') {
+            this.eat(TOKEN_TYPES.KEYWORD); // TIME
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'ZONE') {
+                throw new Error(`Parse error: Expected ZONE after SHOW TIME, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'GUC', variable: 'timezone' };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+            const variable = target.toLowerCase();
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'GUC', variable };
+        }
+
+        throw new Error(`Parse error: Expected SCHEMAS, TABLES, COLUMNS, INDEXES, CONSTRAINTS, COLUMN STATS, TABLE STATS, ALL, or configuration parameter after SHOW, but got ${target}`);
     }
 
     parseDescribeStatement() {
@@ -1645,14 +1690,121 @@ export default class Parser {
     }
 
     /**
+     * Parses a single GUC value item (string, number, signed number, boolean, or unquoted identifier words).
+     * @returns {string}
+     */
+    _parseSetValueItem() {
+        const tok = this.currentToken;
+        if (tok.type === TOKEN_TYPES.STRING) {
+            this.eat(TOKEN_TYPES.STRING);
+            return tok.value;
+        }
+        if (tok.type === TOKEN_TYPES.NUMBER) {
+            this.eat(TOKEN_TYPES.NUMBER);
+            return String(tok.value);
+        }
+        if (tok.type === TOKEN_TYPES.BOOLEAN) {
+            this.eat(TOKEN_TYPES.BOOLEAN);
+            return tok.value ? 'true' : 'false';
+        }
+        if (tok.type === TOKEN_TYPES.PLUS || tok.type === TOKEN_TYPES.MINUS) {
+            const sign = tok.type === TOKEN_TYPES.MINUS ? '-' : '';
+            this.eat(tok.type);
+            if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
+                throw new Error(`Parse error: Expected number after '${sign || '+'}' in SET value, but got ${this.currentToken.value}`);
+            }
+            const num = this.currentToken.value;
+            this.eat(TOKEN_TYPES.NUMBER);
+            return `${sign}${num}`;
+        }
+        if (tok.type === TOKEN_TYPES.IDENTIFIER || tok.type === TOKEN_TYPES.KEYWORD) {
+            const words = [];
+            while (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                this.currentToken.type === TOKEN_TYPES.KEYWORD
+            ) {
+                words.push(String(this.currentToken.value));
+                this.eat(this.currentToken.type);
+            }
+            return words.join(' ');
+        }
+        throw new Error(`Parse error: Expected value in SET statement, but got ${tok.value}`);
+    }
+
+    /**
      * Parses SET session variable statement.
-     * Syntax: SET variable_name (TO | =) (DEFAULT | value1, value2, ...);
+     * Syntax:
+     *   SET [SESSION | LOCAL] variable_name (TO | =) (DEFAULT | value1, value2, ...);
+     *   SET TRANSACTION ISOLATION LEVEL <level>;
+     *   SET TIME ZONE (<value> | DEFAULT | LOCAL);
      * @returns {Object} AST node for SET_STATEMENT
      */
     parseSetStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT SET
 
-        const variable = this.currentToken.value;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TRANSACTION') {
+            this.eat(TOKEN_TYPES.KEYWORD); // TRANSACTION
+            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER || this.currentToken.value !== 'isolation') {
+                throw new Error(`Parse error: Expected ISOLATION after SET TRANSACTION, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.IDENTIFIER); // isolation
+            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER || this.currentToken.value !== 'level') {
+                throw new Error(`Parse error: Expected LEVEL after SET TRANSACTION ISOLATION, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.IDENTIFIER); // level
+            const value = this._parseSetValueItem();
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'SET_STATEMENT',
+                variable: 'transaction_isolation',
+                value,
+                isDefault: false
+            };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TIME') {
+            this.eat(TOKEN_TYPES.KEYWORD); // TIME
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'ZONE') {
+                throw new Error(`Parse error: Expected ZONE after SET TIME, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+            let isDefault = false;
+            let value = null;
+            if (
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') ||
+                (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'local')
+            ) {
+                this.eat(this.currentToken.type);
+                isDefault = true;
+            } else {
+                value = this._parseSetValueItem();
+            }
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'SET_STATEMENT',
+                variable: 'timezone',
+                value,
+                isDefault
+            };
+        }
+
+        let scope = null;
+        if (
+            this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+            (this.currentToken.value === 'session' || this.currentToken.value === 'local')
+        ) {
+            scope = this.currentToken.value.toUpperCase();
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+        }
+
+        if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER) {
+            throw new Error(`Parse error: Expected configuration parameter name in SET, but got ${this.currentToken.value}`);
+        }
+        const variable = this.currentToken.value.toLowerCase();
         this.eat(TOKEN_TYPES.IDENTIFIER);
 
         const isTo = (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'to') ||
@@ -1666,11 +1818,12 @@ export default class Parser {
 
         let isDefault = false;
         let schemas = null;
+        let value = null;
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
             this.eat(TOKEN_TYPES.KEYWORD);
             isDefault = true;
-        } else {
+        } else if (variable === 'search_path') {
             const parseSchemaItem = () => {
                 if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER || this.currentToken.type === TOKEN_TYPES.STRING) {
                     const name = this.currentToken.value;
@@ -1685,18 +1838,38 @@ export default class Parser {
                 this.eat(TOKEN_TYPES.COMMA);
                 schemas.push(parseSchemaItem());
             }
+        } else {
+            const items = [this._parseSetValueItem()];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                items.push(this._parseSetValueItem());
+            }
+            value = items.join(', ');
         }
 
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
 
-        return {
+        if (variable === 'search_path') {
+            const node = {
+                type: 'SET_STATEMENT',
+                variable,
+                schemas,
+                isDefault
+            };
+            if (scope) node.scope = scope;
+            return node;
+        }
+
+        const node = {
             type: 'SET_STATEMENT',
             variable,
-            schemas,
+            value,
             isDefault
         };
+        if (scope) node.scope = scope;
+        return node;
     }
 
     parse() {

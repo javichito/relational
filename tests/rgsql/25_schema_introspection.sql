@@ -124,10 +124,10 @@ DESCRIBE nonexistent;
 --- returns error:
 validation_error
 
---- SHOW with invalid target returns parse error
+--- SHOW with unrecognized GUC parameter returns validation error
 SHOW INVALID;
 --- returns error:
-parsing_error
+validation_error
 
 --- SHOW COLUMNS without FROM returns parse error
 SHOW COLUMNS t1;

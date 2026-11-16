@@ -19,7 +19,7 @@ export class PhysicalAggregate extends PhysicalNode {
             let groupKey = 'SINGLE_GROUP';
             if (this.groupByExprs) {
                 const keyValues = this.groupByExprs.map(expr =>
-                    evaluateExpression(ctx.tables, expr, row, ctx.columns, ctx.selectExpressions, ctx.fromClause)
+                    evaluateExpression(ctx.tables, expr, row, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session)
                 );
                 groupKey = JSON.stringify(keyValues);
             }
@@ -37,7 +37,7 @@ export class PhysicalAggregate extends PhysicalNode {
         for (const group of groups.values()) {
             if (this.havingExpr) {
                 const havingValue = evaluateExpression(
-                    ctx.tables, this.havingExpr, group, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                    ctx.tables, this.havingExpr, group, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
                 );
                 if (!havingValue) continue;
             }

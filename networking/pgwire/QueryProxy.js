@@ -40,52 +40,6 @@ export class QueryProxy {
                 });
             }
 
-            // PGWire compatibility: silently accept only known driver-negotiation
-            // SET commands (never swallow parse errors for SET search_path).
-            if (/^\s*SET\s+/i.test(query)) {
-                try {
-                    parseSql(query);
-                } catch (err) {
-                    const match = query.match(/^\s*SET\s+(?:SESSION\s+|LOCAL\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|TO)\s*/i);
-                    const paramName = match ? match[1].toLowerCase() : null;
-                    const DRIVER_NEGOTIATION_PARAMS = new Set([
-                        'extra_float_digits',
-                        'client_encoding',
-                        'application_name',
-                        'timezone',
-                        'datestyle',
-                        'standard_conforming_strings',
-                        'integer_datetimes',
-                        'intervalstyle',
-                        'statement_timeout',
-                        'lock_timeout',
-                        'idle_in_transaction_session_timeout',
-                        'default_transaction_isolation',
-                        'transaction_isolation'
-                    ]);
-                    if (paramName && DRIVER_NEGOTIATION_PARAMS.has(paramName)) {
-                        return callback(null, { status: 'ok', command: 'SET' });
-                    }
-                    throw err;
-                }
-            }
-
-            // PGWire compatibility: mock SHOW for session variables that ORMs query
-            // during startup (e.g. SHOW TRANSACTION ISOLATION LEVEL, SHOW server_version)
-            if (/^\s*SHOW\s+/i.test(query)) {
-                try {
-                    parseSql(query);
-                } catch {
-                    // Parser doesn't recognize this SHOW target — return an empty mock
-                    return callback(null, {
-                        column_names: ['setting'],
-                        column_types: ['TEXT'],
-                        rows: [['']],
-                        command: 'SHOW'
-                    });
-                }
-            }
-
             const ast = parseSql(query);
             
             console.dir(ast, {

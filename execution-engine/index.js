@@ -1,5 +1,6 @@
 import evaluateExpression from './evaluateExpression.js';
 import { PlanExecutor } from './PlanExecutor.js';
+import { GucRegistry } from './GucRegistry.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 import {
@@ -160,10 +161,8 @@ function assertWritableSchema(schemaName) {
 }
 
 export default async (ast, session = null) => {
-    if (session && !session.searchPath) {
-        session.searchPath = ['public'];
-    }
-    const searchPath = session?.searchPath ?? ['public'];
+    const gucs = GucRegistry.ensureSession(session);
+    const searchPath = session?.searchPath ?? gucs.getSearchPathArray();
 
     // Phase 1: Semantic Analysis (Binding)
     const binder = new Binder(catalog, searchPath);
@@ -746,25 +745,15 @@ export default async (ast, session = null) => {
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'SET_STATEMENT') {
-        if (ast.variable !== 'search_path') {
-            throw new ValidationError(`Unsupported configuration parameter: ${ast.variable}`);
-        }
+        const paramName = ast.variable.toLowerCase();
         if (ast.isDefault) {
-            if (session) {
-                session.searchPath = ['public'];
-            }
+            gucs.reset(paramName);
         } else {
-            for (const s of ast.schemas) {
-                if (s.startsWith('rel_')) {
-                    throw new ValidationError(`Cannot set search_path to system schema ${s}`);
-                }
-                if (!catalog.getSchema(s)) {
-                    throw new ValidationError(`Schema ${s} doesn't exist`);
-                }
-            }
-            if (session) {
-                session.searchPath = [...ast.schemas];
-            }
+            const rawValue = paramName === 'search_path' ? ast.schemas : ast.value;
+            gucs.set(paramName, rawValue, { catalog });
+        }
+        if (paramName === 'search_path' && session) {
+            session.searchPath = gucs.getSearchPathArray();
         }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'SHOW_STATEMENT') {
@@ -772,7 +761,7 @@ export default async (ast, session = null) => {
         switch (ast.target) {
             case 'SEARCH_PATH':
                 result = {
-                    rows: [[searchPath.join(', ')]],
+                    rows: [[gucs.get('search_path')]],
                     columnNames: ['search_path'],
                     columnTypes: ['TEXT']
                 };
@@ -780,6 +769,25 @@ export default async (ast, session = null) => {
             case 'SCHEMAS':
                 result = SystemTables.getSchemasList(catalog);
                 break;
+            case 'GUC': {
+                const def = gucs.getDefinition(ast.variable);
+                const value = gucs.get(ast.variable);
+                result = {
+                    rows: [[value]],
+                    columnNames: [def.name],
+                    columnTypes: ['TEXT']
+                };
+                break;
+            }
+            case 'ALL': {
+                const all = gucs.getAll();
+                result = {
+                    rows: all.map(item => [item.name, item.setting, item.description]),
+                    columnNames: ['name', 'setting', 'description'],
+                    columnTypes: ['TEXT', 'TEXT', 'TEXT']
+                };
+                break;
+            }
             case 'TABLES':
                 result = SystemTables.getTablesList(catalog);
                 break;
@@ -953,7 +961,7 @@ export default async (ast, session = null) => {
     } else if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION' || (boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation'))) {
         const isBound = boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation');
         if (isBound) {
-            return await planExecutor.executeSelect(boundNode);
+            return await planExecutor.executeSelect(boundNode, session);
         }
         // Fallback for unbound SELECT (shouldn't happen since Binder handles SELECT_STATEMENT)
         throw new ValidationError('SELECT statement was not bound');

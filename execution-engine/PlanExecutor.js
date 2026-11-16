@@ -26,17 +26,17 @@ export class PlanExecutor {
         this.predicatePushdown = new PredicatePushdown();
     }
 
-    async executeSelect(boundNode) {
+    async executeSelect(boundNode, session = null) {
         // Set operations are handled by a dedicated path
         if (boundNode.type === 'BoundSetOperation') {
-            return this.executeSetOperation(boundNode);
+            return this.executeSetOperation(boundNode, session);
         }
 
         const fromClause = boundNode.from;
 
         // No FROM clause (e.g. SELECT 1, SELECT 1+2)
         if (!fromClause) {
-            return this.executeSelectNoFrom(boundNode);
+            return this.executeSelectNoFrom(boundNode, session);
         }
 
         // Build column metadata via processFromClause (reuses existing column resolution)
@@ -56,7 +56,8 @@ export class PlanExecutor {
             columns,
             selectExpressions,
             fromClause: boundNode,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
+            session,
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session)
         };
 
         // For JOINs, set up left/right column counts for NULL padding
@@ -70,7 +71,7 @@ export class PlanExecutor {
             resultRows.push(row);
         }
 
-        return this.formatResult(resultRows, selectExpressions, columns, fromClause);
+        return this.formatResult(resultRows, selectExpressions, columns, fromClause, session);
     }
 
     /**
@@ -81,9 +82,9 @@ export class PlanExecutor {
      * @param {Object} boundNode - A BoundSetOperation node from the binder.
      * @returns {Promise<string>} Wire-protocol JSON result string.
      */
-    async executeSetOperation(boundNode) {
-        const leftRows = await this._collectSetOperationRows(boundNode.left);
-        const rightRows = await this._collectSetOperationRows(boundNode.right);
+    async executeSetOperation(boundNode, session = null) {
+        const leftRows = await this._collectSetOperationRows(boundNode.left, session);
+        const rightRows = await this._collectSetOperationRows(boundNode.right, session);
 
         const resultRows = this._applySetOperation(boundNode.operator, boundNode.all, leftRows, rightRows);
 
@@ -94,25 +95,27 @@ export class PlanExecutor {
     /**
      * Recursively collects projected row arrays from a BoundSelect or BoundSetOperation.
      * @param {Object} node - A BoundSelect or BoundSetOperation node.
+     * @param {Object|null} [session] - Session context.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _collectSetOperationRows(node) {
+    async _collectSetOperationRows(node, session = null) {
         if (node.type === 'BoundSetOperation') {
-            const leftRows = await this._collectSetOperationRows(node.left);
-            const rightRows = await this._collectSetOperationRows(node.right);
+            const leftRows = await this._collectSetOperationRows(node.left, session);
+            const rightRows = await this._collectSetOperationRows(node.right, session);
             return this._applySetOperation(node.operator, node.all, leftRows, rightRows);
         }
 
         // BoundSelect — execute as a standalone query and collect projected values
-        return this._executeSelectAsProjectedRows(node);
+        return this._executeSelectAsProjectedRows(node, session);
     }
 
     /**
      * Executes a BoundSelect and returns raw projected value arrays.
      * @param {Object} boundSelect - A BoundSelect node.
+     * @param {Object|null} [session] - Session context.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _executeSelectAsProjectedRows(boundSelect) {
+    async _executeSelectAsProjectedRows(boundSelect, session = null) {
         if (!boundSelect.from) {
             const values = [];
             for (const se of boundSelect.selectList) {
@@ -120,7 +123,9 @@ export class PlanExecutor {
                 // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                 const val = await evaluateExpressionAsync(
                     this.tables, expr, {}, [], [], null,
-                    (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns)
+                    (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns, session),
+                    false,
+                    session
                 );
                 values.push(val);
             }
@@ -141,7 +146,8 @@ export class PlanExecutor {
             columns,
             selectExpressions,
             fromClause: boundSelect,
-            subqueryExecutor: (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns)
+            session,
+            subqueryExecutor: (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns, session)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -154,7 +160,7 @@ export class PlanExecutor {
                 rows.push(row._projected);
             } else {
                 const projected = selectExpressions.map(exp =>
-                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, boundSelect)
+                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, boundSelect, false, session)
                 );
                 rows.push(projected);
             }
@@ -310,7 +316,7 @@ export class PlanExecutor {
      * @param {Array} [outerColumns] - Column descriptors from the outer scope.
      * @returns {Promise<Array<Array>>} Array of value tuples, one per result row.
      */
-    async executeSubquery(boundSelect, outerRow = null, outerColumns = []) {
+    async executeSubquery(boundSelect, outerRow = null, outerColumns = [], session = null) {
         if (!boundSelect.from) {
             // No FROM clause: use async evaluator to support nested subqueries
             // and correlated outer-scope references (e.g. SELECT (SELECT t1.id) FROM t1)
@@ -321,7 +327,9 @@ export class PlanExecutor {
                 const val = await evaluateExpressionAsync(
                     this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
                     (innerBoundSelect, innerRow, innerColumns) =>
-                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns)
+                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session),
+                    false,
+                    session
                 );
                 values.push(val);
             }
@@ -346,8 +354,9 @@ export class PlanExecutor {
             selectExpressions,
             fromClause: boundSelect,
             outerRow,
+            session,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
-                this.executeSubquery(innerBoundSelect, innerRow, innerColumns)
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -361,7 +370,7 @@ export class PlanExecutor {
             } else {
                 // Evaluate the select list against the row
                 const projected = selectExpressions.map(exp =>
-                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect)
+                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session)
                 );
                 resultRows.push(projected);
             }
@@ -492,7 +501,7 @@ export class PlanExecutor {
         ctx.rightColumns = getColumns(fromClause.right);
     }
 
-    formatResult(resultRows, selectExpressions, columns, fromClause) {
+    formatResult(resultRows, selectExpressions, columns, fromClause, session = null) {
         const formattedRows = resultRows.map(row => {
             // Projected rows already have their values in _projected
             if (row._projected) {
@@ -502,7 +511,7 @@ export class PlanExecutor {
             }
             // Fallback: project here (shouldn't normally happen with proper plan)
             const projectedRow = selectExpressions.map(exp =>
-                evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause })
+                evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session)
             );
             return '[' + projectedRow.map(value =>
                 (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
@@ -553,7 +562,7 @@ export class PlanExecutor {
         return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${tableOids.join(', ')}],"column_attr_nums":[${columnAttrNums.join(', ')}]}\0`;
     }
 
-    async executeSelectNoFrom(boundNode) {
+    async executeSelectNoFrom(boundNode, session = null) {
         const selectExpressions = boundNode.selectList;
         const values = [];
         for (const se of selectExpressions) {
@@ -561,7 +570,9 @@ export class PlanExecutor {
             // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
             const val = await evaluateExpressionAsync(
                 this.tables, expr, {}, [], [], null,
-                (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
+                (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session),
+                false,
+                session
             );
             values.push(val);
         }
