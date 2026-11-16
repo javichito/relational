@@ -32,13 +32,16 @@ export class ProtocolHandler {
     /**
      * @param {import('net').Socket} socket 
      * @param {(query: string, proxyCallback: (err, result) => void) => void} onQueryHandler 
-     * @param {{ transaction: object|null }} session - Shared session state for this connection
+     * @param {{ transaction: object|null, searchPath?: string[] }} session - Shared session state for this connection
      * @param {import('./Authenticator.js').Authenticator|null} authenticator - Null for trust mode
      */
     constructor(socket, onQueryHandler, session, authenticator = null) {
         this.socket = socket;
         this.onQueryHandler = onQueryHandler;
         this.session = session;
+        if (this.session && !Array.isArray(this.session.searchPath)) {
+            this.session.searchPath = ['public'];
+        }
         this.authenticator = authenticator;
         this.state = STATE_STARTUP;
         this.buffer = Buffer.alloc(0);
@@ -630,17 +633,30 @@ export class ProtocolHandler {
     }
 
     /**
+     * Builds RowDescription field descriptors from a query result object.
+     * @param {{ column_names: string[], column_types?: string[], table_oids?: number[], column_attr_nums?: number[] }} result
+     * @returns {Array<{name: string, tableOid: number, columnAttrNum: number, typeOid: number, typeLen: number, typeMod: number}>}
+     */
+    buildFields(result) {
+        const columnTypes = result.column_types || [];
+        const tableOids = result.table_oids || [];
+        const columnAttrNums = result.column_attr_nums || [];
+        return result.column_names.map((name, i) => ({
+            name,
+            tableOid: tableOids[i] ?? 0,
+            columnAttrNum: columnAttrNums[i] ?? 0,
+            ...resolveFieldDescriptor(columnTypes[i])
+        }));
+    }
+
+    /**
      * Sends result for an Execute command (no ReadyForQuery — that comes from Sync).
      * @param {*} result
      */
     sendExecuteResult(result) {
         let tag = 'SELECT 0';
         if (result && Array.isArray(result.rows) && result.column_names) {
-            const columnTypes = result.column_types || [];
-            const fields = result.column_names.map((name, i) => ({
-                name,
-                ...resolveFieldDescriptor(columnTypes[i])
-            }));
+            const fields = this.buildFields(result);
             this.socket.write(MessageBuilder.rowDescription(fields));
 
             for (const row of result.rows) {
@@ -659,17 +675,17 @@ export class ProtocolHandler {
         this.socket.write(MessageBuilder.commandComplete(tag));
     }
 
+    /**
+     * Sends result for a Simple Query command followed by ReadyForQuery.
+     * @param {*} result
+     */
     sendResult(result) {
         // Result is expected to be an array of objects for SELECTs,
         // or an object with rowCount for INSERT/UPDATE/DELETE.
         
         let tag = 'SELECT 0';
         if (result && Array.isArray(result.rows) && result.column_names) {
-            const columnTypes = result.column_types || [];
-            const fields = result.column_names.map((name, i) => ({
-                name,
-                ...resolveFieldDescriptor(columnTypes[i])
-            }));
+            const fields = this.buildFields(result);
             const fieldsBuf = MessageBuilder.rowDescription(fields);
             this.socket.write(fieldsBuf);
 

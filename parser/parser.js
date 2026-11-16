@@ -1545,6 +1545,14 @@ export default class Parser {
             return { type: 'SHOW_STATEMENT', target: 'SEARCH_PATH' };
         }
 
+        if (target && target.toUpperCase() === 'SCHEMAS') {
+            this.eat(this.currentToken.type);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'SCHEMAS' };
+        }
+
         if (target === 'TABLES') {
             this.eat(TOKEN_TYPES.KEYWORD);
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
@@ -1592,7 +1600,7 @@ export default class Parser {
             return { type: 'SHOW_TABLE_STATS_STATEMENT', schemaName, tableName };
         }
 
-        throw new Error(`Parse error: Expected TABLES, COLUMNS, INDEXES, CONSTRAINTS, COLUMN STATS, TABLE STATS, or search_path after SHOW, but got ${target}`);
+        throw new Error(`Parse error: Expected SCHEMAS, TABLES, COLUMNS, INDEXES, CONSTRAINTS, COLUMN STATS, TABLE STATS, or search_path after SHOW, but got ${target}`);
     }
 
     parseDescribeStatement() {

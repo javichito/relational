@@ -25,6 +25,22 @@ import { randomUUID } from 'crypto';
 
 export { ValidationError, DivisionByZeroError };
 
+/**
+ * Read-only catalog view for PgWire introspection (avoids exposing mutable Catalog methods).
+ * @returns {Object} Read-only catalog introspection interface
+ */
+export function getCatalogReader() {
+    return {
+        getSchema: (name) => catalog.getSchema(name),
+        getSchemasList: () => catalog.getSchemasList(),
+        listSchemas: () => catalog.listSchemas(),
+        listTables: (schemaName) => catalog.listTables(schemaName),
+        resolveTable: (schemaName, tableName) => catalog.resolveTable(schemaName, tableName),
+        resolveTableBySearchPath: (tableName, searchPath) => catalog.resolveTableBySearchPath(tableName, searchPath),
+        getIndexesForTable: (tableName, schemaName) => catalog.getIndexesForTable(tableName, schemaName)
+    };
+}
+
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -760,6 +776,9 @@ export default async (ast, session = null) => {
                     columnNames: ['search_path'],
                     columnTypes: ['TEXT']
                 };
+                break;
+            case 'SCHEMAS':
+                result = SystemTables.getSchemasList(catalog);
                 break;
             case 'TABLES':
                 result = SystemTables.getTablesList(catalog);
