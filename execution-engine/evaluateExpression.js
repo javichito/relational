@@ -161,7 +161,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             const lookupName = getTableLookupKey(tableInfo.schemaName, tableInfo.tableName);
             const tableData = tables.get(lookupName);
             const originalColumnIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === expression.value.toLowerCase());
-            const rowArr = effectiveRow[rowKey] ?? effectiveRow[tableInfo.tableAlias || tableInfo.tableName];
+            const rowArr = effectiveRow[rowKey] ?? effectiveRow[tableInfo.tableAlias || tableInfo.tableName] ?? effectiveRow[lookupName];
             return rowArr[originalColumnIndex];
         }
 
@@ -193,7 +193,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
 
         // Get the actual table data to find the column's index WITHIN that table
-        const tableSchema = exprSchema || table.schema || table.schemaName;
+        const tableSchema = exprSchema || table.schema || table.schemaName || matchingColumns[0]?.schemaName;
         const tableData = tables.get(getTableLookupKey(tableSchema, table.tableName));
         const columnIndexInTable = tableData.columns.findIndex(col =>
             col.name.toLowerCase() === expression.attribute.toLowerCase()
@@ -205,8 +205,9 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
         const rowKey = resolveRowKey({ ...table, schemaName: tableSchema });
         const fallbackKey = table.alias || table.tableName;
+        const schemaTableKey = tableSchema ? `${tableSchema}.${table.tableName}` : table.tableName;
         const effectiveRow = row.isGroup ? row.rows[0] : row;
-        const rowArr = effectiveRow[rowKey] ?? effectiveRow[fallbackKey];
+        const rowArr = effectiveRow[rowKey] ?? effectiveRow[fallbackKey] ?? effectiveRow[schemaTableKey];
 
         if (rowArr) {
             // Use the table-relative column index, not the global combined columns index
@@ -246,8 +247,9 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
             if (isJoin) {
                 const rowKey = resolveRowKey(colDef);
+                const schemaTableKey = colDef.schemaName ? `${colDef.schemaName}.${colDef.tableName}` : colDef.tableName;
                 const rowArr = effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow)
-                    ? (effectiveRow[rowKey] ?? effectiveRow[colDef.tableAlias || colDef.tableName])
+                    ? (effectiveRow[rowKey] ?? effectiveRow[colDef.tableAlias || colDef.tableName] ?? effectiveRow[schemaTableKey])
                     : null;
 
                 // If effectiveRow has the rowKey, it's a combined join row
@@ -277,7 +279,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         // Keyed-object rows from correlated subqueries: row is { tableAlias: [...], ... }
         if (effectiveRow && typeof effectiveRow === 'object' && !Array.isArray(effectiveRow)) {
             const rowKey = resolveRowKey(colDef);
-            const rowArr = effectiveRow[rowKey] ?? effectiveRow[colDef.tableAlias || colDef.tableName];
+            const schemaTableKey = colDef.schemaName ? `${colDef.schemaName}.${colDef.tableName}` : colDef.tableName;
+            const rowArr = effectiveRow[rowKey] ?? effectiveRow[colDef.tableAlias || colDef.tableName] ?? effectiveRow[schemaTableKey];
             if (rowArr) {
                 const tableData = lookupTableData(colDef);
                 const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
