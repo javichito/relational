@@ -3,7 +3,6 @@ build
 npm-debug.log
 .DS_Store
 data
-run-tests
 .agent
 server_error.log
 server_output.log

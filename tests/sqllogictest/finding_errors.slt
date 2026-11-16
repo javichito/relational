@@ -1,0 +1,206 @@
+# Typing, binding, validation, parsing, and division-by-zero error tests
+
+# Typing mathematical operators
+
+statement error
+SELECT 1 + TRUE
+
+statement error
+SELECT false - 0
+
+statement error
+SELECT TRUE / 60
+
+statement error
+SELECT 22 * false
+
+# Typing comparison operators
+
+statement error
+SELECT 1 < TRUE
+
+statement error
+SELECT false <= 0
+
+statement error
+SELECT TRUE > 60
+
+statement error
+SELECT 22 >= false
+
+# Typing equality operators
+
+statement error
+SELECT 100 = false
+
+statement error
+SELECT false <> 4
+
+# Typing boolean operators
+
+statement error
+SELECT 1 OR false
+
+statement error
+SELECT false AND 2
+
+statement error
+SELECT NOT 2
+
+# Typing functions
+
+statement error
+SELECT ABS(TRUE)
+
+statement error
+SELECT MOD(TRUE, FALSE)
+
+statement error
+SELECT CABBAGES(2)
+
+statement error
+SELECT MOD(1)
+
+statement error
+SELECT ABS(1, 2)
+
+# Typing select statements
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement error
+SELECT a FROM t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(1)
+
+statement error
+SELECT b FROM t1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a BOOLEAN)
+
+statement ok
+INSERT INTO t1 VALUES(TRUE)
+
+statement error
+SELECT a + 2 FROM t1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(1)
+
+statement error
+SELECT a AND TRUE FROM t1
+
+# Typing insert statements
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement error
+INSERT INTO t1 VALUES(1)
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement error
+INSERT INTO t1 VALUES(TRUE)
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(b BOOLEAN)
+
+statement error
+INSERT INTO t1 VALUES(1)
+
+statement error
+INSERT INTO t1 VALUES(true, false, true)
+
+# does not insert any rows when there is a validation error
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement error
+INSERT INTO t1 values (1), (TRUE)
+
+query I
+SELECT a FROM t1
+----
+
+# returns a validation error when saving a string into a NUMERIC column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(price NUMERIC)
+
+statement error
+INSERT INTO t1 VALUES('not a number')
+
+# returns a validation error when saving a boolean in a NUMERIC column
+statement error
+INSERT INTO t1 VALUES(TRUE)
+
+# Dividing by 0
+
+statement error
+SELECT 1 / 0
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(1), (0)
+
+statement error
+SELECT 10 / a FROM t1
+
+# Note: commented out in original SQL test suite:
+# SELECT (1 / 0) + (2 * FALSE); -> validation_error
+
+# does not insert any rows when there is a division by zero error
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement error
+INSERT INTO t1 values (1), (2 / 0)
+
+query I
+SELECT a FROM t1
+----
+
+# NUMERIC error conditions
+
+statement error
+SELECT 1.0 / 0
+
+statement error
+SELECT MOD(5.5, 0)
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

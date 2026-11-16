@@ -1,0 +1,289 @@
+# Creating, dropping, selecting from, and inserting into tables
+
+# Creating and dropping tables
+
+# can create and drop a table
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement ok
+DROP TABLE t1
+
+# can create and drop a table with multiple columns
+statement ok
+CREATE TABLE t1(a INTEGER, b BOOLEAN)
+
+statement ok
+DROP TABLE t1
+
+# returns an error when creating a table that already exists
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement error
+CREATE TABLE t1(a INTEGER)
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+# returns an error if multiple columns have the same name
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement error
+CREATE TABLE t2(a INTEGER, a BOOLEAN)
+
+# returns an error when dropping a table that does not exist
+statement error
+DROP TABLE t2
+
+# can reuse dropped table names
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+CREATE TABLE t3(a INTEGER)
+
+statement ok
+DROP TABLE t3
+
+statement ok
+CREATE TABLE t3(a INTEGER)
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+# can drop a table with IF EXISTS
+statement ok
+DROP TABLE IF EXISTS t4
+
+statement ok
+CREATE TABLE t4(a INTEGER)
+
+statement ok
+DROP TABLE IF EXISTS t4
+
+# can drop a non-existent table with IF EXISTS without errors
+statement ok
+DROP TABLE IF EXISTS t5
+
+# returns an error when there is an unknown column type
+statement error
+CREATE TABLE t4(a VEGETABLE)
+
+# errors when there are missing commas in a CREATE
+statement error
+CREATE TABLE t5(a INTEGER b BOOLEAN)
+
+# errors when identifiers start with a number
+statement error
+CREATE TABLE t1(1a INTEGER)
+
+# Selecting from a table
+
+# can select a column from a table
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(1)
+
+query I
+SELECT a FROM t1
+----
+1
+
+# gives a default name to the columns in the result
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(6)
+
+query I
+SELECT id FROM t1
+----
+6
+
+# can create and select multiple columns
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES(1, 2)
+
+query II
+SELECT b, a FROM t2
+----
+2	1
+
+# can select from a table with no rows
+statement ok
+DROP TABLE IF EXISTS t4
+
+statement ok
+CREATE TABLE t4(a INTEGER)
+
+query I
+SELECT a FROM t4
+----
+
+# can select boolean values
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t2(a BOOLEAN, b BOOLEAN)
+
+statement ok
+INSERT INTO t2 VALUES(TRUE, FALSE)
+
+query BB
+SELECT a, b FROM t2
+----
+true	false
+
+# Selecting all columns with *
+
+# can select all columns using *
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES(1, 'Alice')
+
+query IT
+SELECT * FROM t1
+----
+1	Alice
+
+# returns correct column names for SELECT * with multiple columns
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER, c INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(1, 2, 3)
+
+query III
+SELECT * FROM t1
+----
+1	2	3
+
+# can mix SELECT * with explicit columns
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(1, 2)
+
+query III
+SELECT *, 100 AS extra FROM t1
+----
+1	2	100
+
+# returns correct column names for SELECT * with no rows
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(x INTEGER, y INTEGER)
+
+query II
+SELECT * FROM t1
+----
+
+# Inserting rows
+
+# can insert multiple rows
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 2), (3, 4)
+
+query II rowsort
+SELECT a, b FROM t1
+----
+1	2
+3	4
+
+# errors when there are missing brackets in a CREATE
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement error
+CREATE TABLE t1(a INTEGER, b BOOLEAN
+
+# errors when there are missing brackets in INSERT columns
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER)
+
+statement error
+INSERT INTO t1 (b, a VALUES (2, 1)
+
+# errors when there are missing brackets in INSERT values
+statement error
+INSERT INTO t1 (b, a) VALUES (2, 1
+
+# NUMERIC and DECIMAL type columns
+
+# can create table with NUMERIC column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(price NUMERIC)
+
+# can create table with DECIMAL column (synonym for NUMERIC)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(amount DECIMAL)
+
+# can create table with mixed types including NUMERIC
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, price NUMERIC, name TEXT)
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS t4
+
+statement ok
+DROP TABLE IF EXISTS t5

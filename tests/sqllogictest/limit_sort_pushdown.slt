@@ -1,0 +1,131 @@
+# Limit Pushdown and Sort Elimination Tests
+
+# Test 1: Limit + Offset pushdown on SeqScan
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 40)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50)
+
+query T
+EXPLAIN SELECT * FROM t1 LIMIT 2 OFFSET 1
+----
+Limit (cost=5.08)
+  Project (cost=5.06)
+    SeqScan [t1] (cost=5.05)
+
+query II
+SELECT * FROM t1 LIMIT 2 OFFSET 1
+----
+2	20
+3	30
+
+# Test 2: Limit pushdown on IndexScan
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_t1_v_2
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+CREATE INDEX idx_t1_v_2 ON t1(v)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 40)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50)
+
+query T
+EXPLAIN SELECT * FROM t1 WHERE v >= 20 LIMIT 2
+----
+Limit (cost=2.52)
+  Project (cost=2.52)
+    Filter (cost=2.51)
+      IndexScan [t1 USE INDEX idx_t1_v_2 (v)] (cost=2.50)
+
+query II rowsort
+SELECT * FROM t1 WHERE v >= 20 LIMIT 2
+----
+2	20
+3	30
+
+# Test 3: Sort elimination on IndexScan (ascending)
+statement ok
+DROP INDEX IF EXISTS idx_t1_v_2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_t1_v_3
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+CREATE INDEX idx_t1_v_3 ON t1(v)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 40)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50)
+
+query T
+EXPLAIN SELECT * FROM t1 WHERE v > 10 ORDER BY v ASC
+----
+Project (cost=2.52)
+  Filter (cost=2.51)
+    IndexScan [t1 USE INDEX idx_t1_v_3 (v)] (cost=2.50)
+
+query II
+SELECT * FROM t1 WHERE v > 10 ORDER BY v ASC
+----
+2	20
+3	30
+4	40
+5	50
+
+# Cleanup
+statement ok
+DROP INDEX IF EXISTS idx_t1_v_3
+
+statement ok
+DROP TABLE IF EXISTS t1

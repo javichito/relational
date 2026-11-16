@@ -1,0 +1,125 @@
+# NULL value handling and three-valued logic propagation
+
+# Working with NULL
+
+query ?
+SELECT NULL
+----
+NULL
+
+query ?
+select null
+----
+NULL
+
+statement ok
+DROP TABLE IF EXISTS t5
+
+statement ok
+CREATE TABLE t5(a INTEGER)
+
+statement ok
+INSERT INTO t5 VALUES(NULL)
+
+query I
+SELECT a FROM t5
+----
+NULL
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES(1)
+
+query II
+SELECT a, b FROM t2
+----
+1	NULL
+
+# NULL propagation
+
+query ?
+SELECT 1 + NULL
+----
+NULL
+
+query ?
+SELECT NULL + 2
+----
+NULL
+
+query ?
+SELECT null - (1 / NULL)
+----
+NULL
+
+query ?
+SELECT TRUE AND NULL
+----
+NULL
+
+query ?
+SELECT null OR NULL
+----
+NULL
+
+query ?
+SELECT NOT NULL
+----
+NULL
+
+query B
+SELECT false AND NULL
+----
+false
+
+query B
+SELECT TRUE OR NULL
+----
+true
+
+query B
+SELECT NULL OR TRUE
+----
+true
+
+query ?
+SELECT 1 < NULL
+----
+NULL
+
+query ?
+SELECT NULL >= 2
+----
+NULL
+
+query ?
+SELECT null = NULL
+----
+NULL
+
+query ?
+SELECT null <> NULL
+----
+NULL
+
+query ?
+SELECT ABS(NULL)
+----
+NULL
+
+query ?
+SELECT MOD(2, NULL)
+----
+NULL
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t5
+
+statement ok
+DROP TABLE IF EXISTS t2

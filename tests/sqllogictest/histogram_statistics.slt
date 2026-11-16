@@ -1,0 +1,223 @@
+# Histogram Statistics: ANALYZE and SHOW COLUMN STATS
+
+# ANALYZE on a table with an index produces column stats
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_hist1
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+CREATE INDEX idx_hist1 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 40)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50)
+
+statement ok
+ANALYZE t1
+
+query TRIT
+SHOW COLUMN STATS t1
+----
+val	0	5	[10,20,30,40,50]
+
+# ANALYZE with NULLs computes correct null fraction
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_hist2
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+CREATE INDEX idx_hist2 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, NULL)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, NULL)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50)
+
+statement ok
+ANALYZE t1
+
+query TRIT
+SHOW COLUMN STATS t1
+----
+val	0.4	3	[10,30,50]
+
+# ANALYZE on VARCHAR column produces string histogram
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_hist3
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, name VARCHAR(50))
+
+statement ok
+CREATE INDEX idx_hist3 ON t1 (name)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'bob')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'carol')
+
+statement ok
+INSERT INTO t1 VALUES (4, 'dave')
+
+statement ok
+INSERT INTO t1 VALUES (5, 'eve')
+
+statement ok
+ANALYZE t1
+
+query TRIT
+SHOW COLUMN STATS t1
+----
+name	0	5	["alice","bob","carol","dave","eve"]
+
+# ANALYZE on skewed data produces equi-depth histogram reflecting skew
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_hist4
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+CREATE INDEX idx_hist4 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 1)
+
+statement ok
+INSERT INTO t1 VALUES (2, 1)
+
+statement ok
+INSERT INTO t1 VALUES (3, 1)
+
+statement ok
+INSERT INTO t1 VALUES (4, 1)
+
+statement ok
+INSERT INTO t1 VALUES (5, 1)
+
+statement ok
+INSERT INTO t1 VALUES (6, 1)
+
+statement ok
+INSERT INTO t1 VALUES (7, 1)
+
+statement ok
+INSERT INTO t1 VALUES (8, 1)
+
+statement ok
+INSERT INTO t1 VALUES (9, 100)
+
+statement ok
+INSERT INTO t1 VALUES (10, 200)
+
+statement ok
+ANALYZE t1
+
+query TRIT
+SHOW COLUMN STATS t1
+----
+val	0	3	[1,100,200]
+
+# ANALYZE on table WITHOUT indexes only updates row count
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+ANALYZE t1
+
+query I
+SHOW TABLE STATS t1
+----
+2
+
+# ANALYZE row count correction still works
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+ANALYZE t1
+
+query I
+SHOW TABLE STATS t1
+----
+3
+
+# SHOW COLUMN STATS on table with no ANALYZE returns empty result
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_hist5
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+CREATE INDEX idx_hist5 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+query TRIT
+SHOW COLUMN STATS t1
+----
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

@@ -1,0 +1,207 @@
+# Schema Introspection: SHOW TABLES, SHOW COLUMNS, SHOW INDEXES, SHOW CONSTRAINTS, DESCRIBE
+
+# Ensure clean starting state for SHOW TABLES
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS nonexistent
+
+# SHOW TABLES lists created tables
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY)
+
+query TT
+SHOW TABLES
+----
+public	t1
+
+# SHOW TABLES lists multiple tables sorted
+statement ok
+CREATE TABLE t2(id INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE t3(id INTEGER PRIMARY KEY)
+
+query TT
+SHOW TABLES
+----
+public	t1
+public	t2
+public	t3
+
+# SHOW COLUMNS FROM a table with various column types
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT)
+
+query ITTTT
+SHOW COLUMNS FROM t1
+----
+1	id	INTEGER	YES	YES
+2	name	TEXT	YES	NO
+3	email	TEXT	NO	NO
+
+# SHOW COLUMNS formats VARCHAR with max length
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name VARCHAR(100), code CHAR(5))
+
+query ITTTT
+SHOW COLUMNS FROM t1
+----
+1	id	INTEGER	YES	YES
+2	name	VARCHAR(100)	NO	NO
+3	code	CHAR(5)	NO	NO
+
+# SHOW COLUMNS FROM nonexistent table returns error
+statement error
+SHOW COLUMNS FROM nonexistent
+
+# SHOW INDEXES FROM table with no indexes
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL)
+
+query TTTT
+SHOW INDEXES FROM t1
+----
+
+# SHOW INDEXES FROM table with indexes
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT)
+
+statement ok
+CREATE INDEX idx_si_name ON t1(name)
+
+statement ok
+CREATE UNIQUE INDEX idx_si_email ON t1(email)
+
+query TTTT
+SHOW INDEXES FROM t1
+----
+idx_si_email	t1	email	YES
+idx_si_name	t1	name	NO
+
+# SHOW INDEXES FROM nonexistent table returns error
+statement ok
+DROP INDEX IF EXISTS idx_si_name
+
+statement ok
+DROP INDEX IF EXISTS idx_si_email
+
+statement error
+SHOW INDEXES FROM nonexistent
+
+# SHOW CONSTRAINTS FROM table with only PK and NOT NULL
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT)
+
+query TTTT
+SHOW CONSTRAINTS FROM t1
+----
+t1_name_not_null	t1	NOT_NULL	name
+t1_pkey	t1	PRIMARY_KEY	id
+
+# SHOW CONSTRAINTS FROM table with UNIQUE index
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_sc_email ON t1(email)
+
+query TTTT
+SHOW CONSTRAINTS FROM t1
+----
+idx_sc_email	t1	UNIQUE	email
+t1_name_not_null	t1	NOT_NULL	name
+t1_pkey	t1	PRIMARY_KEY	id
+
+# SHOW CONSTRAINTS FROM nonexistent table returns error
+statement ok
+DROP INDEX IF EXISTS idx_sc_email
+
+statement error
+SHOW CONSTRAINTS FROM nonexistent
+
+# DESCRIBE table with no indexes shows NULL for indexes column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL)
+
+query TTTTT
+DESCRIBE t1
+----
+id	INTEGER	YES	PRIMARY_KEY	NULL
+name	TEXT	YES	NOT_NULL	NULL
+
+# DESCRIBE shows combined column info with constraints and indexes
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT)
+
+statement ok
+CREATE INDEX idx_desc_name ON t1(name)
+
+statement ok
+CREATE UNIQUE INDEX idx_desc_email ON t1(email)
+
+query TTTTT
+DESCRIBE t1
+----
+id	INTEGER	YES	PRIMARY_KEY	NULL
+name	TEXT	YES	NOT_NULL	idx_desc_name
+email	TEXT	NO	UNIQUE	idx_desc_email
+
+# DESCRIBE nonexistent table returns error
+statement ok
+DROP INDEX IF EXISTS idx_desc_name
+
+statement ok
+DROP INDEX IF EXISTS idx_desc_email
+
+statement error
+DESCRIBE nonexistent
+
+# SHOW with unrecognized GUC parameter returns validation error
+statement error
+SHOW INVALID
+
+# SHOW COLUMNS without FROM returns parse error
+statement error
+SHOW COLUMNS t1
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

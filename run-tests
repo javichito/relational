@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v node >/dev/null 2>&1 && [ -s "$HOME/.nvm/nvm.sh" ]; then
+  # Ensure Node is available in non-interactive shells without nvm preloaded
+  export NVM_DIR="$HOME/.nvm"
+  # shellcheck source=/dev/null
+  . "$NVM_DIR/nvm.sh"
+  nvm use --silent >/dev/null 2>&1 || true
+fi
+
+DATA_DIR="$(mktemp -d)"
+export DATA_DIR
+
+# Allocate ephemeral ports when not overridden so concurrent servers do not collide
+read -r PORT PG_WIRE_PORT < <(node -e '
+import net from "node:net";
+const getPort = () => new Promise((resolve, reject) => {
+  const srv = net.createServer();
+  srv.listen(0, "127.0.0.1", () => {
+    const { port } = srv.address();
+    srv.close(() => resolve(port));
+  });
+  srv.on("error", reject);
+});
+const [p1, p2] = await Promise.all([getPort(), getPort()]);
+console.log(`${process.env.PORT || p1} ${process.env.PG_WIRE_PORT || p2}`);
+' --input-type=module)
+export PORT PG_WIRE_PORT
+
+SERVER_PID=""
+cleanup() {
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$DATA_DIR"
+}
+trap cleanup EXIT INT TERM
+
+node index.js >/dev/null 2>&1 &
+SERVER_PID=$!
+
+for _ in $(seq 1 50); do
+  if nc -z 127.0.0.1 "$PG_WIRE_PORT" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+
+if [ "$#" -gt 0 ]; then
+  sqllogictest -p "$PG_WIRE_PORT" -d postgres -u postgres -w postgres "$@"
+else
+  sqllogictest -p "$PG_WIRE_PORT" -d postgres -u postgres -w postgres 'tests/sqllogictest/*.slt'
+fi

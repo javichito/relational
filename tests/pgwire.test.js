@@ -958,7 +958,7 @@ describe('PgWire Protocol Integration', () => {
         beforeAll(async () => {
             authPort = Math.floor(Math.random() * 10000) + 26000;
             const tcpPort = Math.floor(Math.random() * 10000) + 37000;
-            authDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgsql-auth-'));
+            authDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pgwire-auth-'));
 
             authServer = spawn(NODE_PATH, [SERVER_PATH], {
                 env: {
@@ -2097,6 +2097,127 @@ describe('PgWire Protocol Integration', () => {
             expect(findMsg(delMsgs, 'C').tag).toBe('DELETE 2');
 
             await client.query('DROP TABLE pgwire_ext_dml_tags');
+            client.destroy();
+        });
+    });
+
+    describe('Column Name Metadata, Empty SELECT, and EXPLAIN ANALYZE', () => {
+        test('Should return exact RowDescription column names for aliases, wildcards, DML RETURNING, and introspection commands', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Aliases and duplicate output column names
+            const aliasMsgs = await client.query('SELECT 1 AS col_1, 2 AS col_2;');
+            expect(findMsg(aliasMsgs, 'T').fields.map(f => f.name)).toEqual(['col_1', 'col_2']);
+
+            await client.query('DROP TABLE IF EXISTS colmeta_t1;');
+            await client.query('DROP TABLE IF EXISTS colmeta_t2;');
+            await client.query('DROP TABLE IF EXISTS colmeta_empty;');
+            await client.query('CREATE TABLE colmeta_t1 (a INTEGER PRIMARY KEY, b INTEGER, name TEXT);');
+            await client.query("INSERT INTO colmeta_t1 VALUES (1, 2, 'Alice');");
+            await client.query('CREATE TABLE colmeta_t2 (b INTEGER, c INTEGER);');
+            await client.query('INSERT INTO colmeta_t2 VALUES (1, 100);');
+            await client.query('CREATE TABLE colmeta_empty (x INTEGER, y INTEGER);');
+
+            const dupColMsgs = await client.query('SELECT a AS a, a, 6 AS a FROM colmeta_t1;');
+            expect(findMsg(dupColMsgs, 'T').fields.map(f => f.name)).toEqual(['a', 'a', 'a']);
+
+            // Wildcards (SELECT *, mixed *, table.*, alias.*, JOIN table.*, and empty table SELECT *)
+            const starMsgs = await client.query('SELECT * FROM colmeta_t1;');
+            expect(findMsg(starMsgs, 'T').fields.map(f => f.name)).toEqual(['a', 'b', 'name']);
+
+            const mixedStarMsgs = await client.query('SELECT *, 100 AS extra FROM colmeta_t1;');
+            expect(findMsg(mixedStarMsgs, 'T').fields.map(f => f.name)).toEqual(['a', 'b', 'name', 'extra']);
+
+            const qualStarMsgs = await client.query('SELECT colmeta_t1.* FROM colmeta_t1;');
+            expect(findMsg(qualStarMsgs, 'T').fields.map(f => f.name)).toEqual(['a', 'b', 'name']);
+
+            const aliasStarMsgs = await client.query('SELECT src.* FROM colmeta_t1 AS src;');
+            expect(findMsg(aliasStarMsgs, 'T').fields.map(f => f.name)).toEqual(['a', 'b', 'name']);
+
+            const joinStarMsgs = await client.query('SELECT colmeta_t1.*, colmeta_t2.c FROM colmeta_t1 INNER JOIN colmeta_t2 ON colmeta_t1.a = colmeta_t2.b;');
+            expect(findMsg(joinStarMsgs, 'T').fields.map(f => f.name)).toEqual(['a', 'b', 'name', 'c']);
+
+            const emptyStarMsgs = await client.query('SELECT * FROM colmeta_empty;');
+            expect(findMsg(emptyStarMsgs, 'T').fields.map(f => f.name)).toEqual(['x', 'y']);
+            expect(findAllMsgs(emptyStarMsgs, 'D')).toHaveLength(0);
+
+            // UPDATE and DELETE RETURNING column names
+            const updRetMsgs = await client.query('UPDATE colmeta_t1 SET b = b + 1 WHERE a = 1 RETURNING a AS id, b AS new_age, name;');
+            expect(findMsg(updRetMsgs, 'T').fields.map(f => f.name)).toEqual(['id', 'new_age', 'name']);
+
+            const delRetMsgs = await client.query('DELETE FROM colmeta_t1 WHERE a = 1 RETURNING a AS id, b * 2 AS doubled_value;');
+            expect(findMsg(delRetMsgs, 'T').fields.map(f => f.name)).toEqual(['id', 'doubled_value']);
+
+            // Introspection & stats command column headers
+            await client.query('CREATE INDEX idx_colmeta_b ON colmeta_t1 (b);');
+            await client.query('ANALYZE colmeta_t1;');
+
+            const showColsMsgs = await client.query('SHOW COLUMNS FROM colmeta_t1;');
+            expect(findMsg(showColsMsgs, 'T').fields.map(f => f.name)).toEqual([
+                'ordinal_position', 'column_name', 'data_type', 'is_not_null', 'is_primary_key'
+            ]);
+
+            const showIdxMsgs = await client.query('SHOW INDEXES FROM colmeta_t1;');
+            expect(findMsg(showIdxMsgs, 'T').fields.map(f => f.name)).toEqual([
+                'index_name', 'table_name', 'columns', 'is_unique'
+            ]);
+
+            const showConsMsgs = await client.query('SHOW CONSTRAINTS FROM colmeta_t1;');
+            expect(findMsg(showConsMsgs, 'T').fields.map(f => f.name)).toEqual([
+                'constraint_name', 'table_name', 'constraint_type', 'columns'
+            ]);
+
+            const descMsgs = await client.query('DESCRIBE colmeta_t1;');
+            expect(findMsg(descMsgs, 'T').fields.map(f => f.name)).toEqual([
+                'column_name', 'data_type', 'is_not_null', 'constraints', 'indexes'
+            ]);
+
+            const tableStatsMsgs = await client.query('SHOW TABLE STATS colmeta_t1;');
+            expect(findMsg(tableStatsMsgs, 'T').fields.map(f => f.name)).toEqual(['row_count']);
+
+            const colStatsMsgs = await client.query('SHOW COLUMN STATS colmeta_t1;');
+            expect(findMsg(colStatsMsgs, 'T').fields.map(f => f.name)).toEqual([
+                'column_name', 'null_frac', 'n_distinct', 'histogram_bounds'
+            ]);
+
+            await client.query('DROP TABLE IF EXISTS colmeta_t1;');
+            await client.query('DROP TABLE IF EXISTS colmeta_t2;');
+            await client.query('DROP TABLE IF EXISTS colmeta_empty;');
+            client.destroy();
+        });
+
+        test('Should support empty SELECT; and EXPLAIN ANALYZE with actual row counts', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            // Empty SELECT; yields 0 fields
+            const emptySelectMsgs = await client.query('SELECT;');
+            const emptyDesc = findMsg(emptySelectMsgs, 'T');
+            expect(emptyDesc).toBeDefined();
+            expect(emptyDesc.fieldCount).toBe(0);
+            expect(emptyDesc.fields).toEqual([]);
+            expect(findMsg(emptySelectMsgs, 'E')).toBeUndefined();
+
+            // EXPLAIN ANALYZE actual row counts and plan operators
+            await client.query('DROP TABLE IF EXISTS explain_analyze_t1;');
+            await client.query('CREATE TABLE explain_analyze_t1 (id INTEGER, name TEXT);');
+            await client.query("INSERT INTO explain_analyze_t1 VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol');");
+
+            const eaAllMsgs = await client.query('EXPLAIN ANALYZE SELECT id, name FROM explain_analyze_t1;');
+            const eaAllLines = findAllMsgs(eaAllMsgs, 'D').map(d => d.values[0]).join('\n');
+            expect(findMsg(eaAllMsgs, 'T').fields.map(f => f.name)).toEqual(['QUERY PLAN']);
+            expect(eaAllLines).toContain('actual rows=3');
+            expect(eaAllLines).toContain('SeqScan');
+            expect(eaAllLines).toContain('Project');
+
+            const eaFilterMsgs = await client.query('EXPLAIN ANALYZE SELECT id FROM explain_analyze_t1 WHERE id > 1;');
+            const eaFilterLines = findAllMsgs(eaFilterMsgs, 'D').map(d => d.values[0]).join('\n');
+            expect(eaFilterLines).toContain('actual rows=2');
+            expect(eaFilterLines).toContain('Filter');
+            expect(eaFilterLines).toContain('SeqScan');
+
+            await client.query('DROP TABLE IF EXISTS explain_analyze_t1;');
             client.destroy();
         });
     });

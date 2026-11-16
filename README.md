@@ -33,4 +33,22 @@ The server can be configured via the following environment variables:
 
 ## Testing
 
-Tested with https://github.com/technicaldeft/rgsql
+### Unit & Integration Tests (Jest)
+
+```bash
+rm -rf data && mkdir -p data && npm run tests
+```
+
+### End-to-End SQL Tests (`sqllogictest`)
+
+Requires the `sqllogictest` CLI ([`sqllogictest-rs`](https://github.com/risinglightdb/sqllogictest-rs)) installed on `PATH`:
+
+```bash
+# Run the full sqllogictest suite against an ephemeral server instance
+./run-tests
+# or
+npm run slt
+
+# Run a single test file
+./run-tests tests/sqllogictest/smoke.slt
+```

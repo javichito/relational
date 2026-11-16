@@ -1,0 +1,110 @@
+# Numeric Comparisons: Cross-type equality and ordering
+
+# Integer Cross-Type Equality
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a SMALLINT, b INT, c BIGINT)
+
+statement ok
+INSERT INTO t1 VALUES(100, 100, 100)
+
+query BBB
+SELECT a = b, b = c, a = c FROM t1
+----
+true	true	true
+
+# Integer vs Float Equality
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(i INT, f REAL, d DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(10, 10.0, 10.0)
+
+query BBB
+SELECT i = f, f = d, i = d FROM t1
+----
+true	true	true
+
+# BigInt vs Float Equality (strict check)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(b BIGINT, f REAL)
+
+statement ok
+INSERT INTO t1 VALUES(9007199254740992, 9007199254740992.0)
+
+query B
+SELECT b = f FROM t1
+----
+true
+
+# BigInt vs Float Ordering (100n < 100.5)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(b BIGINT, f REAL)
+
+statement ok
+INSERT INTO t1 VALUES(100, 100.5)
+
+query B
+SELECT b < f FROM t1
+----
+true
+
+# BigInt vs Float Ordering (100n > 99.5)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(b BIGINT, f REAL)
+
+statement ok
+INSERT INTO t1 VALUES(100, 99.5)
+
+query B
+SELECT b > f FROM t1 WHERE f < 100
+----
+true
+
+# DECIMAL vs REAL equality
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(dec DECIMAL, r REAL)
+
+statement ok
+INSERT INTO t1 VALUES(10.5, 10.5)
+
+query B
+SELECT dec = r FROM t1
+----
+true
+
+# DECIMAL vs BIGINT equality
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(dec DECIMAL, b BIGINT)
+
+statement ok
+INSERT INTO t1 VALUES(100, 100)
+
+query B
+SELECT dec = b FROM t1
+----
+true
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

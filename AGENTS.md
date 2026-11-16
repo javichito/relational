@@ -16,18 +16,28 @@ Guidance for AI coding agents working in `relational`.
 - `storage/` — LSM-tree storage (`LSMTree`, `SSTable`, `WAL`, `UnifiedWal`, `IndexManager`, `SecondaryIndex`, `keyUtils`)
 - `networking/pgwire/` — PostgreSQL v3 wire protocol (`PgWireServer`, `ProtocolHandler`, `MessageBuilder`, `QueryProxy`, `IntrospectionHandler`)
 - `utils/` — Shared utilities (`Mutex`, key encoding, etc.)
-- `tests/` — Jest test suites and `tests/rgsql/` SQL integration tests
+- `tests/` — Jest test suites and `tests/sqllogictest/` SQL integration tests
 
 ## Commands
 
 - **Lint:** `npm run lint` (`eslint .`)
-- **Full test suite:** Clear `data/` before running so tests start from a clean slate:
+- **Full Jest test suite:** Clear `data/` before running so tests start from a clean slate:
   ```bash
   rm -rf data && mkdir -p data && npm run tests
   ```
-- **Single test file:**
+- **Single Jest test file:**
   ```bash
   npm run tests -- tests/<suite>.test.js
+  ```
+- **SQL Logic Tests (`sqllogictest`):** Requires `sqllogictest` (`sqllogictest-rs`) on `PATH`. Spawns a clean temporary server automatically on ephemeral ports:
+  ```bash
+  # Run all .slt files
+  ./run-tests
+  # or via npm
+  npm run slt
+
+  # Run a single .slt file
+  ./run-tests tests/sqllogictest/<suite>.slt
   ```
 - **Port note:** Integration suites (`pgwire.test.js`, `transactions.test.js`, `persistence.test.js`, `checkpoint.test.js`, `scalability.test.js`, `statistics.test.js`) spawn a server on ports `3003` / `24443`. Ensure no stale `node` process is bound to `3003` before running them.
 

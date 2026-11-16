@@ -1,0 +1,379 @@
+# Index Scan Selection: equality, range, composite prefix, unique preference, fallback
+
+# equality predicate uses IndexScan when index exists
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT, category TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Laptop', 'Electronics')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Phone', 'Electronics')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Desk', 'Furniture')
+
+statement ok
+INSERT INTO t1 VALUES (4, 'Chair', 'Furniture')
+
+statement ok
+INSERT INTO t1 VALUES (5, 'Tablet', 'Electronics')
+
+statement ok
+CREATE INDEX idx_cat1 ON t1 (category)
+
+query T
+EXPLAIN SELECT name FROM t1 WHERE category = 'Electronics'
+----
+Project (cost=0.77)
+  IndexScan [t1 USE INDEX idx_cat1 (category)] (cost=0.76)
+
+# no index falls back to SeqScan
+statement ok
+DROP INDEX IF EXISTS idx_cat1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'a')
+
+query T
+EXPLAIN SELECT val FROM t1 WHERE val = 'a'
+----
+Project (cost=1.01)
+  Filter (cost=1.01)
+    SeqScan [t1] (cost=1.01)
+
+# index scan returns correct results for equality
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT, category TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Laptop', 'Electronics')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Phone', 'Electronics')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Desk', 'Furniture')
+
+statement ok
+INSERT INTO t1 VALUES (4, 'Chair', 'Furniture')
+
+statement ok
+INSERT INTO t1 VALUES (5, 'Tablet', 'Electronics')
+
+statement ok
+CREATE INDEX idx_cat2 ON t1 (category)
+
+query T
+SELECT name FROM t1 WHERE category = 'Furniture' ORDER BY name
+----
+Chair
+Desk
+
+# range predicate uses IndexScan
+statement ok
+DROP INDEX IF EXISTS idx_cat2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, price INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 200)
+
+statement ok
+INSERT INTO t1 VALUES (3, 300)
+
+statement ok
+INSERT INTO t1 VALUES (4, 400)
+
+statement ok
+CREATE INDEX idx_price1 ON t1 (price)
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE price > 200
+----
+Project (cost=2.01)
+  Filter (cost=2.01)
+    IndexScan [t1 USE INDEX idx_price1 (price)] (cost=2.00)
+
+# range scan returns correct results
+statement ok
+DROP INDEX IF EXISTS idx_price1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, price INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 200)
+
+statement ok
+INSERT INTO t1 VALUES (3, 300)
+
+statement ok
+INSERT INTO t1 VALUES (4, 400)
+
+statement ok
+CREATE INDEX idx_price2 ON t1 (price)
+
+query I
+SELECT id FROM t1 WHERE price > 200 ORDER BY id
+----
+3
+4
+
+# composite index prefix match
+statement ok
+DROP INDEX IF EXISTS idx_price2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'x', 'y', 'z')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'x', 'y', 'w')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'x', 'n', 'z')
+
+statement ok
+INSERT INTO t1 VALUES (4, 'p', 'y', 'z')
+
+statement ok
+CREATE INDEX idx_abc1 ON t1 (a, b, c)
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE (a = 'x') AND (b = 'y')
+----
+Project (cost=0.07)
+  IndexScan [t1 USE INDEX idx_abc1 (a, b, c)] (cost=0.06)
+
+# composite index prefix match returns correct results
+statement ok
+DROP INDEX IF EXISTS idx_abc1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'x', 'y', 'z')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'x', 'y', 'w')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'x', 'n', 'z')
+
+statement ok
+INSERT INTO t1 VALUES (4, 'p', 'y', 'z')
+
+statement ok
+CREATE INDEX idx_abc2 ON t1 (a, b, c)
+
+query I
+SELECT id FROM t1 WHERE (a = 'x') AND (b = 'y') ORDER BY id
+----
+1
+2
+
+# partial prefix match uses index for leading column only
+statement ok
+DROP INDEX IF EXISTS idx_abc2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, a TEXT, b TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'x', 'y')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'x', 'n')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'p', 'y')
+
+statement ok
+CREATE INDEX idx_ab1 ON t1 (a, b)
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE a = 'x'
+----
+Project (cost=0.46)
+  IndexScan [t1 USE INDEX idx_ab1 (a, b)] (cost=0.45)
+
+# non-prefix column cannot use index
+statement ok
+DROP INDEX IF EXISTS idx_ab1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, a TEXT, b TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'x', 'y')
+
+statement ok
+CREATE INDEX idx_ab2 ON t1 (a, b)
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE b = 'y'
+----
+Project (cost=1.01)
+  Filter (cost=1.01)
+    SeqScan [t1] (cost=1.01)
+
+# UNIQUE index preferred for equality lookup
+statement ok
+DROP INDEX IF EXISTS idx_ab2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, email TEXT, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'alice@test.com', 'Alice')
+
+statement ok
+CREATE INDEX idx_email_reg ON t1 (email)
+
+statement ok
+CREATE UNIQUE INDEX idx_email_uniq ON t1 (email)
+
+query T
+EXPLAIN SELECT name FROM t1 WHERE email = 'alice@test.com'
+----
+Project (cost=0.15)
+  IndexScan [t1 USE INDEX idx_email_uniq (email)] (cost=0.15)
+
+# OR across columns falls back to SeqScan
+statement ok
+DROP INDEX IF EXISTS idx_email_reg
+
+statement ok
+DROP INDEX IF EXISTS idx_email_uniq
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, a TEXT, b TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'x', 'y')
+
+statement ok
+CREATE INDEX idx_a ON t1 (a)
+
+statement ok
+CREATE INDEX idx_b ON t1 (b)
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE (a = 'x') OR (b = 'y')
+----
+Project (cost=1.01)
+  Filter (cost=1.01)
+    SeqScan [t1] (cost=1.01)
+
+# results with and without index are identical
+statement ok
+DROP INDEX IF EXISTS idx_a
+
+statement ok
+DROP INDEX IF EXISTS idx_b
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 20)
+
+query I
+SELECT id FROM t1 WHERE val = 20 ORDER BY id
+----
+2
+4
+
+# now with index, same result
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, val INTEGER)
+
+statement ok
+CREATE INDEX idx_val ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 20)
+
+query I
+SELECT id FROM t1 WHERE val = 20 ORDER BY id
+----
+2
+4
+
+# Cleanup
+statement ok
+DROP INDEX IF EXISTS idx_val
+
+statement ok
+DROP TABLE IF EXISTS t1

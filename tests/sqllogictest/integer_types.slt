@@ -1,0 +1,297 @@
+# Integer Types: SMALLINT, INT, BIGINT boundaries, overflow, NULLs, and updates
+
+# can create table with SMALLINT column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+# can create table with INT column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val INT)
+
+# can create table with BIGINT column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val BIGINT)
+
+# INTEGER boundary: max value 2147483647
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(2147483647)
+
+query I
+SELECT val FROM t1
+----
+2147483647
+
+# INTEGER boundary: min value -2147483648
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(-2147483648)
+
+query I
+SELECT val FROM t1
+----
+-2147483648
+
+# INTEGER overflow: value too large
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val INTEGER)
+
+statement error
+INSERT INTO t1 VALUES(2147483648)
+
+# INTEGER overflow: value too small
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val INTEGER)
+
+statement error
+INSERT INTO t1 VALUES(-2147483649)
+
+# can insert and select from SMALLINT column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement ok
+INSERT INTO t1 VALUES(100)
+
+query I
+SELECT val FROM t1
+----
+100
+
+# can insert and select from INT column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val INT)
+
+statement ok
+INSERT INTO t1 VALUES(1000000)
+
+query I
+SELECT val FROM t1
+----
+1000000
+
+# can insert and select from BIGINT column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val BIGINT)
+
+statement ok
+INSERT INTO t1 VALUES(9007199254740991)
+
+query I
+SELECT val FROM t1
+----
+9007199254740991
+
+# BIGINT boundary: max value (9223372036854775807)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val BIGINT)
+
+statement ok
+INSERT INTO t1 VALUES(9223372036854775807)
+
+query I
+SELECT val FROM t1
+----
+9223372036854775807
+
+# BIGINT boundary: min value (-9223372036854775808)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val BIGINT)
+
+statement ok
+INSERT INTO t1 VALUES(-9223372036854775808)
+
+query I
+SELECT val FROM t1
+----
+-9223372036854775808
+
+# BIGINT overflow: value too large
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val BIGINT)
+
+statement error
+INSERT INTO t1 VALUES(9223372036854775808)
+
+# BIGINT overflow: value too small
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val BIGINT)
+
+statement error
+INSERT INTO t1 VALUES(-9223372036854775809)
+
+# SMALLINT boundary: max value 32767
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement ok
+INSERT INTO t1 VALUES(32767)
+
+query I
+SELECT val FROM t1
+----
+32767
+
+# SMALLINT boundary: min value -32768
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement ok
+INSERT INTO t1 VALUES(-32768)
+
+query I
+SELECT val FROM t1
+----
+-32768
+
+# SMALLINT overflow: value too large
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement error
+INSERT INTO t1 VALUES(32768)
+
+# SMALLINT overflow: value too small
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement error
+INSERT INTO t1 VALUES(-32769)
+
+# can do arithmetic with SMALLINT values
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement ok
+INSERT INTO t1 VALUES(100)
+
+query I
+SELECT val + 50 FROM t1
+----
+150
+
+# can update SMALLINT column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement ok
+INSERT INTO t1 VALUES(100)
+
+statement ok
+UPDATE t1 SET val = 200
+
+query I
+SELECT val FROM t1
+----
+200
+
+# UPDATE SMALLINT overflow produces error
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val SMALLINT)
+
+statement ok
+INSERT INTO t1 VALUES(100)
+
+statement error
+UPDATE t1 SET val = 50000
+
+# can insert NULL into integer type columns
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a SMALLINT, b INT, c BIGINT)
+
+statement ok
+INSERT INTO t1 VALUES(NULL, NULL, NULL)
+
+query III
+SELECT a, b, c FROM t1
+----
+NULL	NULL	NULL
+
+# can mix integer types in table
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a SMALLINT, b INT, c BIGINT)
+
+statement ok
+INSERT INTO t1 VALUES(100, 1000000, 9007199254740991)
+
+query III
+SELECT a, b, c FROM t1
+----
+100	1000000	9007199254740991
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1
