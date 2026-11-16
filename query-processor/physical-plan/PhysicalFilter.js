@@ -34,14 +34,20 @@ export class PhysicalFilter extends PhysicalNode {
     _mergeOuterRow(row, ctx) {
         if (!ctx.outerRow) return row;
 
-        // If inner row is a flat array, key it by the inner table alias
+        // If inner row is a flat array, key it by the inner table identifier(s)
+        // so an unaliased inner table shadows an outer table of the same name.
         if (Array.isArray(row)) {
             const innerFrom = ctx.fromClause?.from || ctx.fromClause;
-            const innerAlias = innerFrom?.alias || innerFrom?.table || innerFrom?.tableName;
+            const innerTable = innerFrom?.table || innerFrom?.tableName || null;
+            const innerSchema = innerFrom?.schema || innerFrom?.schemaName || innerFrom?.tableDescriptor?.schema || null;
+            const innerQualified = innerSchema && innerTable ? `${innerSchema}.${innerTable}` : innerTable;
             const merged = typeof ctx.outerRow === 'object' && !Array.isArray(ctx.outerRow)
                 ? { ...ctx.outerRow } : {};
-            if (innerAlias) {
-                merged[innerAlias] = row;
+            if (innerFrom?.alias) {
+                merged[innerFrom.alias] = row;
+            } else {
+                if (innerQualified) merged[innerQualified] = row;
+                if (innerTable) merged[innerTable] = row;
             }
             return merged;
         }

@@ -356,5 +356,27 @@ describe('Subquery Execution Across All Clauses (#104)', () => {
             res = await query('SELECT val FROM u_items WHERE id = 2;', customSession);
             expect(res.rows).toEqual([[200]]);
         });
+
+        test('uncorrelated aggregate subquery over same table shadows outer table row', async () => {
+            await query('DROP TABLE IF EXISTS same_t1;');
+            await query('CREATE TABLE same_t1 (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER);');
+            await query('INSERT INTO same_t1(e, c, b, d, a) VALUES (103, 102, 100, 101, 104);');
+            await query('INSERT INTO same_t1(a, c, d, e, b) VALUES (107, 106, 108, 109, 105);');
+
+            const res = await query(
+                'SELECT CASE WHEN c>(SELECT avg(c) FROM same_t1) THEN a*2 ELSE b*10 END AS v FROM same_t1 ORDER BY v;'
+            );
+            expect(res.rows).toEqual([
+                [214],
+                [1000]
+            ]);
+
+            await query('UPDATE same_t1 SET b = (SELECT MAX(b) FROM same_t1) WHERE a = 104;');
+            const updated = await query('SELECT a, b FROM same_t1 ORDER BY a;');
+            expect(updated.rows).toEqual([
+                [104, 105],
+                [107, 105]
+            ]);
+        });
     });
 });
