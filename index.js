@@ -45,7 +45,7 @@ const server = net.createServer((socket) => {
                     errorType = 'validation_error';
                 }
 
-                response = `{"status":"error","error_type":"${errorType}","message":"${e.message}"}\0`;
+                response = `${JSON.stringify({ status: 'error', error_type: errorType, message: e.message })}\0`;
             }
 
             const flushed = socket.write(response, 'utf8', () => {
