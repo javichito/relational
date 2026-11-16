@@ -1,8 +1,28 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { encodePrimaryKey, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
+
+/**
+ * Transitions an active transaction to failed state ('E') when trackFailedTransaction
+ * is enabled (PgWire), or rolls it back immediately for legacy TCP JSON clients.
+ * @param {Object|null} session - Active session object
+ */
+function handleUpdateTransactionError(session) {
+    if (!session?.transaction) return;
+    if (session.trackFailedTransaction) {
+        session.transaction.failed = true;
+        return;
+    }
+    if (session.transaction.preTxGucs) {
+        const gucs = GucRegistry.ensureSession(session);
+        gucs.restore(session.transaction.preTxGucs);
+        session.searchPath = gucs.getSearchPathArray();
+    }
+    session.transaction = null;
+}
 
 export class PhysicalUpdate extends PhysicalNode {
     constructor(input, tableName, updates, returning, schema = 'public') {
@@ -31,9 +51,7 @@ export class PhysicalUpdate extends PhysicalNode {
             for (const update of this.updates) {
                 const colIndex = table.columns.findIndex(c => c.name === update.column);
                 if (colIndex === -1) {
-                    if (ctx.session?.transaction) {
-                        ctx.session.transaction.failed = true;
-                    }
+                    handleUpdateTransactionError(ctx.session);
                     throw new ValidationError(`Column ${update.column} does not exist in table ${table.name}`);
                 }
 
@@ -55,9 +73,7 @@ export class PhysicalUpdate extends PhysicalNode {
                 try {
                     newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
                 } catch (err) {
-                    if (ctx.session?.transaction) {
-                        ctx.session.transaction.failed = true;
-                    }
+                    handleUpdateTransactionError(ctx.session);
                     throw new ValidationError(err.message);
                 }
             }
@@ -65,9 +81,7 @@ export class PhysicalUpdate extends PhysicalNode {
             for (let i = 0; i < table.columns.length; i++) {
                 const colDef = table.columns[i];
                 if (colDef.notNull && (newRow[i] === null || newRow[i] === undefined)) {
-                    if (ctx.session?.transaction) {
-                        ctx.session.transaction.failed = true;
-                    }
+                    handleUpdateTransactionError(ctx.session);
                     throw new ValidationError(`NULL value not allowed for column ${colDef.name}`);
                 }
             }
@@ -79,9 +93,7 @@ export class PhysicalUpdate extends PhysicalNode {
             if (pkWasUpdated && pkColIndex >= 0) {
                 const pkValue = newRow[pkColIndex];
                 if (pkValue === null || pkValue === undefined) {
-                    if (ctx.session?.transaction) {
-                        ctx.session.transaction.failed = true;
-                    }
+                    handleUpdateTransactionError(ctx.session);
                     throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`);
                 }
 

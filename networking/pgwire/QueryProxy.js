@@ -12,8 +12,13 @@ export class QueryProxy {
      */
     static async execute(query, session, callback) {
         try {
-            if (session && !Array.isArray(session.searchPath)) {
-                session.searchPath = ['public'];
+            if (session) {
+                if (!Array.isArray(session.searchPath)) {
+                    session.searchPath = ['public'];
+                }
+                if (session.trackFailedTransaction === undefined) {
+                    session.trackFailedTransaction = true;
+                }
             }
 
             // Trim any trailing null bytes or whitespace just in case

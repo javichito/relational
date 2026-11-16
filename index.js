@@ -38,9 +38,6 @@ const server = net.createServer((socket) => {
                 response = await executeSql(ast, socket.session);
             } catch (e) {
                 console.error(e);
-                if (socket.session && socket.session.transaction) {
-                    socket.session.transaction.failed = true;
-                }
                 let errorType = 'parsing_error';
                 if (e instanceof DivisionByZeroError) {
                     errorType = 'division_by_zero_error';

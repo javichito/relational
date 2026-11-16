@@ -33,7 +33,7 @@ describe('Execution Engine Schema Integration Tests (Phase 5)', () => {
         executeSql = execMod.default;
         shutdown = execMod.shutdown;
 
-        session = { transaction: null, searchPath: ['public'] };
+        session = { transaction: null, searchPath: ['public'], trackFailedTransaction: true };
     });
 
     afterAll(async () => {

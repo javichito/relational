@@ -40,8 +40,13 @@ export class ProtocolHandler {
         this.socket = socket;
         this.onQueryHandler = onQueryHandler;
         this.session = session;
-        if (this.session && !Array.isArray(this.session.searchPath)) {
-            this.session.searchPath = ['public'];
+        if (this.session) {
+            if (!Array.isArray(this.session.searchPath)) {
+                this.session.searchPath = ['public'];
+            }
+            if (this.session.trackFailedTransaction === undefined) {
+                this.session.trackFailedTransaction = true;
+            }
         }
         this.authenticator = authenticator;
         this.state = STATE_STARTUP;

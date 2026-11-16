@@ -396,4 +396,34 @@ describe('PgWire Failed Transaction State (#142) and DML Command Tags (#130) [In
         expect(commitEnd.find(m => m.type === 'C').tag).toBe('ROLLBACK');
         expect(commitEnd.find(m => m.type === 'Z').status).toBe('I');
     });
+
+    test('#142: Legacy session without trackFailedTransaction auto-aborts on error and allows subsequent DDL', async () => {
+        const parseSql = (await import('../parser/index.js')).default;
+        const executeSql = (await import('../execution-engine/index.js')).default;
+        const legacySession = { transaction: null, searchPath: ['public'] };
+        const runLegacy = async (sql) => {
+            const raw = await executeSql(parseSql(sql), legacySession);
+            return JSON.parse(raw.endsWith('\0') ? raw.slice(0, -1) : raw);
+        };
+
+        await runLegacy('CREATE TABLE legacy_t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);');
+        await runLegacy("SET application_name = 'legacy_ok';");
+        await runLegacy('BEGIN;');
+        await runLegacy("SET application_name = 'legacy_tx';");
+        await runLegacy("INSERT INTO legacy_t VALUES (1, 'Alice');");
+        await expect(runLegacy("INSERT INTO legacy_t VALUES (1, 'Dup');")).rejects.toThrow(/unique constraint/);
+
+        // Legacy session must be cleared immediately and GUCs restored
+        expect(legacySession.transaction).toBeNull();
+        expect((await runLegacy('SHOW application_name;')).rows).toEqual([['legacy_ok']]);
+
+        // Subsequent DDL without ROLLBACK must succeed (matching rgsql 23_constraints.sql)
+        await runLegacy('DROP TABLE legacy_t;');
+        await runLegacy('CREATE TABLE legacy_t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);');
+        await runLegacy("INSERT INTO legacy_t VALUES (1, 'Seed');");
+        await runLegacy('BEGIN;');
+        await expect(runLegacy('UPDATE legacy_t SET name = NULL WHERE id = 1;')).rejects.toThrow(/NULL value/);
+        expect(legacySession.transaction).toBeNull();
+        await runLegacy('DROP TABLE legacy_t;');
+    });
 });

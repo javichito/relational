@@ -205,7 +205,12 @@ export default async (ast, session = null) => {
         return await executeStatement(ast, session, gucs, searchPath);
     } catch (err) {
         if (session?.transaction && ast.type !== 'COMMIT_TRANSACTION' && ast.type !== 'ROLLBACK_TRANSACTION') {
-            session.transaction.failed = true;
+            if (session.trackFailedTransaction) {
+                session.transaction.failed = true;
+            } else {
+                // Legacy TCP JSON clients do not send ROLLBACK after an error, so auto-abort immediately
+                rollbackTransactionState(session, gucs);
+            }
         }
         throw err;
     }
@@ -639,8 +644,12 @@ async function executeStatement(ast, session, gucs, searchPath) {
                     rows: rows
                 });
             } catch (e) {
-                // Keep transaction open in failed state ('E') until ROLLBACK/COMMIT
-                session.transaction.failed = true;
+                if (session.trackFailedTransaction) {
+                    // Keep transaction open in failed state ('E') until ROLLBACK/COMMIT
+                    session.transaction.failed = true;
+                } else {
+                    rollbackTransactionState(session, gucs);
+                }
                 throw e;
             }
         } else {
