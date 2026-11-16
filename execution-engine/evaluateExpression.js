@@ -471,7 +471,46 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 }
                 break;
             }
+            case 'LIKE':
+            case 'ILIKE': {
+                if (left === null || right === null) return null;
+                const pattern = String(right)
+                    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+                    .replace(/%/g, '.*')
+                    .replace(/_/g, '.');
+                const flags = expression.operator === 'ILIKE' ? 'is' : 's';
+                return new RegExp(`^${pattern}$`, flags).test(String(left));
+            }
+            case TOKEN_TYPES.REGEX_MATCH:
+            case TOKEN_TYPES.REGEX_NOT_MATCH:
+            case TOKEN_TYPES.REGEX_IMATCH:
+            case TOKEN_TYPES.REGEX_NOT_IMATCH: {
+                if (left === null || right === null) return null;
+                const caseInsensitive = expression.operator === TOKEN_TYPES.REGEX_IMATCH ||
+                    expression.operator === TOKEN_TYPES.REGEX_NOT_IMATCH;
+                const negated = expression.operator === TOKEN_TYPES.REGEX_NOT_MATCH ||
+                    expression.operator === TOKEN_TYPES.REGEX_NOT_IMATCH;
+                const matched = new RegExp(String(right), caseInsensitive ? 'i' : '').test(String(left));
+                return negated ? !matched : matched;
+            }
         }
+    }
+
+    if (expression.type === 'IN_LIST_EXPRESSION' || expression.type === 'BoundInListExpression') {
+        const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        const values = expression.values || [];
+        if (values.length === 0) return Boolean(expression.negated);
+        if (left === null) return null;
+        let hasNull = false;
+        for (const valExpr of values) {
+            const val = evaluateExpression(tables, valExpr, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+            if (val === null) {
+                hasNull = true;
+            } else if (compareValues(left, val) === 0) {
+                return !expression.negated;
+            }
+        }
+        return hasNull ? null : Boolean(expression.negated);
     }
 
     if (expression.type === 'FUNCTION_CALL' || expression.type === 'BoundFunction') {
@@ -588,6 +627,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 const paramName = String(argsEvaluated[0]);
                 return missingOk ? registry.getOrNull(paramName) : registry.get(paramName);
             }
+            case 'PG_GET_USERBYID':
+                if (argsEvaluated.length !== 1) {
+                    throw new ValidationError(`pg_get_userbyid takes 1 argument, got ${argsEvaluated.length}`);
+                }
+                return argsEvaluated[0] === null || argsEvaluated[0] === undefined ? null : 'postgres';
             default:
                 throw new Error(`Unknown function: ${functionName}`);
         }
@@ -858,6 +902,24 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
         const inner = await evaluateExpressionAsync(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
         return applyCast(inner, expression.targetType);
+    }
+
+    if (expression.type === 'IN_LIST_EXPRESSION' || expression.type === 'BoundInListExpression') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const values = expression.values || [];
+        if (values.length === 0) return Boolean(expression.negated);
+        if (left === null) return null;
+        let hasNull = false;
+        for (const valExpr of values) {
+            // eslint-disable-next-line no-await-in-loop
+            const val = await evaluateExpressionAsync(tables, valExpr, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            if (val === null) {
+                hasNull = true;
+            } else if (compareValues(left, val) === 0) {
+                return !expression.negated;
+            }
+        }
+        return hasNull ? null : Boolean(expression.negated);
     }
 
     // No subquery nodes in this expression tree — delegate to the fast sync path

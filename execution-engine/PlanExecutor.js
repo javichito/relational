@@ -5,7 +5,6 @@ import processFromClause from './processFromClause.js';
 import { LogicalPlanner } from '../query-processor/planner/LogicalPlanner.js';
 import { Optimizer } from '../query-processor/optimizer/Optimizer.js';
 import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdown.js';
-import { computeTableOid } from '../catalog/oid.js';
 
 /**
  * Executes a physical plan tree produced by the planner pipeline and formats
@@ -50,6 +49,7 @@ export class PlanExecutor {
 
         // Build execution context shared by all nodes
         const ctx = {
+            catalog: this.catalog,
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
@@ -140,6 +140,7 @@ export class PlanExecutor {
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
 
         const ctx = {
+            catalog: this.catalog,
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
@@ -347,6 +348,7 @@ export class PlanExecutor {
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
 
         const ctx = {
+            catalog: this.catalog,
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
@@ -404,6 +406,7 @@ export class PlanExecutor {
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
 
         const ctx = {
+            catalog: this.catalog,
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
@@ -548,8 +551,8 @@ export class PlanExecutor {
                 );
                 if (colMeta && colMeta.tableName) {
                     const schemaName = colMeta.schemaName || 'public';
-                    tableOids.push(computeTableOid(schemaName, colMeta.tableName));
                     const tableDesc = this.catalog.resolveTable(schemaName, colMeta.tableName);
+                    tableOids.push(tableDesc?.oid ?? 0);
                     const attrIdx = tableDesc ? tableDesc.columns.findIndex(tc => tc.name === colMeta.name) : -1;
                     columnAttrNums.push(attrIdx >= 0 ? attrIdx + 1 : 0);
                     continue;
@@ -616,12 +619,12 @@ export class PlanExecutor {
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
 
         const ctx = {
+            catalog: this.catalog,
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
-            catalog: this.catalog,
             session,
             columns,
             selectExpressions: [],
@@ -667,12 +670,12 @@ export class PlanExecutor {
         const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
 
         const ctx = {
+            catalog: this.catalog,
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
-            catalog: this.catalog,
             session,
             columns,
             selectExpressions: [],

@@ -76,6 +76,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         }
     }
 
+    if (expression.type === 'IN_LIST_EXPRESSION' || expression.type === 'BoundInListExpression') {
+        return 'BOOLEAN';
+    }
+
     if (expression.type === 'BINARY_EXPRESSION') {
         const leftType = getExpressionDataType(expression.left, tableColumns, fromClause, selectExpressions, tables);
         const rightType = getExpressionDataType(expression.right, tableColumns, fromClause, selectExpressions, tables);
@@ -102,6 +106,12 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         const isLogicalOperation = [
             'AND',
             'OR',
+            'LIKE',
+            'ILIKE',
+            TOKEN_TYPES.REGEX_MATCH,
+            TOKEN_TYPES.REGEX_NOT_MATCH,
+            TOKEN_TYPES.REGEX_IMATCH,
+            TOKEN_TYPES.REGEX_NOT_IMATCH,
         ].includes(expression.operator);
 
         if (isNumericOperation) {
@@ -159,7 +169,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         }
-        if (expression.functionName?.toUpperCase() === 'VERSION') return 'TEXT';
+        if (expression.functionName?.toUpperCase() === 'VERSION' || expression.functionName?.toUpperCase() === 'PG_GET_USERBYID') return 'TEXT';
         return 'INTEGER';
     }
 

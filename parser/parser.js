@@ -363,8 +363,14 @@ export default class Parser {
 
         if (this.currentToken.type === TOKEN_TYPES.DOT) {
             this.eat(TOKEN_TYPES.DOT);
-            const tableName = this.currentToken.value;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            let tableName;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+                tableName = this.currentToken.value.toLowerCase();
+                this.eat(TOKEN_TYPES.KEYWORD);
+            } else {
+                tableName = this.currentToken.value;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            }
             return { schemaName: firstIdentifier, tableName };
         }
 
@@ -479,7 +485,11 @@ export default class Parser {
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
             this.eat(TOKEN_TYPES.KEYWORD);
             const aliasToken = this.currentToken;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            if (aliasToken.type === TOKEN_TYPES.IDENTIFIER || aliasToken.type === TOKEN_TYPES.STRING || aliasToken.type === TOKEN_TYPES.KEYWORD) {
+                this.eat(aliasToken.type);
+            } else {
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            }
             alias = aliasToken.value;
         }
 
@@ -532,7 +542,18 @@ export default class Parser {
 
         while (true) {
             const token = this.currentToken;
-            if ([TOKEN_TYPES.LESS_THAN, TOKEN_TYPES.MORE_THAN, TOKEN_TYPES.LESS_THAN_OR_EQUAL, TOKEN_TYPES.GREATER_THAN_OR_EQUAL, TOKEN_TYPES.EQUAL, TOKEN_TYPES.NOT_EQUAL].includes(token.type)) {
+            if ([
+                TOKEN_TYPES.LESS_THAN,
+                TOKEN_TYPES.MORE_THAN,
+                TOKEN_TYPES.LESS_THAN_OR_EQUAL,
+                TOKEN_TYPES.GREATER_THAN_OR_EQUAL,
+                TOKEN_TYPES.EQUAL,
+                TOKEN_TYPES.NOT_EQUAL,
+                TOKEN_TYPES.REGEX_MATCH,
+                TOKEN_TYPES.REGEX_NOT_MATCH,
+                TOKEN_TYPES.REGEX_IMATCH,
+                TOKEN_TYPES.REGEX_NOT_IMATCH
+            ].includes(token.type)) {
                 this.eat(token.type);
 
                 // Check for quantified subquery: operator ANY/SOME/ALL (subquery)
@@ -547,29 +568,71 @@ export default class Parser {
                 } else {
                     node = { type: 'BINARY_EXPRESSION', left: node, operator: token.type, right: this.parseAdditive() };
                 }
+            } else if (token.type === TOKEN_TYPES.KEYWORD && (token.value === 'LIKE' || token.value === 'ILIKE')) {
+                const op = token.value;
+                this.eat(TOKEN_TYPES.KEYWORD);
+                node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseAdditive() };
             } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'IN') {
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                 this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-                const subquery = this.parseSelectStatement();
-                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
-                node = { type: 'SUBQUERY_IN', left: node, subquery, negated: false };
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+                    const subquery = this.parseSelectStatement();
+                    this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                    node = { type: 'SUBQUERY_IN', left: node, subquery, negated: false };
+                } else {
+                    const values = [];
+                    if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                        values.push(this.parseExpression());
+                        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                            this.eat(TOKEN_TYPES.COMMA);
+                            values.push(this.parseExpression());
+                        }
+                    }
+                    this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                    node = { type: 'IN_LIST_EXPRESSION', left: node, values, negated: false };
+                }
             } else if (token.type === TOKEN_TYPES.KEYWORD && (token.value === 'BETWEEN' || token.value === 'NOT')) {
                 let isNot = false;
                 if (token.value === 'NOT') {
                     this.eat(TOKEN_TYPES.KEYWORD); // EAT NOT
 
-                    // NOT IN (subquery)
+                    // NOT IN (subquery or value list)
                     if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IN') {
                         this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-                        const subquery = this.parseSelectStatement();
-                        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
-                        node = { type: 'SUBQUERY_IN', left: node, subquery, negated: true };
+                        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+                            const subquery = this.parseSelectStatement();
+                            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                            node = { type: 'SUBQUERY_IN', left: node, subquery, negated: true };
+                        } else {
+                            const values = [];
+                            if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                                values.push(this.parseExpression());
+                                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                                    this.eat(TOKEN_TYPES.COMMA);
+                                    values.push(this.parseExpression());
+                                }
+                            }
+                            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                            node = { type: 'IN_LIST_EXPRESSION', left: node, values, negated: true };
+                        }
+                        continue;
+                    }
+
+                    // NOT LIKE / NOT ILIKE
+                    if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'LIKE' || this.currentToken.value === 'ILIKE')) {
+                        const op = this.currentToken.value;
+                        this.eat(TOKEN_TYPES.KEYWORD);
+                        node = {
+                            type: 'UNARY_EXPRESSION',
+                            operator: 'NOT',
+                            right: { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseAdditive() }
+                        };
                         continue;
                     }
 
                     if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'BETWEEN')) {
-                        throw new Error(`Expected BETWEEN or IN after NOT in comparison, got ${this.currentToken.value}`);
+                        throw new Error(`Expected BETWEEN, IN, or LIKE after NOT in comparison, got ${this.currentToken.value}`);
                     }
                     isNot = true;
                 }
@@ -793,6 +856,9 @@ export default class Parser {
                 }
                 const secondPart = this.currentToken.value;
                 this.eat(TOKEN_TYPES.IDENTIFIER);
+                if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN && identifierOrFunctionName.toLowerCase() === 'pg_catalog') {
+                    return this.parseFunctionCall(secondPart);
+                }
                 if (this.currentToken.type === TOKEN_TYPES.DOT) {
                     this.eat(TOKEN_TYPES.DOT);
                     // Support schema.table.* qualified wildcard syntax
@@ -1231,8 +1297,7 @@ export default class Parser {
                 ifExists = true;
             }
 
-            const indexName = this.currentToken.value;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const { schemaName, tableName: indexName } = this.parseQualifiedTableName();
 
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
@@ -1240,6 +1305,7 @@ export default class Parser {
 
             return {
                 type: 'DROP_INDEX_STATEMENT',
+                schemaName,
                 indexName,
                 ifExists
             };

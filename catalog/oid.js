@@ -1,49 +1,79 @@
 /**
- * Deterministic 32-bit object identifier (OID) utilities for schemas and tables.
+ * Well-known OID constants and helpers matching PostgreSQL's OID namespace.
  *
- * PostgreSQL reserves OIDs below 16384 for built-in catalog objects (e.g.
- * pg_catalog = 11, public = 2200). User-defined schemas and all tables are
- * hashed into [16384, 2147483647] using FNV-1a so RowDescription and
- * pg_catalog queries observe stable, non-zero, collision-resistant OIDs.
+ * OIDs below FIRST_NORMAL_OID (16384) are reserved for built-in system schemas,
+ * types, and catalog objects so user-created objects never collide with them.
  */
 
-const FIRST_USER_OID = 16384;
-const MAX_SIGNED_INT32 = 0x7fffffff;
+export const FIRST_NORMAL_OID = 16384;
+
+export const PG_CATALOG_OID = 11;
+export const PUBLIC_SCHEMA_OID = 2200;
+export const INFORMATION_SCHEMA_OID = 13000;
+
+export const WELL_KNOWN_SCHEMA_OIDS = Object.freeze({
+    pg_catalog: PG_CATALOG_OID,
+    public: PUBLIC_SCHEMA_OID,
+    information_schema: INFORMATION_SCHEMA_OID
+});
+
+// Reserved OIDs (< FIRST_NORMAL_OID) for built-in virtual system tables
+export const VIRTUAL_TABLE_OIDS = Object.freeze({
+    'pg_catalog.pg_type': 1247,
+    'pg_catalog.pg_attribute': 1249,
+    'pg_catalog.pg_class': 1259,
+    'pg_catalog.pg_index': 2610,
+    'pg_catalog.pg_namespace': 2615,
+    'pg_catalog.pg_tables': 12085,
+    'information_schema.schemata': 13001,
+    'information_schema.tables': 13002,
+    'information_schema.columns': 13003
+});
+
+// Reserved built-in type OIDs matching networking/pgwire/PgTypeOids.js
+export const BUILTIN_TYPE_OIDS = Object.freeze({
+    BOOLEAN: 16,
+    BIGINT: 20,
+    SMALLINT: 21,
+    INTEGER: 23,
+    TEXT: 25,
+    REAL: 700,
+    DOUBLE_PRECISION: 701,
+    CHAR: 1042,
+    VARCHAR: 1043,
+    DATE: 1082,
+    TIME: 1083,
+    TIMESTAMP: 1114,
+    TIMESTAMPTZ: 1184,
+    INTERVAL: 1186,
+    NUMERIC: 1700
+});
 
 /**
- * Computes a deterministic positive 31-bit integer in [16384, 2147483647].
- * @param {string} key - Unique identifier string to hash
- * @returns {number} Deterministic OID
+ * Return the reserved OID for a built-in schema name, or null for user schemas.
+ * @param {string} schemaName - Schema name to look up
+ * @returns {number|null}
  */
-function fnv1aOid(key) {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < key.length; i++) {
-        hash ^= key.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    const span = MAX_SIGNED_INT32 - FIRST_USER_OID;
-    return FIRST_USER_OID + (hash % span);
+export function getWellKnownSchemaOid(schemaName) {
+    return Object.hasOwn(WELL_KNOWN_SCHEMA_OIDS, schemaName)
+        ? WELL_KNOWN_SCHEMA_OIDS[schemaName]
+        : null;
 }
 
 /**
- * Computes a deterministic OID for a database schema.
- * Uses standard PostgreSQL OIDs for built-in namespaces.
- * @param {string} schemaName - Schema name
- * @returns {number} Schema OID
+ * Return true if the OID is in the user-allocated range (>= FIRST_NORMAL_OID).
+ * @param {number} oid - Object identifier
+ * @returns {boolean}
  */
-export function computeSchemaOid(schemaName) {
-    if (schemaName === 'pg_catalog') return 11;
-    if (schemaName === 'public') return 2200;
-    if (schemaName === 'information_schema') return 13000;
-    return fnv1aOid(`schema:${schemaName}`);
+export function isNormalOid(oid) {
+    return Number.isInteger(oid) && oid >= FIRST_NORMAL_OID;
 }
 
 /**
- * Computes a deterministic OID for a table within a schema.
- * @param {string} schemaName - Schema name
- * @param {string} tableName - Table name
- * @returns {number} Table OID
+ * Return true if the OID is in the reserved system range (1..16383).
+ * @param {number} oid - Object identifier
+ * @returns {boolean}
  */
-export function computeTableOid(schemaName, tableName) {
-    return fnv1aOid(`table:${schemaName}.${tableName}`);
+export function isSystemOid(oid) {
+    return Number.isInteger(oid) && oid > 0 && oid < FIRST_NORMAL_OID;
 }

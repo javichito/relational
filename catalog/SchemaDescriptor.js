@@ -10,10 +10,14 @@ export class SchemaDescriptor {
      * Initialize a schema descriptor.
      * @param {string} name - Schema name
      * @param {Map<string, TableDescriptor>} [tables] - Optional map of tables
+     * @param {number|null} [oid=null] - Persistent object identifier
+     * @param {boolean} [isVirtual=false] - Whether this is a built-in virtual system schema
      */
-    constructor(name, tables = new Map()) {
+    constructor(name, tables = new Map(), oid = null, isVirtual = false) {
         this.name = name;
         this.tables = tables;
+        this.oid = oid;
+        this.isVirtual = isVirtual;
     }
 
     /**
@@ -23,6 +27,7 @@ export class SchemaDescriptor {
     toJSON() {
         return {
             name: this.name,
+            oid: this.oid,
             tables: Array.from(this.tables.entries()).map(([k, v]) => [k, v.toJSON()])
         };
     }
@@ -39,6 +44,6 @@ export class SchemaDescriptor {
                 tables.set(k, TableDescriptor.fromJSON(v));
             }
         }
-        return new SchemaDescriptor(json.name, tables);
+        return new SchemaDescriptor(json.name, tables, json.oid ?? null);
     }
 }

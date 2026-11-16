@@ -1,5 +1,6 @@
 import {
     PhysicalSeqScan,
+    PhysicalVirtualScan,
     PhysicalFilter,
     PhysicalProject,
     PhysicalNestedLoopJoin,
@@ -62,10 +63,16 @@ export class Optimizer {
             case 'LogicalScan':
                 return this.optimizeScan(logicalNode);
 
+            case 'LogicalVirtualScan':
+                return new PhysicalVirtualScan(logicalNode.tableName, logicalNode.alias, logicalNode.tableDescriptor);
+
             case 'LogicalFilter': {
                 const child = logicalNode.children[0];
                 if (child.type === 'LogicalScan') {
                     return this._costBasedFilterScan(logicalNode.condition, child);
+                }
+                if (child.type === 'LogicalVirtualScan') {
+                    return this._optimizeVirtualFilterScan(logicalNode.condition, child);
                 }
                 return new PhysicalFilter(optimizedChildren[0], logicalNode.condition);
             }
@@ -141,6 +148,28 @@ export class Optimizer {
             node.condition,
             node.joinType
         );
+    }
+
+    /**
+     * Build a PhysicalFilter over PhysicalVirtualScan, extracting equality
+     * predicate hints for O(1) schema/table/OID pruning when possible.
+     *
+     * @param {Object} condition - Filter condition
+     * @param {Object} scanNode - LogicalVirtualScan node
+     * @returns {PhysicalFilter}
+     */
+    _optimizeVirtualFilterScan(condition, scanNode) {
+        const hints = {};
+        if (!this.hasTopLevelOr(condition)) {
+            const predicates = this.extractPredicates(condition);
+            for (const pred of predicates) {
+                if (pred.operator === 'EQ' && pred.column && pred.value !== undefined) {
+                    hints[pred.column.toLowerCase()] = pred.value;
+                }
+            }
+        }
+        const virtualScan = new PhysicalVirtualScan(scanNode.tableName, scanNode.alias, scanNode.tableDescriptor, hints);
+        return new PhysicalFilter(virtualScan, condition);
     }
 
     /**
@@ -223,7 +252,7 @@ export class Optimizer {
             currentNode = currentNode.children[0];
         }
 
-        if (currentNode && (currentNode.type === 'PhysicalSeqScan' || currentNode.type === 'PhysicalIndexScan')) {
+        if (currentNode && (currentNode.type === 'PhysicalSeqScan' || currentNode.type === 'PhysicalIndexScan' || currentNode.type === 'PhysicalVirtualScan')) {
             currentNode.limitExpr = limitExpr;
             currentNode.offsetExpr = offsetExpr;
         }

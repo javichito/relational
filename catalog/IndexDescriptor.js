@@ -12,6 +12,7 @@ export class IndexDescriptor {
      * @param {string[]} [def.includeColumns=[]] - INCLUDE columns (covering index)
      * @param {boolean} [def.unique=false] - UNIQUE constraint
      * @param {string} [def.schema='public'] - Schema name
+     * @param {number|null} [def.oid=null] - Persistent object identifier
      */
     constructor(def) {
         this.name = def.name;
@@ -20,6 +21,7 @@ export class IndexDescriptor {
         this.includeColumns = Object.freeze([...(def.includeColumns || [])]);
         this.unique = def.unique ?? false;
         this.schema = def.schema ?? 'public';
+        this.oid = def.oid ?? null;
         Object.freeze(this);
     }
 
@@ -30,7 +32,8 @@ export class IndexDescriptor {
             columns: [...this.columns],
             includeColumns: [...this.includeColumns],
             unique: this.unique,
-            schema: this.schema
+            schema: this.schema,
+            oid: this.oid
         };
     }
 

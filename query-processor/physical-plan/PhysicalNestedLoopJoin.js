@@ -22,26 +22,30 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
         }
 
         const matchedRightIndices = new Set();
-        const joinNode = ctx.fromClause?.from || ctx.fromClause;
-
-        // Determine keys for combined row construction; include schema when unaliased
-        // so cross-schema joins on same-named tables do not collide.
-        const makeRowKey = (node, child) => {
-            const alias = node?.alias || child?.alias;
-            if (alias) return alias;
-            const schema = node?.schema || child?.tableDescriptor?.schema;
-            const table = node?.table || node?.tableName || child?.tableName;
-            return schema ? `${schema}.${table}` : table;
+        // Determine keys for combined row construction; unwrap Filter/Project to find
+        // the underlying scan's alias or schema-qualified table name.
+        const makeRowKey = (child) => {
+            let cur = child;
+            while (cur && !cur.tableName && cur.children?.length === 1) {
+                cur = cur.children[0];
+            }
+            if (!cur || !cur.tableName) return null;
+            if (cur.alias) return cur.alias;
+            const schema = cur.tableDescriptor?.schema;
+            return schema ? `${schema}.${cur.tableName}` : cur.tableName;
         };
-        const leftKey = makeRowKey(joinNode?.left, leftChild);
-        const rightKey = makeRowKey(joinNode?.right, rightChild);
+        const leftKey = makeRowKey(leftChild);
+        const rightKey = makeRowKey(rightChild);
 
         for await (const leftRow of leftChild.execute(ctx)) {
             let matchFound = false;
 
             for (let i = 0; i < rightRows.length; i++) {
                 const rightRow = rightRows[i];
-                const combinedRow = { [leftKey]: leftRow, [rightKey]: rightRow };
+                const combinedRow = {
+                    ...(Array.isArray(leftRow) ? { [leftKey]: leftRow } : leftRow),
+                    ...(Array.isArray(rightRow) ? { [rightKey]: rightRow } : rightRow)
+                };
 
                 let conditionResult = false;
                 if (this.condition) {
@@ -74,7 +78,10 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
             if (!matchFound) {
                 if (this.joinType === 'LEFT' || this.joinType === 'FULL') {
                     const nullRightRow = new Array(ctx.rightColumnCount || 0).fill(null);
-                    yield { [leftKey]: leftRow, [rightKey]: nullRightRow };
+                    yield {
+                        ...(Array.isArray(leftRow) ? { [leftKey]: leftRow } : leftRow),
+                        [rightKey]: nullRightRow
+                    };
                 }
             }
         }
@@ -84,7 +91,11 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
             for (let i = 0; i < rightRows.length; i++) {
                 if (!matchedRightIndices.has(i)) {
                     const nullLeftRow = new Array(ctx.leftColumnCount || 0).fill(null);
-                    yield { [leftKey]: nullLeftRow, [rightKey]: rightRows[i] };
+                    const rightRow = rightRows[i];
+                    yield {
+                        [leftKey]: nullLeftRow,
+                        ...(Array.isArray(rightRow) ? { [rightKey]: rightRow } : rightRow)
+                    };
                 }
             }
         }

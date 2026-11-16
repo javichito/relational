@@ -129,7 +129,7 @@ describe('Catalog Schema Unit Tests', () => {
         const table = catalog.resolveTable('s1', 't1');
         expect(table.indexes.has('idx_s1_t1')).toBe(true);
 
-        await catalog.dropIndex('idx_s1_t1');
+        await catalog.dropIndex('idx_s1_t1', false, 's1');
         expect(table.indexes.has('idx_s1_t1')).toBe(false);
     });
 
@@ -173,7 +173,7 @@ describe('Catalog Schema Unit Tests', () => {
         expect(table).not.toBeNull();
         expect(table.schema).toBe('public');
         
-        const index = catalogLegacy.indexes.get('legacy_idx1');
+        const index = catalogLegacy.getIndex('legacy_idx1', 'public');
         expect(index).not.toBeNull();
         expect(index.schema).toBe('public');
 

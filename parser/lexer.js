@@ -140,6 +140,7 @@ export default class Lexer {
             'IS',
             'IN',
             'LIKE',
+            'ILIKE',
             'BY',
             'ASC',
             'DESC',
@@ -340,6 +341,28 @@ export default class Lexer {
             if (this.currentChar === '=') {
                 this.advance();
                 return new Token(TOKEN_TYPES.EQUAL, '=');
+            }
+
+            if (this.currentChar === '~') {
+                if (this.input[this.position + 1] === '*') {
+                    this.advance();
+                    this.advance();
+                    return new Token(TOKEN_TYPES.REGEX_IMATCH, '~*');
+                }
+                this.advance();
+                return new Token(TOKEN_TYPES.REGEX_MATCH, '~');
+            }
+
+            if (this.currentChar === '!' && this.input[this.position + 1] === '~') {
+                if (this.input[this.position + 2] === '*') {
+                    this.advance();
+                    this.advance();
+                    this.advance();
+                    return new Token(TOKEN_TYPES.REGEX_NOT_IMATCH, '!~*');
+                }
+                this.advance();
+                this.advance();
+                return new Token(TOKEN_TYPES.REGEX_NOT_MATCH, '!~');
             }
 
             if (this.currentChar === ':') {

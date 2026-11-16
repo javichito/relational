@@ -3,6 +3,7 @@ import {
     LogicalProject,
     LogicalFilter,
     LogicalScan,
+    LogicalVirtualScan,
     LogicalJoin,
     LogicalLimit,
     LogicalSort,
@@ -76,6 +77,9 @@ export class LogicalPlanner {
         if (!node) return null;
 
         if (node.type === 'BoundTable') {
+            if (node.tableDescriptor?.isVirtual) {
+                return new LogicalVirtualScan(node.table, node.alias, node.tableDescriptor);
+            }
             return new LogicalScan(node.table, node.alias, node.tableDescriptor);
         }
 

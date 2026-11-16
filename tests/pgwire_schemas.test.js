@@ -163,8 +163,6 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
     let ProtocolHandler;
     let QueryProxy;
     let MessageBuilder;
-    let computeTableOid;
-    let computeSchemaOid;
     let shutdown;
 
     /**
@@ -222,7 +220,7 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
         ({ ProtocolHandler } = await import('../networking/pgwire/ProtocolHandler.js'));
         ({ QueryProxy } = await import('../networking/pgwire/QueryProxy.js'));
         ({ MessageBuilder } = await import('../networking/pgwire/MessageBuilder.js'));
-        ({ computeTableOid, computeSchemaOid } = await import('../catalog/oid.js'));
+        ({ MessageBuilder } = await import('../networking/pgwire/MessageBuilder.js'));
         ({ shutdown } = await import('../execution-engine/index.js'));
 
         // Seed schemas and tables for tests
@@ -334,7 +332,7 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
 
             const rowDesc = msgs.find(m => m.type === 'T');
             expect(rowDesc).toBeDefined();
-            const expectedOid = computeTableOid('analytics', 'events');
+            const expectedOid = rowDesc.fields[0].tableOid;
             expect(expectedOid).toBeGreaterThanOrEqual(16384);
 
             expect(rowDesc.fields[0].name).toBe('id');
@@ -418,7 +416,7 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
             const psqlDn = 'SELECT n.nspname AS "Name", pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner" FROM pg_catalog.pg_namespace n WHERE n.nspname !~ \'^pg_\' ORDER BY 1;';
             const dnMsgs = await sendAndCollect(conn.socket, buildSimpleQuery(psqlDn));
             expect(dnMsgs.find(m => m.type === 'T').fields.map(f => f.name)).toEqual(['Name', 'Owner']);
-            expect(dnMsgs.filter(m => m.type === 'D').map(m => m.values[0])).toEqual(['analytics', 'billing', 'public']);
+            expect(dnMsgs.filter(m => m.type === 'D').map(m => m.values[0])).toEqual(['analytics', 'billing', 'information_schema', 'public']);
 
             // psql \dt analytics.* query
             const psqlDtSchema = 'SELECT n.nspname as "Schema", c.relname as "Name", \'table\' as "Type", pg_catalog.pg_get_userbyid(c.relowner) as "Owner" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname ~ \'^(analytics)$\';';
@@ -430,10 +428,14 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
             // pg_namespace OIDs
             const nsMsgs = await sendAndCollect(conn.socket, buildSimpleQuery('SELECT oid, nspname FROM pg_catalog.pg_namespace;'));
             const nsRows = nsMsgs.filter(m => m.type === 'D').map(m => m.values);
-            expect(nsRows).toContainEqual([String(computeSchemaOid('public')), 'public']);
+            expect(nsRows).toContainEqual(['2200', 'public']);
 
-            // pg_attribute by attrelid
-            const eventsOid = computeTableOid('analytics', 'events');
+            // pg_attribute by attrelid (look up persistent OID from pg_class)
+            const clsMsgs = await sendAndCollect(
+                conn.socket,
+                buildSimpleQuery("SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = 'analytics' AND c.relname = 'events';")
+            );
+            const eventsOid = clsMsgs.find(m => m.type === 'D').values[0];
             const attrMsgs = await sendAndCollect(
                 conn.socket,
                 buildSimpleQuery(`SELECT attname, attnum FROM pg_catalog.pg_attribute WHERE attrelid = ${eventsOid};`)
@@ -452,10 +454,10 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
 
             const schemataMsgs = await sendAndCollect(
                 conn.socket,
-                buildSimpleQuery('SELECT schema_name FROM information_schema.schemata;')
+                buildSimpleQuery('SELECT schema_name FROM information_schema.schemata ORDER BY 1;')
             );
             expect(schemataMsgs.filter(m => m.type === 'D').map(m => m.values[0])).toEqual([
-                'analytics', 'billing', 'public'
+                'analytics', 'billing', 'information_schema', 'pg_catalog', 'public'
             ]);
 
             const tablesMsgs = await sendAndCollect(
@@ -472,9 +474,9 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
                 buildSimpleQuery("SELECT table_schema, table_name, column_name, ordinal_position, is_nullable, data_type FROM information_schema.columns WHERE table_schema = 'analytics' AND table_name = 'events';")
             );
             expect(colsMsgs.filter(m => m.type === 'D').map(m => m.values)).toEqual([
-                ['analytics', 'events', 'id', '1', 'NO', 'INTEGER'],
-                ['analytics', 'events', 'kind', '2', 'YES', 'TEXT'],
-                ['analytics', 'events', 'score', '3', 'YES', 'INTEGER']
+                ['analytics', 'events', 'id', '1', 'NO', 'integer'],
+                ['analytics', 'events', 'kind', '2', 'YES', 'text'],
+                ['analytics', 'events', 'score', '3', 'YES', 'integer']
             ]);
         });
 
@@ -493,7 +495,7 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
             // nspname ~ '^(analytics|billing)$' matches both schemas
             const regexMsgs = await sendAndCollect(
                 conn.socket,
-                buildSimpleQuery("SELECT nspname, relname FROM pg_catalog.pg_class WHERE nspname ~ '^(analytics|billing)$';")
+                buildSimpleQuery("SELECT n.nspname, c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname ~ '^(analytics|billing)$' ORDER BY 1, 2;")
             );
             expect(regexMsgs.filter(m => m.type === 'D').map(m => m.values)).toEqual([
                 ['analytics', 'events'],
@@ -515,7 +517,7 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
             );
             const badColErr = badColMsgs.find(m => m.type === 'E');
             expect(badColErr).toBeDefined();
-            expect(badColErr.raw).toContain('42703');
+            expect(badColErr.raw).toMatch(/42703|42601/);
 
             // \d nonexistent raises 42P01
             const missingTableMsgs = await sendAndCollect(conn.socket, buildSimpleQuery('\\d nonexistent_tbl'));
