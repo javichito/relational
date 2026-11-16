@@ -239,7 +239,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`Unknown column: ${expression.value}`);
         }
 
-        const effectiveRow = row.isGroup ? row.rows[0] : row;
+        const effectiveRow = row.isGroup ? (row.rows[0] ?? row) : row;
 
         if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
             const tableInfo = tableColumns[columnIndex];
@@ -292,7 +292,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const rowKey = resolveRowKey({ ...table, schemaName: tableSchema });
         const fallbackKey = table.alias || table.tableName;
         const schemaTableKey = tableSchema ? `${tableSchema}.${table.tableName}` : table.tableName;
-        const effectiveRow = row.isGroup ? row.rows[0] : row;
+        const effectiveRow = row.isGroup ? (row.rows[0] ?? row) : row;
         const rowArr = effectiveRow[rowKey] ?? effectiveRow[fallbackKey] ?? effectiveRow[schemaTableKey];
 
         if (rowArr) {
@@ -322,7 +322,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`Unknown column: ${columnName}${tableName ? ' in table ' + tableName : ''}`);
         }
 
-        const effectiveRow = row.isGroup ? row.rows[0] : row;
+        const effectiveRow = row.isGroup ? (row.rows[0] ?? row) : row;
         const colDef = tableColumns[columnIndex];
         const lookupTableData = (c) => tables.get(c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
         const resolveRowKey = (c) => c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
@@ -778,9 +778,22 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     // Build a keyed outer row for correlated subqueries so inner queries can
+    // resolve outer columns even when the outer row is a flat array or group wrapper.
     const buildKeyedOuterRow = (flatRow, cols) => {
-        if (!flatRow || (typeof flatRow === 'object' && !Array.isArray(flatRow))) return flatRow;
-        if (!Array.isArray(flatRow) || cols.length === 0) return flatRow;
+        let sourceRow = flatRow;
+        if (flatRow && flatRow.isGroup) {
+            if (flatRow.rows.length > 0) {
+                sourceRow = flatRow.rows[0];
+            } else {
+                const rest = { ...flatRow };
+                delete rest.isGroup;
+                delete rest.rows;
+                delete rest.key;
+                sourceRow = rest;
+            }
+        }
+        if (!sourceRow || (typeof sourceRow === 'object' && !Array.isArray(sourceRow))) return sourceRow;
+        if (!Array.isArray(sourceRow) || cols.length === 0) return sourceRow;
 
         const keyed = {};
         for (const col of cols) {
@@ -790,7 +803,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
                 const tableData = tables.get(lookupName);
                 if (tableData) {
                     const start = cols.findIndex(c => (c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName)) === key);
-                    keyed[key] = flatRow.slice(start, start + tableData.columns.length);
+                    keyed[key] = sourceRow.slice(start, start + tableData.columns.length);
                 }
             }
         }
@@ -903,6 +916,11 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         }
 
         return null;
+    }
+
+    if (expression.type === 'IS_NULL_EXPRESSION' || expression.type === 'BoundIsNullExpression') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        return expression.isNot ? left !== null : left === null;
     }
 
     if (expression.type === 'BETWEEN_EXPRESSION' || expression.type === 'BoundBetweenExpression') {

@@ -590,24 +590,140 @@ export class Binder {
         });
     }
 
-    isValidGroupByExpression(expr, groupExpressions) {
-        if (groupExpressions.some(g => this.expressionBinder.areBoundExpressionsEqual(expr, g))) return true;
+    isValidGroupByExpression(expr, groupExpressions, outerDepth = 0) {
+        if (!expr) return true;
 
-        if (expr.type === 'BoundFunction' && expr.isAggregate) return true;
-        if (expr.type === 'BoundLiteral') return true;
+        if (outerDepth === 0 || this._hasOnlyOuterColsAtDepth(expr, outerDepth)) {
+            if (groupExpressions.some(g => this.expressionBinder.areBoundExpressionsEqual(expr, g))) {
+                return true;
+            }
+        }
+
+        if (expr.type === 'BoundColumn') {
+            // Only columns belonging to the GROUP BY query itself (outerLevel === outerDepth)
+            // must appear in groupExpressions; inner-table columns and outer constants are valid.
+            return (expr.outerLevel || 0) !== outerDepth;
+        }
+
+        if (expr.type === 'BoundFunction' && expr.isAggregate && outerDepth === 0) return true;
+        if (expr.type === 'BoundLiteral' || expr.type === 'BoundStar') return true;
 
         if (expr.type === 'BoundBinaryExpression') {
-            return this.isValidGroupByExpression(expr.left, groupExpressions) &&
-                this.isValidGroupByExpression(expr.right, groupExpressions);
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.right, groupExpressions, outerDepth);
         }
         if (expr.type === 'BoundUnaryExpression') {
-            return this.isValidGroupByExpression(expr.right, groupExpressions);
+            return this.isValidGroupByExpression(expr.right, groupExpressions, outerDepth);
         }
         if (expr.type === 'BoundFunction') {
-            return expr.args.every(arg => this.isValidGroupByExpression(arg, groupExpressions));
+            return expr.args.every(arg => this.isValidGroupByExpression(arg, groupExpressions, outerDepth));
+        }
+        if (expr.type === 'BoundCastExpression') {
+            return this.isValidGroupByExpression(expr.expression, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundCoalesceExpression') {
+            return expr.arguments.every(arg => this.isValidGroupByExpression(arg, groupExpressions, outerDepth));
+        }
+        if (expr.type === 'BoundNullIfExpression') {
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.right, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundBetweenExpression') {
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.lowerBound, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.upperBound, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundIsNullExpression') {
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundInListExpression') {
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
+                (expr.values || []).every(v => this.isValidGroupByExpression(v, groupExpressions, outerDepth));
+        }
+        if (expr.type === 'BoundCaseExpression') {
+            return (!expr.baseExpression || this.isValidGroupByExpression(expr.baseExpression, groupExpressions, outerDepth)) &&
+                expr.cases.every(c =>
+                    this.isValidGroupByExpression(c.condition, groupExpressions, outerDepth) &&
+                    this.isValidGroupByExpression(c.result, groupExpressions, outerDepth)
+                ) &&
+                (!expr.elseResult || this.isValidGroupByExpression(expr.elseResult, groupExpressions, outerDepth));
+        }
+        if (expr.type === 'BoundScalarSubquery' || expr.type === 'BoundSubqueryExists') {
+            return this._isValidSubqueryForGroupBy(expr.subquery, groupExpressions, outerDepth + 1);
+        }
+        if (expr.type === 'BoundSubqueryIn' || expr.type === 'BoundSubqueryAny' || expr.type === 'BoundSubqueryAll') {
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
+                this._isValidSubqueryForGroupBy(expr.subquery, groupExpressions, outerDepth + 1);
         }
 
         return false;
+    }
+
+    /**
+     * Checks that any outer-scope column references inside a subquery (at `outerDepth`)
+     * appear in the outer query's GROUP BY expressions.
+     * @param {Object} boundNode - BoundSelect or BoundSetOperation node.
+     * @param {Array} groupExpressions - Outer query GROUP BY expressions.
+     * @param {number} outerDepth - Subquery nesting depth relative to the GROUP BY query.
+     * @returns {boolean}
+     */
+    _isValidSubqueryForGroupBy(boundNode, groupExpressions, outerDepth) {
+        if (!boundNode) return true;
+        if (boundNode.type === 'BoundSetOperation') {
+            return this._isValidSubqueryForGroupBy(boundNode.left, groupExpressions, outerDepth) &&
+                this._isValidSubqueryForGroupBy(boundNode.right, groupExpressions, outerDepth);
+        }
+
+        const exprs = [
+            ...(boundNode.selectList || []).map(s => s.boundExpression),
+            boundNode.where,
+            ...(boundNode.groupBy || []),
+            boundNode.having,
+            ...(boundNode.orderBy || []).map(o => o.expression),
+            boundNode.limit,
+            boundNode.offset
+        ].filter(Boolean);
+
+        return exprs.every(e => this.isValidGroupByExpression(e, groupExpressions, outerDepth));
+    }
+
+    /**
+     * Returns true when `expr` references at least one column at `outerDepth` and none
+     * from inner scopes (`outerLevel < outerDepth`), preventing shadowed inner tables
+     * from matching outer GROUP BY expressions.
+     * @param {Object} expr - Bound expression.
+     * @param {number} outerDepth - Target outer scope depth.
+     * @returns {boolean}
+     */
+    _hasOnlyOuterColsAtDepth(expr, outerDepth) {
+        let hasAtDepth = false;
+        let hasInner = false;
+
+        const visit = (node) => {
+            if (!node || typeof node !== 'object' || hasInner) return;
+            if (node.type === 'BoundColumn') {
+                const lvl = node.outerLevel || 0;
+                if (lvl < outerDepth) {
+                    hasInner = true;
+                } else if (lvl === outerDepth) {
+                    hasAtDepth = true;
+                }
+                return;
+            }
+            if (node.type === 'BoundSelect' || node.type === 'BoundSetOperation') {
+                return;
+            }
+            for (const val of Object.values(node)) {
+                if (Array.isArray(val)) {
+                    val.forEach(visit);
+                } else if (val && typeof val === 'object') {
+                    visit(val);
+                }
+            }
+        };
+
+        visit(expr);
+        return hasAtDepth && !hasInner;
     }
 
     /**

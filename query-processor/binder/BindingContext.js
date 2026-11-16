@@ -73,7 +73,7 @@ export class BindingContext {
      * @param {string} columnName - Column name
      * @param {string|null} [tableName=null] - Optional table qualifier
      * @param {string|null} [schemaName=null] - Optional schema qualifier
-     * @returns {{ table: import('../../catalog/TableDescriptor.js').TableDescriptor, column: import('../../catalog/ColumnDescriptor.js').ColumnDescriptor, alias: string, schema: string }}
+     * @returns {{ table: import('../../catalog/TableDescriptor.js').TableDescriptor, column: import('../../catalog/ColumnDescriptor.js').ColumnDescriptor, alias: string, schema: string, outerLevel: number }}
      */
     resolveColumn(columnName, tableName = null, schemaName = null) {
         const normalizedColName = columnName.toLowerCase();
@@ -90,10 +90,11 @@ export class BindingContext {
                     const qualifiedTable = schemaName ? `${schemaName}.${tableName}` : tableName;
                     throw new ValidationError(`Unknown column: ${columnName} in table ${qualifiedTable}`);
                 }
-                return { table, column, alias, schema };
+                return { table, column, alias, schema, outerLevel: 0 };
             }
             if (this.parent instanceof BindingContext) {
-                return this.parent.resolveColumn(columnName, tableName, schemaName);
+                const resolved = this.parent.resolveColumn(columnName, tableName, schemaName);
+                return { ...resolved, outerLevel: resolved.outerLevel + 1 };
             }
             const qualifiedTable = schemaName ? `${schemaName}.${tableName}` : tableName;
             throw new ValidationError(`Unknown table: ${qualifiedTable}`);
@@ -108,14 +109,15 @@ export class BindingContext {
                 if (match) {
                     throw new ValidationError(`Column reference '${columnName}' is ambiguous`);
                 }
-                match = { table, column, alias, schema };
+                match = { table, column, alias, schema, outerLevel: 0 };
             }
         }
 
         if (match) return match;
 
         if (this.parent instanceof BindingContext) {
-            return this.parent.resolveColumn(columnName);
+            const resolved = this.parent.resolveColumn(columnName);
+            return { ...resolved, outerLevel: resolved.outerLevel + 1 };
         }
 
         throw new ValidationError(`Unknown column: ${columnName}`);

@@ -56,24 +56,26 @@ export class ExpressionBinder {
                 return aliases.get(expr.value.toLowerCase());
             }
 
-            const { table, column, alias, schema } = context.resolveColumn(expr.value);
+            const { table, column, alias, schema, outerLevel } = context.resolveColumn(expr.value);
             return {
                 type: 'BoundColumn',
                 column: column.name,
                 table: alias || table.name,
                 schema,
-                dataType: column.dataType
+                dataType: column.dataType,
+                ...(outerLevel > 0 ? { outerLevel } : {})
             };
         }
 
         if (expr.type === 'SCOPED_IDENTIFIER') {
-            const { table, column, alias, schema } = context.resolveColumn(expr.attribute, expr.table, expr.schema || null);
+            const { table, column, alias, schema, outerLevel } = context.resolveColumn(expr.attribute, expr.table, expr.schema || null);
             return {
                 type: 'BoundColumn',
                 column: column.name,
                 table: alias || table.name,
                 schema,
-                dataType: column.dataType
+                dataType: column.dataType,
+                ...(outerLevel > 0 ? { outerLevel } : {})
             };
         }
 
@@ -626,6 +628,27 @@ export class ExpressionBinder {
             return this.hasAggregates(expr.left) || this.hasAggregates(expr.right);
         }
 
+        if (expr.type === 'BoundBetweenExpression') {
+            return this.hasAggregates(expr.left) ||
+                this.hasAggregates(expr.lowerBound) ||
+                this.hasAggregates(expr.upperBound);
+        }
+
+        if (expr.type === 'BoundIsNullExpression') {
+            return this.hasAggregates(expr.left);
+        }
+
+        if (expr.type === 'BoundInListExpression') {
+            return this.hasAggregates(expr.left) ||
+                (expr.values || []).some(v => this.hasAggregates(v));
+        }
+
+        if (expr.type === 'BoundCaseExpression') {
+            return (expr.baseExpression ? this.hasAggregates(expr.baseExpression) : false) ||
+                expr.cases.some(c => this.hasAggregates(c.condition) || this.hasAggregates(c.result)) ||
+                (expr.elseResult ? this.hasAggregates(expr.elseResult) : false);
+        }
+
         if (expr.left && this.hasAggregates(expr.left)) return true;
         if (expr.right && this.hasAggregates(expr.right)) return true;
         if (expr.args && expr.args.some(arg => this.hasAggregates(arg))) return true;
@@ -642,6 +665,8 @@ export class ExpressionBinder {
     areBoundExpressionsEqual(a, b) {
         if (!a || !b) return a === b;
         if (a.type !== b.type) return false;
+
+        if (a.type === 'BoundStar') return true;
 
         if (a.type === 'BoundColumn') {
             return a.column?.toLowerCase() === b.column?.toLowerCase() &&
@@ -665,6 +690,11 @@ export class ExpressionBinder {
                 a.args.length === b.args.length &&
                 a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
         }
+        if (a.type === 'BoundCastExpression') {
+            return a.targetType?.dataType === b.targetType?.dataType &&
+                a.targetType?.maxLength === b.targetType?.maxLength &&
+                this.areBoundExpressionsEqual(a.expression, b.expression);
+        }
         if (a.type === 'BoundCoalesceExpression') {
             return a.arguments.length === b.arguments.length &&
                 a.arguments.every((arg, i) => this.areBoundExpressionsEqual(arg, b.arguments[i]));
@@ -672,6 +702,109 @@ export class ExpressionBinder {
         if (a.type === 'BoundNullIfExpression') {
             return this.areBoundExpressionsEqual(a.left, b.left) &&
                 this.areBoundExpressionsEqual(a.right, b.right);
+        }
+        if (a.type === 'BoundBetweenExpression') {
+            return this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundExpressionsEqual(a.lowerBound, b.lowerBound) &&
+                this.areBoundExpressionsEqual(a.upperBound, b.upperBound);
+        }
+        if (a.type === 'BoundIsNullExpression') {
+            return Boolean(a.isNot) === Boolean(b.isNot) &&
+                this.areBoundExpressionsEqual(a.left, b.left);
+        }
+        if (a.type === 'BoundInListExpression') {
+            const aVals = a.values || [];
+            const bVals = b.values || [];
+            return Boolean(a.negated) === Boolean(b.negated) &&
+                this.areBoundExpressionsEqual(a.left, b.left) &&
+                aVals.length === bVals.length &&
+                aVals.every((v, i) => this.areBoundExpressionsEqual(v, bVals[i]));
+        }
+        if (a.type === 'BoundCaseExpression') {
+            return this.areBoundExpressionsEqual(a.baseExpression, b.baseExpression) &&
+                a.cases.length === b.cases.length &&
+                a.cases.every((c, i) =>
+                    this.areBoundExpressionsEqual(c.condition, b.cases[i].condition) &&
+                    this.areBoundExpressionsEqual(c.result, b.cases[i].result)
+                ) &&
+                this.areBoundExpressionsEqual(a.elseResult, b.elseResult);
+        }
+        if (a.type === 'BoundScalarSubquery' || a.type === 'BoundSubqueryExists') {
+            return this.areBoundSelectsEqual(a.subquery, b.subquery);
+        }
+        if (a.type === 'BoundSubqueryIn') {
+            return Boolean(a.negated) === Boolean(b.negated) &&
+                this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundSelectsEqual(a.subquery, b.subquery);
+        }
+        if (a.type === 'BoundSubqueryAny' || a.type === 'BoundSubqueryAll') {
+            return a.operator === b.operator &&
+                this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundSelectsEqual(a.subquery, b.subquery);
+        }
+        return false;
+    }
+
+    /**
+     * Structural equality check for bound SELECT nodes (used for GROUP BY matching).
+     * @param {Object} a - First BoundSelect node.
+     * @param {Object} b - Second BoundSelect node.
+     * @returns {boolean}
+     */
+    areBoundSelectsEqual(a, b) {
+        if (!a || !b) return a === b;
+        if (a.type !== b.type || a.type !== 'BoundSelect') return false;
+
+        if (!this.areBoundFromsEqual(a.from, b.from)) return false;
+        if ((a.selectList?.length || 0) !== (b.selectList?.length || 0)) return false;
+        if (!a.selectList.every((s, i) =>
+            this.areBoundExpressionsEqual(s.boundExpression, b.selectList[i].boundExpression)
+        )) {
+            return false;
+        }
+        if (!this.areBoundExpressionsEqual(a.where, b.where)) return false;
+
+        const aGroup = a.groupBy || [];
+        const bGroup = b.groupBy || [];
+        if (Boolean(a.groupBy) !== Boolean(b.groupBy) || aGroup.length !== bGroup.length) return false;
+        if (!aGroup.every((g, i) => this.areBoundExpressionsEqual(g, bGroup[i]))) return false;
+
+        if (!this.areBoundExpressionsEqual(a.having, b.having)) return false;
+
+        const aOrder = a.orderBy || [];
+        const bOrder = b.orderBy || [];
+        if (Boolean(a.orderBy) !== Boolean(b.orderBy) || aOrder.length !== bOrder.length) return false;
+        if (!aOrder.every((o, i) =>
+            o.direction === bOrder[i].direction &&
+            this.areBoundExpressionsEqual(o.expression, bOrder[i].expression)
+        )) {
+            return false;
+        }
+
+        return this.areBoundExpressionsEqual(a.limit, b.limit) &&
+            this.areBoundExpressionsEqual(a.offset, b.offset);
+    }
+
+    /**
+     * Structural equality check for bound FROM nodes.
+     * @param {Object} a - First bound FROM node.
+     * @param {Object} b - Second bound FROM node.
+     * @returns {boolean}
+     */
+    areBoundFromsEqual(a, b) {
+        if (!a || !b) return a === b;
+        if (a.type !== b.type) return false;
+
+        if (a.type === 'BoundTable') {
+            return (a.schema || null) === (b.schema || null) &&
+                a.table?.toLowerCase() === b.table?.toLowerCase() &&
+                (a.alias?.toLowerCase() || null) === (b.alias?.toLowerCase() || null);
+        }
+        if (a.type === 'BoundJoin') {
+            return a.joinType === b.joinType &&
+                this.areBoundFromsEqual(a.left, b.left) &&
+                this.areBoundFromsEqual(a.right, b.right) &&
+                this.areBoundExpressionsEqual(a.condition, b.condition);
         }
         return false;
     }
