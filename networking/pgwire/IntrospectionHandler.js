@@ -20,19 +20,130 @@ function formatQueryResult(result, command = null) {
 }
 
 /**
- * Parses simple `SELECT <cols> FROM ... [WHERE ...] [ORDER BY ...]` projection
- * and equality predicates for virtual catalog/information_schema views.
- * @param {string} sql - Raw SQL query
- * @returns {{ selectItems: Array<{ expr: string, alias: string|null }>|null, whereFilters: Array<{ col: string, val: string }> }}
+ * Replaces SQL string literals and comments with spaces so regex-based
+ * introspection checks only inspect top-level SQL tokens.
+ * @param {string} sql - Raw SQL string
+ * @returns {string} Masked SQL string
  */
-function parseSimpleSelectMeta(sql) {
+function maskSqlLiteralsAndComments(sql) {
+    let out = '';
+    let i = 0;
+    while (i < sql.length) {
+        const ch = sql[i];
+        const next = sql[i + 1];
+        if (ch === '-' && next === '-') {
+            while (i < sql.length && sql[i] !== '\n') {
+                out += ' ';
+                i++;
+            }
+        } else if (ch === '/' && next === '*') {
+            out += '  ';
+            i += 2;
+            while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) {
+                out += sql[i] === '\n' ? '\n' : ' ';
+                i++;
+            }
+            if (i < sql.length) {
+                out += '  ';
+                i += 2;
+            }
+        } else if (ch === '\'') {
+            out += ' ';
+            i++;
+            while (i < sql.length) {
+                if (sql[i] === '\'' && sql[i + 1] === '\'') {
+                    out += '  ';
+                    i += 2;
+                } else if (sql[i] === '\'') {
+                    out += ' ';
+                    i++;
+                    break;
+                } else {
+                    out += ' ';
+                    i++;
+                }
+            }
+        } else if (ch === '"') {
+            out += ch;
+            i++;
+            while (i < sql.length) {
+                out += sql[i];
+                if (sql[i] === '"') {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+        } else {
+            out += ch;
+            i++;
+        }
+    }
+    return out;
+}
+
+/**
+ * Splits a SELECT projection list on top-level commas (respecting quotes and parentheses).
+ * @param {string} rawList - Raw projection list
+ * @returns {string[]} Split projection items
+ */
+function splitSelectList(rawList) {
+    const items = [];
+    let current = '';
+    let depth = 0;
+    let quote = null;
+    for (let i = 0; i < rawList.length; i++) {
+        const ch = rawList[i];
+        if (quote) {
+            current += ch;
+            if (ch === quote) {
+                if (quote === '\'' && rawList[i + 1] === '\'') {
+                    current += rawList[i + 1];
+                    i++;
+                } else {
+                    quote = null;
+                }
+            }
+            continue;
+        }
+        if (ch === '\'' || ch === '"') {
+            quote = ch;
+            current += ch;
+        } else if (ch === '(') {
+            depth++;
+            current += ch;
+        } else if (ch === ')') {
+            depth = Math.max(0, depth - 1);
+            current += ch;
+        } else if (ch === ',' && depth === 0) {
+            items.push(current.trim());
+            current = '';
+        } else {
+            current += ch;
+        }
+    }
+    if (current.trim()) {
+        items.push(current.trim());
+    }
+    return items;
+}
+
+/**
+ * Parses simple `SELECT <cols> FROM ... [WHERE ...] [ORDER BY ...] [LIMIT n]` projection,
+ * equality predicates, and optional LIMIT for virtual catalog/information_schema views.
+ * @param {string} sql - Raw SQL query
+ * @param {{ strictWhere?: boolean }} [options]
+ * @returns {{ selectItems: Array<{ expr: string, alias: string|null }>|null, whereFilters: Array<{ col: string, val: string }>, limit: number|null }}
+ */
+function parseSimpleSelectMeta(sql, options = {}) {
+    const { strictWhere = true } = options;
     const selectMatch = sql.match(/^\s*SELECT\s+([\s\S]+?)\s+FROM\s+/i);
     let selectItems = null;
     if (selectMatch) {
         const rawList = selectMatch[1].trim();
         if (rawList !== '*') {
-            selectItems = rawList.split(',').map(item => {
-                const asMatch = item.trim().match(/^([\s\S]+?)\s+AS\s+"?([^"\s]+)"?\s*$/i);
+            selectItems = splitSelectList(rawList).map(item => {
+                const asMatch = item.match(/^([\s\S]+?)\s+AS\s+"?([^"\s]+)"?\s*$/i);
                 if (asMatch) {
                     return { expr: asMatch[1].trim(), alias: asMatch[2].trim() };
                 }
@@ -43,17 +154,30 @@ function parseSimpleSelectMeta(sql) {
         }
     }
 
+    const limitMatch = sql.match(/\bLIMIT\s+(\d+)\s*(?:;|$)/i);
+    const limit = limitMatch ? Number(limitMatch[1]) : null;
+
     const whereFilters = [];
     const whereMatch = sql.match(/\bWHERE\b([\s\S]+?)(?:\bORDER\s+BY\b|\bLIMIT\b|;|$)/i);
     if (whereMatch) {
-        const eqRegex = /(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s*=\s*'([^']*)'/gi;
+        const whereClause = whereMatch[1].trim();
+        const eqRegex = /(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s*=\s*(?:'((?:[^']|'')*)'|(\d+|true|false))/gi;
+        let remainder = whereClause;
         let m;
-        while ((m = eqRegex.exec(whereMatch[1])) !== null) {
-            whereFilters.push({ col: m[1].toLowerCase(), val: m[2] });
+        while ((m = eqRegex.exec(whereClause)) !== null) {
+            const val = m[2] !== undefined ? m[2].replace(/''/g, '\'') : m[3];
+            whereFilters.push({ col: m[1].toLowerCase(), val });
+            remainder = remainder.replace(m[0], ' ');
+        }
+        if (strictWhere) {
+            const leftover = remainder.replace(/\bAND\b/gi, '').replace(/[()\s]/g, '');
+            if (leftover.length > 0) {
+                throw new ValidationError(`Unsupported WHERE predicate in catalog query: ${whereClause}`);
+            }
         }
     }
 
-    return { selectItems, whereFilters };
+    return { selectItems, whereFilters, limit };
 }
 
 /**
@@ -92,17 +216,23 @@ function projectVirtualView(records, allColumns, selectItems) {
 
 /**
  * Filters records by simple equality predicates parsed from a WHERE clause.
+ * Throws SQLSTATE 42703 if a predicate references an unknown column.
  * @param {Array<Object>} records
  * @param {Array<{ col: string, val: string }>} filters
+ * @param {Set<string>} validColumns
  * @returns {Array<Object>}
  */
-function applyWhereFilters(records, filters) {
+function applyWhereFilters(records, filters, validColumns) {
     if (filters.length === 0) return records;
+    for (const f of filters) {
+        if (!validColumns.has(f.col)) {
+            const err = new ValidationError(`Column "${f.col}" does not exist`);
+            err.sqlState = '42703';
+            throw err;
+        }
+    }
     return records.filter(rec =>
-        filters.every(f => {
-            if (!(f.col in rec)) return true;
-            return String(rec[f.col]) === f.val;
-        })
+        filters.every(f => String(rec[f.col]) === f.val)
     );
 }
 
@@ -128,12 +258,18 @@ export class IntrospectionHandler {
         }
 
         const normalized = query.replace(/;+\s*$/, '').trim();
+        const masked = maskSqlLiteralsAndComments(normalized);
 
-        if (/^\s*SELECT\b[\s\S]*\bFROM\s+(?:pg_catalog\.)?(pg_namespace|pg_class|pg_attribute|pg_tables)\b/i.test(normalized)) {
+        // Never intercept multi-statement batches
+        if (masked.includes(';')) {
+            return null;
+        }
+
+        if (/^\s*SELECT\b[\s\S]*\bFROM\s+(?:pg_catalog\.)?(pg_namespace|pg_class|pg_attribute|pg_tables)\b/i.test(masked)) {
             return this._handlePgCatalogQuery(normalized, searchPath, catalog);
         }
 
-        if (/^\s*SELECT\b[\s\S]*\bFROM\s+information_schema\.(schemata|tables|columns)\b/i.test(normalized)) {
+        if (/^\s*SELECT\b[\s\S]*\bFROM\s+information_schema\.(schemata|tables|columns)\b/i.test(masked)) {
             return this._handleInformationSchemaQuery(normalized, catalog);
         }
 
@@ -223,7 +359,9 @@ export class IntrospectionHandler {
             } else {
                 const resolved = catalog.resolveTableBySearchPath(target, searchPath);
                 if (!resolved) {
-                    throw new ValidationError(`Table ${target} doesn't exist`);
+                    const err = new ValidationError(`Table ${target} doesn't exist`);
+                    err.sqlState = '42P01';
+                    throw err;
                 }
                 schemaName = resolved.schema;
                 tableName = resolved.table.name;
@@ -231,7 +369,9 @@ export class IntrospectionHandler {
 
             const desc = SystemTables.describeTable(catalog, tableName, schemaName);
             if (!desc) {
-                throw new ValidationError(`Table ${target} doesn't exist`);
+                const err = new ValidationError(`Table ${target} doesn't exist`);
+                err.sqlState = '42P01';
+                throw err;
             }
 
             const qualifiedRows = desc.rows.map(row => [schemaName, tableName, ...row]);
@@ -297,17 +437,15 @@ export class IntrospectionHandler {
             });
         }
 
-        const { selectItems, whereFilters } = parseSimpleSelectMeta(sql);
-        const filtered = applyWhereFilters(records, whereFilters);
-        return formatQueryResult(projectVirtualView(
-            filtered,
-            [
-                { name: 'oid', type: 'INTEGER' },
-                { name: 'nspname', type: 'TEXT' },
-                { name: 'nspowner', type: 'INTEGER' }
-            ],
-            selectItems
-        ));
+        const { selectItems, whereFilters, limit } = parseSimpleSelectMeta(sql);
+        const cols = [
+            { name: 'oid', type: 'INTEGER' },
+            { name: 'nspname', type: 'TEXT' },
+            { name: 'nspowner', type: 'INTEGER' }
+        ];
+        let filtered = applyWhereFilters(records, whereFilters, new Set(cols.map(c => c.name)));
+        if (limit !== null) filtered = filtered.slice(0, limit);
+        return formatQueryResult(projectVirtualView(filtered, cols, selectItems));
     }
 
     /**
@@ -321,7 +459,8 @@ export class IntrospectionHandler {
         let targetSchemas;
         const nspRegexMatch = sql.match(/nspname\s*~\s*'\^\(([^)]+)\)\$'/i) || sql.match(/nspname\s*=\s*'([^']+)'/i);
         if (nspRegexMatch) {
-            targetSchemas = [nspRegexMatch[1]].filter(s => Boolean(catalog.getSchema(s)));
+            const candidates = nspRegexMatch[1].split('|').map(s => s.trim()).filter(Boolean);
+            targetSchemas = candidates.filter(s => Boolean(catalog.getSchema(s)));
         } else if (/pg_table_is_visible/i.test(sql)) {
             targetSchemas = searchPath.filter(s => Boolean(catalog.getSchema(s)));
         } else {
@@ -329,12 +468,17 @@ export class IntrospectionHandler {
         }
 
         const relRegexMatch = sql.match(/relname\s*~\s*'\^\(([^)]+)\)\$'/i) || sql.match(/relname\s*=\s*'([^']+)'/i);
-        const targetTableFilter = relRegexMatch ? relRegexMatch[1] : null;
+        const targetTableSet = relRegexMatch
+            ? new Set(relRegexMatch[1].split('|').map(t => t.trim()).filter(Boolean))
+            : null;
+
+        const isPsqlShape = /\bAS\s+"Schema"/i.test(sql) || /pg_table_is_visible/i.test(sql) || Boolean(nspRegexMatch) || Boolean(relRegexMatch);
+        const { selectItems, whereFilters, limit } = parseSimpleSelectMeta(sql, { strictWhere: !isPsqlShape });
 
         const records = [];
         for (const schemaName of targetSchemas) {
             for (const tableName of catalog.listTables(schemaName).sort()) {
-                if (targetTableFilter && tableName !== targetTableFilter) continue;
+                if (targetTableSet && !targetTableSet.has(tableName)) continue;
                 records.push({
                     oid: computeTableOid(schemaName, tableName),
                     nspname: schemaName,
@@ -348,27 +492,29 @@ export class IntrospectionHandler {
             }
         }
 
+        const cols = [
+            { name: 'oid', type: 'INTEGER' },
+            { name: 'nspname', type: 'TEXT' },
+            { name: 'relname', type: 'TEXT' },
+            { name: 'relnamespace', type: 'INTEGER' },
+            { name: 'relkind', type: 'TEXT' }
+        ];
+        const validCols = new Set([...cols.map(c => c.name), 'relowner']);
+        let filtered = isPsqlShape
+            ? records.filter(rec => whereFilters.every(f => !(f.col in rec) || String(rec[f.col]) === f.val))
+            : applyWhereFilters(records, whereFilters, validCols);
+        if (limit !== null) filtered = filtered.slice(0, limit);
+
         // psql \dt / \dt schema.* / \dt *.* query shape
         if (/\bAS\s+"Schema"/i.test(sql) && /\bAS\s+"Name"/i.test(sql)) {
             return formatQueryResult({
-                rows: records.map(r => [r.nspname, r.relname, r.type, r.owner]),
+                rows: filtered.map(r => [r.nspname, r.relname, r.type, r.owner]),
                 columnNames: ['Schema', 'Name', 'Type', 'Owner'],
                 columnTypes: ['TEXT', 'TEXT', 'TEXT', 'TEXT']
             });
         }
 
-        const { selectItems } = parseSimpleSelectMeta(sql);
-        return formatQueryResult(projectVirtualView(
-            records,
-            [
-                { name: 'oid', type: 'INTEGER' },
-                { name: 'nspname', type: 'TEXT' },
-                { name: 'relname', type: 'TEXT' },
-                { name: 'relnamespace', type: 'INTEGER' },
-                { name: 'relkind', type: 'TEXT' }
-            ],
-            selectItems
-        ));
+        return formatQueryResult(projectVirtualView(filtered, cols, selectItems));
     }
 
     /**
@@ -378,43 +524,55 @@ export class IntrospectionHandler {
      * @returns {Object}
      */
     static _queryPgAttribute(sql, catalog) {
-        const oidMatch = sql.match(/attrelid\s*=\s*'?(\d+)'?/i);
-        const targetOid = oidMatch ? Number(oidMatch[1]) : null;
+        const { selectItems, whereFilters, limit } = parseSimpleSelectMeta(sql);
+        const oidFilter = whereFilters.find(f => f.col === 'attrelid');
+        const targetOid = oidFilter ? Number(oidFilter.val) : null;
+
+        const cols = [
+            { name: 'attrelid', type: 'INTEGER' },
+            { name: 'attname', type: 'TEXT' },
+            { name: 'atttypid', type: 'INTEGER' },
+            { name: 'attnum', type: 'INTEGER' },
+            { name: 'attnotnull', type: 'BOOLEAN' },
+            { name: 'attisdropped', type: 'BOOLEAN' }
+        ];
+        const validCols = new Set(cols.map(c => c.name));
+        for (const f of whereFilters) {
+            if (!validCols.has(f.col)) {
+                const err = new ValidationError(`Column "${f.col}" does not exist`);
+                err.sqlState = '42703';
+                throw err;
+            }
+        }
 
         const records = [];
+        outer:
         for (const schemaName of catalog.listSchemas().sort()) {
             for (const tableName of catalog.listTables(schemaName).sort()) {
                 const tableOid = computeTableOid(schemaName, tableName);
                 if (targetOid !== null && tableOid !== targetOid) continue;
                 const table = catalog.resolveTable(schemaName, tableName);
                 if (!table) continue;
-                table.columns.forEach((col, idx) => {
+                for (let idx = 0; idx < table.columns.length; idx++) {
+                    const col = table.columns[idx];
                     const { typeOid } = resolveFieldDescriptor(col.dataType);
-                    records.push({
+                    const rec = {
                         attrelid: tableOid,
                         attname: col.name,
                         atttypid: typeOid,
                         attnum: idx + 1,
                         attnotnull: Boolean(col.notNull || col.primaryKey),
                         attisdropped: false
-                    });
-                });
+                    };
+                    if (whereFilters.every(f => String(rec[f.col]) === f.val)) {
+                        records.push(rec);
+                        if (limit !== null && records.length >= limit) break outer;
+                    }
+                }
             }
         }
 
-        const { selectItems } = parseSimpleSelectMeta(sql);
-        return formatQueryResult(projectVirtualView(
-            records,
-            [
-                { name: 'attrelid', type: 'INTEGER' },
-                { name: 'attname', type: 'TEXT' },
-                { name: 'atttypid', type: 'INTEGER' },
-                { name: 'attnum', type: 'INTEGER' },
-                { name: 'attnotnull', type: 'BOOLEAN' },
-                { name: 'attisdropped', type: 'BOOLEAN' }
-            ],
-            selectItems
-        ));
+        return formatQueryResult(projectVirtualView(records, cols, selectItems));
     }
 
     /**
@@ -441,22 +599,20 @@ export class IntrospectionHandler {
             }
         }
 
-        const { selectItems, whereFilters } = parseSimpleSelectMeta(sql);
-        const filtered = applyWhereFilters(records, whereFilters);
-        return formatQueryResult(projectVirtualView(
-            filtered,
-            [
-                { name: 'schemaname', type: 'TEXT' },
-                { name: 'tablename', type: 'TEXT' },
-                { name: 'tableowner', type: 'TEXT' },
-                { name: 'tablespace', type: 'TEXT' },
-                { name: 'hasindexes', type: 'BOOLEAN' },
-                { name: 'hasrules', type: 'BOOLEAN' },
-                { name: 'hastriggers', type: 'BOOLEAN' },
-                { name: 'rowsecurity', type: 'BOOLEAN' }
-            ],
-            selectItems
-        ));
+        const cols = [
+            { name: 'schemaname', type: 'TEXT' },
+            { name: 'tablename', type: 'TEXT' },
+            { name: 'tableowner', type: 'TEXT' },
+            { name: 'tablespace', type: 'TEXT' },
+            { name: 'hasindexes', type: 'BOOLEAN' },
+            { name: 'hasrules', type: 'BOOLEAN' },
+            { name: 'hastriggers', type: 'BOOLEAN' },
+            { name: 'rowsecurity', type: 'BOOLEAN' }
+        ];
+        const { selectItems, whereFilters, limit } = parseSimpleSelectMeta(sql);
+        let filtered = applyWhereFilters(records, whereFilters, new Set(cols.map(c => c.name)));
+        if (limit !== null) filtered = filtered.slice(0, limit);
+        return formatQueryResult(projectVirtualView(filtered, cols, selectItems));
     }
 
     /**
@@ -466,9 +622,18 @@ export class IntrospectionHandler {
      * @returns {Object}
      */
     static _handleInformationSchemaQuery(sql, catalog) {
-        const { selectItems, whereFilters } = parseSimpleSelectMeta(sql);
+        const { selectItems, whereFilters, limit } = parseSimpleSelectMeta(sql);
 
         if (/\binformation_schema\.schemata\b/i.test(sql)) {
+            const cols = [
+                { name: 'catalog_name', type: 'TEXT' },
+                { name: 'schema_name', type: 'TEXT' },
+                { name: 'schema_owner', type: 'TEXT' },
+                { name: 'default_character_set_catalog', type: 'TEXT' },
+                { name: 'default_character_set_schema', type: 'TEXT' },
+                { name: 'default_character_set_name', type: 'TEXT' },
+                { name: 'sql_path', type: 'TEXT' }
+            ];
             const records = catalog.listSchemas().sort().map(schemaName => ({
                 catalog_name: 'relational',
                 schema_name: schemaName,
@@ -478,23 +643,18 @@ export class IntrospectionHandler {
                 default_character_set_name: 'UTF8',
                 sql_path: null
             }));
-            const filtered = applyWhereFilters(records, whereFilters);
-            return formatQueryResult(projectVirtualView(
-                filtered,
-                [
-                    { name: 'catalog_name', type: 'TEXT' },
-                    { name: 'schema_name', type: 'TEXT' },
-                    { name: 'schema_owner', type: 'TEXT' },
-                    { name: 'default_character_set_catalog', type: 'TEXT' },
-                    { name: 'default_character_set_schema', type: 'TEXT' },
-                    { name: 'default_character_set_name', type: 'TEXT' },
-                    { name: 'sql_path', type: 'TEXT' }
-                ],
-                selectItems
-            ));
+            let filtered = applyWhereFilters(records, whereFilters, new Set(cols.map(c => c.name)));
+            if (limit !== null) filtered = filtered.slice(0, limit);
+            return formatQueryResult(projectVirtualView(filtered, cols, selectItems));
         }
 
         if (/\binformation_schema\.tables\b/i.test(sql)) {
+            const cols = [
+                { name: 'table_catalog', type: 'TEXT' },
+                { name: 'table_schema', type: 'TEXT' },
+                { name: 'table_name', type: 'TEXT' },
+                { name: 'table_type', type: 'TEXT' }
+            ];
             const records = [];
             for (const schemaName of catalog.listSchemas().sort()) {
                 for (const tableName of catalog.listTables(schemaName).sort()) {
@@ -506,27 +666,38 @@ export class IntrospectionHandler {
                     });
                 }
             }
-            const filtered = applyWhereFilters(records, whereFilters);
-            return formatQueryResult(projectVirtualView(
-                filtered,
-                [
-                    { name: 'table_catalog', type: 'TEXT' },
-                    { name: 'table_schema', type: 'TEXT' },
-                    { name: 'table_name', type: 'TEXT' },
-                    { name: 'table_type', type: 'TEXT' }
-                ],
-                selectItems
-            ));
+            let filtered = applyWhereFilters(records, whereFilters, new Set(cols.map(c => c.name)));
+            if (limit !== null) filtered = filtered.slice(0, limit);
+            return formatQueryResult(projectVirtualView(filtered, cols, selectItems));
         }
 
         // information_schema.columns
+        const cols = [
+            { name: 'table_catalog', type: 'TEXT' },
+            { name: 'table_schema', type: 'TEXT' },
+            { name: 'table_name', type: 'TEXT' },
+            { name: 'column_name', type: 'TEXT' },
+            { name: 'ordinal_position', type: 'INTEGER' },
+            { name: 'is_nullable', type: 'TEXT' },
+            { name: 'data_type', type: 'TEXT' }
+        ];
+        const validCols = new Set(cols.map(c => c.name));
+        for (const f of whereFilters) {
+            if (!validCols.has(f.col)) {
+                const err = new ValidationError(`Column "${f.col}" does not exist`);
+                err.sqlState = '42703';
+                throw err;
+            }
+        }
         const records = [];
+        outerCols:
         for (const schemaName of catalog.listSchemas().sort()) {
             for (const tableName of catalog.listTables(schemaName).sort()) {
                 const table = catalog.resolveTable(schemaName, tableName);
                 if (!table) continue;
-                table.columns.forEach((col, idx) => {
-                    records.push({
+                for (let idx = 0; idx < table.columns.length; idx++) {
+                    const col = table.columns[idx];
+                    const rec = {
                         table_catalog: 'relational',
                         table_schema: schemaName,
                         table_name: tableName,
@@ -534,23 +705,14 @@ export class IntrospectionHandler {
                         ordinal_position: idx + 1,
                         is_nullable: col.notNull || col.primaryKey ? 'NO' : 'YES',
                         data_type: col.maxLength ? `${col.dataType}(${col.maxLength})` : col.dataType
-                    });
-                });
+                    };
+                    if (whereFilters.every(f => String(rec[f.col]) === f.val)) {
+                        records.push(rec);
+                        if (limit !== null && records.length >= limit) break outerCols;
+                    }
+                }
             }
         }
-        const filtered = applyWhereFilters(records, whereFilters);
-        return formatQueryResult(projectVirtualView(
-            filtered,
-            [
-                { name: 'table_catalog', type: 'TEXT' },
-                { name: 'table_schema', type: 'TEXT' },
-                { name: 'table_name', type: 'TEXT' },
-                { name: 'column_name', type: 'TEXT' },
-                { name: 'ordinal_position', type: 'INTEGER' },
-                { name: 'is_nullable', type: 'TEXT' },
-                { name: 'data_type', type: 'TEXT' }
-            ],
-            selectItems
-        ));
+        return formatQueryResult(projectVirtualView(records, cols, selectItems));
     }
 }

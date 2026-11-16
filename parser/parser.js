@@ -1545,8 +1545,8 @@ export default class Parser {
             return { type: 'SHOW_STATEMENT', target: 'SEARCH_PATH' };
         }
 
-        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && target === 'schemas') {
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+        if (target && target.toUpperCase() === 'SCHEMAS') {
+            this.eat(this.currentToken.type);
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }

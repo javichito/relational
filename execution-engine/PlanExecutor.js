@@ -533,8 +533,8 @@ export class PlanExecutor {
             const inner = se.boundExpression || se.expression;
             if (inner && inner.type === 'BoundColumn') {
                 const colMeta = columns.find(c =>
-                    c.name === inner.column &&
-                    (c.tableAlias === inner.table || c.tableName === inner.table) &&
+                    c.name.toLowerCase() === inner.column.toLowerCase() &&
+                    (!inner.table || c.tableAlias === inner.table || c.tableName === inner.table) &&
                     (!inner.schema || c.schemaName === inner.schema)
                 );
                 if (colMeta && colMeta.tableName) {

@@ -477,5 +477,51 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
                 ['analytics', 'events', 'score', '3', 'YES', 'INTEGER']
             ]);
         });
+
+        test('Hardens introspection against literal hijacking, multi-regex nspname, WHERE validation, and 42P01/42703 SQLSTATEs', async () => {
+            const conn = createConnection();
+
+            // String literal containing pg_catalog must NOT be intercepted
+            const literalMsgs = await sendAndCollect(
+                conn.socket,
+                buildSimpleQuery("SELECT 'FROM pg_catalog.pg_class' AS msg FROM public.users;")
+            );
+            expect(literalMsgs.filter(m => m.type === 'D').map(m => m.values)).toEqual([
+                ['FROM pg_catalog.pg_class']
+            ]);
+
+            // nspname ~ '^(analytics|billing)$' matches both schemas
+            const regexMsgs = await sendAndCollect(
+                conn.socket,
+                buildSimpleQuery("SELECT nspname, relname FROM pg_catalog.pg_class WHERE nspname ~ '^(analytics|billing)$';")
+            );
+            expect(regexMsgs.filter(m => m.type === 'D').map(m => m.values)).toEqual([
+                ['analytics', 'events'],
+                ['billing', 'invoices'],
+                ['billing', 'users']
+            ]);
+
+            // relkind = 'v' filters out base tables ('r')
+            const viewMsgs = await sendAndCollect(
+                conn.socket,
+                buildSimpleQuery("SELECT relname FROM pg_catalog.pg_class WHERE relkind = 'v';")
+            );
+            expect(viewMsgs.filter(m => m.type === 'D')).toEqual([]);
+
+            // Unknown column in WHERE raises 42703
+            const badColMsgs = await sendAndCollect(
+                conn.socket,
+                buildSimpleQuery("SELECT tablename FROM pg_catalog.pg_tables WHERE bogus = 'x';")
+            );
+            const badColErr = badColMsgs.find(m => m.type === 'E');
+            expect(badColErr).toBeDefined();
+            expect(badColErr.raw).toContain('42703');
+
+            // \d nonexistent raises 42P01
+            const missingTableMsgs = await sendAndCollect(conn.socket, buildSimpleQuery('\\d nonexistent_tbl'));
+            const missingErr = missingTableMsgs.find(m => m.type === 'E');
+            expect(missingErr).toBeDefined();
+            expect(missingErr.raw).toContain('42P01');
+        });
     });
 });

@@ -1,5 +1,5 @@
 import parseSql from '../../parser/index.js';
-import executeSql, { ValidationError, DivisionByZeroError, catalog } from '../../execution-engine/index.js';
+import executeSql, { ValidationError, DivisionByZeroError, getCatalogReader } from '../../execution-engine/index.js';
 import { RELATIONAL_VERSION } from '../../utils/version.js';
 import { IntrospectionHandler } from './IntrospectionHandler.js';
 
@@ -23,7 +23,7 @@ export class QueryProxy {
                 return callback(null, []);
             }
 
-            const introspectionResult = IntrospectionHandler.handle(query, session, catalog);
+            const introspectionResult = IntrospectionHandler.handle(query, session, getCatalogReader());
             if (introspectionResult) {
                 return callback(null, introspectionResult);
             }
@@ -139,7 +139,9 @@ export class QueryProxy {
         } catch (e) {
             console.error('Error executing query via pgwire:', e);
             let errorCode = 'XX000'; // internal_error
-            if (e instanceof DivisionByZeroError) {
+            if (e.sqlState) {
+                errorCode = e.sqlState;
+            } else if (e instanceof DivisionByZeroError) {
                 errorCode = '22012'; // division_by_zero
             } else if (e instanceof ValidationError) {
                 errorCode = '42601'; // syntax_error
