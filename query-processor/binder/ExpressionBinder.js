@@ -113,6 +113,24 @@ export class ExpressionBinder {
             return this.bindSubqueryIn(expr, context, aliases);
         }
 
+        if (expr.type === 'IN_LIST_EXPRESSION') {
+            const left = this.bindExpression(expr.left, context, aliases);
+            const values = expr.values.map(v => {
+                const boundVal = this.bindExpression(v, context, aliases);
+                if (!TypeSystem.isCompatible(left.dataType, boundVal.dataType)) {
+                    throw new ValidationError(`IN list type mismatch: ${left.dataType} and ${boundVal.dataType}`);
+                }
+                return boundVal;
+            });
+            return {
+                type: 'BoundInListExpression',
+                left,
+                values,
+                negated: Boolean(expr.negated),
+                dataType: 'BOOLEAN'
+            };
+        }
+
         if (expr.type === 'SUBQUERY_ANY') {
             return this.bindSubqueryAny(expr, context, aliases);
         }
@@ -142,7 +160,10 @@ export class ExpressionBinder {
 
         const booleanOps = [
             '=', '<>', '<', '>', '<=', '>=',
-            'EQUAL', 'NOT_EQUAL', 'LESS_THAN', 'MORE_THAN', 'LESS_THAN_OR_EQUAL', 'GREATER_THAN_OR_EQUAL'
+            'EQUAL', 'NOT_EQUAL', 'LESS_THAN', 'MORE_THAN', 'LESS_THAN_OR_EQUAL', 'GREATER_THAN_OR_EQUAL',
+            'LIKE', 'ILIKE',
+            '~', '!~', '~*', '!~*',
+            'REGEX_MATCH', 'REGEX_NOT_MATCH', 'REGEX_IMATCH', 'REGEX_NOT_IMATCH'
         ];
         const numericOps = ['+', '-', '*', '/', 'PLUS', 'MINUS', 'MULTIPLY', 'DIVIDE'];
         const logicalOps = ['AND', 'OR'];

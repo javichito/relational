@@ -22,7 +22,7 @@ export class PhysicalUpdate extends PhysicalNode {
         const pendingUpdates = [];
 
         for await (const rowData of this.children[0].execute(ctx)) {
-            const row = rowData[this.tableName] || rowData;
+            const row = rowData[`${this.schema}.${this.tableName}`] || rowData[this.tableName] || rowData;
             const key = row._meta.key;
 
             const newRow = [...row];

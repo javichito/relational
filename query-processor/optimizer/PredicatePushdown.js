@@ -65,12 +65,12 @@ export class PredicatePushdown {
             const dependsOnLeft = conditionTables.some(t => leftTables.has(t));
             const dependsOnRight = conditionTables.some(t => rightTables.has(t));
 
-            if (dependsOnLeft && !dependsOnRight) {
+            if (dependsOnLeft && !dependsOnRight && node.joinType !== 'RIGHT' && node.joinType !== 'FULL') {
                 const newLeft = this._pushSingleFilterDown(condition, node.children[0]);
                 return this._cloneNodeWithChildren(node, [newLeft, node.children[1]]);
             }
 
-            if (dependsOnRight && !dependsOnLeft) {
+            if (dependsOnRight && !dependsOnLeft && node.joinType !== 'LEFT' && node.joinType !== 'FULL') {
                 const newRight = this._pushSingleFilterDown(condition, node.children[1]);
                 return this._cloneNodeWithChildren(node, [node.children[0], newRight]);
             }
@@ -143,7 +143,7 @@ export class PredicatePushdown {
 
     _collectTables(node, tables) {
         if (!node) return;
-        if (node.type === 'LogicalScan') {
+        if (node.type === 'LogicalScan' || node.type === 'LogicalVirtualScan') {
             tables.add((node.alias || node.tableName).toLowerCase());
         }
         for (const child of node.children) {
@@ -167,9 +167,14 @@ export class PredicatePushdown {
             this._collectTablesFromExpr(expr.left, tables);
             this._collectTablesFromExpr(expr.right, tables);
         } else if (expr.type === 'BoundUnaryExpression') {
-            this._collectTablesFromExpr(expr.operand, tables);
-        } else if (expr.type === 'BoundFunctionCall') {
-            for (const arg of expr.args) {
+            this._collectTablesFromExpr(expr.operand || expr.right, tables);
+        } else if (expr.type === 'BoundInListExpression') {
+            this._collectTablesFromExpr(expr.left, tables);
+            for (const val of expr.values || []) {
+                this._collectTablesFromExpr(val, tables);
+            }
+        } else if (expr.type === 'BoundFunctionCall' || expr.type === 'BoundFunction') {
+            for (const arg of expr.args || []) {
                 this._collectTablesFromExpr(arg, tables);
             }
         }

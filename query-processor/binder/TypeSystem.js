@@ -71,8 +71,7 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
     }
 
     // Scalar functions compatibility
-    if (name === 'VERSION') return 'TEXT';
-    if (name === 'CURRENT_SETTING') return 'TEXT';
+    if (name === 'VERSION' || name === 'CURRENT_SETTING' || name === 'PG_GET_USERBYID') return 'TEXT';
 
     return 'ANY';
 }

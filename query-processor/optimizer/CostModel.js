@@ -103,6 +103,11 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             ownCost = estimateSeqScanCost(rowCount);
             break;
         }
+        case 'PhysicalVirtualScan': {
+            const rowCount = _estimateVirtualRows(physicalNode, catalog);
+            ownCost = rowCount * CPU_TUPLE_COST;
+            break;
+        }
         case 'PhysicalIndexScan': {
             const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
             const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
@@ -155,6 +160,9 @@ function _estimateInputRows(node, catalog) {
         const schemaName = node.tableDescriptor?.schema ?? 'public';
         return catalog.getRowCount(`${schemaName}.${node.tableName}`);
     }
+    if (node.type === 'PhysicalVirtualScan') {
+        return _estimateVirtualRows(node, catalog);
+    }
     // Filters reduce rows; conservative 33% passthrough
     if (node.type === 'PhysicalFilter') {
         return _estimateInputRows(node.children[0], catalog) * 0.33;
@@ -164,4 +172,24 @@ function _estimateInputRows(node, catalog) {
         return _estimateInputRows(node.children[0], catalog);
     }
     return 0;
+}
+
+/**
+ * Estimate row count for a virtual system table scan.
+ * @param {Object} node - PhysicalVirtualScan node
+ * @param {Object} catalog - Catalog instance
+ * @returns {number}
+ */
+function _estimateVirtualRows(node, catalog) {
+    if (!catalog) return 10;
+    const schemaCount = catalog.schemas?.size || 3;
+    let tableCount = 0;
+    for (const s of catalog.schemas?.values() || []) {
+        tableCount += s.tables?.size || 0;
+    }
+    if (node.tableName === 'pg_namespace' || node.tableName === 'schemata') return schemaCount;
+    if (node.tableName === 'pg_attribute' || node.tableName === 'columns') return tableCount * 5;
+    if (node.tableName === 'pg_index') return catalog.indexes?.size || 1;
+    if (node.tableName === 'pg_type') return 15;
+    return tableCount;
 }

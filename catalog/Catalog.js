@@ -1,10 +1,13 @@
-import { open, mkdir } from 'node:fs/promises';
+import { open, mkdir, rename } from 'node:fs/promises';
 import path from 'path';
 import { TableDescriptor } from './TableDescriptor.js';
 import { ColumnDescriptor } from './ColumnDescriptor.js';
 import { IndexDescriptor } from './IndexDescriptor.js';
 import { Statistics } from './Statistics.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
+import { FIRST_NORMAL_OID, getWellKnownSchemaOid } from './oid.js';
+import { registerVirtualSystemTables, isVirtualSchemaName } from './VirtualSystemTables.js';
+import Mutex from '../utils/Mutex.js';
 
 /**
  * Catalog - Central registry for all database metadata.
@@ -31,10 +34,13 @@ export class Catalog {
         this.schemas = new Map();
         this.tables = this.getTablesView();
         this.indexes = new Map();
+        this.oidToObject = new Map();
+        this.nextOid = FIRST_NORMAL_OID;
         this.pendingOps = new Map();  // Track incomplete DDL operations
         this.stats = new Statistics();
         this._state = Catalog.State.CLOSED;
         this._manifestHandle = null;
+        this._manifestMutex = new Mutex();
     }
 
     get state() {
@@ -56,9 +62,10 @@ export class Catalog {
             this._manifestHandle = await open(this.manifestPath, 'a+');
             await this._replayManifest();
             
-            if (this.schemas.size === 0) {
+            if (!this.schemas.has('public')) {
                 await this.createSchema('public');
             }
+            registerVirtualSystemTables(this);
             
             this._state = Catalog.State.OPEN;
         } catch (err) {
@@ -82,6 +89,12 @@ export class Catalog {
      * Replay manifest file to reconstruct catalog state.
      */
     async _replayManifest() {
+        this.schemas.clear();
+        this.indexes.clear();
+        this.oidToObject.clear();
+        this.pendingOps.clear();
+        this.nextOid = FIRST_NORMAL_OID;
+
         const content = await this._manifestHandle.readFile('utf8');
         if (!content.trim()) return;
 
@@ -99,24 +112,76 @@ export class Catalog {
     }
 
     /**
+     * Allocate the next monotonic OID for a user-created catalog object.
+     * @returns {number}
+     */
+    _allocateOid() {
+        const oid = this.nextOid;
+        this.nextOid += 1;
+        return oid;
+    }
+
+    /**
+     * Register an object in the OID lookup index and advance nextOid past it
+     * so replayed OIDs can never be reissued after a restart.
+     * @param {number|null|undefined} oid
+     * @param {'schema'|'table'|'index'} type
+     * @param {SchemaDescriptor|TableDescriptor|IndexDescriptor} descriptor
+     */
+    _recordOid(oid, type, descriptor) {
+        if (oid !== null && oid !== undefined) {
+            this.oidToObject.set(oid, { type, descriptor });
+            if (oid >= this.nextOid) {
+                this.nextOid = oid + 1;
+            }
+        }
+    }
+
+    /**
+     * Look up a catalog object by its OID in O(1) time.
+     * @param {number} oid - Object identifier
+     * @returns {{ type: 'schema'|'table'|'index', descriptor: SchemaDescriptor|TableDescriptor|IndexDescriptor }|null}
+     */
+    getObjectByOid(oid) {
+        return this.oidToObject.get(oid) ?? null;
+    }
+
+    /**
      * Apply a version edit to in-memory state.
      * @param {Object} edit - Version edit object
      */
     _applyEdit(edit) {
         switch (edit.type) {
+            case 'NEXT_OID': {
+                if (typeof edit.nextOid === 'number' && edit.nextOid > this.nextOid) {
+                    this.nextOid = edit.nextOid;
+                }
+                break;
+            }
             case 'CREATE_SCHEMA': {
-                const schema = new SchemaDescriptor(edit.name);
+                const oid = edit.oid ?? getWellKnownSchemaOid(edit.name) ?? this._allocateOid();
+                const schema = new SchemaDescriptor(edit.name, new Map(), oid);
                 this.schemas.set(edit.name, schema);
+                this._recordOid(oid, 'schema', schema);
                 break;
             }
             case 'DROP_SCHEMA': {
                 const schema = this.schemas.get(edit.name);
                 if (schema) {
                     for (const table of schema.tables.values()) {
-                        for (const indexName of table.indexes.keys()) {
-                            this.indexes.delete(indexName);
+                        for (const [indexName, index] of table.indexes.entries()) {
+                            this.indexes.delete(this._indexKey(indexName, edit.name));
+                            if (index.oid !== null && index.oid !== undefined) {
+                                this.oidToObject.delete(index.oid);
+                            }
+                        }
+                        if (table.oid !== null && table.oid !== undefined) {
+                            this.oidToObject.delete(table.oid);
                         }
                         this.stats.dropTable(`${edit.name}.${table.name}`);
+                    }
+                    if (schema.oid !== null && schema.oid !== undefined) {
+                        this.oidToObject.delete(schema.oid);
                     }
                     this.schemas.delete(edit.name);
                 }
@@ -126,12 +191,16 @@ export class Catalog {
                 const schemaName = edit.schema ?? 'public';
                 let schema = this.schemas.get(schemaName);
                 if (!schema) {
-                    schema = new SchemaDescriptor(schemaName);
+                    const schemaOid = getWellKnownSchemaOid(schemaName) ?? this._allocateOid();
+                    schema = new SchemaDescriptor(schemaName, new Map(), schemaOid);
                     this.schemas.set(schemaName, schema);
+                    this._recordOid(schemaOid, 'schema', schema);
                 }
                 const columns = edit.columns.map(c => ColumnDescriptor.fromJSON(c));
-                const table = new TableDescriptor(edit.name, columns, edit.primaryKey, schemaName);
+                const oid = edit.oid ?? this._allocateOid();
+                const table = new TableDescriptor(edit.name, columns, edit.primaryKey, schemaName, oid);
                 schema.tables.set(edit.name, table);
+                this._recordOid(oid, 'table', table);
                 this.stats.initTable(`${schemaName}.${edit.name}`);
                 break;
             }
@@ -141,8 +210,14 @@ export class Catalog {
                 if (schema) {
                     const table = schema.tables.get(edit.name);
                     if (table) {
-                        for (const indexName of table.indexes.keys()) {
-                            this.indexes.delete(indexName);
+                        for (const [indexName, index] of table.indexes.entries()) {
+                            this.indexes.delete(this._indexKey(indexName, schemaName));
+                            if (index.oid !== null && index.oid !== undefined) {
+                                this.oidToObject.delete(index.oid);
+                            }
+                        }
+                        if (table.oid !== null && table.oid !== undefined) {
+                            this.oidToObject.delete(table.oid);
                         }
                         schema.tables.delete(edit.name);
                     }
@@ -159,9 +234,14 @@ export class Catalog {
                 break;
             }
             case 'CREATE_INDEX': {
-                const index = IndexDescriptor.fromJSON(edit.index);
-                this.indexes.set(index.name, index);
-                const schemaName = index.schema ?? 'public';
+                const schemaName = edit.schema ?? edit.index?.schema ?? 'public';
+                const indexData = edit.index.oid !== null && edit.index.oid !== undefined
+                    ? { ...edit.index, schema: schemaName }
+                    : { ...edit.index, schema: schemaName, oid: this._allocateOid() };
+                const index = IndexDescriptor.fromJSON(indexData);
+                const key = this._indexKey(index.name, schemaName);
+                this.indexes.set(key, index);
+                this._recordOid(index.oid, 'index', index);
                 const schema = this.schemas.get(schemaName);
                 if (schema) {
                     const table = schema.tables.get(index.tableName);
@@ -170,32 +250,49 @@ export class Catalog {
                     }
                 }
                 // Clear any pending op for this index
-                this.pendingOps.delete(index.name);
+                this.pendingOps.delete(key);
                 break;
             }
             case 'DROP_INDEX': {
-                const index = this.indexes.get(edit.name);
+                const schemaName = edit.schema ?? 'public';
+                const key = this._indexKey(edit.name, schemaName);
+                const index = this.indexes.get(key);
                 if (index) {
-                    const schemaName = index.schema ?? 'public';
                     const schema = this.schemas.get(schemaName);
                     if (schema) {
                         const table = schema.tables.get(index.tableName);
                         if (table) {
-                            table.removeIndex(edit.name);
+                            table.removeIndex(index.name);
                         }
                     }
-                    this.indexes.delete(edit.name);
+                    if (index.oid !== null && index.oid !== undefined) {
+                        this.oidToObject.delete(index.oid);
+                    }
+                    this.indexes.delete(key);
                 }
                 // Clear any pending op for this index
-                this.pendingOps.delete(edit.name);
+                this.pendingOps.delete(key);
                 break;
             }
             case 'BEGIN_CREATE_INDEX': {
-                this.pendingOps.set(edit.name, { type: 'CREATE', indexDef: edit.indexDef });
+                const schemaName = edit.schema ?? edit.indexDef?.schema ?? 'public';
+                const key = this._indexKey(edit.name, schemaName);
+                this.pendingOps.set(key, {
+                    type: 'CREATE',
+                    name: edit.name,
+                    schema: schemaName,
+                    indexDef: edit.indexDef
+                });
                 break;
             }
             case 'BEGIN_DROP_INDEX': {
-                this.pendingOps.set(edit.name, { type: 'DROP' });
+                const schemaName = edit.schema ?? 'public';
+                const key = this._indexKey(edit.name, schemaName);
+                this.pendingOps.set(key, {
+                    type: 'DROP',
+                    name: edit.name,
+                    schema: schemaName
+                });
                 break;
             }
             case 'BEGIN_DROP_SCHEMA': {
@@ -218,9 +315,107 @@ export class Catalog {
      * @param {Object} edit - Version edit object
      */
     async _appendEdit(edit) {
-        const line = JSON.stringify(edit) + '\n';
-        await this._manifestHandle.write(line);
-        await this._manifestHandle.sync();
+        return this._manifestMutex.runExclusive(async () => {
+            const line = JSON.stringify(edit) + '\n';
+            await this._manifestHandle.write(line);
+            await this._manifestHandle.sync();
+        });
+    }
+
+    /**
+     * Compact the MANIFEST file into a minimal snapshot of live catalog state.
+     * Preserves the monotonic nextOid high-water mark so dropped OIDs are never reused.
+     * Uses write + fsync + atomic rename so a crash mid-compaction leaves the old MANIFEST intact.
+     */
+    async compactManifest() {
+        return this._manifestMutex.runExclusive(async () => {
+            if (this._state !== Catalog.State.OPEN) {
+                throw new Error(`Cannot compact manifest in state ${this._state}`);
+            }
+
+            const edits = [{ type: 'NEXT_OID', nextOid: this.nextOid }];
+
+            for (const schema of this.schemas.values()) {
+                if (schema.isVirtual) continue;
+                edits.push({
+                    type: 'CREATE_SCHEMA',
+                    name: schema.name,
+                    oid: schema.oid
+                });
+                for (const table of schema.tables.values()) {
+                    edits.push({
+                        type: 'CREATE_TABLE',
+                        schema: schema.name,
+                        name: table.name,
+                        oid: table.oid,
+                        columns: table.columns.map(c => c.toJSON()),
+                        primaryKey: table.primaryKey
+                    });
+                }
+            }
+
+            for (const index of this.indexes.values()) {
+                edits.push({
+                    type: 'CREATE_INDEX',
+                    schema: index.schema ?? 'public',
+                    index: index.toJSON()
+                });
+            }
+
+            const counts = this.stats.getSnapshot();
+            if (Object.keys(counts).length > 0) {
+                edits.push({ type: 'STATS_SNAPSHOT', counts });
+            }
+            const columnStats = this.stats.getColumnStatsSnapshot();
+            if (Object.keys(columnStats).length > 0) {
+                edits.push({ type: 'COLUMN_STATS_SNAPSHOT', columnStats });
+            }
+
+            for (const [key, op] of this.pendingOps.entries()) {
+                if (op.type === 'CREATE') {
+                    edits.push({
+                        type: 'BEGIN_CREATE_INDEX',
+                        schema: op.schema ?? op.indexDef?.schema ?? 'public',
+                        name: op.name ?? key,
+                        indexDef: op.indexDef
+                    });
+                } else if (op.type === 'DROP') {
+                    edits.push({
+                        type: 'BEGIN_DROP_INDEX',
+                        schema: op.schema ?? 'public',
+                        name: op.name ?? key
+                    });
+                } else if (op.type === 'DROP_SCHEMA') {
+                    edits.push({ type: 'BEGIN_DROP_SCHEMA', name: op.schemaName, indexNames: op.indexNames });
+                }
+            }
+
+            const tmpPath = `${this.manifestPath}.tmp`;
+            const tmpHandle = await open(tmpPath, 'w');
+            try {
+                const payload = edits.map(e => JSON.stringify(e)).join('\n') + '\n';
+                await tmpHandle.write(payload);
+                await tmpHandle.sync();
+            } finally {
+                await tmpHandle.close();
+            }
+
+            const prevHandle = this._manifestHandle;
+            await prevHandle.close();
+            this._manifestHandle = null;
+            try {
+                await rename(tmpPath, this.manifestPath);
+                const dirHandle = await open(this.dataDir, 'r');
+                try {
+                    await dirHandle.sync();
+                } finally {
+                    await dirHandle.close();
+                }
+            } finally {
+                // Reopen whichever MANIFEST is present so subsequent appends never hit a null handle
+                this._manifestHandle = await open(this.manifestPath, 'a+');
+            }
+        });
     }
 
     // ==================== Statistics ====================
@@ -281,16 +476,18 @@ export class Catalog {
      * @returns {Promise<SchemaDescriptor>}
      */
     async createSchema(name) {
-        if (name.startsWith('rel_')) {
-            throw new Error(`Schema name cannot start with reserved prefix 'rel_'`);
+        if (name.startsWith('rel_') || isVirtualSchemaName(name)) {
+            throw new Error(`Cannot create reserved system schema '${name}'`);
         }
         if (this.schemas.has(name)) {
             throw new Error(`Schema ${name} already exists`);
         }
 
+        const oid = getWellKnownSchemaOid(name) ?? this._allocateOid();
         const edit = {
             type: 'CREATE_SCHEMA',
-            name
+            name,
+            oid
         };
 
         await this._appendEdit(edit);
@@ -306,6 +503,9 @@ export class Catalog {
      */
     async dropSchema(name, cascade = false) {
         const schema = this.schemas.get(name);
+        if (isVirtualSchemaName(name) || schema?.isVirtual) {
+            throw new Error(`Cannot drop system schema ${name}`);
+        }
         if (!schema) {
             throw new Error(`Schema ${name} doesn't exist`);
         }
@@ -340,11 +540,14 @@ export class Catalog {
     }
 
     /**
-     * List all schema names.
+     * List schema names.
+     * @param {boolean} [includeVirtual=false] - Whether to include built-in virtual schemas
      * @returns {string[]}
      */
-    listSchemas() {
-        return [...this.schemas.keys()];
+    listSchemas(includeVirtual = false) {
+        return [...this.schemas.values()]
+            .filter(s => includeVirtual || !s.isVirtual)
+            .map(s => s.name);
     }
 
     /**
@@ -413,6 +616,9 @@ export class Catalog {
             cols = columnDefs;
         }
 
+        if (isVirtualSchemaName(schemaName)) {
+            throw new Error(`Cannot create table in system schema ${schemaName}`);
+        }
         const schema = this.schemas.get(schemaName);
         if (!schema) {
             throw new Error(`Schema ${schemaName} doesn't exist`);
@@ -424,11 +630,13 @@ export class Catalog {
         const columns = cols.map(c => new ColumnDescriptor(c));
         const pkCol = columns.find(c => c.primaryKey);
         const primaryKey = pkCol?.name ?? null;
+        const oid = this._allocateOid();
 
         const edit = {
             type: 'CREATE_TABLE',
             schema: schemaName,
             name,
+            oid,
             columns: columns.map(c => c.toJSON()),
             primaryKey
         };
@@ -446,6 +654,9 @@ export class Catalog {
      * @param {string} [schema='public'] - Schema name
      */
     async dropTable(name, ifExists = false, schema = 'public') {
+        if (isVirtualSchemaName(schema)) {
+            throw new Error(`Cannot drop table in system schema ${schema}`);
+        }
         const s = this.schemas.get(schema);
         if (!s || !s.tables.has(name)) {
             if (ifExists) return;
@@ -470,21 +681,75 @@ export class Catalog {
     // ==================== Index Operations ====================
 
     /**
-     * Get index by name.
-     * @param {string} name - Index name
-     * @returns {IndexDescriptor|null}
+     * Build the schema-scoped lookup key for an index.
+     * @param {string} name - Index name (bare or schema-qualified)
+     * @param {string} [schema='public'] - Schema name when name is unqualified
+     * @returns {string}
      */
-    getIndex(name) {
-        return this.indexes.get(name) ?? null;
+    _indexKey(name, schema = 'public') {
+        if (name.includes('.')) {
+            return name;
+        }
+        return `${schema}.${name}`;
     }
 
     /**
-     * Check if index exists.
-     * @param {string} name - Index name
+     * Resolve an index by schema name and index name.
+     * @param {string} schemaName - Schema name
+     * @param {string} indexName - Index name
+     * @returns {IndexDescriptor|null}
+     */
+    resolveIndex(schemaName, indexName) {
+        return this.indexes.get(`${schemaName}.${indexName}`) ?? null;
+    }
+
+    /**
+     * Resolve an index using a search path.
+     * @param {string} indexName - Index name
+     * @param {string[]} searchPath - Schema search path
+     * @returns {{ schema: string, index: IndexDescriptor }|null}
+     */
+    resolveIndexBySearchPath(indexName, searchPath) {
+        for (const schemaName of searchPath) {
+            const index = this.resolveIndex(schemaName, indexName);
+            if (index) {
+                return { schema: schemaName, index };
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Get index by name within a schema.
+     * @param {string} name - Index name (optionally schema-qualified)
+     * @param {string} [schema='public'] - Schema name
+     * @returns {IndexDescriptor|null}
+     */
+    getIndex(name, schema = 'public') {
+        return this.indexes.get(this._indexKey(name, schema)) ?? null;
+    }
+
+    /**
+     * Check if index exists within a schema.
+     * @param {string} name - Index name (optionally schema-qualified)
+     * @param {string} [schema='public'] - Schema name
      * @returns {boolean}
      */
-    hasIndex(name) {
-        return this.indexes.has(name);
+    hasIndex(name, schema = 'public') {
+        return this.indexes.has(this._indexKey(name, schema));
+    }
+
+    /**
+     * List all indexes in the catalog, or only those belonging to a specific schema.
+     * @param {string|null} [schema=null] - Optional schema filter
+     * @returns {IndexDescriptor[]}
+     */
+    listIndexes(schema = null) {
+        const all = [...this.indexes.values()];
+        if (schema === null) {
+            return all;
+        }
+        return all.filter(idx => (idx.schema ?? 'public') === schema);
     }
 
     /**
@@ -493,18 +758,24 @@ export class Catalog {
      * @returns {Promise<IndexDescriptor>}
      */
     async createIndex(indexDef) {
-        if (this.indexes.has(indexDef.name)) {
-            throw new Error(`Index ${indexDef.name} already exists`);
-        }
         const schemaName = indexDef.schema ?? 'public';
+        if (isVirtualSchemaName(schemaName)) {
+            throw new Error(`Cannot create index in system schema ${schemaName}`);
+        }
+        const key = this._indexKey(indexDef.name, schemaName);
+        if (this.indexes.has(key)) {
+            throw new Error(`Index ${indexDef.name} already exists in schema ${schemaName}`);
+        }
         const table = this.resolveTable(schemaName, indexDef.tableName);
         if (!table) {
             throw new Error(`Table ${indexDef.tableName} doesn't exist in schema ${schemaName}`);
         }
 
-        const index = new IndexDescriptor({ ...indexDef, schema: schemaName });
+        const oid = this._allocateOid();
+        const index = new IndexDescriptor({ ...indexDef, schema: schemaName, oid });
         const edit = {
             type: 'CREATE_INDEX',
+            schema: schemaName,
             index: index.toJSON()
         };
 
@@ -516,16 +787,26 @@ export class Catalog {
 
     /**
      * Drop an index.
-     * @param {string} name - Index name
+     * @param {string} name - Index name (optionally schema-qualified)
      * @param {boolean} [ifExists=false] - Don't error if index doesn't exist
+     * @param {string} [schema='public'] - Schema name
      */
-    async dropIndex(name, ifExists = false) {
-        if (!this.indexes.has(name)) {
+    async dropIndex(name, ifExists = false, schema = 'public') {
+        let schemaName = schema;
+        let bareName = name;
+        if (name.includes('.')) {
+            [schemaName, bareName] = name.split('.');
+        }
+        if (isVirtualSchemaName(schemaName)) {
+            throw new Error(`Cannot drop index in system schema ${schemaName}`);
+        }
+        const key = `${schemaName}.${bareName}`;
+        if (!this.indexes.has(key) && !this.pendingOps.has(key)) {
             if (ifExists) return;
-            throw new Error(`Index ${name} doesn't exist`);
+            throw new Error(`Index ${bareName} doesn't exist in schema ${schemaName}`);
         }
 
-        const edit = { type: 'DROP_INDEX', name };
+        const edit = { type: 'DROP_INDEX', schema: schemaName, name: bareName };
         await this._appendEdit(edit);
         this._applyEdit(edit);
     }
@@ -548,11 +829,13 @@ export class Catalog {
      * @param {string} name - Index name
      * @param {'CREATE'|'DROP'} op - Operation type
      * @param {Object} [indexDef] - Index definition (for CREATE)
+     * @param {string|null} [schema] - Schema name (defaults to indexDef.schema or 'public')
      */
-    async markIndexPending(name, op, indexDef = null) {
+    async markIndexPending(name, op, indexDef = null, schema = null) {
+        const schemaName = schema ?? indexDef?.schema ?? 'public';
         const edit = op === 'CREATE'
-            ? { type: 'BEGIN_CREATE_INDEX', name, indexDef }
-            : { type: 'BEGIN_DROP_INDEX', name };
+            ? { type: 'BEGIN_CREATE_INDEX', schema: schemaName, name, indexDef }
+            : { type: 'BEGIN_DROP_INDEX', schema: schemaName, name };
         await this._appendEdit(edit);
         this._applyEdit(edit);
     }
@@ -583,11 +866,13 @@ export class Catalog {
 
     /**
      * Get all pending (incomplete) DDL operations.
-     * @returns {Array<{name: string, type: 'CREATE'|'DROP'|'DROP_SCHEMA', indexDef?: Object, schemaName?: string, indexNames?: string[]}>}
+     * @returns {Array<{key: string, name: string, schema: string, type: 'CREATE'|'DROP'|'DROP_SCHEMA', indexDef?: Object, schemaName?: string, indexNames?: string[]}>}
      */
     getPendingOps() {
-        return [...this.pendingOps.entries()].map(([name, op]) => ({
-            name,
+        return [...this.pendingOps.entries()].map(([key, op]) => ({
+            key,
+            name: op.name ?? key,
+            schema: op.schema ?? 'public',
             type: op.type,
             indexDef: op.indexDef,
             schemaName: op.schemaName,

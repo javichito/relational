@@ -62,6 +62,20 @@ export class LogicalScan extends LogicalNode {
     }
 }
 
+export class LogicalVirtualScan extends LogicalNode {
+    constructor(tableName, alias, tableDescriptor) {
+        super('LogicalVirtualScan', []);
+        this.tableName = tableName;
+        this.alias = alias;
+        this.tableDescriptor = tableDescriptor;
+    }
+
+    toString() {
+        const schemaName = this.tableDescriptor?.schema ?? 'pg_catalog';
+        return `LogicalVirtualScan [${schemaName}.${this.tableName} AS ${this.alias}]`;
+    }
+}
+
 export class LogicalJoin extends LogicalNode {
     constructor(left, right, joinType, condition) {
         super('LogicalJoin', [left, right]);

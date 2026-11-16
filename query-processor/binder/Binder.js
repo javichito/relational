@@ -35,7 +35,10 @@ export class Binder {
             return { schema: schemaName, table };
         }
 
-        const resolved = this.catalog.resolveTableBySearchPath(tableName, this.searchPath);
+        const effectiveSearchPath = this.searchPath.includes('pg_catalog')
+            ? this.searchPath
+            : [...this.searchPath, 'pg_catalog'];
+        const resolved = this.catalog.resolveTableBySearchPath(tableName, effectiveSearchPath);
         if (!resolved) {
             throw new ValidationError(`Table ${tableName} doesn't exist`);
         }
@@ -67,6 +70,40 @@ export class Binder {
                 };
             case 'SET_OPERATION':
                 return this.bindSetOperation(ast);
+            case 'CREATE_SCHEMA_STATEMENT':
+            case 'DROP_SCHEMA_STATEMENT':
+                if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
+                    throw new ValidationError(`Cannot modify system schema ${ast.schemaName}`);
+                }
+                return ast;
+            case 'CREATE_TABLE_EXPRESSION':
+                if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
+                    throw new ValidationError(`Cannot create table in system schema ${ast.schemaName}`);
+                }
+                return ast;
+            case 'DROP_INDEX_STATEMENT':
+                if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
+                    throw new ValidationError(`Cannot drop index in system schema ${ast.schemaName}`);
+                }
+                return ast;
+            case 'DROP_TABLE_EXPRESSION':
+            case 'CREATE_INDEX_STATEMENT':
+            case 'ANALYZE_STATEMENT': {
+                const targetSchema = ast.schemaName || null;
+                if (targetSchema === 'pg_catalog' || targetSchema === 'information_schema') {
+                    throw new ValidationError(`Cannot modify virtual system table ${targetSchema}.${ast.tableName}`);
+                }
+                const effectivePath = this.searchPath.includes('pg_catalog')
+                    ? this.searchPath
+                    : [...this.searchPath, 'pg_catalog'];
+                const resolved = targetSchema
+                    ? { schema: targetSchema, table: this.catalog.resolveTable(targetSchema, ast.tableName) }
+                    : this.catalog.resolveTableBySearchPath(ast.tableName, effectivePath);
+                if (resolved?.table?.isVirtual) {
+                    throw new ValidationError(`Cannot modify virtual system table ${resolved.schema}.${resolved.table.name}`);
+                }
+                return ast;
+            }
             default:
                 // For DDL or unsupported types, pass AST as-is
                 return ast;
@@ -347,6 +384,9 @@ export class Binder {
 
     bindInsert(node) {
         const { schema, table } = this.resolveTable(node.schemaName || null, node.tableName);
+        if (table.isVirtual) {
+            throw new ValidationError(`Cannot insert into virtual system table ${schema}.${table.name}`);
+        }
 
         const hasExplicitColumns = !!node.columns;
         const rawRows = node.values || (node.expressions || []).filter(e => e.type === 'ROW_DEFINITION').map(e => e.expressions);
@@ -403,6 +443,9 @@ export class Binder {
         const name = node.tableName || tableRef.tableName;
         const alias = tableRef.alias || null;
         const { schema, table } = this.resolveTable(schemaName, name);
+        if (table.isVirtual) {
+            throw new ValidationError(`Cannot update virtual system table ${schema}.${table.name}`);
+        }
 
         context.registerTable(alias || name, table, schema);
 
@@ -461,6 +504,9 @@ export class Binder {
         const name = node.tableName || tableRef.tableName;
         const alias = tableRef.alias || null;
         const { schema, table } = this.resolveTable(schemaName, name);
+        if (table.isVirtual) {
+            throw new ValidationError(`Cannot delete from virtual system table ${schema}.${table.name}`);
+        }
 
         context.registerTable(alias || name, table, schema);
 

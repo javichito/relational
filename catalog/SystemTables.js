@@ -82,10 +82,10 @@ export class SystemTables {
             indexes = catalog.getIndexesForTable(tableOnly, schema);
         } else {
             // If no table name is specified, list all indexes in the catalog
-            indexes = [...catalog.indexes.values()];
+            indexes = catalog.listIndexes();
         }
 
-        indexes.sort((a, b) => a.name.localeCompare(b.name));
+        indexes.sort((a, b) => a.name.localeCompare(b.name) || (a.schema || 'public').localeCompare(b.schema || 'public'));
 
         const rows = indexes.map(idx => [
             idx.name,

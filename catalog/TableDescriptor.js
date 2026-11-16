@@ -11,12 +11,16 @@ export class TableDescriptor {
      * @param {ColumnDescriptor[]} columns - Column definitions
      * @param {string|null} primaryKey - Primary key column name
      * @param {string} [schema='public'] - Schema name
+     * @param {number|null} [oid=null] - Persistent object identifier
+     * @param {boolean} [isVirtual=false] - Whether this is a built-in virtual system table
      */
-    constructor(name, columns, primaryKey = null, schema = 'public') {
+    constructor(name, columns, primaryKey = null, schema = 'public', oid = null, isVirtual = false) {
         this.name = name;
         this.columns = columns;
         this.primaryKey = primaryKey;
         this.schema = schema;
+        this.oid = oid;
+        this.isVirtual = isVirtual;
         this.indexes = new Map();
     }
 
@@ -61,7 +65,8 @@ export class TableDescriptor {
             name: this.name,
             columns: this.columns.map(c => c.toJSON()),
             primaryKey: this.primaryKey,
-            schema: this.schema
+            schema: this.schema,
+            oid: this.oid
         };
     }
 
@@ -72,6 +77,6 @@ export class TableDescriptor {
      */
     static fromJSON(json) {
         const columns = json.columns.map(c => ColumnDescriptor.fromJSON(c));
-        return new TableDescriptor(json.name, columns, json.primaryKey, json.schema ?? 'public');
+        return new TableDescriptor(json.name, columns, json.primaryKey, json.schema ?? 'public', json.oid ?? null);
     }
 }
