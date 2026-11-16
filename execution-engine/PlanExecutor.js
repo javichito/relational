@@ -767,7 +767,7 @@ export class PlanExecutor {
             columns,
             selectExpressions: [],
             fromClause: null,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session)
         };
 
         if (fromClause) {
@@ -819,7 +819,7 @@ export class PlanExecutor {
             columns,
             selectExpressions: [],
             fromClause: null,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session)
         };
 
         if (usingClause) {

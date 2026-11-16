@@ -1,4 +1,4 @@
-import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { encodePrimaryKey, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
@@ -61,9 +61,21 @@ export class PhysicalUpdate extends PhysicalNode {
                 } else if (update.value.type === 'NULL') {
                     newValue = null;
                 } else {
-                    newValue = evaluateExpression(
-                        ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
-                    );
+                    try {
+                        if (ctx.subqueryExecutor) {
+                            // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                            newValue = await evaluateExpressionAsync(
+                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                            );
+                        } else {
+                            newValue = evaluateExpression(
+                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                            );
+                        }
+                    } catch (err) {
+                        handleUpdateTransactionError(ctx.session);
+                        throw err;
+                    }
                 }
 
                 if (colIndex === pkColIndex && newRow[colIndex] !== newValue) {

@@ -1,4 +1,4 @@
-import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalNestedLoopJoin extends PhysicalNode {
@@ -59,9 +59,17 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
                             return combinedRow[leftKey][leftColIndex] === combinedRow[rightKey][rightColIndex];
                         });
                     } else {
-                        conditionResult = evaluateExpression(
-                            ctx.tables, this.condition, combinedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
-                        );
+                        const evalRow = ctx.outerRow ? { ...ctx.outerRow, ...combinedRow } : combinedRow;
+                        if (ctx.subqueryExecutor) {
+                            // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                            conditionResult = await evaluateExpressionAsync(
+                                ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                            );
+                        } else {
+                            conditionResult = evaluateExpression(
+                                ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                            );
+                        }
                     }
                 } else {
                     // Cartesian product (CROSS JOIN)

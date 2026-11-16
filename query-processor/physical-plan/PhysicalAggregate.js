@@ -1,5 +1,6 @@
-import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { PhysicalNode } from './PhysicalNode.js';
+import { PhysicalFilter } from './PhysicalFilter.js';
 
 /**
  * Handles GROUP BY, HAVING, and implicit aggregation (e.g. SELECT COUNT(*) FROM t).
@@ -16,29 +17,52 @@ export class PhysicalAggregate extends PhysicalNode {
         const groups = new Map();
 
         for await (const row of this.children[0].execute(ctx)) {
+            const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, row, ctx);
             let groupKey = 'SINGLE_GROUP';
             if (this.groupByExprs) {
-                const keyValues = this.groupByExprs.map(expr =>
-                    evaluateExpression(ctx.tables, expr, row, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session)
-                );
+                const keyValues = [];
+                for (const expr of this.groupByExprs) {
+                    if (ctx.subqueryExecutor) {
+                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                        keyValues.push(await evaluateExpressionAsync(
+                            ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                        ));
+                    } else {
+                        keyValues.push(evaluateExpression(
+                            ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                        ));
+                    }
+                }
                 groupKey = JSON.stringify(keyValues);
             }
             if (!groups.has(groupKey)) {
                 groups.set(groupKey, { isGroup: true, rows: [], key: groupKey });
             }
-            groups.get(groupKey).rows.push(row);
+            groups.get(groupKey).rows.push(evalRow);
         }
 
         // Empty table with no GROUP BY but aggregates → single empty group
         if (groups.size === 0 && !this.groupByExprs && this.hasAggregates) {
-            groups.set('SINGLE_GROUP', { isGroup: true, rows: [] });
+            const emptyGroup = ctx.outerRow
+                ? { ...ctx.outerRow, isGroup: true, rows: [] }
+                : { isGroup: true, rows: [] };
+            groups.set('SINGLE_GROUP', emptyGroup);
         }
 
         for (const group of groups.values()) {
             if (this.havingExpr) {
-                const havingValue = evaluateExpression(
-                    ctx.tables, this.havingExpr, group, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
-                );
+                const evalGroup = ctx.outerRow ? { ...ctx.outerRow, ...group } : group;
+                let havingValue;
+                if (ctx.subqueryExecutor) {
+                    // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                    havingValue = await evaluateExpressionAsync(
+                        ctx.tables, this.havingExpr, evalGroup, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                    );
+                } else {
+                    havingValue = evaluateExpression(
+                        ctx.tables, this.havingExpr, evalGroup, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                    );
+                }
                 if (!havingValue) continue;
             }
             yield group;

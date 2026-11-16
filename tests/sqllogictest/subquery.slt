@@ -2,7 +2,13 @@ statement ok
 DROP TABLE IF EXISTS t1
 
 statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
 CREATE TABLE t1(a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)
+
+statement ok
+CREATE TABLE t2(x INTEGER, y INTEGER)
 
 statement ok
 INSERT INTO t1(e,c,b,d,a) VALUES(103,102,100,101,104)
@@ -10,11 +16,45 @@ INSERT INTO t1(e,c,b,d,a) VALUES(103,102,100,101,104)
 statement ok
 INSERT INTO t1(a,c,d,e,b) VALUES(107,106,108,109,105)
 
+statement ok
+INSERT INTO t2 VALUES(104, 1), (107, 2)
+
 query I rowsort
 SELECT CASE WHEN c>(SELECT avg(c) FROM t1) THEN a*2 ELSE b*10 END FROM t1
 ----
 1000
 214
+
+# Subqueries in GROUP BY and HAVING
+query II rowsort
+SELECT (SELECT y FROM t2 WHERE t2.x = t1.a), COUNT(*) FROM t1 GROUP BY (SELECT y FROM t2 WHERE t2.x = t1.a)
+----
+1	1
+2	1
+
+query II rowsort
+SELECT a, COUNT(*) FROM t1 GROUP BY a HAVING a IN (SELECT x FROM t2 WHERE y = 2)
+----
+107	1
+
+# Subqueries in JOIN ON
+query II rowsort
+SELECT t1.a, t2.y FROM t1 JOIN t2 ON t1.a = t2.x AND t2.y > (SELECT 1)
+----
+107	2
+
+# Subqueries in UPDATE SET
+statement ok
+UPDATE t1 SET b = (SELECT t2.y * 100 FROM t2 WHERE t2.x = t1.a)
+
+query II rowsort
+SELECT a, b FROM t1
+----
+104	100
+107	200
+
+statement ok
+DROP TABLE IF EXISTS t2
 
 statement ok
 DROP TABLE IF EXISTS t1
