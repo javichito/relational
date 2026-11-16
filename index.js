@@ -25,12 +25,6 @@ const server = net.createServer((socket) => {
             try {
                 const ast = parseSql(message.slice(0, message.length - 1));
 
-                console.dir(ast, {
-                    showHidden: true,
-                    showColors: true,
-                    depth: null
-                });
-
                 if (!socket.session) {
                     socket.session = { transaction: null, searchPath: ['public'] };
                 }
