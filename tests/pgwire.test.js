@@ -1832,4 +1832,272 @@ describe('PgWire Protocol Integration', () => {
             client.destroy();
         });
     });
+
+    describe('PgWire Failed Transaction State (#142)', () => {
+        test('Should enter E state on error inside transaction, reject subsequent commands with 25P02, and return to I on ROLLBACK', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_tx_err (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+            await client.query("INSERT INTO pgwire_tx_err VALUES (1, 'initial')");
+
+            // Start transaction and perform a valid write before failing
+            const beginMsgs = await client.query('BEGIN');
+            expect(findMsg(beginMsgs, 'Z').transactionStatus).toBe('T');
+
+            const insertOkMsgs = await client.query("INSERT INTO pgwire_tx_err VALUES (2, 'uncommitted')");
+            expect(findMsg(insertOkMsgs, 'Z').transactionStatus).toBe('T');
+
+            // Trigger an error (division by zero) inside the transaction
+            const errMsgs = await client.query('SELECT 1 / 0');
+            expect(findMsg(errMsgs, 'E')).toBeDefined();
+            expect(findMsg(errMsgs, 'E').errorFields.C).toBe('22012');
+            expect(findMsg(errMsgs, 'Z').transactionStatus).toBe('E');
+
+            // Subsequent commands must fail with SQLSTATE 25P02 and stay in 'E'
+            const ignoredSelect = await client.query('SELECT * FROM pgwire_tx_err');
+            const ignoredErr = findMsg(ignoredSelect, 'E');
+            expect(ignoredErr).toBeDefined();
+            expect(ignoredErr.errorFields.C).toBe('25P02');
+            expect(ignoredErr.errorFields.M).toBe('current transaction is aborted, commands ignored until end of transaction block');
+            expect(findMsg(ignoredSelect, 'Z').transactionStatus).toBe('E');
+
+            // Shortcut queries (SELECT version(), \dn) must also fail with 25P02 in 'E'
+            const versionAborted = await client.query('SELECT version()');
+            expect(findMsg(versionAborted, 'E').errorFields.C).toBe('25P02');
+            expect(findMsg(versionAborted, 'Z').transactionStatus).toBe('E');
+
+            const backslashAborted = await client.query('\\dn');
+            expect(findMsg(backslashAborted, 'E').errorFields.C).toBe('25P02');
+            expect(findMsg(backslashAborted, 'Z').transactionStatus).toBe('E');
+
+            // ROLLBACK exits 'E', returns ROLLBACK tag and 'I', and discards buffered writes
+            const rollbackMsgs = await client.query('ROLLBACK');
+            expect(findMsg(rollbackMsgs, 'C').tag).toBe('ROLLBACK');
+            expect(findMsg(rollbackMsgs, 'Z').transactionStatus).toBe('I');
+
+            const afterMsgs = await client.query('SELECT id FROM pgwire_tx_err ORDER BY id');
+            expect(findAllMsgs(afterMsgs, 'D').map(r => r.values[0])).toEqual(['1']);
+            expect(findMsg(afterMsgs, 'Z').transactionStatus).toBe('I');
+
+            await client.query('DROP TABLE pgwire_tx_err');
+            client.destroy();
+        });
+
+        test('Should treat COMMIT in failed transaction state as ROLLBACK and return ROLLBACK tag with status I', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_tx_commit_fail (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+            await client.query("INSERT INTO pgwire_tx_commit_fail VALUES (1, 'seed')");
+
+            await client.query('BEGIN');
+            await client.query("INSERT INTO pgwire_tx_commit_fail VALUES (2, 'should_rollback')");
+
+            // Trigger constraint error (duplicate PK) inside transaction
+            const dupMsgs = await client.query("INSERT INTO pgwire_tx_commit_fail VALUES (1, 'dup')");
+            expect(findMsg(dupMsgs, 'E')).toBeDefined();
+            expect(findMsg(dupMsgs, 'Z').transactionStatus).toBe('E');
+
+            // COMMIT in aborted transaction rolls back and replies with ROLLBACK command tag
+            const commitInFailed = await client.query('COMMIT');
+            expect(findMsg(commitInFailed, 'E')).toBeUndefined();
+            expect(findMsg(commitInFailed, 'C').tag).toBe('ROLLBACK');
+            expect(findMsg(commitInFailed, 'Z').transactionStatus).toBe('I');
+
+            // Verify uncommitted insert (2) was rolled back
+            const verifyMsgs = await client.query('SELECT id FROM pgwire_tx_commit_fail ORDER BY id');
+            expect(findAllMsgs(verifyMsgs, 'D').map(r => r.values[0])).toEqual(['1']);
+
+            await client.query('DROP TABLE pgwire_tx_commit_fail');
+            client.destroy();
+        });
+
+        test('Should restore pre-transaction GUCs and search_path when rolling back from E state', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query("SET application_name = 'before_tx'");
+            await client.query('BEGIN');
+            await client.query("SET application_name = 'during_tx'");
+
+            // Fail inside transaction
+            const errMsgs = await client.query('SELECT * FROM missing_tx_table_142');
+            expect(findMsg(errMsgs, 'Z').transactionStatus).toBe('E');
+
+            // COMMIT in E state rolls back GUC change too
+            const commitMsgs = await client.query('COMMIT');
+            expect(findMsg(commitMsgs, 'C').tag).toBe('ROLLBACK');
+            expect(findMsg(commitMsgs, 'Z').transactionStatus).toBe('I');
+
+            const showMsgs = await client.query('SHOW application_name');
+            expect(findMsg(showMsgs, 'D').values[0]).toBe('before_tx');
+
+            client.destroy();
+        });
+
+        test('Should keep ReadyForQuery as I on errors outside a transaction', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            const errMsgs = await client.query('SELECT 1 / 0');
+            expect(findMsg(errMsgs, 'E').errorFields.C).toBe('22012');
+            expect(findMsg(errMsgs, 'Z').transactionStatus).toBe('I');
+
+            const syntaxErrMsgs = await client.query('NOT VALID SQL');
+            expect(findMsg(syntaxErrMsgs, 'E')).toBeDefined();
+            expect(findMsg(syntaxErrMsgs, 'Z').transactionStatus).toBe('I');
+
+            client.destroy();
+        });
+
+        test('Should enter E state on PhysicalUpdate error inside transaction instead of dropping transaction', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_tx_upd_err (id INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+            await client.query("INSERT INTO pgwire_tx_upd_err VALUES (1, 'Alice')");
+
+            await client.query('BEGIN');
+            const updErr = await client.query('UPDATE pgwire_tx_upd_err SET name = NULL WHERE id = 1');
+            expect(findMsg(updErr, 'E')).toBeDefined();
+            expect(findMsg(updErr, 'Z').transactionStatus).toBe('E');
+
+            // Transaction is still open in failed state, not silently dropped
+            const nextMsgs = await client.query('SELECT 1');
+            expect(findMsg(nextMsgs, 'E').errorFields.C).toBe('25P02');
+            expect(findMsg(nextMsgs, 'Z').transactionStatus).toBe('E');
+
+            const rbMsgs = await client.query('ROLLBACK');
+            expect(findMsg(rbMsgs, 'Z').transactionStatus).toBe('I');
+
+            await client.query('DROP TABLE pgwire_tx_upd_err');
+            client.destroy();
+        });
+
+        test('Should track E state consistently across Extended Query protocol', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_ext_tx_err (id INTEGER PRIMARY KEY, val TEXT)');
+            await client.query("INSERT INTO pgwire_ext_tx_err VALUES (1, 'ok')");
+
+            // Start transaction via extended query
+            const beginMsgs = await client.sendExtendedQuery('BEGIN');
+            expect(findMsg(beginMsgs, 'Z').transactionStatus).toBe('T');
+
+            // Bind error (invalid INT4 binary param length) inside transaction must transition to 'E'
+            const badBuf = Buffer.alloc(2);
+            badBuf.writeInt16BE(7, 0);
+            const bindErrMsgs = await client.sendExtendedQueryBinary('SELECT $1', [23], [1], [badBuf]);
+            expect(findMsg(bindErrMsgs, 'E')).toBeDefined();
+            expect(findMsg(bindErrMsgs, 'Z').transactionStatus).toBe('E');
+
+            // Subsequent extended query is rejected with 25P02 and remains 'E'
+            const abortedExt = await client.sendExtendedQuery('SELECT val FROM pgwire_ext_tx_err WHERE id = $1', ['1']);
+            expect(findMsg(abortedExt, 'E').errorFields.C).toBe('25P02');
+            expect(findMsg(abortedExt, 'Z').transactionStatus).toBe('E');
+
+            // ROLLBACK via extended query returns to 'I'
+            const rbExt = await client.sendExtendedQuery('ROLLBACK');
+            expect(findMsg(rbExt, 'C').tag).toBe('ROLLBACK');
+            expect(findMsg(rbExt, 'Z').transactionStatus).toBe('I');
+
+            // Test Execute error -> COMMIT in E state via extended query
+            await client.sendExtendedQuery('BEGIN');
+            const execErr = await client.sendExtendedQuery('SELECT 1 / 0');
+            expect(findMsg(execErr, 'E').errorFields.C).toBe('22012');
+            expect(findMsg(execErr, 'Z').transactionStatus).toBe('E');
+
+            const commitExt = await client.sendExtendedQuery('COMMIT');
+            expect(findMsg(commitExt, 'C').tag).toBe('ROLLBACK');
+            expect(findMsg(commitExt, 'Z').transactionStatus).toBe('I');
+
+            await client.query('DROP TABLE pgwire_ext_tx_err');
+            client.destroy();
+        });
+    });
+
+    describe('PgWire DML Command Tags (#130)', () => {
+        test('Should return INSERT 0 N, UPDATE N, and DELETE N command tags for Simple Query', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_dml_tags (id INTEGER PRIMARY KEY, val INTEGER)');
+
+            // Single-row INSERT
+            const ins1 = await client.query('INSERT INTO pgwire_dml_tags VALUES (1, 10)');
+            expect(findMsg(ins1, 'C').tag).toBe('INSERT 0 1');
+
+            // Multi-row INSERT
+            const ins3 = await client.query('INSERT INTO pgwire_dml_tags VALUES (2, 20), (3, 30), (4, 40)');
+            expect(findMsg(ins3, 'C').tag).toBe('INSERT 0 3');
+
+            // Transactional INSERT
+            await client.query('BEGIN');
+            const insTx = await client.query('INSERT INTO pgwire_dml_tags VALUES (5, 50), (6, 60)');
+            expect(findMsg(insTx, 'C').tag).toBe('INSERT 0 2');
+            await client.query('COMMIT');
+
+            // UPDATE matching 0 rows
+            const upd0 = await client.query('UPDATE pgwire_dml_tags SET val = 0 WHERE id = 999');
+            expect(findMsg(upd0, 'C').tag).toBe('UPDATE 0');
+
+            // UPDATE matching 2 rows
+            const upd2 = await client.query('UPDATE pgwire_dml_tags SET val = val + 1 WHERE id <= 2');
+            expect(findMsg(upd2, 'C').tag).toBe('UPDATE 2');
+
+            // UPDATE ... RETURNING preserves rows and UPDATE N tag
+            const updRet = await client.query('UPDATE pgwire_dml_tags SET val = 99 WHERE id >= 5 RETURNING id, val');
+            expect(findMsg(updRet, 'T')).toBeDefined();
+            expect(findAllMsgs(updRet, 'D')).toHaveLength(2);
+            expect(findMsg(updRet, 'C').tag).toBe('UPDATE 2');
+
+            // DELETE matching 0 rows
+            const del0 = await client.query('DELETE FROM pgwire_dml_tags WHERE id = 999');
+            expect(findMsg(del0, 'C').tag).toBe('DELETE 0');
+
+            // DELETE ... RETURNING preserves rows and DELETE N tag
+            const delRet = await client.query('DELETE FROM pgwire_dml_tags WHERE id >= 5 RETURNING id');
+            expect(findMsg(delRet, 'T')).toBeDefined();
+            expect(findAllMsgs(delRet, 'D')).toHaveLength(2);
+            expect(findMsg(delRet, 'C').tag).toBe('DELETE 2');
+
+            // DELETE without RETURNING
+            const del4 = await client.query('DELETE FROM pgwire_dml_tags');
+            expect(findMsg(del4, 'C').tag).toBe('DELETE 4');
+
+            await client.query('DROP TABLE pgwire_dml_tags');
+            client.destroy();
+        });
+
+        test('Should return INSERT 0 N, UPDATE N, and DELETE N command tags for Extended Query', async () => {
+            const client = new PgWireClient(pgWirePort);
+            await client.connect();
+
+            await client.query('CREATE TABLE pgwire_ext_dml_tags (id INTEGER PRIMARY KEY, val TEXT)');
+
+            const insMsgs = await client.sendExtendedQuery(
+                'INSERT INTO pgwire_ext_dml_tags VALUES ($1, $2), ($3, $4)',
+                ['1', 'a', '2', 'b']
+            );
+            expect(findMsg(insMsgs, 'C').tag).toBe('INSERT 0 2');
+
+            const updMsgs = await client.sendExtendedQuery(
+                'UPDATE pgwire_ext_dml_tags SET val = $1 WHERE id = $2 RETURNING id, val',
+                ['updated', '1']
+            );
+            expect(findAllMsgs(updMsgs, 'D')).toHaveLength(1);
+            expect(findMsg(updMsgs, 'C').tag).toBe('UPDATE 1');
+
+            const delMsgs = await client.sendExtendedQuery(
+                'DELETE FROM pgwire_ext_dml_tags WHERE id <= $1',
+                ['2']
+            );
+            expect(findMsg(delMsgs, 'C').tag).toBe('DELETE 2');
+
+            await client.query('DROP TABLE pgwire_ext_dml_tags');
+            client.destroy();
+        });
+    });
 });

@@ -159,10 +159,64 @@ function assertWritableSchema(schemaName) {
     }
 }
 
+/**
+ * Restores pre-transaction GUC/searchPath state and clears the active transaction.
+ * @param {Object|null} session - Session state object
+ * @param {GucRegistry} gucs - Session GUC registry
+ */
+function rollbackTransactionState(session, gucs) {
+    if (!session) return;
+    if (session.transaction?.preTxGucs) {
+        gucs.restore(session.transaction.preTxGucs);
+        session.searchPath = gucs.getSearchPathArray();
+    }
+    session.transaction = null;
+}
+
+/**
+ * Parses and executes a bound SQL AST against the storage engine and catalog.
+ * @param {Object} ast - Parsed SQL AST node
+ * @param {Object|null} [session=null] - Session state (transaction, searchPath, gucs)
+ * @returns {Promise<string>} Null-terminated JSON response string
+ */
 export default async (ast, session = null) => {
     const gucs = GucRegistry.ensureSession(session);
     const searchPath = session?.searchPath ?? gucs.getSearchPathArray();
 
+    // Once a transaction has failed, PostgreSQL rejects everything except COMMIT/ROLLBACK
+    // until the client explicitly ends the transaction block.
+    if (session?.transaction?.failed) {
+        if (ast.type === 'ROLLBACK_TRANSACTION') {
+            rollbackTransactionState(session, gucs);
+            return `{"status":"ok"}\0`;
+        }
+        if (ast.type === 'COMMIT_TRANSACTION') {
+            rollbackTransactionState(session, gucs);
+            return `{"status":"ok","command":"ROLLBACK"}\0`;
+        }
+        const abortedErr = new ValidationError(
+            'current transaction is aborted, commands ignored until end of transaction block'
+        );
+        abortedErr.sqlState = '25P02';
+        throw abortedErr;
+    }
+
+    try {
+        return await executeStatement(ast, session, gucs, searchPath);
+    } catch (err) {
+        if (session?.transaction && ast.type !== 'COMMIT_TRANSACTION' && ast.type !== 'ROLLBACK_TRANSACTION') {
+            if (session.trackFailedTransaction) {
+                session.transaction.failed = true;
+            } else {
+                // Legacy TCP JSON clients do not send ROLLBACK after an error, so auto-abort immediately
+                rollbackTransactionState(session, gucs);
+            }
+        }
+        throw err;
+    }
+};
+
+async function executeStatement(ast, session, gucs, searchPath) {
     // Phase 1: Semantic Analysis (Binding)
     const binder = new Binder(catalog, searchPath);
     const boundNode = binder.bind(ast);
@@ -188,7 +242,8 @@ export default async (ast, session = null) => {
                 writes: [],
                 pkSets: new Map(),
                 preTxGucs: gucs.snapshot(),
-                localGucs: new Map()
+                localGucs: new Map(),
+                failed: false
             };
             gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
         }
@@ -199,197 +254,191 @@ export default async (ast, session = null) => {
         }
 
         return await commitMutex.runExclusive(async () => {
-            const primaryEntries = [];
-            // Grouped index entries: Map<indexName, entries[]>
-            const allIndexEntries = new Map();
+            try {
+                const primaryEntries = [];
+                // Grouped index entries: Map<indexName, entries[]>
+                const allIndexEntries = new Map();
 
-            for (const write of session.transaction.writes) {
-                const schemaName = write.schemaName ?? 'public';
-                if (write.type === 'INSERT') {
-                    const table = catalog.resolveTable(schemaName, write.tableName);
-                    const pkColName = table?.primaryKey;
-                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+                for (const write of session.transaction.writes) {
+                    const schemaName = write.schemaName ?? 'public';
+                    if (write.type === 'INSERT') {
+                        const table = catalog.resolveTable(schemaName, write.tableName);
+                        const pkColName = table?.primaryKey;
+                        const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
 
-                    for (const row of write.rows) {
-                        let key;
-                        let encodedPk;
-                        if (pkColIndex >= 0) {
-                            const pkValue = row[pkColIndex];
-                            if (pkValue === null || pkValue === undefined) {
-                                session.transaction = null;
-                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
-                            }
-                            const pkDataType = table.columns[pkColIndex].dataType;
-                            encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            key = buildRowKey(write.tableName, encodedPk, schemaName);
-                            // Check for duplicate PK at commit time
-                            // eslint-disable-next-line no-await-in-loop
-                            const existing = await lsm.get(key);
-                            if (existing !== null) {
-                                session.transaction = null;
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
-                            }
-                        } else {
-                            encodedPk = randomUUID();
-                            key = buildRowKey(write.tableName, encodedPk, schemaName);
-                        }
-
-                        // Check UNIQUE constraints on secondary indexes
-                        // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, write.tableName, null, schemaName);
-                        if (uniqueViolation.violated) {
-                            session.transaction = null;
-                            throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
-                        }
-
-                        primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
-
-                        // Build index entries for this row
-                        const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, write.tableName, schemaName);
-                        for (const [indexName, entries] of rowIndexEntries) {
-                            if (!allIndexEntries.has(indexName)) {
-                                allIndexEntries.set(indexName, []);
-                            }
-                            allIndexEntries.get(indexName).push(...entries);
-                        }
-                    }
-                } else if (write.type === 'UPDATE') {
-                    const table = catalog.resolveTable(schemaName, write.tableName);
-                    const pkColName = table?.primaryKey;
-                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
-
-                    for (const update of write.updates) {
-                        // OCC Validation
-                        // eslint-disable-next-line no-await-in-loop
-                        const currentVal = await lsm.get(update.key);
-                        if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(update.oldRow))) {
-                            session.transaction = null;
-                            throw new ValidationError('Serialization Error: Concurrent update detected');
-                        }
-
-                        // Extract old encodedPK from key
-                        const oldEncodedPk = update.key.split(':').slice(2).join(':');
-                        let newEncodedPk = oldEncodedPk;
-                        let newKey = update.key;
-
-                        // Handle PK updates with DELETE + INSERT
-                        if (update.pkWasUpdated && pkColIndex >= 0) {
-                            const newPkValue = update.newRow[pkColIndex];
-                            if (newPkValue === null || newPkValue === undefined) {
-                                session.transaction = null;
-                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
-                            }
-                            const pkDataType = table.columns[pkColIndex].dataType;
-                            newEncodedPk = encodePrimaryKey(newPkValue, pkDataType);
-                            newKey = buildRowKey(write.tableName, newEncodedPk, schemaName);
-
-                            if (newKey !== update.key) {
+                        for (const row of write.rows) {
+                            let key;
+                            let encodedPk;
+                            if (pkColIndex >= 0) {
+                                const pkValue = row[pkColIndex];
+                                if (pkValue === null || pkValue === undefined) {
+                                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                                }
+                                const pkDataType = table.columns[pkColIndex].dataType;
+                                encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                                key = buildRowKey(write.tableName, encodedPk, schemaName);
+                                // Check for duplicate PK at commit time
                                 // eslint-disable-next-line no-await-in-loop
-                                const existing = await lsm.get(newKey);
+                                const existing = await lsm.get(key);
                                 if (existing !== null) {
-                                    session.transaction = null;
                                     throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
                                 }
-                                primaryEntries.push({ type: 'del', key: update.key });
-                                primaryEntries.push({ type: 'put', key: newKey, value: toStorageRow(update.newRow) });
+                            } else {
+                                encodedPk = randomUUID();
+                                key = buildRowKey(write.tableName, encodedPk, schemaName);
+                            }
+
+                            // Check UNIQUE constraints on secondary indexes
+                            // eslint-disable-next-line no-await-in-loop
+                            const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, write.tableName, null, schemaName);
+                            if (uniqueViolation.violated) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
+                            }
+
+                            primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
+
+                            // Build index entries for this row
+                            const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, write.tableName, schemaName);
+                            for (const [indexName, entries] of rowIndexEntries) {
+                                if (!allIndexEntries.has(indexName)) {
+                                    allIndexEntries.set(indexName, []);
+                                }
+                                allIndexEntries.get(indexName).push(...entries);
+                            }
+                        }
+                    } else if (write.type === 'UPDATE') {
+                        const table = catalog.resolveTable(schemaName, write.tableName);
+                        const pkColName = table?.primaryKey;
+                        const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
+                        for (const update of write.updates) {
+                            // OCC Validation
+                            // eslint-disable-next-line no-await-in-loop
+                            const currentVal = await lsm.get(update.key);
+                            if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(update.oldRow))) {
+                                throw new ValidationError('Serialization Error: Concurrent update detected');
+                            }
+
+                            // Extract old encodedPK from key
+                            const oldEncodedPk = update.key.split(':').slice(2).join(':');
+                            let newEncodedPk = oldEncodedPk;
+                            let newKey = update.key;
+
+                            // Handle PK updates with DELETE + INSERT
+                            if (update.pkWasUpdated && pkColIndex >= 0) {
+                                const newPkValue = update.newRow[pkColIndex];
+                                if (newPkValue === null || newPkValue === undefined) {
+                                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                                }
+                                const pkDataType = table.columns[pkColIndex].dataType;
+                                newEncodedPk = encodePrimaryKey(newPkValue, pkDataType);
+                                newKey = buildRowKey(write.tableName, newEncodedPk, schemaName);
+
+                                if (newKey !== update.key) {
+                                    // eslint-disable-next-line no-await-in-loop
+                                    const existing = await lsm.get(newKey);
+                                    if (existing !== null) {
+                                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                                    }
+                                    primaryEntries.push({ type: 'del', key: update.key });
+                                    primaryEntries.push({ type: 'put', key: newKey, value: toStorageRow(update.newRow) });
+                                } else {
+                                    primaryEntries.push({ type: 'put', key: update.key, value: toStorageRow(update.newRow) });
+                                }
                             } else {
                                 primaryEntries.push({ type: 'put', key: update.key, value: toStorageRow(update.newRow) });
                             }
-                        } else {
-                            primaryEntries.push({ type: 'put', key: update.key, value: toStorageRow(update.newRow) });
-                        }
 
-                        // Check UNIQUE constraints for the new row values
-                        // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await indexManager.checkUniqueConstraints(update.newRow, table, write.tableName, oldEncodedPk, schemaName);
-                        if (uniqueViolation.violated) {
-                            session.transaction = null;
-                            throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
-                        }
-
-                        // Build index update entries (delete old + insert new)
-                        const rowIndexEntries = indexManager.buildUpdateEntriesGrouped(update.oldRow, update.newRow, oldEncodedPk, newEncodedPk, table, write.tableName, schemaName);
-                        for (const [indexName, entries] of rowIndexEntries) {
-                            if (!allIndexEntries.has(indexName)) {
-                                allIndexEntries.set(indexName, []);
+                            // Check UNIQUE constraints for the new row values
+                            // eslint-disable-next-line no-await-in-loop
+                            const uniqueViolation = await indexManager.checkUniqueConstraints(update.newRow, table, write.tableName, oldEncodedPk, schemaName);
+                            if (uniqueViolation.violated) {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
                             }
-                            allIndexEntries.get(indexName).push(...entries);
-                        }
-                    }
-                } else if (write.type === 'DELETE') {
-                    const table = catalog.resolveTable(schemaName, write.tableName);
 
-                    for (const del of write.deletes) {
-                        // OCC Validation: ensure row hasn't changed since we read it
-                        // eslint-disable-next-line no-await-in-loop
-                        const currentVal = await lsm.get(del.key);
-                        if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(del.oldRow))) {
-                            session.transaction = null;
-                            throw new ValidationError('Serialization Error: Concurrent modification detected');
-                        }
-
-                        // Extract encodedPK from key
-                        const encodedPk = del.key.split(':').slice(2).join(':');
-
-                        primaryEntries.push({ type: 'del', key: del.key });
-
-                        // Build index delete entries
-                        const rowIndexEntries = indexManager.buildDeleteEntriesGrouped(del.oldRow, encodedPk, table, write.tableName, schemaName);
-                        for (const [indexName, entries] of rowIndexEntries) {
-                            if (!allIndexEntries.has(indexName)) {
-                                allIndexEntries.set(indexName, []);
+                            // Build index update entries (delete old + insert new)
+                            const rowIndexEntries = indexManager.buildUpdateEntriesGrouped(update.oldRow, update.newRow, oldEncodedPk, newEncodedPk, table, write.tableName, schemaName);
+                            for (const [indexName, entries] of rowIndexEntries) {
+                                if (!allIndexEntries.has(indexName)) {
+                                    allIndexEntries.set(indexName, []);
+                                }
+                                allIndexEntries.get(indexName).push(...entries);
                             }
-                            allIndexEntries.get(indexName).push(...entries);
+                        }
+                    } else if (write.type === 'DELETE') {
+                        const table = catalog.resolveTable(schemaName, write.tableName);
+
+                        for (const del of write.deletes) {
+                            // OCC Validation: ensure row hasn't changed since we read it
+                            // eslint-disable-next-line no-await-in-loop
+                            const currentVal = await lsm.get(del.key);
+                            if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(del.oldRow))) {
+                                throw new ValidationError('Serialization Error: Concurrent modification detected');
+                            }
+
+                            // Extract encodedPK from key
+                            const encodedPk = del.key.split(':').slice(2).join(':');
+
+                            primaryEntries.push({ type: 'del', key: del.key });
+
+                            // Build index delete entries
+                            const rowIndexEntries = indexManager.buildDeleteEntriesGrouped(del.oldRow, encodedPk, table, write.tableName, schemaName);
+                            for (const [indexName, entries] of rowIndexEntries) {
+                                if (!allIndexEntries.has(indexName)) {
+                                    allIndexEntries.set(indexName, []);
+                                }
+                                allIndexEntries.get(indexName).push(...entries);
+                            }
                         }
                     }
                 }
-            }
 
-            // Atomic write: primary table + all indexes
-            if (primaryEntries.length > 0 || allIndexEntries.size > 0) {
-                const lsmBatches = new Map();
-                if (primaryEntries.length > 0) {
-                    lsmBatches.set('primary', primaryEntries);
+                // Atomic write: primary table + all indexes
+                if (primaryEntries.length > 0 || allIndexEntries.size > 0) {
+                    const lsmBatches = new Map();
+                    if (primaryEntries.length > 0) {
+                        lsmBatches.set('primary', primaryEntries);
+                    }
+                    for (const [indexName, entries] of allIndexEntries) {
+                        lsmBatches.set(indexName, entries);
+                    }
+                    await unifiedWal.multiLSMBatch(lsmBatches);
                 }
-                for (const [indexName, entries] of allIndexEntries) {
-                    lsmBatches.set(indexName, entries);
-                }
-                await unifiedWal.multiLSMBatch(lsmBatches);
-            }
 
-            // Update stats after the write is durable — counts changes per table
-            const statDeltas = new Map();
-            for (const write of session.transaction.writes) {
-                const qualifiedName = `${write.schemaName ?? 'public'}.${write.tableName}`;
-                if (write.type === 'INSERT') {
-                    statDeltas.set(qualifiedName, (statDeltas.get(qualifiedName) ?? 0) + write.rows.length);
-                } else if (write.type === 'DELETE') {
-                    statDeltas.set(qualifiedName, (statDeltas.get(qualifiedName) ?? 0) - write.deletes.length);
+                // Update stats after the write is durable — counts changes per table
+                const statDeltas = new Map();
+                for (const write of session.transaction.writes) {
+                    const qualifiedName = `${write.schemaName ?? 'public'}.${write.tableName}`;
+                    if (write.type === 'INSERT') {
+                        statDeltas.set(qualifiedName, (statDeltas.get(qualifiedName) ?? 0) + write.rows.length);
+                    } else if (write.type === 'DELETE') {
+                        statDeltas.set(qualifiedName, (statDeltas.get(qualifiedName) ?? 0) - write.deletes.length);
+                    }
                 }
-            }
-            for (const [qualifiedName, delta] of statDeltas) {
-                catalog.updateStats(qualifiedName, delta);
-            }
+                for (const [qualifiedName, delta] of statDeltas) {
+                    catalog.updateStats(qualifiedName, delta);
+                }
 
-            if (session.transaction.localGucs) {
-                for (const [k, prevVal] of session.transaction.localGucs.entries()) {
-                    gucs.values.set(k, prevVal);
+                if (session.transaction.localGucs) {
+                    for (const [k, prevVal] of session.transaction.localGucs.entries()) {
+                        gucs.values.set(k, prevVal);
+                    }
                 }
+                gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
+                session.searchPath = gucs.getSearchPathArray();
+                session.transaction = null;
+                return `{"status":"ok"}\0`;
+            } catch (err) {
+                // COMMIT terminates the transaction block even when commit-time validation fails
+                rollbackTransactionState(session, gucs);
+                throw err;
             }
-            gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
-            session.searchPath = gucs.getSearchPathArray();
-            session.transaction = null;
-            return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'ROLLBACK_TRANSACTION') {
         if (!session || !session.transaction) {
             throw new ValidationError('No active transaction');
         }
-        if (session.transaction.preTxGucs) {
-            gucs.restore(session.transaction.preTxGucs);
-            session.searchPath = gucs.getSearchPathArray();
-        }
-        session.transaction = null;
+        rollbackTransactionState(session, gucs);
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CHECKPOINT_STATEMENT') {
         await catalog.flushStats();
@@ -511,166 +560,170 @@ export default async (ast, session = null) => {
         assertWritableSchema(schemaName);
         const table = catalog.resolveTable(schemaName, tableName);
 
-        if (table) {
-
-            let rows;
-            if (boundNode && boundNode.type === 'BoundInsert') {
-                rows = boundNode.values.map(row =>
-                    row.map(expr => evaluateExpression(tables, expr, [], [], [], null, false, session))
-                );
-            } else {
-                rows = ast.expressions
-                    .filter(exp => exp.type === 'ROW_DEFINITION')
-                    .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [], null, false, session)));
-            }
-
-            rows.forEach(row => {
-                if (row.length > table.columns.length) {
-                    throw new ValidationError(`Number of values is bigger than the number of columns in the table ${ast.tableName}`);
-                }
-
-                for (let i = 0; i < row.length; i++) {
-                    const colDef = table.columns[i];
-
-                    try {
-                        row[i] = validateAndCastValue(row[i], colDef);
-                    } catch (err) {
-                        throw new ValidationError(err.message);
-                    }
-                }
-
-                // Validate that all NOT NULL columns have values (PostgreSQL behavior)
-                for (let i = row.length; i < table.columns.length; i++) {
-                    const colDef = table.columns[i];
-                    if (colDef.notNull) {
-                        throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`);
-                    }
-                }
-            });
-
-            if (session && session.transaction) {
-                // Immediate PK validation within transaction to catch duplicates early
-                const pkColName = table.primaryKey;
-                const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
-
-                try {
-                    if (pkColIndex >= 0) {
-                        const pkDataType = table.columns[pkColIndex].dataType;
-                        const pkSetKey = `${schemaName}.${tableName}`;
-                        // Get or create transaction-local Set for this table
-                        if (!session.transaction.pkSets.has(pkSetKey)) {
-                            session.transaction.pkSets.set(pkSetKey, new Set());
-                        }
-                        const txnPkSet = session.transaction.pkSets.get(pkSetKey);
-
-                        for (const row of rows) {
-                            const pkValue = row[pkColIndex];
-                            if (pkValue === null || pkValue === undefined) {
-                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
-                            }
-                            const encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            const storageKey = buildRowKey(tableName, encodedPk, schemaName);
-
-                            // Check transaction-local Set first (catches duplicates within same txn)
-                            if (txnPkSet.has(encodedPk)) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
-                            }
-                            // Then check database (catches conflicts with existing data)
-                            // eslint-disable-next-line no-await-in-loop
-                            const existing = await lsm.get(storageKey);
-                            if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
-                            }
-                            // Track this PK in the transaction-local Set
-                            txnPkSet.add(encodedPk);
-                        }
-                    }
-
-                    session.transaction.writes.push({
-                        type: 'INSERT',
-                        schemaName,
-                        tableName,
-                        rows: rows
-                    });
-                } catch (e) {
-                    // Constraint violation aborts the transaction (PostgreSQL behavior)
-                    session.transaction = null;
-                    throw e;
-                }
-            } else {
-                // Auto-commit mode: use mutex for atomic PK check + insert
-                await commitMutex.runExclusive(async () => {
-                    const pkColName = table.primaryKey;
-                    const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
-                    // Track PKs within this batch to catch duplicates in multi-row INSERT
-                    const batchPkSet = pkColIndex >= 0 ? new Set() : null;
-
-                    const primaryEntries = [];
-                    // Grouped index entries: Map<indexName, entries[]>
-                    const allIndexEntries = new Map();
-
-                    for (const row of rows) {
-                        let key;
-                        let encodedPk;
-                        if (pkColIndex >= 0) {
-                            const pkValue = row[pkColIndex];
-                            if (pkValue === null || pkValue === undefined) {
-                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
-                            }
-                            // Type-specific encoding for storage efficiency
-                            const pkDataType = table.columns[pkColIndex].dataType;
-                            encodedPk = encodePrimaryKey(pkValue, pkDataType);
-                            key = buildRowKey(tableName, encodedPk, schemaName);
-
-                            // Check batch-local Set first (catches duplicates within same INSERT)
-                            if (batchPkSet.has(encodedPk)) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
-                            }
-                            // Then check database
-                            // eslint-disable-next-line no-await-in-loop
-                            const existing = await lsm.get(key);
-                            if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
-                            }
-                            batchPkSet.add(encodedPk);
-                        } else {
-                            encodedPk = randomUUID();
-                            key = buildRowKey(tableName, encodedPk, schemaName);
-                        }
-
-                        // Check UNIQUE constraints on secondary indexes
-                        // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, tableName, null, schemaName);
-                        if (uniqueViolation.violated) {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
-                        }
-
-                        primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
-
-                        // Build index entries for this row
-                        const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, tableName, schemaName);
-                        for (const [indexName, entries] of rowIndexEntries) {
-                            if (!allIndexEntries.has(indexName)) {
-                                allIndexEntries.set(indexName, []);
-                            }
-                            allIndexEntries.get(indexName).push(...entries);
-                        }
-                    }
-
-                    // Atomic write: primary table + all indexes
-                    const lsmBatches = new Map();
-                    lsmBatches.set('primary', primaryEntries);
-                    for (const [indexName, entries] of allIndexEntries) {
-                        lsmBatches.set(indexName, entries);
-                    }
-                    await unifiedWal.multiLSMBatch(lsmBatches);
-                    catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
-                });
-            }
-        } else {
+        if (!table) {
             throw new ValidationError(`Table ${tableName} doesn't exist`);
         }
-        return `{"status":"ok"}\0`;
+
+        let rows;
+        if (boundNode && boundNode.type === 'BoundInsert') {
+            rows = boundNode.values.map(row =>
+                row.map(expr => evaluateExpression(tables, expr, [], [], [], null, false, session))
+            );
+        } else {
+            rows = ast.expressions
+                .filter(exp => exp.type === 'ROW_DEFINITION')
+                .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [], null, false, session)));
+        }
+
+        rows.forEach(row => {
+            if (row.length > table.columns.length) {
+                throw new ValidationError(`Number of values is bigger than the number of columns in the table ${ast.tableName}`);
+            }
+
+            for (let i = 0; i < row.length; i++) {
+                const colDef = table.columns[i];
+
+                try {
+                    row[i] = validateAndCastValue(row[i], colDef);
+                } catch (err) {
+                    throw new ValidationError(err.message);
+                }
+            }
+
+            // Validate that all NOT NULL columns have values (PostgreSQL behavior)
+            for (let i = row.length; i < table.columns.length; i++) {
+                const colDef = table.columns[i];
+                if (colDef.notNull) {
+                    throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`);
+                }
+            }
+        });
+
+        if (session && session.transaction) {
+            // Immediate PK validation within transaction to catch duplicates early
+            const pkColName = table.primaryKey;
+            const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+
+            try {
+                if (pkColIndex >= 0) {
+                    const pkDataType = table.columns[pkColIndex].dataType;
+                    const pkSetKey = `${schemaName}.${tableName}`;
+                    // Get or create transaction-local Set for this table
+                    if (!session.transaction.pkSets.has(pkSetKey)) {
+                        session.transaction.pkSets.set(pkSetKey, new Set());
+                    }
+                    const txnPkSet = session.transaction.pkSets.get(pkSetKey);
+
+                    for (const row of rows) {
+                        const pkValue = row[pkColIndex];
+                        if (pkValue === null || pkValue === undefined) {
+                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                        }
+                        const encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                        const storageKey = buildRowKey(tableName, encodedPk, schemaName);
+
+                        // Check transaction-local Set first (catches duplicates within same txn)
+                        if (txnPkSet.has(encodedPk)) {
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        }
+                        // Then check database (catches conflicts with existing data)
+                        // eslint-disable-next-line no-await-in-loop
+                        const existing = await lsm.get(storageKey);
+                        if (existing !== null) {
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        }
+                        // Track this PK in the transaction-local Set
+                        txnPkSet.add(encodedPk);
+                    }
+                }
+
+                session.transaction.writes.push({
+                    type: 'INSERT',
+                    schemaName,
+                    tableName,
+                    rows: rows
+                });
+            } catch (e) {
+                if (session.trackFailedTransaction) {
+                    // Keep transaction open in failed state ('E') until ROLLBACK/COMMIT
+                    session.transaction.failed = true;
+                } else {
+                    rollbackTransactionState(session, gucs);
+                }
+                throw e;
+            }
+        } else {
+            // Auto-commit mode: use mutex for atomic PK check + insert
+            await commitMutex.runExclusive(async () => {
+                const pkColName = table.primaryKey;
+                const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+                // Track PKs within this batch to catch duplicates in multi-row INSERT
+                const batchPkSet = pkColIndex >= 0 ? new Set() : null;
+
+                const primaryEntries = [];
+                // Grouped index entries: Map<indexName, entries[]>
+                const allIndexEntries = new Map();
+
+                for (const row of rows) {
+                    let key;
+                    let encodedPk;
+                    if (pkColIndex >= 0) {
+                        const pkValue = row[pkColIndex];
+                        if (pkValue === null || pkValue === undefined) {
+                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                        }
+                        // Type-specific encoding for storage efficiency
+                        const pkDataType = table.columns[pkColIndex].dataType;
+                        encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                        key = buildRowKey(tableName, encodedPk, schemaName);
+
+                        // Check batch-local Set first (catches duplicates within same INSERT)
+                        if (batchPkSet.has(encodedPk)) {
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        }
+                        // Then check database
+                        // eslint-disable-next-line no-await-in-loop
+                        const existing = await lsm.get(key);
+                        if (existing !== null) {
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        }
+                        batchPkSet.add(encodedPk);
+                    } else {
+                        encodedPk = randomUUID();
+                        key = buildRowKey(tableName, encodedPk, schemaName);
+                    }
+
+                    // Check UNIQUE constraints on secondary indexes
+                    // eslint-disable-next-line no-await-in-loop
+                    const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, tableName, null, schemaName);
+                    if (uniqueViolation.violated) {
+                        throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
+                    }
+
+                    primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
+
+                    // Build index entries for this row
+                    const rowIndexEntries = indexManager.buildInsertEntriesGrouped(row, encodedPk, table, tableName, schemaName);
+                    for (const [indexName, entries] of rowIndexEntries) {
+                        if (!allIndexEntries.has(indexName)) {
+                            allIndexEntries.set(indexName, []);
+                        }
+                        allIndexEntries.get(indexName).push(...entries);
+                    }
+                }
+
+                // Atomic write: primary table + all indexes
+                const lsmBatches = new Map();
+                lsmBatches.set('primary', primaryEntries);
+                for (const [indexName, entries] of allIndexEntries) {
+                    lsmBatches.set(indexName, entries);
+                }
+                await unifiedWal.multiLSMBatch(lsmBatches);
+                catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
+            });
+        }
+        const rowCount = rows.length;
+        return `{"status":"ok","command":"INSERT 0 ${rowCount}","rowCount":${rowCount}}\0`;
     } else if (ast.type === 'UPDATE_STATEMENT' || (boundNode && boundNode.type === 'BoundUpdate')) {
         const isBoundUpdate = boundNode && boundNode.type === 'BoundUpdate';
         if (isBoundUpdate) {

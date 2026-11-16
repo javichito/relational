@@ -12,8 +12,13 @@ export class QueryProxy {
      */
     static async execute(query, session, callback) {
         try {
-            if (session && !Array.isArray(session.searchPath)) {
-                session.searchPath = ['public'];
+            if (session) {
+                if (!Array.isArray(session.searchPath)) {
+                    session.searchPath = ['public'];
+                }
+                if (session.trackFailedTransaction === undefined) {
+                    session.trackFailedTransaction = true;
+                }
             }
 
             // Trim any trailing null bytes or whitespace just in case
@@ -21,6 +26,18 @@ export class QueryProxy {
             if (!query) {
                 // Empty query string behavior in postgres returns empty result
                 return callback(null, []);
+            }
+
+            // While a transaction is aborted, shortcut handlers (backslash commands and
+            // SELECT version()) must not bypass the 25P02 aborted-transaction rejection.
+            if (session?.transaction?.failed) {
+                if (query.startsWith('\\') || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
+                    const abortedErr = new ValidationError(
+                        'current transaction is aborted, commands ignored until end of transaction block'
+                    );
+                    abortedErr.sqlState = '25P02';
+                    throw abortedErr;
+                }
             }
 
             const introspectionResult = IntrospectionHandler.handle(query, session, getCatalogReader());
@@ -73,9 +90,6 @@ export class QueryProxy {
                     'DROP_TABLE_EXPRESSION': 'DROP TABLE',
                     'CREATE_INDEX_STATEMENT': 'CREATE INDEX',
                     'DROP_INDEX_STATEMENT': 'DROP INDEX',
-                    'INSERT_INTO_EXPRESSION': 'INSERT',
-                    'UPDATE_STATEMENT': 'UPDATE',
-                    'DELETE_STATEMENT': 'DELETE',
                     'CHECKPOINT_STATEMENT': 'CHECKPOINT',
                     'ANALYZE_STATEMENT': 'ANALYZE',
                     'EXPLAIN_STATEMENT': 'EXPLAIN',
@@ -84,14 +98,26 @@ export class QueryProxy {
                     'SHOW_TABLE_STATS_STATEMENT': 'SHOW',
                     'DESCRIBE_STATEMENT': 'DESCRIBE'
                 };
-                if (ast && ast.type) {
-                    result.command = COMMAND_TAGS[ast.type] || ast.type;
+                if (!result.command && ast && ast.type) {
+                    if (ast.type === 'INSERT_INTO_EXPRESSION') {
+                        result.command = `INSERT 0 ${result.rowCount ?? 0}`;
+                    } else if (ast.type === 'UPDATE_STATEMENT') {
+                        result.command = `UPDATE ${result.rowCount ?? 0}`;
+                    } else if (ast.type === 'DELETE_STATEMENT') {
+                        result.command = `DELETE ${result.rowCount ?? 0}`;
+                    } else {
+                        result.command = COMMAND_TAGS[ast.type] || ast.type;
+                    }
                 }
             }
 
             callback(null, result);
         } catch (e) {
             console.error('Error executing query via pgwire:', e);
+            // Parse/introspection errors before executeSql must still abort an active transaction
+            if (session && session.transaction) {
+                session.transaction.failed = true;
+            }
             let errorCode = 'XX000'; // internal_error
             if (e.sqlState) {
                 errorCode = e.sqlState;

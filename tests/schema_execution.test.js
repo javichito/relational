@@ -33,7 +33,7 @@ describe('Execution Engine Schema Integration Tests (Phase 5)', () => {
         executeSql = execMod.default;
         shutdown = execMod.shutdown;
 
-        session = { transaction: null, searchPath: ['public'] };
+        session = { transaction: null, searchPath: ['public'], trackFailedTransaction: true };
     });
 
     afterAll(async () => {
@@ -293,6 +293,12 @@ describe('Execution Engine Schema Integration Tests (Phase 5)', () => {
         await query('INSERT INTO tx_s1.items VALUES (4, 40);');
         await query('INSERT INTO tx_s2.items VALUES (1, 100);');
         await expect(query('CREATE INDEX idx_bad ON tx_s1.items (id);')).rejects.toThrow(/inside a transaction/);
+        // Once a statement fails inside a transaction, subsequent non-end commands are rejected (25P02)
+        await expect(query('DROP INDEX idx_tx_s1_val;')).rejects.toThrow(/current transaction is aborted/);
+        await query('ROLLBACK TRANSACTION;');
+
+        // Verify DROP INDEX inside a fresh transaction also triggers the transactional DDL guard
+        await query('BEGIN TRANSACTION;');
         await expect(query('DROP INDEX idx_tx_s1_val;')).rejects.toThrow(/inside a transaction/);
         await query('ROLLBACK TRANSACTION;');
 
