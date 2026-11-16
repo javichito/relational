@@ -1,0 +1,545 @@
+# Character Types Tests: TEXT, VARCHAR(n), CHAR(n), CHARACTER VARYING, CHARACTER, BPCHAR
+
+# TEXT type accepts strings
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'hello')
+
+query T
+SELECT name FROM t1
+----
+hello
+
+# TEXT type rejects non-string values
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement error
+INSERT INTO t1 VALUES (1, 123)
+
+# VARCHAR(n) accepts strings within limit
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code VARCHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'ABC')
+
+query T
+SELECT code FROM t1
+----
+ABC
+
+# VARCHAR(n) rejects strings exceeding limit
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code VARCHAR(5))
+
+statement error
+INSERT INTO t1 VALUES (1, 'ABCDEFGH')
+
+# VARCHAR(n) preserves spaces within length limit
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code VARCHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'ABC  ')
+
+query T
+SELECT code FROM t1
+----
+ABC  
+
+# CHAR(n) pads shorter strings with spaces
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'AB')
+
+query T
+SELECT code FROM t1
+----
+AB   
+
+# CHAR without length defaults to CHAR(1)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHAR)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'A')
+
+query T
+SELECT code FROM t1
+----
+A
+
+# CHAR(1) rejects multi-character strings
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHAR)
+
+statement error
+INSERT INTO t1 VALUES (1, 'AB')
+
+# CHAR(n) rejects strings exceeding limit (non-space chars)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHAR(3))
+
+statement error
+INSERT INTO t1 VALUES (1, 'ABCD')
+
+# CHARACTER VARYING is alias for VARCHAR
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name CHARACTER VARYING(10))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'hello')
+
+query T
+SELECT name FROM t1
+----
+hello
+
+# CHARACTER is alias for CHAR
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHARACTER(3))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'AB')
+
+query T
+SELECT code FROM t1
+----
+AB 
+
+# Length specifier exceeding 16KB is rejected
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement error
+CREATE TABLE t1 (id INTEGER, data VARCHAR(20000))
+
+# TEXT with NULL value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, NULL)
+
+query T
+SELECT name FROM t1
+----
+NULL
+
+# VARCHAR with NULL value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code VARCHAR(10))
+
+statement ok
+INSERT INTO t1 VALUES (1, NULL)
+
+query T
+SELECT code FROM t1
+----
+NULL
+
+# UPDATE with VARCHAR length validation
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code VARCHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'ABC')
+
+statement error
+UPDATE t1 SET code = 'ABCDEFGH' WHERE id = 1
+
+# UPDATE with CHAR padding
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'ABC')
+
+statement ok
+UPDATE t1 SET code = 'XY' WHERE id = 1
+
+query T
+SELECT code FROM t1
+----
+XY   
+
+# Comparison Tests
+
+# TEXT equality comparison
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, a TEXT, b TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'hello', 'hello')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'hello', 'world')
+
+query I
+SELECT id FROM t1 WHERE a = b
+----
+1
+
+# VARCHAR equality comparison
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, a VARCHAR(10), b VARCHAR(10))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'abc', 'abc')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'abc', 'xyz')
+
+query I
+SELECT id FROM t1 WHERE a = b
+----
+1
+
+# CHAR equality ignores trailing spaces (PostgreSQL semantics)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, a CHAR(5), b CHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'ab', 'ab')
+
+query I
+SELECT id FROM t1 WHERE a = b
+----
+1
+
+# CHAR with different input lengths compare equal after padding
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, a CHAR(5), b CHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'a', 'a  ')
+
+query B
+SELECT a = b FROM t1
+----
+true
+
+# VARCHAR trailing spaces ARE significant
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, a VARCHAR(10), b VARCHAR(10))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'abc', 'abc   ')
+
+query B
+SELECT a = b FROM t1
+----
+false
+
+# TEXT trailing spaces ARE significant
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, a TEXT, b TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'abc', 'abc   ')
+
+query B
+SELECT a = b FROM t1
+----
+false
+
+# Mixed CHAR and VARCHAR comparison (CHAR stores trailing spaces)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, c CHAR(5), v VARCHAR(10))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'abc', 'abc')
+
+query B
+SELECT c = v FROM t1
+----
+false
+
+# CHAR vs TEXT comparison (CHAR stores trailing spaces)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, c CHAR(5), t TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'abc', 'abc')
+
+query B
+SELECT c = t FROM t1
+----
+false
+
+# ORDER BY with TEXT
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'banana')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'apple')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'cherry')
+
+query T
+SELECT name FROM t1 ORDER BY name ASC
+----
+apple
+banana
+cherry
+
+# ORDER BY with CHAR
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHAR(3))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'ZZZ')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'AAA')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'MMM')
+
+query T
+SELECT code FROM t1 ORDER BY code ASC
+----
+AAA
+MMM
+ZZZ
+
+# GROUP BY with TEXT
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, category TEXT, amount INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'food', 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'food', 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 'drink', 5)
+
+query T
+SELECT category FROM t1 GROUP BY category ORDER BY category
+----
+drink
+food
+
+# Edge Cases
+
+# BPCHAR is alias for CHAR
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code BPCHAR(3))
+
+statement ok
+INSERT INTO t1 VALUES (1, 'AB')
+
+query T
+SELECT code FROM t1
+----
+AB 
+
+# Empty string in TEXT
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, '')
+
+query T
+SELECT name FROM t1
+----
+(empty)
+
+# Empty string in VARCHAR
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code VARCHAR(5))
+
+statement ok
+INSERT INTO t1 VALUES (1, '')
+
+query T
+SELECT code FROM t1
+----
+(empty)
+
+# Empty string in CHAR (pads to full length)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code CHAR(3))
+
+statement ok
+INSERT INTO t1 VALUES (1, '')
+
+query T
+SELECT code FROM t1
+----
+   
+
+# Less than comparison (engine currently restricts <, >, <= to numeric, boolean, and temporal types)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'apple')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'banana')
+
+statement error
+SELECT name FROM t1 WHERE name < 'banana'
+
+# Greater than comparison
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'apple')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'banana')
+
+statement error
+SELECT name FROM t1 WHERE name > 'apple'
+
+# Less than or equal comparison
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'apple')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'banana')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'cherry')
+
+statement error
+SELECT name FROM t1 WHERE name <= 'banana' ORDER BY name
+
+# Not equal comparison
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'apple')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'banana')
+
+query T
+SELECT name FROM t1 WHERE name <> 'apple'
+----
+banana
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

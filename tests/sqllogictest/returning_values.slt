@@ -1,0 +1,67 @@
+# Returning values and basic SELECT expressions without FROM
+
+# can select an integer
+query I
+SELECT 1
+----
+1
+
+# can select a larger integer
+query I
+SELECT 37
+----
+37
+
+# can select a negative integer
+query I
+SELECT -30
+----
+-30
+
+# treats negative 0 as 0
+query I
+SELECT -0
+----
+0
+
+# can select true
+query B
+SELECT TRUE
+----
+true
+
+# can select false
+query B
+SELECT FALSE
+----
+false
+
+# can select multiple items
+query IBI
+SELECT 1, FALSE, 3
+----
+1	false	3
+
+# can select no values
+statement ok
+SELECT;
+
+# errors when there is an unknown statement
+statement error
+BANANA 1
+
+# errors when unexpected characters after the statement
+statement error
+SELECT 123; extra
+
+# Naming columns
+
+# can give names to multiple columns with AS
+query II
+SELECT 1 AS col_1, 2 AS col_2
+----
+1	2
+
+# errors if name starts with a number
+statement error
+SELECT 1 AS 1a

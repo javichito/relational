@@ -1,0 +1,473 @@
+# Secondary Indexes: CREATE INDEX, DROP INDEX, UNIQUE, INCLUDE, composite, NULLs
+
+# can create and drop indexes
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT, email TEXT, dept TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 'alice@test.com', 'Eng')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 'bob@test.com', 'Sales')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Carol', 'carol@test.com', 'Eng')
+
+statement ok
+CREATE INDEX idx_name ON t1 (name)
+
+statement ok
+CREATE INDEX idx_email ON t1 (email)
+
+statement ok
+CREATE INDEX idx_dept ON t1 (dept) INCLUDE (name)
+
+statement ok
+CREATE INDEX idx_name_dept ON t1 (name, dept)
+
+statement ok
+CREATE UNIQUE INDEX idx_unique_email ON t1 (email)
+
+statement ok
+DROP INDEX idx_name
+
+statement ok
+DROP INDEX IF EXISTS idx_nonexistent
+
+statement ok
+DROP INDEX idx_email
+
+statement ok
+DROP INDEX idx_dept
+
+statement ok
+DROP INDEX idx_name_dept
+
+statement ok
+DROP INDEX idx_unique_email
+
+# index maintained on insert
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_cust
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, customer TEXT, amount INTEGER)
+
+statement ok
+CREATE INDEX idx_cust ON t1 (customer)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 200)
+
+statement ok
+COMMIT
+
+query T
+SELECT customer FROM t1 WHERE customer = 'Alice'
+----
+Alice
+
+# index maintained on update
+statement ok
+DROP INDEX IF EXISTS idx_cust
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_status
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, status TEXT)
+
+statement ok
+CREATE INDEX idx_status ON t1 (status)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'pending')
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE t1 SET status = 'delivered' WHERE id = 1
+
+statement ok
+COMMIT
+
+query T
+SELECT status FROM t1
+----
+delivered
+
+# index maintained on delete
+statement ok
+DROP INDEX IF EXISTS idx_status
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_del_name
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE INDEX idx_del_name ON t1 (name)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t1 WHERE id = 1
+
+statement ok
+COMMIT
+
+query T
+SELECT name FROM t1
+----
+Bob
+
+# index scan for equality query
+statement ok
+DROP INDEX IF EXISTS idx_del_name
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_category
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT, category TEXT, price INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Laptop', 'Electronics', 1000)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Phone', 'Electronics', 500)
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Desk', 'Furniture', 300)
+
+statement ok
+INSERT INTO t1 VALUES (4, 'Chair', 'Furniture', 150)
+
+statement ok
+INSERT INTO t1 VALUES (5, 'Tablet', 'Electronics', 400)
+
+statement ok
+CREATE INDEX idx_category ON t1 (category)
+
+query T rowsort
+SELECT name FROM t1 WHERE category = 'Electronics'
+----
+Laptop
+Phone
+Tablet
+
+# unique index rejects duplicate insert
+statement ok
+DROP INDEX IF EXISTS idx_category
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP INDEX IF EXISTS idx_email2
+
+statement ok
+CREATE TABLE t2 (id INTEGER PRIMARY KEY, email TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_email2 ON t2 (email)
+
+statement ok
+INSERT INTO t2 VALUES (1, 'alice@test.com')
+
+statement error
+INSERT INTO t2 VALUES (2, 'alice@test.com')
+
+# unique index rejects duplicate update
+statement ok
+DROP INDEX IF EXISTS idx_email2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP INDEX IF EXISTS idx_email3
+
+statement ok
+CREATE TABLE t3 (id INTEGER PRIMARY KEY, email TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_email3 ON t3 (email)
+
+statement ok
+INSERT INTO t3 VALUES (1, 'alice@test.com')
+
+statement ok
+INSERT INTO t3 VALUES (2, 'bob@test.com')
+
+statement error
+UPDATE t3 SET email = 'alice@test.com' WHERE id = 2
+
+# unique index allows update to same value
+statement ok
+DROP INDEX IF EXISTS idx_email3
+
+statement ok
+DROP TABLE IF EXISTS t4
+
+statement ok
+DROP INDEX IF EXISTS idx_email4
+
+statement ok
+CREATE TABLE t4 (id INTEGER PRIMARY KEY, email TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_email4 ON t4 (email)
+
+statement ok
+INSERT INTO t4 VALUES (1, 'alice@test.com')
+
+statement ok
+UPDATE t4 SET email = 'alice@test.com' WHERE id = 1
+
+# auto-commit insert maintains index
+statement ok
+DROP INDEX IF EXISTS idx_email4
+
+statement ok
+DROP TABLE IF EXISTS t5
+
+statement ok
+DROP INDEX IF EXISTS idx_name5
+
+statement ok
+CREATE TABLE t5 (id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE INDEX idx_name5 ON t5 (name)
+
+statement ok
+INSERT INTO t5 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t5 VALUES (2, 'Bob')
+
+query T
+SELECT name FROM t5 WHERE name = 'Alice'
+----
+Alice
+
+# auto-commit update maintains index
+statement ok
+DROP INDEX IF EXISTS idx_name5
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_status6
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, status TEXT)
+
+statement ok
+CREATE INDEX idx_status6 ON t1 (status)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'pending')
+
+statement ok
+UPDATE t1 SET status = 'done' WHERE id = 1
+
+query T
+SELECT status FROM t1 WHERE status = 'done'
+----
+done
+
+# auto-commit delete maintains index
+statement ok
+DROP INDEX IF EXISTS idx_status6
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP INDEX IF EXISTS idx_tag7
+
+statement ok
+CREATE TABLE t2 (id INTEGER PRIMARY KEY, tag TEXT)
+
+statement ok
+CREATE INDEX idx_tag7 ON t2 (tag)
+
+statement ok
+INSERT INTO t2 VALUES (1, 'alpha')
+
+statement ok
+INSERT INTO t2 VALUES (2, 'beta')
+
+statement ok
+DELETE FROM t2 WHERE id = 1
+
+query T
+SELECT tag FROM t2 WHERE tag = 'alpha'
+----
+
+# NULL values in indexed column
+statement ok
+DROP INDEX IF EXISTS idx_tag7
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP INDEX IF EXISTS idx_code8
+
+statement ok
+CREATE TABLE t3 (id INTEGER PRIMARY KEY, code TEXT)
+
+statement ok
+CREATE INDEX idx_code8 ON t3 (code)
+
+statement ok
+INSERT INTO t3 VALUES (1, 'ABC')
+
+statement ok
+INSERT INTO t3 VALUES (2, NULL)
+
+statement ok
+INSERT INTO t3 VALUES (3, 'DEF')
+
+query I
+SELECT id FROM t3 WHERE code = 'ABC'
+----
+1
+
+# UNIQUE index allows multiple NULLs
+statement ok
+DROP INDEX IF EXISTS idx_code8
+
+statement ok
+DROP TABLE IF EXISTS t4
+
+statement ok
+DROP INDEX IF EXISTS idx_email9
+
+statement ok
+CREATE TABLE t4 (id INTEGER PRIMARY KEY, email TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_email9 ON t4 (email)
+
+statement ok
+INSERT INTO t4 VALUES (1, NULL)
+
+statement ok
+INSERT INTO t4 VALUES (2, NULL)
+
+query I rowsort
+SELECT id FROM t4
+----
+1
+2
+
+# composite UNIQUE index rejects duplicate combination
+statement ok
+DROP INDEX IF EXISTS idx_email9
+
+statement ok
+DROP TABLE IF EXISTS t5
+
+statement ok
+DROP INDEX IF EXISTS idx_name10
+
+statement ok
+CREATE TABLE t5 (id INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_name10 ON t5 (first_name, last_name)
+
+statement ok
+INSERT INTO t5 VALUES (1, 'John', 'Doe')
+
+statement ok
+INSERT INTO t5 VALUES (2, 'John', 'Smith')
+
+statement error
+INSERT INTO t5 VALUES (3, 'John', 'Doe')
+
+# composite UNIQUE index allows same first column different second
+statement ok
+DROP INDEX IF EXISTS idx_name10
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_name11
+
+statement ok
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_name11 ON t1 (first_name, last_name)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'John', 'Doe')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'John', 'Smith')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Jane', 'Doe')
+
+query TT rowsort
+SELECT first_name, last_name FROM t1
+----
+Jane	Doe
+John	Doe
+John	Smith
+
+# Cleanup
+statement ok
+DROP INDEX IF EXISTS idx_name11
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS t4
+
+statement ok
+DROP TABLE IF EXISTS t5

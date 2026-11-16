@@ -1,0 +1,469 @@
+# Mathematical, logical, comparison, function, numeric, precedence, and BETWEEN expressions
+
+# Mathematical operators
+
+query I
+SELECT 1 + 2
+----
+3
+
+query I
+SELECT 4 - 2
+----
+2
+
+query I
+SELECT 3 * 2
+----
+6
+
+query I
+SELECT 10 / 3
+----
+3
+
+query I
+SELECT 1 + (2 + 3)
+----
+6
+
+query I
+SELECT (2 * 3) - 1
+----
+5
+
+query I
+SELECT (1)
+----
+1
+
+query I
+SELECT (1 + 2)
+----
+3
+
+query I
+SELECT ((2 * 2))
+----
+4
+
+query I
+SELECT -(2)
+----
+-2
+
+query I
+SELECT -(2 + 2)
+----
+-4
+
+# Logical operators
+
+query B
+SELECT NOT TRUE
+----
+false
+
+query B
+SELECT NOT false
+----
+true
+
+query B
+SELECT true AND TRUE
+----
+true
+
+query B
+SELECT TRUE AND false
+----
+false
+
+query B
+SELECT TRUE OR false
+----
+true
+
+query B
+SELECT false OR false
+----
+false
+
+query B
+SELECT (NOT true) OR ((true AND false) OR TRUE)
+----
+true
+
+# Comparisons
+
+query B
+SELECT 1 < 2
+----
+true
+
+query B
+SELECT 1 < 1
+----
+false
+
+query B
+SELECT 2 > 1
+----
+true
+
+query B
+SELECT 2 > 2
+----
+false
+
+query B
+SELECT 1 <= 1
+----
+true
+
+query B
+SELECT 1 <= 0
+----
+false
+
+query B
+SELECT 2 >= 2
+----
+true
+
+query B
+SELECT 2 >= 3
+----
+false
+
+query B
+SELECT TRUE > false
+----
+true
+
+query B
+SELECT TRUE < FALSE
+----
+false
+
+query B
+SELECT false <= true
+----
+true
+
+query B
+SELECT TRUE <= false
+----
+false
+
+query B
+SELECT 0 = 0
+----
+true
+
+query B
+SELECT 0 = 234
+----
+false
+
+query B
+SELECT true = TRUE
+----
+true
+
+query B
+SELECT false = false
+----
+true
+
+query B
+SELECT TRUE = false
+----
+false
+
+query B
+SELECT 0 <> 0
+----
+false
+
+query B
+SELECT 0 <> 234
+----
+true
+
+query B
+SELECT true <> TRUE
+----
+false
+
+query B
+SELECT false <> false
+----
+false
+
+query B
+SELECT TRUE <> false
+----
+true
+
+# Using expressions with tables
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(7, 6)
+
+query I
+SELECT a * b FROM t1
+----
+42
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES(10 * 5)
+
+query I
+SELECT a FROM t1
+----
+50
+
+# Error handling expressions
+
+statement error
+SELECT (1 * 2
+
+statement error
+SELECT 1 * 2)
+
+statement error
+SELECT 1 * / 2
+
+# Functions
+
+query I
+SELECT ABS(1)
+----
+1
+
+query I
+SELECT ABS(-1)
+----
+1
+
+query I
+SELECT MOD(10, 3)
+----
+1
+
+query I
+SELECT ABS(1 - 10)
+----
+9
+
+query I
+SELECT MOD(5, 3) * 2
+----
+4
+
+statement error
+SELECT ABS(1
+
+statement error
+SELECT ABS 1)
+
+statement error
+SELECT MOD(1 2)
+
+statement error
+SELECT MOD 1, 2
+
+statement error
+SELECT *(1, 2)
+
+# NUMERIC expressions
+
+query R
+SELECT 0.1 + 0.2
+----
+0.3
+
+query R
+SELECT 1.0 - 0.9
+----
+0.1
+
+query R
+SELECT 0.1 * 0.1
+----
+0.01
+
+query R
+SELECT 1.0 / 4.0
+----
+0.25
+
+query R
+SELECT 1 / 0.5
+----
+2
+
+query R
+SELECT -(3.14)
+----
+-3.14
+
+query R
+SELECT 1 + 0.5
+----
+1.5
+
+query B
+SELECT 2 = 2.0
+----
+true
+
+query R
+SELECT ABS(-1.5)
+----
+1.5
+
+query R
+SELECT MOD(5.5, 2)
+----
+1.5
+
+# Operator Precedence
+
+query I
+SELECT 1 + 2 * 3
+----
+7
+
+query I
+SELECT 10 - 3 + 2
+----
+9
+
+query I
+SELECT -2 * 3
+----
+-6
+
+query I
+SELECT (1 + 2) * 3
+----
+9
+
+# Boolean Precedence
+
+# AND binds tighter than OR
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, a INTEGER, b INTEGER, c INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 20, 999)
+
+statement ok
+INSERT INTO t1 VALUES (2, 25, 5, 5)
+
+statement ok
+INSERT INTO t1 VALUES (3, 15, 15, 15)
+
+query I
+SELECT id FROM t1 WHERE a < b OR a = b AND b = c ORDER BY id
+----
+1
+3
+
+# NOT binds tighter than AND
+query B
+SELECT NOT FALSE AND FALSE
+----
+false
+
+# NOT NOT is supported
+query B
+SELECT NOT NOT TRUE
+----
+true
+
+# NOT NOT FALSE evaluates correctly
+query B
+SELECT NOT NOT FALSE
+----
+false
+
+# BETWEEN
+
+# BETWEEN is inclusive on both ends
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 5)
+
+statement ok
+INSERT INTO t1 VALUES (2, 10)
+
+statement ok
+INSERT INTO t1 VALUES (3, 15)
+
+statement ok
+INSERT INTO t1 VALUES (4, 20)
+
+query I
+SELECT id FROM t1 WHERE val BETWEEN 10 AND 15 ORDER BY id
+----
+2
+3
+
+# NOT BETWEEN excludes the range
+query I
+SELECT id FROM t1 WHERE val NOT BETWEEN 10 AND 15 ORDER BY id
+----
+1
+4
+
+# BETWEEN with expressions as bounds
+query I
+SELECT id FROM t1 WHERE val BETWEEN 5 + 5 AND 20 - 5 ORDER BY id
+----
+2
+3
+
+# BETWEEN with NULL returns no rows
+query I
+SELECT id FROM t1 WHERE val BETWEEN NULL AND 15 ORDER BY id
+----
+
+# BETWEEN with incompatible types raises error
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 5)
+
+statement error
+SELECT id FROM t1 WHERE val BETWEEN 'a' AND 'z'
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

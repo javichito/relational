@@ -30373,3 +30373,196 @@ SELECT x46,x59,x60,x24,x5,x28,x17,x19,x36,x51,x30,x25,x48,x31,x63,x7,x20,x10,x27
    AND b12=a48
    AND a15=b10
    AND a22=b11
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS t4
+
+statement ok
+DROP TABLE IF EXISTS t5
+
+statement ok
+DROP TABLE IF EXISTS t6
+
+statement ok
+DROP TABLE IF EXISTS t7
+
+statement ok
+DROP TABLE IF EXISTS t8
+
+statement ok
+DROP TABLE IF EXISTS t9
+
+statement ok
+DROP TABLE IF EXISTS t10
+
+statement ok
+DROP TABLE IF EXISTS t11
+
+statement ok
+DROP TABLE IF EXISTS t12
+
+statement ok
+DROP TABLE IF EXISTS t13
+
+statement ok
+DROP TABLE IF EXISTS t14
+
+statement ok
+DROP TABLE IF EXISTS t15
+
+statement ok
+DROP TABLE IF EXISTS t16
+
+statement ok
+DROP TABLE IF EXISTS t17
+
+statement ok
+DROP TABLE IF EXISTS t18
+
+statement ok
+DROP TABLE IF EXISTS t19
+
+statement ok
+DROP TABLE IF EXISTS t20
+
+statement ok
+DROP TABLE IF EXISTS t21
+
+statement ok
+DROP TABLE IF EXISTS t22
+
+statement ok
+DROP TABLE IF EXISTS t23
+
+statement ok
+DROP TABLE IF EXISTS t24
+
+statement ok
+DROP TABLE IF EXISTS t25
+
+statement ok
+DROP TABLE IF EXISTS t26
+
+statement ok
+DROP TABLE IF EXISTS t27
+
+statement ok
+DROP TABLE IF EXISTS t28
+
+statement ok
+DROP TABLE IF EXISTS t29
+
+statement ok
+DROP TABLE IF EXISTS t30
+
+statement ok
+DROP TABLE IF EXISTS t31
+
+statement ok
+DROP TABLE IF EXISTS t32
+
+statement ok
+DROP TABLE IF EXISTS t33
+
+statement ok
+DROP TABLE IF EXISTS t34
+
+statement ok
+DROP TABLE IF EXISTS t35
+
+statement ok
+DROP TABLE IF EXISTS t36
+
+statement ok
+DROP TABLE IF EXISTS t37
+
+statement ok
+DROP TABLE IF EXISTS t38
+
+statement ok
+DROP TABLE IF EXISTS t39
+
+statement ok
+DROP TABLE IF EXISTS t40
+
+statement ok
+DROP TABLE IF EXISTS t41
+
+statement ok
+DROP TABLE IF EXISTS t42
+
+statement ok
+DROP TABLE IF EXISTS t43
+
+statement ok
+DROP TABLE IF EXISTS t44
+
+statement ok
+DROP TABLE IF EXISTS t45
+
+statement ok
+DROP TABLE IF EXISTS t46
+
+statement ok
+DROP TABLE IF EXISTS t47
+
+statement ok
+DROP TABLE IF EXISTS t48
+
+statement ok
+DROP TABLE IF EXISTS t49
+
+statement ok
+DROP TABLE IF EXISTS t50
+
+statement ok
+DROP TABLE IF EXISTS t51
+
+statement ok
+DROP TABLE IF EXISTS t52
+
+statement ok
+DROP TABLE IF EXISTS t53
+
+statement ok
+DROP TABLE IF EXISTS t54
+
+statement ok
+DROP TABLE IF EXISTS t55
+
+statement ok
+DROP TABLE IF EXISTS t56
+
+statement ok
+DROP TABLE IF EXISTS t57
+
+statement ok
+DROP TABLE IF EXISTS t58
+
+statement ok
+DROP TABLE IF EXISTS t59
+
+statement ok
+DROP TABLE IF EXISTS t60
+
+statement ok
+DROP TABLE IF EXISTS t61
+
+statement ok
+DROP TABLE IF EXISTS t62
+
+statement ok
+DROP TABLE IF EXISTS t63
+
+statement ok
+DROP TABLE IF EXISTS t64
+

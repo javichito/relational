@@ -1,0 +1,1147 @@
+# Subqueries: scalar, EXISTS/NOT EXISTS, IN/NOT IN, correlated, nested, ANY/SOME, ALL
+
+# Scalar subqueries
+
+query I
+SELECT (SELECT 1)
+----
+1
+
+query I
+SELECT (SELECT 2) + 3
+----
+5
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+query I
+SELECT (SELECT MAX(val) FROM t1)
+----
+30
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+query I
+SELECT (SELECT id FROM t1)
+----
+NULL
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement error
+SELECT (SELECT id FROM t1)
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement error
+SELECT (SELECT id, val FROM t1)
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (100)
+
+statement ok
+INSERT INTO t2 VALUES (200)
+
+statement ok
+INSERT INTO t2 VALUES (300)
+
+query II
+SELECT id, (SELECT COUNT(*) FROM t2) FROM t1 ORDER BY id
+----
+1	3
+2	3
+
+# EXISTS subqueries
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+query B
+SELECT EXISTS (SELECT 1 FROM t1)
+----
+true
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+query B
+SELECT EXISTS (SELECT 1 FROM t1)
+----
+false
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+CREATE TABLE t2 (ref_id INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1)
+
+statement ok
+INSERT INTO t2 VALUES (3)
+
+query I
+SELECT id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.ref_id = t1.id) ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.ref_id = t1.id) ORDER BY id
+----
+2
+
+# IN subquery
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (30)
+
+query I
+SELECT id FROM t1 WHERE val IN (SELECT x FROM t2) ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM t1 WHERE val NOT IN (SELECT x FROM t2) ORDER BY id
+----
+2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+query I
+SELECT id FROM t1 WHERE id IN (SELECT x FROM t2) ORDER BY id
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+CREATE TABLE t2 (a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1, 2)
+
+statement error
+SELECT id FROM t1 WHERE val IN (SELECT a, b FROM t2)
+
+# NULL semantics
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+query I
+SELECT id FROM t1 WHERE NULL IN (SELECT id FROM t1)
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1)
+
+statement ok
+INSERT INTO t2 VALUES (NULL)
+
+query I
+SELECT id FROM t1 WHERE id NOT IN (SELECT x FROM t2) ORDER BY id
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (NULL)
+
+query I
+SELECT id FROM t1 WHERE EXISTS (SELECT x FROM t2)
+----
+1
+
+# Correlated scalar subqueries
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+CREATE TABLE t2 (ref_id INTEGER, label TEXT)
+
+statement ok
+INSERT INTO t2 VALUES (1, 'alpha')
+
+statement ok
+INSERT INTO t2 VALUES (2, 'beta')
+
+statement ok
+INSERT INTO t2 VALUES (3, 'gamma')
+
+query IT
+SELECT id, (SELECT label FROM t2 WHERE t2.ref_id = t1.id) FROM t1 ORDER BY id
+----
+1	alpha
+2	beta
+3	gamma
+
+# Subqueries in different clauses
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (30)
+
+query I
+SELECT id FROM t1 WHERE val IN (SELECT x FROM t2) AND id > 1 ORDER BY id
+----
+3
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+query I
+SELECT id FROM t1 WHERE val IN (SELECT x FROM t2) OR id = 3 ORDER BY id
+----
+1
+3
+
+# Data type variety and nested subqueries
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie')
+
+statement ok
+CREATE TABLE t2 (allowed TEXT)
+
+statement ok
+INSERT INTO t2 VALUES ('Alice')
+
+statement ok
+INSERT INTO t2 VALUES ('Charlie')
+
+query I
+SELECT id FROM t1 WHERE name IN (SELECT allowed FROM t2) ORDER BY id
+----
+1
+3
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement ok
+INSERT INTO t1 VALUES (3)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+query I
+SELECT id FROM t1 WHERE id NOT IN (SELECT x FROM t2) ORDER BY id
+----
+1
+2
+3
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement ok
+INSERT INTO t1 VALUES (3)
+
+statement ok
+CREATE TABLE t2 (ref_id INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1)
+
+statement ok
+INSERT INTO t2 VALUES (2)
+
+statement ok
+CREATE TABLE t3 (ref_id INTEGER)
+
+statement ok
+INSERT INTO t3 VALUES (1)
+
+query I
+SELECT id FROM t1 WHERE id IN (SELECT ref_id FROM t2 WHERE ref_id IN (SELECT ref_id FROM t3)) ORDER BY id
+----
+1
+
+query I
+SELECT (SELECT (SELECT 42))
+----
+42
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (7)
+
+statement ok
+INSERT INTO t1 VALUES (8)
+
+query II
+SELECT id, (SELECT t1.id) FROM t1 ORDER BY id
+----
+7	7
+8	8
+
+# Subquery binder validation
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement error
+SELECT id FROM t1 WHERE id IN (SELECT id FROM t1 WHERE id)
+
+statement error
+SELECT id FROM t1 WHERE id IN (SELECT id FROM t1 WHERE COUNT(*) > 0)
+
+# ANY / SOME subqueries
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (30)
+
+query I
+SELECT id FROM t1 WHERE val = ANY (SELECT x FROM t2) ORDER BY id
+----
+1
+3
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 5)
+
+statement ok
+INSERT INTO t1 VALUES (2, 15)
+
+statement ok
+INSERT INTO t1 VALUES (3, 25)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (20)
+
+query I
+SELECT id FROM t1 WHERE val > ANY (SELECT x FROM t2) ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM t1 WHERE val < ANY (SELECT x FROM t2) ORDER BY id
+----
+1
+2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 15)
+
+statement ok
+INSERT INTO t1 VALUES (3, 25)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (15)
+
+statement ok
+INSERT INTO t2 VALUES (25)
+
+query I
+SELECT id FROM t1 WHERE val >= ANY (SELECT x FROM t2) ORDER BY id
+----
+2
+3
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (20)
+
+query I
+SELECT id FROM t1 WHERE val <= ANY (SELECT x FROM t2) ORDER BY id
+----
+1
+2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+query I
+SELECT id FROM t1 WHERE val <> ANY (SELECT x FROM t2) ORDER BY id
+----
+2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (30)
+
+query I
+SELECT id FROM t1 WHERE val = SOME (SELECT x FROM t2) ORDER BY id
+----
+1
+3
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+query I
+SELECT id FROM t1 WHERE id = ANY (SELECT x FROM t2)
+----
+
+query I
+SELECT id FROM t1 WHERE NULL = ANY (SELECT id FROM t1)
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (5)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (NULL)
+
+query I
+SELECT id FROM t1 WHERE id = ANY (SELECT x FROM t2)
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (10)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (NULL)
+
+query I
+SELECT id FROM t1 WHERE id = ANY (SELECT x FROM t2)
+----
+10
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+CREATE TABLE t2 (a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1, 2)
+
+statement error
+SELECT id FROM t1 WHERE id = ANY (SELECT a, b FROM t2)
+
+# ALL subqueries
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+query I
+SELECT id FROM t1 WHERE val = ALL (SELECT x FROM t2) ORDER BY id
+----
+1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 5)
+
+statement ok
+INSERT INTO t1 VALUES (2, 15)
+
+statement ok
+INSERT INTO t1 VALUES (3, 25)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (20)
+
+query I
+SELECT id FROM t1 WHERE val > ALL (SELECT x FROM t2) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM t1 WHERE val < ALL (SELECT x FROM t2) ORDER BY id
+----
+1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 15)
+
+statement ok
+INSERT INTO t1 VALUES (3, 25)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (25)
+
+query I
+SELECT id FROM t1 WHERE val >= ALL (SELECT x FROM t2) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM t1 WHERE val <= ALL (SELECT x FROM t2) ORDER BY id
+----
+1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (30)
+
+query I
+SELECT id FROM t1 WHERE val <> ALL (SELECT x FROM t2) ORDER BY id
+----
+2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+query I
+SELECT id FROM t1 WHERE id > ALL (SELECT x FROM t2) ORDER BY id
+----
+1
+2
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+query I
+SELECT id FROM t1 WHERE NULL = ALL (SELECT id FROM t1)
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (25)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (NULL)
+
+query I
+SELECT id FROM t1 WHERE id > ALL (SELECT x FROM t2)
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (5)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (10)
+
+statement ok
+INSERT INTO t2 VALUES (NULL)
+
+query I
+SELECT id FROM t1 WHERE id > ALL (SELECT x FROM t2)
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+CREATE TABLE t2 (a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1, 2)
+
+statement error
+SELECT id FROM t1 WHERE id = ALL (SELECT a, b FROM t2)
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie')
+
+statement ok
+CREATE TABLE t2 (allowed TEXT)
+
+statement ok
+INSERT INTO t2 VALUES ('Alice')
+
+statement ok
+INSERT INTO t2 VALUES ('Charlie')
+
+query I
+SELECT id FROM t1 WHERE name = ANY (SELECT allowed FROM t2) ORDER BY id
+----
+1
+3
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement ok
+INSERT INTO t1 VALUES (2)
+
+statement ok
+CREATE TABLE t2 (x INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1)
+
+statement error
+SELECT id FROM t1 WHERE SUM(id) = ANY (SELECT x FROM t2)
+
+statement error
+SELECT id FROM t1 WHERE SUM(id) = ALL (SELECT x FROM t2)
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3

@@ -1,0 +1,86 @@
+# NUMERIC/DECIMAL Type Support: Precision and Edge Cases
+
+# can handle very large decimal
+query R
+SELECT 999999999999999999.123456789
+----
+999999999999999999.123456789
+
+# can handle very small decimal
+query R
+SELECT 0.000000000000000001
+----
+1E-18
+
+# large number arithmetic preserves precision
+query R
+SELECT 123456789012345678.9 + 0.1
+----
+123456789012345679
+
+# small number arithmetic preserves precision
+query R
+SELECT 0.0000000001 * 10
+----
+1E-9
+
+# exact division result
+query R
+SELECT 1.0 / 3.0
+----
+0.33333333333333333333
+
+# precision preserved after INSERT and SELECT
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val NUMERIC)
+
+statement ok
+INSERT INTO t1 VALUES(123456789.123456789)
+
+query R
+SELECT val FROM t1
+----
+123456789.123456789
+
+# small precision preserved after storage
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val NUMERIC)
+
+statement ok
+INSERT INTO t1 VALUES(0.000000000000000001)
+
+query R
+SELECT val FROM t1
+----
+1E-18
+
+# can store and retrieve negative decimals
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val NUMERIC)
+
+statement ok
+INSERT INTO t1 VALUES(-987654321.123456789)
+
+query R
+SELECT val FROM t1
+----
+-987654321.123456789
+
+# very small values use scientific notation output
+query R
+SELECT 0.000000000000000000000000000001
+----
+1E-30
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

@@ -1,0 +1,230 @@
+# UPDATE statements: WHERE, expressions, FROM join, RETURNING, and NUMERIC
+
+# can update a single column with WHERE clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 30, 'alice@example.com')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 25, 'bob@example.com')
+
+statement ok
+UPDATE t1 SET age = 31 WHERE id = 1
+
+query ITIT
+SELECT id, name, age, email FROM t1 WHERE id = 1
+----
+1	Alice	31	alice@example.com
+
+# can update multiple columns with WHERE clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 25, 'bob@example.com')
+
+statement ok
+UPDATE t1 SET age = 26, name = 'Robert' WHERE id = 2
+
+query ITIT
+SELECT id, name, age, email FROM t1 WHERE id = 2
+----
+2	Robert	26	bob@example.com
+
+# can update with expression
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie', 35, 'charlie@example.com')
+
+statement ok
+UPDATE t1 SET age = age + 1 WHERE id = 3
+
+query II
+SELECT id, age FROM t1 WHERE id = 3
+----
+3	36
+
+# can update all rows without WHERE clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 30, 'alice@example.com')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 25, 'bob@example.com')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie', 35, 'charlie@example.com')
+
+statement ok
+UPDATE t1 SET email = 'updated@example.com'
+
+query T
+SELECT email FROM t1 ORDER BY id ASC
+----
+updated@example.com
+updated@example.com
+updated@example.com
+
+# can update with FROM clause join
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 31, 'alice@example.com')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Robert', 26, 'bob@example.com')
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie', 36, 'charlie@example.com')
+
+statement ok
+CREATE TABLE t2 (user_id INTEGER, amount INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1, 100)
+
+statement ok
+INSERT INTO t2 VALUES (3, 200)
+
+statement ok
+UPDATE t1 SET age = age + amount FROM t2 WHERE t1.id = t2.user_id
+
+query II
+SELECT id, age FROM t1 ORDER BY id ASC
+----
+1	131
+2	26
+3	236
+
+# can use RETURNING clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 131, 'updated@example.com')
+
+query IT
+UPDATE t1 SET name = 'Alice_Ret' WHERE id = 1 RETURNING id, name
+----
+1	Alice_Ret
+
+# can use RETURNING with expressions and aliases
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Robert', 26, 'updated@example.com')
+
+query IIT
+UPDATE t1 SET age = age + 1 WHERE id = 2 RETURNING id, age AS new_age, name
+----
+2	27	Robert
+
+# returns no rows when update matches nothing
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER, email TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 30, 'alice@example.com')
+
+statement ok
+UPDATE t1 SET name = 'Ghost' WHERE id = 999
+
+query ITIT
+SELECT id, name, age, email FROM t1 WHERE id = 999
+----
+
+# updating multiple rows with RETURNING should have unique column names
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10), (2, 20)
+
+query I rowsort
+UPDATE t1 SET val = val + 1 RETURNING val
+----
+11
+21
+
+# UPDATE with NUMERIC
+
+# can update NUMERIC column with decimal value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, price NUMERIC)
+
+statement ok
+INSERT INTO t1 VALUES(1, 10.00)
+
+statement ok
+UPDATE t1 SET price = 15.99 WHERE id = 1
+
+query R
+SELECT price FROM t1
+----
+15.99
+
+# can update NUMERIC column with expression
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, price NUMERIC)
+
+statement ok
+INSERT INTO t1 VALUES(1, 10.00)
+
+statement ok
+UPDATE t1 SET price = price * 1.1 WHERE id = 1
+
+query R
+SELECT price FROM t1
+----
+11
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2

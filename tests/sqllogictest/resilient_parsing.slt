@@ -1,0 +1,126 @@
+# Resilient parsing: whitespace, case insensitivity, unexpected tokens, keywords
+
+# Whitespace
+
+# allows extra whitespace
+query II
+  SELECT   2 , 3
+----
+2	3
+
+# allows newlines
+query III
+SELECT
+1,
+6,
+3
+----
+1	6	3
+
+# allows whitespace in create and insert statements
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (
+    a INTEGER,
+    b INTEGER
+)
+
+statement ok
+INSERT   INTO t1 VALUES
+  (
+    1,  2
+  )
+
+query II
+SELECT a, b FROM t1
+----
+1	2
+
+# requires whitespace between keywords and literals
+statement error
+SELECTa FROM t1
+
+# Unexpected values
+
+# errors when unexpected symbols in a query
+statement error
+SELECT @, $, %, &
+
+# Case insensitivity
+
+# allows keywords and literals to be lower case
+query BB
+select true, false as wrong
+----
+true	false
+
+# can write keywords in mixed case
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CreaTe tabLe t1(a Integer)
+
+statement ok
+inserT INTo t1 Values(6)
+
+query I
+SeLeCt a from t1
+----
+6
+
+# Mixing keywords and literals
+
+# does not allow keywords to be used as table names
+statement error
+CREATE TABLE from(a INTEGER)
+
+# does not allow keywords to be used as columns names
+statement ok
+DROP TABLE IF EXISTS x
+
+statement error
+CREATE TABLE x(AS INTEGER)
+
+# does not allow the keyword 'into' to be used as a table name
+statement error
+CREATE TABLE into(INTO INTEGER)
+
+# allows columns and aliases to start with keywords
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(from_count INTEGER, a INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 2)
+
+query II
+SELECT from_count, a AS from_number FROM t1
+----
+1	2
+
+# allows columns and aliases to start with the names of booleans
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER, falseness BOOLEAN)
+
+statement ok
+INSERT INTO t1 VALUES (1, TRUE)
+
+query IB
+SELECT a AS true_count, falseness FROM t1
+----
+1	true
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS x

@@ -1,0 +1,481 @@
+# Constraints: PRIMARY KEY and NOT NULL validation, updates, and transactions
+
+# Primary Key Constraints
+
+# can create table with primary key
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+# can insert into table with primary key
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+query IT
+SELECT * FROM t1
+----
+1	Alice
+
+# can lookup by primary key value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (42, 'Bob')
+
+query T
+SELECT name FROM t1 WHERE id = 42
+----
+Bob
+
+# rejects duplicate primary key values
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO t1 VALUES (1)
+
+statement error
+INSERT INTO t1 VALUES (1)
+
+# rejects duplicate PKs in multi-row INSERT
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement error
+INSERT INTO t1 VALUES (1, 'Alice'), (1, 'Bob')
+
+# allows NULL in non-PK columns
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, NULL)
+
+query IT
+SELECT * FROM t1
+----
+1	NULL
+
+# tables without PK still work with internal auto-generated keys
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(message TEXT)
+
+statement ok
+INSERT INTO t1 VALUES ('hello')
+
+statement ok
+INSERT INTO t1 VALUES ('world')
+
+query T rowsort
+SELECT message FROM t1
+----
+hello
+world
+
+# rejects NULL in primary key column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY)
+
+statement error
+INSERT INTO t1 VALUES (NULL)
+
+# primary key works with text type
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(code TEXT PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES ('US', 'United States')
+
+statement ok
+INSERT INTO t1 VALUES ('UK', 'United Kingdom')
+
+query TT rowsort
+SELECT * FROM t1
+----
+UK	United Kingdom
+US	United States
+
+# rejects multiple primary keys in create table
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement error
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY)
+
+# rejects unsupported type as primary key
+statement error
+CREATE TABLE t1(active BOOLEAN PRIMARY KEY)
+
+# Security: Delimiter and Length Tests
+
+# primary key with colon character works safely
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id TEXT PRIMARY KEY, data TEXT)
+
+statement ok
+INSERT INTO t1 VALUES ('key:with:colons', 'value')
+
+query T
+SELECT data FROM t1
+----
+value
+
+# primary key with special characters works safely
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id TEXT PRIMARY KEY, data TEXT)
+
+statement ok
+INSERT INTO t1 VALUES ('a/b/../c', 'path-like')
+
+query T
+SELECT data FROM t1
+----
+path-like
+
+# integer PKs maintain correct ordering for range scans
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (10, 'ten')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'two')
+
+statement ok
+INSERT INTO t1 VALUES (1, 'one')
+
+statement ok
+INSERT INTO t1 VALUES (100, 'hundred')
+
+query T
+SELECT val FROM t1 ORDER BY id
+----
+one
+two
+ten
+hundred
+
+# negative integer PKs order correctly
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (-5, 'neg five')
+
+statement ok
+INSERT INTO t1 VALUES (0, 'zero')
+
+statement ok
+INSERT INTO t1 VALUES (5, 'five')
+
+statement ok
+INSERT INTO t1 VALUES (-100, 'neg hundred')
+
+query T
+SELECT val FROM t1 ORDER BY id
+----
+neg hundred
+neg five
+zero
+five
+
+# Primary Key Updates
+
+# can update PK value successfully
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+UPDATE t1 SET id = 2 WHERE id = 1
+
+query IT
+SELECT * FROM t1
+----
+2	Alice
+
+# PK update rejects duplicate new value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement error
+UPDATE t1 SET id = 2 WHERE id = 1
+
+# PK update rejects NULL
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement error
+UPDATE t1 SET id = NULL WHERE id = 1
+
+# batch UPDATE to same PK value is rejected
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement error
+UPDATE t1 SET id = 99
+
+# Transaction-Time PK Validation
+
+# duplicate PK within same transaction is rejected immediately
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement error
+INSERT INTO t1 VALUES (1, 'Bob')
+
+# Roll back aborted transaction before continuing
+statement ok
+ROLLBACK
+
+# transaction INSERT conflicts with existing data
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+BEGIN
+
+statement error
+INSERT INTO t1 VALUES (1, 'Conflict')
+
+# Roll back aborted transaction before continuing
+statement ok
+ROLLBACK
+
+# transaction commits successfully with unique PKs
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement ok
+COMMIT
+
+query IT
+SELECT * FROM t1 ORDER BY id
+----
+1	Alice
+2	Bob
+
+# NOT NULL Constraints
+
+# can create table with NOT NULL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL)
+
+# rejects NULL on INSERT for NOT NULL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL)
+
+statement error
+INSERT INTO t1 VALUES (1, NULL)
+
+# rejects NULL on UPDATE for NOT NULL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement error
+UPDATE t1 SET name = NULL WHERE id = 1
+
+# allows NULL in non-constrained columns
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL, bio TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', NULL)
+
+query ITT
+SELECT * FROM t1
+----
+1	Alice	NULL
+
+# NOT NULL with PRIMARY KEY combination works
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+query IT
+SELECT * FROM t1
+----
+1	Alice
+
+# NOT NULL before PRIMARY KEY ordering works
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER NOT NULL PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Test')
+
+query IT
+SELECT * FROM t1
+----
+1	Test
+
+# multiple NOT NULL columns work
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 'alice@example.com')
+
+query ITT
+SELECT * FROM t1
+----
+1	Alice	alice@example.com
+
+# NOT NULL with DEFAULT on UPDATE still rejects NULL
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, name TEXT NOT NULL)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement error
+UPDATE t1 SET name = DEFAULT WHERE id = 1
+
+# rejects INSERT with missing NOT NULL column value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a INTEGER, b TEXT NOT NULL)
+
+statement error
+INSERT INTO t1 VALUES (1)
+
+# rejects duplicate NOT NULL constraint
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement error
+CREATE TABLE t1(id INTEGER NOT NULL NOT NULL)
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

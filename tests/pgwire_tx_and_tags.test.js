@@ -417,7 +417,7 @@ describe('PgWire Failed Transaction State (#142) and DML Command Tags (#130) [In
         expect(legacySession.transaction).toBeNull();
         expect((await runLegacy('SHOW application_name;')).rows).toEqual([['legacy_ok']]);
 
-        // Subsequent DDL without ROLLBACK must succeed (matching rgsql 23_constraints.sql)
+        // Subsequent DDL without ROLLBACK must succeed (matching constraints.slt)
         await runLegacy('DROP TABLE legacy_t;');
         await runLegacy('CREATE TABLE legacy_t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);');
         await runLegacy("INSERT INTO legacy_t VALUES (1, 'Seed');");

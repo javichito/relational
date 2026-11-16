@@ -1,0 +1,287 @@
+# DELETE statements: WHERE, USING, RETURNING, transactions, and error cases
+
+# can delete a single row with WHERE clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 30)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 25)
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie', 35)
+
+statement ok
+DELETE FROM t1 WHERE id = 2
+
+query ITI
+SELECT id, name, age FROM t1 ORDER BY id ASC
+----
+1	Alice	30
+3	Charlie	35
+
+# can delete multiple rows with WHERE clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, age INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 30)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 25)
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie', 35)
+
+statement ok
+INSERT INTO t1 VALUES (4, 'Diana', 28)
+
+statement ok
+DELETE FROM t1 WHERE age < 30
+
+query ITI
+SELECT id, name, age FROM t1 ORDER BY id ASC
+----
+1	Alice	30
+3	Charlie	35
+
+# can delete all rows without WHERE clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement ok
+DELETE FROM t1
+
+query IT
+SELECT id, name FROM t1
+----
+
+# can delete with expression in WHERE clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, value INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 200)
+
+statement ok
+INSERT INTO t1 VALUES (3, 150)
+
+statement ok
+DELETE FROM t1 WHERE (value > 100) AND (value < 200)
+
+query II
+SELECT id, value FROM t1 ORDER BY id ASC
+----
+1	100
+2	200
+
+# can delete with USING clause for cross-table join
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT, status INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice', 1)
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob', 2)
+
+statement ok
+INSERT INTO t1 VALUES (3, 'Charlie', 1)
+
+statement ok
+CREATE TABLE t2 (status_id INTEGER, should_delete INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1, 1)
+
+statement ok
+INSERT INTO t2 VALUES (2, 0)
+
+statement ok
+DELETE FROM t1 USING t2 WHERE (t1.status = t2.status_id) AND (t2.should_delete = 1)
+
+query IT
+SELECT id, name FROM t1 ORDER BY id ASC
+----
+2	Bob
+
+# can use RETURNING clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+query IT
+DELETE FROM t1 WHERE id = 1 RETURNING id, name
+----
+1	Alice
+
+# can use RETURNING with expressions and aliases
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, value INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 200)
+
+query II
+DELETE FROM t1 WHERE id = 2 RETURNING id, value * 2 AS doubled_value
+----
+2	400
+
+# returns no rows when delete matches nothing
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+DELETE FROM t1 WHERE id = 999
+
+query IT
+SELECT id, name FROM t1
+----
+1	Alice
+
+# can delete within a transaction
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t1 WHERE id = 1
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, name FROM t1
+----
+2	Bob
+
+# can rollback delete within a transaction
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement ok
+INSERT INTO t1 VALUES (2, 'Bob')
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t1 WHERE id = 1
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, name FROM t1 ORDER BY id ASC
+----
+1	Alice
+2	Bob
+
+# deleting multiple rows with RETURNING returns all deleted rows
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, val INTEGER)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30)
+
+query II rowsort
+DELETE FROM t1 WHERE val < 25 RETURNING id, val
+----
+1	10
+2	20
+
+# error when deleting from non-existent table
+statement ok
+DROP TABLE IF EXISTS nonexistent_table
+
+statement error
+DELETE FROM nonexistent_table WHERE id = 1
+
+# error when using non-existent table in USING clause
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 'Alice')
+
+statement error
+DELETE FROM t1 USING nonexistent_table WHERE t1.id = nonexistent_table.id
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2

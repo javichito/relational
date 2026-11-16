@@ -1,0 +1,256 @@
+# Cost-Based Optimizer: plan selection and cost estimates with ANALYZE statistics
+
+# IndexScan preferred when ANALYZE stats show high selectivity
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_cbo1
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+CREATE INDEX idx_cbo1 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 40)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50)
+
+statement ok
+INSERT INTO t1 VALUES (6, 60)
+
+statement ok
+INSERT INTO t1 VALUES (7, 70)
+
+statement ok
+INSERT INTO t1 VALUES (8, 80)
+
+statement ok
+INSERT INTO t1 VALUES (9, 90)
+
+statement ok
+INSERT INTO t1 VALUES (10, 100)
+
+statement ok
+ANALYZE t1
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE val = 50
+----
+Project (cost=1.54)
+  IndexScan [t1 USE INDEX idx_cbo1 (val)] (cost=1.51)
+
+# IndexScan returns correct results with cost-based selection
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_cbo2
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+CREATE INDEX idx_cbo2 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30)
+
+statement ok
+INSERT INTO t1 VALUES (4, 40)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50)
+
+statement ok
+ANALYZE t1
+
+query I
+SELECT id FROM t1 WHERE val = 30
+----
+3
+
+# SeqScan preferred for non-indexed column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_cbo3
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT, other INT)
+
+statement ok
+CREATE INDEX idx_cbo3 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20, 200)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30, 300)
+
+statement ok
+ANALYZE t1
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE other = 100
+----
+Project (cost=3.04)
+  Filter (cost=3.04)
+    SeqScan [t1] (cost=3.03)
+
+# EXPLAIN shows cost= on all plan nodes
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10)
+
+query T
+EXPLAIN SELECT id FROM t1
+----
+Project (cost=1.01)
+  SeqScan [t1] (cost=1.01)
+
+# Multiple indexes: cost-based picks applicable index
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_cbo4
+
+statement ok
+DROP INDEX IF EXISTS idx_cbo5
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT, category INT)
+
+statement ok
+CREATE INDEX idx_cbo4 ON t1 (val)
+
+statement ok
+CREATE INDEX idx_cbo5 ON t1 (category)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 1)
+
+statement ok
+INSERT INTO t1 VALUES (2, 20, 1)
+
+statement ok
+INSERT INTO t1 VALUES (3, 30, 2)
+
+statement ok
+INSERT INTO t1 VALUES (4, 40, 2)
+
+statement ok
+INSERT INTO t1 VALUES (5, 50, 3)
+
+statement ok
+ANALYZE t1
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE val = 30
+----
+Project (cost=1.53)
+  IndexScan [t1 USE INDEX idx_cbo4 (val)] (cost=1.51)
+
+# Correct results unchanged after cost-based optimization
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_cbo6
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, val INT)
+
+statement ok
+CREATE INDEX idx_cbo6 ON t1 (val)
+
+statement ok
+INSERT INTO t1 VALUES (1, 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 200)
+
+statement ok
+INSERT INTO t1 VALUES (3, 300)
+
+statement ok
+INSERT INTO t1 VALUES (4, 200)
+
+statement ok
+ANALYZE t1
+
+query I
+SELECT id FROM t1 WHERE val = 200 ORDER BY id
+----
+2
+4
+
+# Range predicate uses IndexScan with cost-based selection
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP INDEX IF EXISTS idx_cbo7
+
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, price INT)
+
+statement ok
+CREATE INDEX idx_cbo7 ON t1 (price)
+
+statement ok
+INSERT INTO t1 VALUES (1, 100)
+
+statement ok
+INSERT INTO t1 VALUES (2, 200)
+
+statement ok
+INSERT INTO t1 VALUES (3, 300)
+
+statement ok
+INSERT INTO t1 VALUES (4, 400)
+
+statement ok
+INSERT INTO t1 VALUES (5, 500)
+
+statement ok
+ANALYZE t1
+
+query T
+EXPLAIN SELECT id FROM t1 WHERE price > 300
+----
+Project (cost=3.80)
+  Filter (cost=3.80)
+    IndexScan [t1 USE INDEX idx_cbo7 (price)] (cost=3.79)
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1

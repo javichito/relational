@@ -1,0 +1,345 @@
+# Floating-Point Types: REAL and DOUBLE PRECISION
+
+# can create table with REAL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+# can create table with DOUBLE PRECISION column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+# REAL boundary: large positive value within range
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(3.4e38)
+
+# REAL boundary: large negative value within range
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(-3.4e38)
+
+# REAL overflow: value too large
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement error
+INSERT INTO t1 VALUES(3.5e38)
+
+# REAL overflow: value too small
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement error
+INSERT INTO t1 VALUES(-3.5e38)
+
+# REAL rejects Infinity (1e400)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement error
+INSERT INTO t1 VALUES(1e400)
+
+# DOUBLE PRECISION rejects Infinity (1e400)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement error
+INSERT INTO t1 VALUES(1e400)
+
+# REAL precision: coerced to 32-bit (loses precision beyond ~7 digits)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(1.23456789)
+
+query R
+SELECT val FROM t1
+----
+1.2345678806304932
+
+# can insert and select from DOUBLE PRECISION column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(3.14159265358979)
+
+query R
+SELECT val FROM t1
+----
+3.14159265358979
+
+# DOUBLE PRECISION boundary: large positive value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(1.79e308)
+
+# DOUBLE PRECISION boundary: large negative value
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(-1.79e308)
+
+# DOUBLE PRECISION overflow: value too large (becomes Infinity)
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement error
+INSERT INTO t1 VALUES(1.8e308)
+
+# DOUBLE PRECISION precision: very small number
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(5e-324)
+
+query R
+SELECT val FROM t1
+----
+5e-324
+
+# can insert integer into REAL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(42)
+
+query R
+SELECT val FROM t1
+----
+42
+
+# can insert integer into DOUBLE PRECISION column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(42)
+
+query R
+SELECT val FROM t1
+----
+42
+
+# can insert negative float into REAL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(-123.456)
+
+query R
+SELECT val FROM t1
+----
+-123.45600128173828
+
+# can insert NULL into floating-point columns
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(a REAL, b DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(NULL, NULL)
+
+query RR
+SELECT a, b FROM t1
+----
+NULL	NULL
+
+# can do arithmetic with REAL values
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(10.5)
+
+query R
+SELECT val * 2 FROM t1
+----
+21
+
+# can do arithmetic with DOUBLE PRECISION values
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(10.5)
+
+query R
+SELECT val + 0.5 FROM t1
+----
+11
+
+# can update REAL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(1.0)
+
+statement ok
+UPDATE t1 SET val = 2.5
+
+query R
+SELECT val FROM t1
+----
+2.5
+
+# can update DOUBLE PRECISION column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(1.0)
+
+statement ok
+UPDATE t1 SET val = 999.999
+
+query R
+SELECT val FROM t1
+----
+999.999
+
+# can mix integer and floating-point types in table
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(id INTEGER, price REAL, amount DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(1, 19.99, 100.001)
+
+query IRR
+SELECT id, price, amount FROM t1
+----
+1	19.989999771118164	100.001
+
+# scientific notation values work with REAL
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement ok
+INSERT INTO t1 VALUES(0.000001)
+
+query R
+SELECT val FROM t1
+----
+9.999999974752427e-7
+
+# very small values work with DOUBLE PRECISION
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t1 VALUES(0.00000000000001)
+
+query R
+SELECT val FROM t1
+----
+1e-14
+
+# rejects string values in REAL column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val REAL)
+
+statement error
+INSERT INTO t1 VALUES('not a number')
+
+# rejects boolean values in DOUBLE PRECISION column
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1(val DOUBLE PRECISION)
+
+statement error
+INSERT INTO t1 VALUES(TRUE)
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS t1
