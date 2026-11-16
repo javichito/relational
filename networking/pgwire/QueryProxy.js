@@ -58,12 +58,6 @@ export class QueryProxy {
             }
 
             const ast = parseSql(query);
-            
-            console.dir(ast, {
-                showHidden: true,
-                showColors: true,
-                depth: null
-            });
 
             let result = await executeSql(ast, session);
             

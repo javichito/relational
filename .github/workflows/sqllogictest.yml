@@ -24,27 +24,4 @@ jobs:
           sudo tar -xzf /tmp/sqllogictest.tar.gz -C /usr/local/bin/
 
       - name: Run SQL Logic Tests
-        run: |
-          export DATA_DIR=$(mktemp -d)
-          export PORT=19304
-          export PG_WIRE_PORT=15432
-
-          node index.js > /dev/null 2>&1 &
-          SERVER_PID=$!
-
-          for i in $(seq 1 50); do
-            nc -z 127.0.0.1 $PG_WIRE_PORT && break
-            sleep 0.1
-          done
-
-          sqllogictest \
-            -p $PG_WIRE_PORT \
-            -d postgres \
-            -u postgres \
-            -w postgres \
-            'tests/sqllogictest/*.slt'
-          RESULT=$?
-
-          kill $SERVER_PID || true
-          rm -rf "$DATA_DIR"
-          exit $RESULT
+        run: ./run-tests
