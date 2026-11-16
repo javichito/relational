@@ -185,7 +185,13 @@ export default async (ast, session = null) => {
             throw new ValidationError('Transaction already in progress');
         }
         if (session) {
-            session.transaction = { writes: [], pkSets: new Map() };
+            session.transaction = {
+                writes: [],
+                pkSets: new Map(),
+                preTxGucs: gucs.snapshot(),
+                localGucs: new Map()
+            };
+            gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
         }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'COMMIT_TRANSACTION') {
@@ -366,12 +372,23 @@ export default async (ast, session = null) => {
                 catalog.updateStats(qualifiedName, delta);
             }
 
+            if (session.transaction.localGucs) {
+                for (const [k, prevVal] of session.transaction.localGucs.entries()) {
+                    gucs.values.set(k, prevVal);
+                }
+            }
+            gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
+            session.searchPath = gucs.getSearchPathArray();
             session.transaction = null;
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'ROLLBACK_TRANSACTION') {
         if (!session || !session.transaction) {
             throw new ValidationError('No active transaction');
+        }
+        if (session.transaction.preTxGucs) {
+            gucs.restore(session.transaction.preTxGucs);
+            session.searchPath = gucs.getSearchPathArray();
         }
         session.transaction = null;
         return `{"status":"ok"}\0`;
@@ -500,12 +517,12 @@ export default async (ast, session = null) => {
             let rows;
             if (boundNode && boundNode.type === 'BoundInsert') {
                 rows = boundNode.values.map(row =>
-                    row.map(expr => evaluateExpression(tables, expr, [], [], []))
+                    row.map(expr => evaluateExpression(tables, expr, [], [], [], null, false, session))
                 );
             } else {
                 rows = ast.expressions
                     .filter(exp => exp.type === 'ROW_DEFINITION')
-                    .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [])));
+                    .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [], null, false, session)));
             }
 
             rows.forEach(row => {
@@ -746,11 +763,22 @@ export default async (ast, session = null) => {
         });
     } else if (ast.type === 'SET_STATEMENT') {
         const paramName = ast.variable.toLowerCase();
+        const tx = session?.transaction;
+        const prevVal = tx ? (gucs.has(paramName) ? gucs.get(paramName) : undefined) : undefined;
         if (ast.isDefault) {
             gucs.reset(paramName);
         } else {
             const rawValue = paramName === 'search_path' ? ast.schemas : ast.value;
             gucs.set(paramName, rawValue, { catalog });
+        }
+        if (tx && prevVal !== undefined) {
+            if (ast.scope === 'LOCAL') {
+                if (!tx.localGucs.has(paramName)) {
+                    tx.localGucs.set(paramName, prevVal);
+                }
+            } else {
+                tx.localGucs.delete(paramName);
+            }
         }
         if (paramName === 'search_path' && session) {
             session.searchPath = gucs.getSearchPathArray();

@@ -1701,6 +1701,14 @@ export default class Parser {
         }
         if (tok.type === TOKEN_TYPES.NUMBER) {
             this.eat(TOKEN_TYPES.NUMBER);
+            if (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+                /^(ms|s|min|h|d)$/i.test(String(this.currentToken.value))
+            ) {
+                const unit = this.currentToken.value;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+                return `${tok.value}${unit}`;
+            }
             return String(tok.value);
         }
         if (tok.type === TOKEN_TYPES.BOOLEAN) {

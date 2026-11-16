@@ -56,7 +56,7 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
                         });
                     } else {
                         conditionResult = evaluateExpression(
-                            ctx.tables, this.condition, combinedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                            ctx.tables, this.condition, combinedRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
                         );
                     }
                 } else {

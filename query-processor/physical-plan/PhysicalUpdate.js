@@ -42,7 +42,7 @@ export class PhysicalUpdate extends PhysicalNode {
                     newValue = null;
                 } else {
                     newValue = evaluateExpression(
-                        ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause
+                        ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
                     );
                 }
 

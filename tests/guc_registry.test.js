@@ -278,4 +278,35 @@ describe('Execution Engine GUC Integration Tests (SET, SHOW, current_setting, Qu
             code: '42601'
         });
     });
+
+    test('SET LOCAL, ROLLBACK, unquoted timeout units, nested current_setting, and security bounds', async () => {
+        const session = { transaction: null };
+
+        // Unquoted timeout unit
+        await query('SET statement_timeout = 5s;', session);
+        expect((await query('SHOW statement_timeout;', session)).rows).toEqual([['5000']]);
+
+        // Nested current_setting inside COALESCE / CASE
+        await query("SET application_name = 'nested-app';", session);
+        const nested = await query("SELECT COALESCE(current_setting('unknown.opt', true), current_setting('application_name'));", session);
+        expect(nested.rows).toEqual([['nested-app']]);
+
+        // SET LOCAL reverts on COMMIT
+        await query('BEGIN;', session);
+        await query("SET LOCAL application_name = 'tx-local';", session);
+        expect((await query('SHOW application_name;', session)).rows).toEqual([['tx-local']]);
+        await query('COMMIT;', session);
+        expect((await query('SHOW application_name;', session)).rows).toEqual([['nested-app']]);
+
+        // SET reverts on ROLLBACK
+        await query('BEGIN;', session);
+        await query("SET application_name = 'tx-rolled-back';", session);
+        expect((await query('SHOW application_name;', session)).rows).toEqual([['tx-rolled-back']]);
+        await query('ROLLBACK;', session);
+        expect((await query('SHOW application_name;', session)).rows).toEqual([['nested-app']]);
+
+        // Security bounds: session_authorization is read-only; application_name length is capped
+        await expect(query("SET session_authorization = 'attacker';", session)).rejects.toThrow(/cannot be changed/);
+        await expect(query(`SET application_name = '${'a'.repeat(100)}';`, session)).rejects.toThrow(/maximum length/);
+    });
 });

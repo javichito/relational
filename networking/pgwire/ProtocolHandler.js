@@ -227,10 +227,18 @@ export class ProtocolHandler {
     sendStartupMessages() {
         const gucs = GucRegistry.ensureSession(this.session);
         if (this.startupParams.user) {
-            gucs.set('session_authorization', this.startupParams.user);
+            try {
+                gucs.setInternal('session_authorization', this.startupParams.user);
+            } catch {
+                // Ignore invalid startup user length/characters
+            }
         }
         if (this.startupParams.application_name) {
-            gucs.set('application_name', this.startupParams.application_name);
+            try {
+                gucs.set('application_name', this.startupParams.application_name);
+            } catch {
+                // Ignore invalid startup application_name
+            }
         }
         if (this.startupParams.client_encoding) {
             try {

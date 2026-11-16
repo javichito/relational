@@ -116,6 +116,9 @@ function validateSearchPath(raw, context = {}) {
     if (schemas.length === 0) {
         throw new ValidationError('search_path cannot be empty');
     }
+    if (schemas.length > 64) {
+        throw new ValidationError('search_path cannot exceed 64 schemas');
+    }
     for (const s of schemas) {
         if (s.startsWith('rel_')) {
             throw new ValidationError(`Cannot set search_path to system schema ${s}`);
@@ -124,7 +127,33 @@ function validateSearchPath(raw, context = {}) {
             throw new ValidationError(`Schema ${s} doesn't exist`);
         }
     }
-    return schemas.join(', ');
+    const joined = schemas.join(', ');
+    if (joined.length > 2048) {
+        throw new ValidationError('search_path exceeds maximum length (2048)');
+    }
+    return joined;
+}
+
+/**
+ * Validates a bounded GUC string parameter (such as application_name or session_authorization).
+ * Rejects control characters (including NUL bytes) and caps length at PostgreSQL's NAMEDATALEN - 1 (63).
+ * @param {*} raw - Input value
+ * @param {string} paramName - Parameter name for error reporting
+ * @param {number} [maxLength=63] - Maximum allowed string length
+ * @returns {string}
+ */
+function validateBoundedString(raw, paramName, maxLength = 63) {
+    const str = String(raw);
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code < 0x20 || code === 0x7f) {
+            throw new ValidationError(`invalid value for parameter "${paramName}": control characters are not allowed`);
+        }
+    }
+    if (str.length > maxLength) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": exceeds maximum length (${maxLength})`);
+    }
+    return str;
 }
 
 /**
@@ -177,9 +206,15 @@ function validateTimeZone(raw) {
     if (str.toLowerCase() === 'localtime') {
         return 'localtime';
     }
-    // Accept numeric/POSIX offsets such as +02:00, -05:00, +2, -5, 0
-    if (/^[+-]?\d{1,2}(:\d{2})?$/.test(str)) {
-        return str;
+    // Accept numeric/POSIX offsets such as +02:00, -05:00, +2, -5, 0 (bounded to +/-15:59)
+    const offsetMatch = str.match(/^[+-]?(\d{1,2})(?::(\d{2}))?$/);
+    if (offsetMatch) {
+        const hours = Number(offsetMatch[1]);
+        const mins = offsetMatch[2] ? Number(offsetMatch[2]) : 0;
+        if (hours <= 15 && mins <= 59) {
+            return str;
+        }
+        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`);
     }
     try {
         Intl.DateTimeFormat(undefined, { timeZone: str });
@@ -276,7 +311,7 @@ export const GUC_DEFINITIONS = Object.freeze({
         defaultValue: '',
         readOnly: false,
         description: 'Sets the application name to be reported in statistics and logs.',
-        validate: (raw) => String(raw)
+        validate: (raw) => validateBoundedString(raw, 'application_name')
     },
     timezone: {
         name: 'TimeZone',
@@ -320,9 +355,8 @@ export const GUC_DEFINITIONS = Object.freeze({
         name: 'session_authorization',
         type: 'string',
         defaultValue: '',
-        readOnly: false,
-        description: 'Sets the session user name.',
-        validate: (raw) => String(raw)
+        readOnly: true,
+        description: 'Sets the session user name.'
     },
     intervalstyle: {
         name: 'intervalstyle',
@@ -408,7 +442,7 @@ export class GucRegistry {
         if (!(session.gucs instanceof GucRegistry)) {
             session.gucs = new GucRegistry();
             if (Array.isArray(session.searchPath) && session.searchPath.length > 0) {
-                session.gucs.values.set('search_path', session.searchPath.join(', '));
+                session.gucs.values.set('search_path', validateSearchPath(session.searchPath));
             }
         }
         if (!session.settings) {
@@ -508,17 +542,50 @@ export class GucRegistry {
     }
 
     /**
+     * Sets a parameter internally (used by server startup handshake for read-only
+     * session identity parameters like session_authorization).
+     * @param {string} name - Parameter name
+     * @param {*} value - Raw value
+     * @returns {string} Stored string value
+     */
+    setInternal(name, value) {
+        const key = String(name).toLowerCase();
+        if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+        }
+        const normalized = validateBoundedString(value, name);
+        this.values.set(key, normalized);
+        return normalized;
+    }
+
+    /**
+     * Returns a shallow copy of all current GUC values for transaction rollback.
+     * @returns {Map<string, string>}
+     */
+    snapshot() {
+        return new Map(this.values);
+    }
+
+    /**
+     * Restores GUC values from a previously captured snapshot.
+     * @param {Map<string, string>} snap - Snapshot map
+     */
+    restore(snap) {
+        for (const [k, v] of snap.entries()) {
+            this.values.set(k, v);
+        }
+    }
+
+    /**
      * Returns all registered parameters sorted alphabetically by name.
      * @returns {Array<{ name: string, setting: string, description: string }>}
      */
     getAll() {
-        return Object.keys(GUC_DEFINITIONS)
-            .sort()
-            .map(key => ({
-                name: GUC_DEFINITIONS[key].name,
-                setting: this.values.get(key),
-                description: GUC_DEFINITIONS[key].description
-            }));
+        return SORTED_GUC_KEYS.map(key => ({
+            name: GUC_DEFINITIONS[key].name,
+            setting: this.values.get(key),
+            description: GUC_DEFINITIONS[key].description
+        }));
     }
 
     /**
@@ -532,5 +599,7 @@ export class GucRegistry {
             .filter(Boolean);
     }
 }
+
+const SORTED_GUC_KEYS = Object.freeze(Object.keys(GUC_DEFINITIONS).sort());
 
 export const defaultGucRegistry = new GucRegistry();
