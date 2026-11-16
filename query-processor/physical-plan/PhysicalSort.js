@@ -19,6 +19,9 @@ export class PhysicalSort extends PhysicalNode {
 
         // Pre-resolve positional ORDER BY expressions (e.g., ORDER BY 1)
         const resolvedSortExpressions = this.sortExpressions.map(order => {
+            if (typeof order.columnIndex === 'number') {
+                return order;
+            }
             let expr = order.expression;
             if ((expr.type === 'LITERAL' || expr.type === 'BoundLiteral') && typeof expr.value === 'number') {
                 const index = expr.value - 1;
@@ -38,8 +41,12 @@ export class PhysicalSort extends PhysicalNode {
             const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, sourceRow, ctx);
             const sortKeys = [];
             for (const order of resolvedSortExpressions) {
-                const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session);
-                sortKeys.push(key);
+                if (typeof order.columnIndex === 'number' && Array.isArray(row._projected)) {
+                    sortKeys.push(row._projected[order.columnIndex]);
+                } else {
+                    const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session);
+                    sortKeys.push(key);
+                }
             }
             evaluatedRows.push({ row, sortKeys });
         }

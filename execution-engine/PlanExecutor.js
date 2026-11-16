@@ -1,6 +1,7 @@
 import evaluateExpression, { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
-import { toOutputValue } from './ValueUtils.js';
+import { compareValues, isDecimal, toOutputValue } from './ValueUtils.js';
+import ValidationError from './errors/ValidationError.js';
 import processFromClause from './processFromClause.js';
 import { LogicalPlanner } from '../query-processor/planner/LogicalPlanner.js';
 import { Optimizer } from '../query-processor/optimizer/Optimizer.js';
@@ -77,62 +78,68 @@ export class PlanExecutor {
     /**
      * Execute a BoundSetOperation (UNION, INTERSECT, EXCEPT) and format results.
      * Each operand is executed independently via recursive calls, then results are
-     * combined using the correct set algebra.
+     * combined using the correct set algebra and optional ORDER BY / LIMIT / OFFSET.
      * Column names are taken from the leftmost SELECT per PostgreSQL spec.
      * @param {Object} boundNode - A BoundSetOperation node from the binder.
+     * @param {Object|null} [session] - Session context.
      * @returns {Promise<string>} Wire-protocol JSON result string.
      */
     async executeSetOperation(boundNode, session = null) {
-        const leftRows = await this._collectSetOperationRows(boundNode.left, session);
-        const rightRows = await this._collectSetOperationRows(boundNode.right, session);
-
-        const resultRows = this._applySetOperation(boundNode.operator, boundNode.all, leftRows, rightRows);
-
+        const resultRows = await this._collectSetOperationRows(boundNode, session);
         const leftSelectList = this._getLeftmostSelectList(boundNode);
         return this.formatSetOperationResult(resultRows, leftSelectList);
     }
 
     /**
-     * Recursively collects projected row arrays from a BoundSelect or BoundSetOperation.
+     * Recursively collects projected row arrays from a BoundSelect or BoundSetOperation,
+     * applying set-operation ORDER BY and LIMIT/OFFSET at each level.
      * @param {Object} node - A BoundSelect or BoundSetOperation node.
      * @param {Object|null} [session] - Session context.
+     * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
+     * @param {Array} [outerColumns] - Optional outer columns for correlated subqueries.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _collectSetOperationRows(node, session = null) {
+    async _collectSetOperationRows(node, session = null, outerRow = null, outerColumns = []) {
         if (node.type === 'BoundSetOperation') {
-            const leftRows = await this._collectSetOperationRows(node.left, session);
-            const rightRows = await this._collectSetOperationRows(node.right, session);
-            return this._applySetOperation(node.operator, node.all, leftRows, rightRows);
+            const leftRows = await this._collectSetOperationRows(node.left, session, outerRow, outerColumns);
+            const rightRows = await this._collectSetOperationRows(node.right, session, outerRow, outerColumns);
+            const combined = this._applySetOperation(node.operator, node.all, leftRows, rightRows);
+            return this._applySetOperationModifiers(combined, node, session);
         }
 
         // BoundSelect — execute as a standalone query and collect projected values
-        return this._executeSelectAsProjectedRows(node, session);
+        return this._executeSelectAsProjectedRows(node, session, outerRow, outerColumns);
     }
 
     /**
      * Executes a BoundSelect and returns raw projected value arrays.
      * @param {Object} boundSelect - A BoundSelect node.
      * @param {Object|null} [session] - Session context.
+     * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
+     * @param {Array} [outerColumns] - Optional outer columns for correlated subqueries.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _executeSelectAsProjectedRows(boundSelect, session = null) {
+    async _executeSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = []) {
         if (!boundSelect.from) {
             const values = [];
             for (const se of boundSelect.selectList) {
                 const expr = se.boundExpression || se.expression;
                 // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                 const val = await evaluateExpressionAsync(
-                    this.tables, expr, {}, [], [], null,
-                    (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns, session),
+                    this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
+                    (innerBoundSelect, innerRow, innerColumns) => this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session),
                     false,
                     session
                 );
                 values.push(val);
             }
-            return [values];
+            let rows = [values];
+            rows = this._applySetOperationLimitOffset(rows, boundSelect.limit, boundSelect.offset, session);
+            return this._applyModifierList(rows, boundSelect.outerModifiers, session);
         }
 
         const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm);
+        const mergedColumns = outerColumns.length > 0 ? [...columns, ...outerColumns] : columns;
         const selectExpressions = boundSelect.selectList;
 
         const logicalPlan = this.logicalPlanner.plan(boundSelect);
@@ -144,11 +151,12 @@ export class PlanExecutor {
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
-            columns,
+            columns: mergedColumns,
             selectExpressions,
             fromClause: boundSelect,
+            outerRow,
             session,
-            subqueryExecutor: (innerBoundSelect, outerRow, outerColumns) => this.executeSubquery(innerBoundSelect, outerRow, outerColumns, session)
+            subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) => this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -161,12 +169,129 @@ export class PlanExecutor {
                 rows.push(row._projected);
             } else {
                 const projected = selectExpressions.map(exp =>
-                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, boundSelect, false, session)
+                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session)
                 );
                 rows.push(projected);
             }
         }
         return rows;
+    }
+
+    /**
+     * Applies ORDER BY, LIMIT/OFFSET, and any outerModifiers to a set operation's projected rows.
+     * @param {Array<Array>} rows - Projected value arrays.
+     * @param {Object} node - BoundSetOperation node.
+     * @param {Object|null} [session] - Session context.
+     * @returns {Array<Array>}
+     */
+    _applySetOperationModifiers(rows, node, session = null) {
+        let result = this._sortSetOperationRows(rows, node.orderBy);
+        result = this._applySetOperationLimitOffset(result, node.limit, node.offset, session);
+        return this._applyModifierList(result, node.outerModifiers, session);
+    }
+
+    /**
+     * Sequentially applies an array of { orderBy, limit, offset } modifier objects.
+     * @param {Array<Array>} rows - Projected value arrays.
+     * @param {Array<Object>|undefined} modifiers - Optional list of outer modifiers.
+     * @param {Object|null} [session] - Session context.
+     * @returns {Array<Array>}
+     */
+    _applyModifierList(rows, modifiers, session = null) {
+        if (!modifiers || modifiers.length === 0) {
+            return rows;
+        }
+        let result = rows;
+        for (const mod of modifiers) {
+            result = this._sortSetOperationRows(result, mod.orderBy);
+            result = this._applySetOperationLimitOffset(result, mod.limit, mod.offset, session);
+        }
+        return result;
+    }
+
+    /**
+     * Sorts projected row arrays according to bound ORDER BY clauses using compareValues.
+     * @param {Array<Array>} rows - Projected value arrays.
+     * @param {Array<Object>|null} orderBy - Bound orderBy items with columnIndex and direction.
+     * @returns {Array<Array>} Sorted row arrays.
+     */
+    _sortSetOperationRows(rows, orderBy) {
+        if (!orderBy || orderBy.length === 0 || rows.length <= 1) {
+            return rows;
+        }
+        return [...rows].sort((a, b) => {
+            for (const item of orderBy) {
+                const cmp = compareValues(a[item.columnIndex], b[item.columnIndex]);
+                if (cmp !== 0) {
+                    const isDesc = item.direction === 'DESC' || item.order === 'DESC';
+                    return isDesc ? -cmp : cmp;
+                }
+            }
+            return 0;
+        });
+    }
+
+    /**
+     * Applies LIMIT and OFFSET expressions to projected row arrays.
+     * @param {Array<Array>} rows - Projected value arrays.
+     * @param {Object|null} limitExpr - Bound LIMIT expression or null.
+     * @param {Object|null} offsetExpr - Bound OFFSET expression or null.
+     * @param {Object|null} [session] - Session context.
+     * @returns {Array<Array>} Sliced row arrays.
+     */
+    _applySetOperationLimitOffset(rows, limitExpr, offsetExpr, session = null) {
+        if (!limitExpr && !offsetExpr) {
+            return rows;
+        }
+
+        let offsetVal = 0;
+        if (offsetExpr) {
+            const rawOffset = evaluateExpression(this.tables, offsetExpr, {}, [], [], null, false, session);
+            if (rawOffset !== null && rawOffset !== undefined) {
+                offsetVal = this._coerceLimitOffsetInt(rawOffset, 'OFFSET');
+            }
+        }
+
+        let limitVal = null;
+        if (limitExpr) {
+            const rawLimit = evaluateExpression(this.tables, limitExpr, {}, [], [], null, false, session);
+            if (rawLimit !== null && rawLimit !== undefined) {
+                limitVal = this._coerceLimitOffsetInt(rawLimit, 'LIMIT');
+            }
+        }
+
+        const end = limitVal !== null ? offsetVal + limitVal : undefined;
+        return rows.slice(offsetVal, end);
+    }
+
+    /**
+     * Validates and converts an evaluated LIMIT or OFFSET value to a non-negative integer.
+     * @param {*} val - Evaluated numeric value.
+     * @param {string} clause - 'LIMIT' or 'OFFSET' for error messages.
+     * @returns {number} Non-negative integer.
+     */
+    _coerceLimitOffsetInt(val, clause) {
+        let num;
+        if (isDecimal(val)) {
+            if (!val.isInteger()) {
+                throw new ValidationError(`${clause} must be an integer`);
+            }
+            num = val.toNumber();
+        } else if (typeof val === 'bigint') {
+            num = Number(val);
+        } else if (typeof val === 'number') {
+            if (!Number.isInteger(val)) {
+                throw new ValidationError(`${clause} must be an integer`);
+            }
+            num = val;
+        } else {
+            throw new ValidationError(`${clause} must be an integer`);
+        }
+
+        if (num < 0) {
+            throw new ValidationError(`${clause} must not be negative`);
+        }
+        return num;
     }
 
     /**
@@ -318,6 +443,10 @@ export class PlanExecutor {
      * @returns {Promise<Array<Array>>} Array of value tuples, one per result row.
      */
     async executeSubquery(boundSelect, outerRow = null, outerColumns = [], session = null) {
+        if (boundSelect.type === 'BoundSetOperation') {
+            return this._collectSetOperationRows(boundSelect, session, outerRow, outerColumns);
+        }
+
         if (!boundSelect.from) {
             // No FROM clause: use async evaluator to support nested subqueries
             // and correlated outer-scope references (e.g. SELECT (SELECT t1.id) FROM t1)

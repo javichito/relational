@@ -15,7 +15,13 @@ export default class Parser {
         }
     }
 
-    parseSelectStatement() {
+    /**
+     * Parses a SELECT statement.
+     * @param {Object} [options] - Parser options.
+     * @param {boolean} [options.includeTrailingClauses=true] - Whether to parse ORDER BY, LIMIT/OFFSET, and FOR locking clauses.
+     * @returns {Object} SELECT_STATEMENT AST node.
+     */
+    parseSelectStatement({ includeTrailingClauses = true } = {}) {
         this.eat(TOKEN_TYPES.KEYWORD);
 
         // Supports selecting no values
@@ -30,7 +36,8 @@ export default class Parser {
                 having: null,
                 orderBy: null,
                 limit: null,
-                offset: null
+                offset: null,
+                forLock: null
             };
         }
 
@@ -61,6 +68,33 @@ export default class Parser {
         }
 
         let orderBy = null;
+        let limit = null;
+        let offset = null;
+        let forLock = null;
+        if (includeTrailingClauses) {
+            ({ orderBy, limit, offset, forLock } = this._parseTrailingSelectClauses());
+        }
+
+        return {
+            type: 'SELECT_STATEMENT',
+            columns,
+            from,
+            where,
+            groupBy,
+            having,
+            orderBy,
+            limit,
+            offset,
+            forLock
+        };
+    }
+
+    /**
+     * Parses trailing ORDER BY, LIMIT/OFFSET, and FOR locking clauses.
+     * @returns {{ orderBy: Object|null, limit: Object|null, offset: Object|null, forLock: Object|null }}
+     */
+    _parseTrailingSelectClauses() {
+        let orderBy = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ORDER') {
             orderBy = this.parseOrderByClause();
         }
@@ -80,27 +114,19 @@ export default class Parser {
         // not enforced — row-level locking is not yet implemented
         const forLock = this.parseLockingClause();
 
-        return {
-            type: 'SELECT_STATEMENT',
-            columns,
-            from,
-            where,
-            groupBy,
-            having,
-            orderBy,
-            limit,
-            offset,
-            forLock
-        };
+        return { orderBy, limit, offset, forLock };
     }
 
     /**
-     * Parses a SELECT statement followed by optional set operations (UNION, INTERSECT, EXCEPT).
+     * Parses a SELECT statement followed by optional set operations (UNION, INTERSECT, EXCEPT)
+     * and trailing ORDER BY / LIMIT / OFFSET / FOR locking clauses.
      * Implements PostgreSQL precedence: INTERSECT > UNION = EXCEPT, left-to-right.
+     * @param {Object} [options] - Parser options.
+     * @param {boolean} [options.consumeSemicolon=true] - Whether to consume a trailing semicolon.
      * @returns {Object} AST node — either SELECT_STATEMENT or SET_OPERATION.
      */
-    parseSelectOrSetOperation() {
-        let left = this.parseIntersectChain();
+    parseSelectOrSetOperation({ consumeSemicolon = true } = {}) {
+        let { node: left, parenthesized } = this._parseIntersectChainWithInfo();
 
         while (
             this.currentToken.type === TOKEN_TYPES.KEYWORD &&
@@ -109,11 +135,45 @@ export default class Parser {
             const operator = this.currentToken.value;
             this.eat(TOKEN_TYPES.KEYWORD);
             const all = this._parseSetOperationModifier();
-            const right = this.parseIntersectChain();
-            left = { type: 'SET_OPERATION', operator, all, left, right };
+            const { node: right } = this._parseIntersectChainWithInfo();
+            left = {
+                type: 'SET_OPERATION',
+                operator,
+                all,
+                left,
+                right,
+                orderBy: null,
+                limit: null,
+                offset: null,
+                forLock: null
+            };
+            parenthesized = false;
         }
 
-        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+        const { orderBy, limit, offset, forLock } = this._parseTrailingSelectClauses();
+        const hasTrailing = Boolean(orderBy || limit !== null || offset !== null || forLock);
+        if (hasTrailing) {
+            const hasExisting = Boolean(
+                left.orderBy || left.limit !== null || left.offset !== null
+            );
+            // Preserve inner ordering/limiting before applying outer clauses when a parenthesized branch already has its own
+            if (parenthesized && hasExisting) {
+                if (!left.outerModifiers) {
+                    left.outerModifiers = [];
+                }
+                left.outerModifiers.push({ orderBy, limit, offset });
+                if (forLock) {
+                    left.forLock = forLock;
+                }
+            } else {
+                if (orderBy) left.orderBy = orderBy;
+                if (limit !== null) left.limit = limit;
+                if (offset !== null) left.offset = offset;
+                if (forLock) left.forLock = forLock;
+            }
+        }
+
+        if (consumeSemicolon && this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
 
@@ -125,7 +185,15 @@ export default class Parser {
      * @returns {Object} AST node.
      */
     parseIntersectChain() {
-        let left = this.parseSetOperand();
+        return this._parseIntersectChainWithInfo().node;
+    }
+
+    /**
+     * Parses a chain of INTERSECT operations along with whether it was a single parenthesized operand.
+     * @returns {{ node: Object, parenthesized: boolean }}
+     */
+    _parseIntersectChainWithInfo() {
+        let { node: left, parenthesized } = this._parseSetOperandWithInfo();
 
         while (
             this.currentToken.type === TOKEN_TYPES.KEYWORD &&
@@ -133,11 +201,22 @@ export default class Parser {
         ) {
             this.eat(TOKEN_TYPES.KEYWORD);
             const all = this._parseSetOperationModifier();
-            const right = this.parseSetOperand();
-            left = { type: 'SET_OPERATION', operator: 'INTERSECT', all, left, right };
+            const { node: right } = this._parseSetOperandWithInfo();
+            left = {
+                type: 'SET_OPERATION',
+                operator: 'INTERSECT',
+                all,
+                left,
+                right,
+                orderBy: null,
+                limit: null,
+                offset: null,
+                forLock: null
+            };
+            parenthesized = false;
         }
 
-        return left;
+        return { node: left, parenthesized };
     }
 
     /**
@@ -145,13 +224,26 @@ export default class Parser {
      * @returns {Object} AST node.
      */
     parseSetOperand() {
+        return this._parseSetOperandWithInfo().node;
+    }
+
+    /**
+     * Parses a single set operand, tracking whether it was wrapped in parentheses.
+     * Unparenthesized SELECT operands stop before ORDER BY/LIMIT/OFFSET/FOR so trailing clauses
+     * bind to the enclosing set operation per PostgreSQL grammar.
+     * @returns {{ node: Object, parenthesized: boolean }}
+     */
+    _parseSetOperandWithInfo() {
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            const inner = this.parseSelectOrSetOperation();
+            const inner = this.parseSelectOrSetOperation({ consumeSemicolon: false });
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
-            return inner;
+            return { node: inner, parenthesized: true };
         }
-        return this.parseSelectStatement();
+        return {
+            node: this.parseSelectStatement({ includeTrailingClauses: false }),
+            parenthesized: false
+        };
     }
 
     /**
@@ -226,25 +318,29 @@ export default class Parser {
             option = 'SKIP LOCKED';
         }
 
-        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
-            this.eat(TOKEN_TYPES.SEMICOLON);
-        }
-
         return { lockMode, option };
     }
 
     parseLimitClause() {
         let limit = { type: 'LITERAL', value: null, dataType: 'NULL' };
         let offset = { type: 'LITERAL', value: 0, dataType: 'NUMBER' };
+        let hasLimit = false;
+        let hasOffset = false;
 
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'LIMIT') {
-            this.eat(TOKEN_TYPES.KEYWORD); // EAT LIMIT
-            limit = this.parseExpression();
-        }
-
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'OFFSET') {
-            this.eat(TOKEN_TYPES.KEYWORD); // EAT OFFSET
-            offset = this.parseExpression();
+        while (
+            this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+            ((this.currentToken.value === 'LIMIT' && !hasLimit) ||
+             (this.currentToken.value === 'OFFSET' && !hasOffset))
+        ) {
+            if (this.currentToken.value === 'LIMIT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // EAT LIMIT
+                limit = this.parseExpression();
+                hasLimit = true;
+            } else {
+                this.eat(TOKEN_TYPES.KEYWORD); // EAT OFFSET
+                offset = this.parseExpression();
+                hasOffset = true;
+            }
         }
 
         return {
@@ -561,7 +657,7 @@ export default class Parser {
                     const quantifier = this.currentToken.value;
                     this.eat(TOKEN_TYPES.KEYWORD);
                     this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-                    const subquery = this.parseSelectStatement();
+                    const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                     this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                     const nodeType = quantifier === 'ALL' ? 'SUBQUERY_ALL' : 'SUBQUERY_ANY';
                     node = { type: nodeType, left: node, operator: token.type, subquery };
@@ -576,7 +672,7 @@ export default class Parser {
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                 this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
                 if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
-                    const subquery = this.parseSelectStatement();
+                    const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                     this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                     node = { type: 'SUBQUERY_IN', left: node, subquery, negated: false };
                 } else {
@@ -601,7 +697,7 @@ export default class Parser {
                         this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
                         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
-                            const subquery = this.parseSelectStatement();
+                            const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                             node = { type: 'SUBQUERY_IN', left: node, subquery, negated: true };
                         } else {
@@ -733,7 +829,7 @@ export default class Parser {
         if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'EXISTS') {
             this.eat(TOKEN_TYPES.KEYWORD);
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            const subquery = this.parseSelectStatement();
+            const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
             return { type: 'SUBQUERY_EXISTS', subquery };
         }
@@ -884,7 +980,7 @@ export default class Parser {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
             // Scalar subquery: (SELECT ...)
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
-                const subquery = this.parseSelectStatement();
+                const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                 this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                 return { type: 'SCALAR_SUBQUERY', subquery };
             }
@@ -1733,7 +1829,10 @@ export default class Parser {
         }
 
         let statement;
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+        if (
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
+            this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
+        ) {
             statement = this.parseSelectOrSetOperation();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
             statement = this.parseUpdateStatement();
