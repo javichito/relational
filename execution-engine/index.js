@@ -721,7 +721,8 @@ export default async (ast, session = null) => {
                 // Persist to catalog (clears pending)
                 await catalog.createIndex(indexDef);
             } catch (err) {
-                // Cleanup orphaned index files and catalog pending marker
+                // Cleanup orphaned index files, WAL registration, and catalog pending marker
+                unifiedWal.unregister(`idx:${schemaName}.${indexDef.name}`);
                 await indexManager.cleanupOrphanedIndex(indexDef.name, schemaName);
                 await catalog.dropIndex(indexDef.name, true, schemaName);
                 throw err;

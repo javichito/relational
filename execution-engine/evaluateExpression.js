@@ -10,6 +10,92 @@ import {
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
 } from "./ValueUtils.js";
 
+const MAX_REGEX_PATTERN_LENGTH = 1024;
+const MAX_REGEX_CACHE = 256;
+const REGEX_CACHE = new Map();
+
+/**
+ * Matches a string against a SQL LIKE/ILIKE pattern in linear time without
+ * regex backtracking, preventing ReDoS on patterns with multiple '%' wildcards.
+ * @param {string} text - Input string
+ * @param {string} pattern - LIKE pattern ('%' matches 0+ chars, '_' matches 1 char)
+ * @param {boolean} caseInsensitive - True for ILIKE
+ * @returns {boolean}
+ */
+function matchLikePattern(text, pattern, caseInsensitive) {
+    const s = caseInsensitive ? text.toLowerCase() : text;
+    const p = caseInsensitive ? pattern.toLowerCase() : pattern;
+    let si = 0;
+    let pi = 0;
+    let starIdx = -1;
+    let matchIdx = 0;
+
+    while (si < s.length) {
+        if (pi < p.length && (p[pi] === '_' || p[pi] === s[si])) {
+            si++;
+            pi++;
+        } else if (pi < p.length && p[pi] === '%') {
+            starIdx = pi;
+            matchIdx = si;
+            pi++;
+        } else if (starIdx !== -1) {
+            pi = starIdx + 1;
+            matchIdx++;
+            si = matchIdx;
+        } else {
+            return false;
+        }
+    }
+
+    while (pi < p.length && p[pi] === '%') {
+        pi++;
+    }
+    return pi === p.length;
+}
+
+/**
+ * Compiles and caches a user-supplied regex pattern after guarding against
+ * invalid syntax and catastrophic backtracking (nested quantifiers).
+ * @param {string} pattern - Raw regex pattern
+ * @param {boolean} caseInsensitive - Whether to set the 'i' flag
+ * @returns {RegExp}
+ */
+function compileSafeRegex(pattern, caseInsensitive) {
+    if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+        const err = new ValidationError(`Regular expression pattern exceeds maximum length (${MAX_REGEX_PATTERN_LENGTH})`);
+        err.sqlState = '2201B';
+        throw err;
+    }
+
+    // Reject nested quantifiers such as (a+)+, (a*)*, (a+)*, (a|a)+ that cause ReDoS in JS RegExp
+    if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*?{]/.test(pattern)) {
+        const err = new ValidationError('Regular expression contains unsafe nested quantifiers');
+        err.sqlState = '2201B';
+        throw err;
+    }
+
+    const flags = caseInsensitive ? 'i' : '';
+    const cacheKey = `${flags}:${pattern}`;
+    const cached = REGEX_CACHE.get(cacheKey);
+    if (cached) return cached;
+
+    let compiled;
+    try {
+        compiled = new RegExp(pattern, flags);
+    } catch (e) {
+        const err = new ValidationError(`Invalid regular expression: ${e.message}`);
+        err.sqlState = '2201B';
+        throw err;
+    }
+
+    if (REGEX_CACHE.size >= MAX_REGEX_CACHE) {
+        const firstKey = REGEX_CACHE.keys().next().value;
+        REGEX_CACHE.delete(firstKey);
+    }
+    REGEX_CACHE.set(cacheKey, compiled);
+    return compiled;
+}
+
 /**
  * Applies a TOKEN_TYPE comparison operator to a compareValues() result.
  * @param {string} operator - One of the TOKEN_TYPE comparison operator strings.
@@ -477,12 +563,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             case 'LIKE':
             case 'ILIKE': {
                 if (left === null || right === null) return null;
-                const pattern = String(right)
-                    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-                    .replace(/%/g, '.*')
-                    .replace(/_/g, '.');
-                const flags = expression.operator === 'ILIKE' ? 'is' : 's';
-                return new RegExp(`^${pattern}$`, flags).test(String(left));
+                return matchLikePattern(String(left), String(right), expression.operator === 'ILIKE');
             }
             case TOKEN_TYPES.REGEX_MATCH:
             case TOKEN_TYPES.REGEX_NOT_MATCH:
@@ -493,20 +574,21 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     expression.operator === TOKEN_TYPES.REGEX_NOT_IMATCH;
                 const negated = expression.operator === TOKEN_TYPES.REGEX_NOT_MATCH ||
                     expression.operator === TOKEN_TYPES.REGEX_NOT_IMATCH;
-                const matched = new RegExp(String(right), caseInsensitive ? 'i' : '').test(String(left));
+                const regex = compileSafeRegex(String(right), caseInsensitive);
+                const matched = regex.test(String(left));
                 return negated ? !matched : matched;
             }
         }
     }
 
     if (expression.type === 'IN_LIST_EXPRESSION' || expression.type === 'BoundInListExpression') {
-        const left = evaluateExpression(tables, expression.left, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+        const left = evalChild(expression.left);
         const values = expression.values || [];
         if (values.length === 0) return Boolean(expression.negated);
         if (left === null) return null;
         let hasNull = false;
         for (const valExpr of values) {
-            const val = evaluateExpression(tables, valExpr, row, tableColumns, selectExpressions, fromClause, isOrderBy);
+            const val = evalChild(valExpr);
             if (val === null) {
                 hasNull = true;
             } else if (compareValues(left, val) === 0) {

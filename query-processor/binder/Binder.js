@@ -81,6 +81,11 @@ export class Binder {
                     throw new ValidationError(`Cannot create table in system schema ${ast.schemaName}`);
                 }
                 return ast;
+            case 'DROP_INDEX_STATEMENT':
+                if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
+                    throw new ValidationError(`Cannot drop index in system schema ${ast.schemaName}`);
+                }
+                return ast;
             case 'DROP_TABLE_EXPRESSION':
             case 'CREATE_INDEX_STATEMENT':
             case 'ANALYZE_STATEMENT': {

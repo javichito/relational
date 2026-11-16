@@ -7,6 +7,7 @@ import { Statistics } from './Statistics.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { FIRST_NORMAL_OID, getWellKnownSchemaOid } from './oid.js';
 import { registerVirtualSystemTables, isVirtualSchemaName } from './VirtualSystemTables.js';
+import Mutex from '../utils/Mutex.js';
 
 /**
  * Catalog - Central registry for all database metadata.
@@ -39,6 +40,7 @@ export class Catalog {
         this.stats = new Statistics();
         this._state = Catalog.State.CLOSED;
         this._manifestHandle = null;
+        this._manifestMutex = new Mutex();
     }
 
     get state() {
@@ -313,9 +315,11 @@ export class Catalog {
      * @param {Object} edit - Version edit object
      */
     async _appendEdit(edit) {
-        const line = JSON.stringify(edit) + '\n';
-        await this._manifestHandle.write(line);
-        await this._manifestHandle.sync();
+        return this._manifestMutex.runExclusive(async () => {
+            const line = JSON.stringify(edit) + '\n';
+            await this._manifestHandle.write(line);
+            await this._manifestHandle.sync();
+        });
     }
 
     /**
@@ -324,81 +328,94 @@ export class Catalog {
      * Uses write + fsync + atomic rename so a crash mid-compaction leaves the old MANIFEST intact.
      */
     async compactManifest() {
-        if (this._state !== Catalog.State.OPEN) {
-            throw new Error(`Cannot compact manifest in state ${this._state}`);
-        }
+        return this._manifestMutex.runExclusive(async () => {
+            if (this._state !== Catalog.State.OPEN) {
+                throw new Error(`Cannot compact manifest in state ${this._state}`);
+            }
 
-        const edits = [{ type: 'NEXT_OID', nextOid: this.nextOid }];
+            const edits = [{ type: 'NEXT_OID', nextOid: this.nextOid }];
 
-        for (const schema of this.schemas.values()) {
-            if (schema.isVirtual) continue;
-            edits.push({
-                type: 'CREATE_SCHEMA',
-                name: schema.name,
-                oid: schema.oid
-            });
-            for (const table of schema.tables.values()) {
+            for (const schema of this.schemas.values()) {
+                if (schema.isVirtual) continue;
                 edits.push({
-                    type: 'CREATE_TABLE',
-                    schema: schema.name,
-                    name: table.name,
-                    oid: table.oid,
-                    columns: table.columns.map(c => c.toJSON()),
-                    primaryKey: table.primaryKey
+                    type: 'CREATE_SCHEMA',
+                    name: schema.name,
+                    oid: schema.oid
+                });
+                for (const table of schema.tables.values()) {
+                    edits.push({
+                        type: 'CREATE_TABLE',
+                        schema: schema.name,
+                        name: table.name,
+                        oid: table.oid,
+                        columns: table.columns.map(c => c.toJSON()),
+                        primaryKey: table.primaryKey
+                    });
+                }
+            }
+
+            for (const index of this.indexes.values()) {
+                edits.push({
+                    type: 'CREATE_INDEX',
+                    schema: index.schema ?? 'public',
+                    index: index.toJSON()
                 });
             }
-        }
 
-        for (const index of this.indexes.values()) {
-            edits.push({
-                type: 'CREATE_INDEX',
-                schema: index.schema ?? 'public',
-                index: index.toJSON()
-            });
-        }
-
-        const counts = this.stats.getSnapshot();
-        if (Object.keys(counts).length > 0) {
-            edits.push({ type: 'STATS_SNAPSHOT', counts });
-        }
-        const columnStats = this.stats.getColumnStatsSnapshot();
-        if (Object.keys(columnStats).length > 0) {
-            edits.push({ type: 'COLUMN_STATS_SNAPSHOT', columnStats });
-        }
-
-        for (const [key, op] of this.pendingOps.entries()) {
-            if (op.type === 'CREATE') {
-                edits.push({
-                    type: 'BEGIN_CREATE_INDEX',
-                    schema: op.schema ?? op.indexDef?.schema ?? 'public',
-                    name: op.name ?? key,
-                    indexDef: op.indexDef
-                });
-            } else if (op.type === 'DROP') {
-                edits.push({
-                    type: 'BEGIN_DROP_INDEX',
-                    schema: op.schema ?? 'public',
-                    name: op.name ?? key
-                });
-            } else if (op.type === 'DROP_SCHEMA') {
-                edits.push({ type: 'BEGIN_DROP_SCHEMA', name: op.schemaName, indexNames: op.indexNames });
+            const counts = this.stats.getSnapshot();
+            if (Object.keys(counts).length > 0) {
+                edits.push({ type: 'STATS_SNAPSHOT', counts });
             }
-        }
+            const columnStats = this.stats.getColumnStatsSnapshot();
+            if (Object.keys(columnStats).length > 0) {
+                edits.push({ type: 'COLUMN_STATS_SNAPSHOT', columnStats });
+            }
 
-        const tmpPath = `${this.manifestPath}.tmp`;
-        const tmpHandle = await open(tmpPath, 'w');
-        try {
-            const payload = edits.map(e => JSON.stringify(e)).join('\n') + '\n';
-            await tmpHandle.write(payload);
-            await tmpHandle.sync();
-        } finally {
-            await tmpHandle.close();
-        }
+            for (const [key, op] of this.pendingOps.entries()) {
+                if (op.type === 'CREATE') {
+                    edits.push({
+                        type: 'BEGIN_CREATE_INDEX',
+                        schema: op.schema ?? op.indexDef?.schema ?? 'public',
+                        name: op.name ?? key,
+                        indexDef: op.indexDef
+                    });
+                } else if (op.type === 'DROP') {
+                    edits.push({
+                        type: 'BEGIN_DROP_INDEX',
+                        schema: op.schema ?? 'public',
+                        name: op.name ?? key
+                    });
+                } else if (op.type === 'DROP_SCHEMA') {
+                    edits.push({ type: 'BEGIN_DROP_SCHEMA', name: op.schemaName, indexNames: op.indexNames });
+                }
+            }
 
-        await this._manifestHandle.close();
-        this._manifestHandle = null;
-        await rename(tmpPath, this.manifestPath);
-        this._manifestHandle = await open(this.manifestPath, 'a+');
+            const tmpPath = `${this.manifestPath}.tmp`;
+            const tmpHandle = await open(tmpPath, 'w');
+            try {
+                const payload = edits.map(e => JSON.stringify(e)).join('\n') + '\n';
+                await tmpHandle.write(payload);
+                await tmpHandle.sync();
+            } finally {
+                await tmpHandle.close();
+            }
+
+            const prevHandle = this._manifestHandle;
+            await prevHandle.close();
+            this._manifestHandle = null;
+            try {
+                await rename(tmpPath, this.manifestPath);
+                const dirHandle = await open(this.dataDir, 'r');
+                try {
+                    await dirHandle.sync();
+                } finally {
+                    await dirHandle.close();
+                }
+            } finally {
+                // Reopen whichever MANIFEST is present so subsequent appends never hit a null handle
+                this._manifestHandle = await open(this.manifestPath, 'a+');
+            }
+        });
     }
 
     // ==================== Statistics ====================
