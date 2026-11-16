@@ -1795,16 +1795,16 @@ describe('PgWire Protocol Integration', () => {
             expect(versionRow).toBeDefined();
             expect(versionRow.values[0]).toMatch(/^PostgreSQL 13\.0\.0 \(compatible; Relational v\d+\.\d+\.\d+\)$/);
 
-            // 2. SET command no-op interception
+            // 2. SET command via GUC registry
             const setMsgs = await client.query('SET extra_float_digits = 3;');
             const setTag = findMsg(setMsgs, 'C');
             expect(setTag.tag).toBe('SET');
 
-            // 3. Unrecognized SHOW command mock interception
+            // 3. SHOW command via GUC registry
             const showMsgs = await client.query('SHOW transaction_isolation;');
             const showRow = findMsg(showMsgs, 'D');
             expect(showRow).toBeDefined();
-            expect(showRow.values[0]).toBe('');
+            expect(showRow.values[0]).toBe('read committed');
             const showTag = findMsg(showMsgs, 'C');
             expect(showTag.tag).toBe('SHOW');
 

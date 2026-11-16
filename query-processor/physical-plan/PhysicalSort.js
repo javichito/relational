@@ -38,7 +38,7 @@ export class PhysicalSort extends PhysicalNode {
             const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, sourceRow, ctx);
             const sortKeys = [];
             for (const order of resolvedSortExpressions) {
-                const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor);
+                const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session);
                 sortKeys.push(key);
             }
             evaluatedRows.push({ row, sortKeys });

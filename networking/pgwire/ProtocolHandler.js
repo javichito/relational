@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
+import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 
 const require = createRequire(import.meta.url);
 const { version: RELATIONAL_VERSION } = require('../../package.json');
@@ -224,18 +225,41 @@ export class ProtocolHandler {
      * and ReadyForQuery, informing the client about server configuration.
      */
     sendStartupMessages() {
+        const gucs = GucRegistry.ensureSession(this.session);
+        if (this.startupParams.user) {
+            try {
+                gucs.setInternal('session_authorization', this.startupParams.user);
+            } catch {
+                // Ignore invalid startup user length/characters
+            }
+        }
+        if (this.startupParams.application_name) {
+            try {
+                gucs.set('application_name', this.startupParams.application_name);
+            } catch {
+                // Ignore invalid startup application_name
+            }
+        }
+        if (this.startupParams.client_encoding) {
+            try {
+                gucs.set('client_encoding', this.startupParams.client_encoding);
+            } catch {
+                // Ignore unsupported startup client_encoding to preserve connection handshake
+            }
+        }
+
         const ps = (name, value) => this.socket.write(MessageBuilder.parameterStatus(name, value));
 
         // PG version 9.0: lowest baseline all modern clients handle without
         // attempting features this server doesn't implement
-        ps('server_version', '9.0');
-        ps('server_encoding', 'UTF8');
-        ps('client_encoding', 'UTF8');
-        ps('integer_datetimes', 'on');
-        ps('standard_conforming_strings', 'on');
-        ps('is_superuser', 'on');
-        ps('session_authorization', this.startupParams.user || '');
-        ps('application_name', this.startupParams.application_name || '');
+        ps('server_version', gucs.get('server_version'));
+        ps('server_encoding', gucs.get('server_encoding'));
+        ps('client_encoding', gucs.get('client_encoding'));
+        ps('integer_datetimes', gucs.get('integer_datetimes'));
+        ps('standard_conforming_strings', gucs.get('standard_conforming_strings'));
+        ps('is_superuser', gucs.get('is_superuser'));
+        ps('session_authorization', gucs.get('session_authorization'));
+        ps('application_name', gucs.get('application_name'));
         ps('relational_version', RELATIONAL_VERSION);
 
         const secretKey = crypto.randomInt(0, 2 ** 31);

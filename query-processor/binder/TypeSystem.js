@@ -72,6 +72,7 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
 
     // Scalar functions compatibility
     if (name === 'VERSION') return 'TEXT';
+    if (name === 'CURRENT_SETTING') return 'TEXT';
 
     return 'ANY';
 }

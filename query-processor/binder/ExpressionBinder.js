@@ -248,6 +248,24 @@ export class ExpressionBinder {
             }
         }
 
+        if (funcName === 'CURRENT_SETTING') {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`CURRENT_SETTING takes 1 or 2 arguments, got ${args.length}`);
+            }
+            if (args.length === 2) {
+                const missingOkType = argTypes[1];
+                if (
+                    missingOkType &&
+                    missingOkType !== 'NULL' &&
+                    missingOkType !== 'UNKNOWN' &&
+                    missingOkType !== 'ANY' &&
+                    !TypeSystem.isBoolean(missingOkType)
+                ) {
+                    throw new ValidationError(`CURRENT_SETTING second argument must be BOOLEAN, got ${missingOkType}`);
+                }
+            }
+        }
+
         return {
             type: 'BoundFunction',
             name: expr.functionName,
