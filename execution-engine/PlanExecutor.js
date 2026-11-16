@@ -633,7 +633,7 @@ export class PlanExecutor {
         ctx.rightColumns = getColumns(fromClause.right);
     }
 
-    formatResult(resultRows, selectExpressions, columns, fromClause, session = null) {
+    formatResult(resultRows, selectExpressions, columns, fromClause, session = null, command = null, rowCount = null) {
         const formattedRows = resultRows.map(row => {
             // Projected rows already have their values in _projected
             if (row._projected) {
@@ -691,7 +691,16 @@ export class PlanExecutor {
             columnAttrNums.push(0);
         }
 
-        return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${tableOids.join(', ')}],"column_attr_nums":[${columnAttrNums.join(', ')}]}\0`;
+        const extraFields = [];
+        if (command) {
+            extraFields.push(`"command":${JSON.stringify(command)}`);
+        }
+        if (rowCount !== null) {
+            extraFields.push(`"rowCount":${rowCount}`);
+        }
+        const extraStr = extraFields.length > 0 ? `,${extraFields.join(',')}` : '';
+
+        return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${tableOids.join(', ')}],"column_attr_nums":[${columnAttrNums.join(', ')}]${extraStr}}\0`;
     }
 
     async executeSelectNoFrom(boundNode, session = null) {
@@ -776,11 +785,12 @@ export class PlanExecutor {
             resultRows.push(row);
         }
 
+        const rowCount = resultRows.length;
         if (boundNode.returning) {
-            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause);
+            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `UPDATE ${rowCount}`, rowCount);
         }
 
-        return `{"status":"ok"}\0`;
+        return `{"status":"ok","command":"UPDATE ${rowCount}","rowCount":${rowCount}}\0`;
     }
 
     async executeDelete(boundNode, session) {
@@ -827,10 +837,11 @@ export class PlanExecutor {
             resultRows.push(row);
         }
 
+        const rowCount = resultRows.length;
         if (boundNode.returning) {
-            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause);
+            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `DELETE ${rowCount}`, rowCount);
         }
 
-        return `{"status":"ok"}\0`;
+        return `{"status":"ok","command":"DELETE ${rowCount}","rowCount":${rowCount}}\0`;
     }
 }

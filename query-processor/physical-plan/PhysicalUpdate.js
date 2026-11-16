@@ -31,7 +31,9 @@ export class PhysicalUpdate extends PhysicalNode {
             for (const update of this.updates) {
                 const colIndex = table.columns.findIndex(c => c.name === update.column);
                 if (colIndex === -1) {
-                    ctx.session && (ctx.session.transaction = null);
+                    if (ctx.session?.transaction) {
+                        ctx.session.transaction.failed = true;
+                    }
                     throw new ValidationError(`Column ${update.column} does not exist in table ${table.name}`);
                 }
 
@@ -53,7 +55,9 @@ export class PhysicalUpdate extends PhysicalNode {
                 try {
                     newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
                 } catch (err) {
-                    ctx.session && (ctx.session.transaction = null);
+                    if (ctx.session?.transaction) {
+                        ctx.session.transaction.failed = true;
+                    }
                     throw new ValidationError(err.message);
                 }
             }
@@ -61,7 +65,9 @@ export class PhysicalUpdate extends PhysicalNode {
             for (let i = 0; i < table.columns.length; i++) {
                 const colDef = table.columns[i];
                 if (colDef.notNull && (newRow[i] === null || newRow[i] === undefined)) {
-                    ctx.session && (ctx.session.transaction = null);
+                    if (ctx.session?.transaction) {
+                        ctx.session.transaction.failed = true;
+                    }
                     throw new ValidationError(`NULL value not allowed for column ${colDef.name}`);
                 }
             }
@@ -73,7 +79,9 @@ export class PhysicalUpdate extends PhysicalNode {
             if (pkWasUpdated && pkColIndex >= 0) {
                 const pkValue = newRow[pkColIndex];
                 if (pkValue === null || pkValue === undefined) {
-                    ctx.session && (ctx.session.transaction = null);
+                    if (ctx.session?.transaction) {
+                        ctx.session.transaction.failed = true;
+                    }
                     throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`);
                 }
 

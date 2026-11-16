@@ -69,7 +69,18 @@ export class ProtocolHandler {
      */
     getTransactionStatus() {
         if (!this.session || !this.session.transaction) return 'I';
+        if (this.session.transaction.failed) return 'E';
         return 'T';
+    }
+
+    /**
+     * Marks an active transaction as failed so ReadyForQuery reports 'E'
+     * until the client ends the transaction block.
+     */
+    markTransactionFailed() {
+        if (this.session?.transaction) {
+            this.session.transaction.failed = true;
+        }
     }
 
     /**
@@ -276,6 +287,7 @@ export class ProtocolHandler {
             case 'Q': {
                 // Simple Query: the payload must be a null-terminated string
                 if (payload.length === 0 || payload[payload.length - 1] !== 0) {
+                    this.markTransactionFailed();
                     this.socket.write(MessageBuilder.errorResponse('ERROR', '08P01', 'Query message missing null terminator'));
                     this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                     break;
@@ -296,6 +308,7 @@ export class ProtocolHandler {
                     });
                 } catch (e) {
                     console.error('Unhandled query error:', e);
+                    this.markTransactionFailed();
                     this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
                     this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                 }
@@ -397,6 +410,7 @@ export class ProtocolHandler {
             this.socket.write(MessageBuilder.parseComplete());
         } catch (err) {
             console.error('PGWire Parse error:', err.message);
+            this.markTransactionFailed();
             this.discardUntilSync = true;
             this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
         }
@@ -504,6 +518,7 @@ export class ProtocolHandler {
             this.socket.write(MessageBuilder.bindComplete());
         } catch (err) {
             console.error('PGWire Bind error:', err.message);
+            this.markTransactionFailed();
             this.discardUntilSync = true;
             const errCode = err.code || 'XX000';
             this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
@@ -575,6 +590,7 @@ export class ProtocolHandler {
             }
         } catch (err) {
             console.error('PGWire Describe error:', err.message);
+            this.markTransactionFailed();
             this.discardUntilSync = true;
             this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
         }
@@ -616,6 +632,7 @@ export class ProtocolHandler {
         } catch (e) {
             this.pendingExecute = false;
             console.error('PGWire Execute error:', e.message);
+            this.markTransactionFailed();
             this.discardUntilSync = true;
             this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
         }
@@ -651,6 +668,7 @@ export class ProtocolHandler {
             this.socket.write(MessageBuilder.closeComplete());
         } catch (err) {
             console.error('PGWire Close error:', err.message);
+            this.markTransactionFailed();
             this.discardUntilSync = true;
             this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
         }
