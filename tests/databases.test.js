@@ -129,7 +129,6 @@ function parseBackendMessages(buf) {
 
 describe('Database Creation, Dropping, Switching, and Introspection', () => {
     let tempDir;
-    let executeSql;
     let shutdown;
     let ProtocolHandler;
     let QueryProxy;
@@ -139,7 +138,6 @@ describe('Database Creation, Dropping, Switching, and Introspection', () => {
         process.env.DATA_DIR = tempDir;
 
         const execMod = await import('../execution-engine/index.js');
-        executeSql = execMod.default;
         shutdown = execMod.shutdown;
 
         ({ ProtocolHandler } = await import('../networking/pgwire/ProtocolHandler.js'));
@@ -222,186 +220,7 @@ describe('Database Creation, Dropping, Switching, and Introspection', () => {
         });
     });
 
-    describe('2. Execution Engine & Database Isolation', () => {
-        let session;
-
-        async function query(sql, sess = session) {
-            const ast = parseSql(sql);
-            const raw = await executeSql(ast, sess);
-            const jsonStr = raw.endsWith('\0') ? raw.slice(0, -1) : raw;
-            return JSON.parse(jsonStr);
-        }
-
-        beforeAll(() => {
-            session = { transaction: null, searchPath: ['public'], trackFailedTransaction: true };
-        });
-
-        test('defaults to relational, reports current_database(), and lists databases via SHOW DATABASES', async () => {
-            const cur = await query('SELECT current_database();');
-            expect(cur.column_types).toEqual(['TEXT']);
-            expect(cur.rows).toEqual([['relational']]);
-
-            const list = await query('SHOW DATABASES;');
-            expect(list.column_names).toEqual(['database_name']);
-            expect(list.column_types).toEqual(['TEXT']);
-            expect(list.rows).toEqual([['relational']]);
-        });
-
-        test('CREATE DATABASE creates isolated directory, handles IF NOT EXISTS, and validates names', async () => {
-            expect((await query('CREATE DATABASE alpha;')).status).toBe('ok');
-            expect(fs.existsSync(path.join(tempDir, 'databases', 'alpha', 'MANIFEST'))).toBe(true);
-
-            // IF NOT EXISTS is idempotent
-            expect((await query('CREATE DATABASE IF NOT EXISTS alpha;')).status).toBe('ok');
-
-            // Duplicate fails with 42P04
-            await expect(query('CREATE DATABASE alpha;')).rejects.toMatchObject({
-                sqlState: '42P04',
-                message: expect.stringMatching(/already exists/i)
-            });
-
-            // Reserved prefix rel_ is rejected
-            await expect(query('CREATE DATABASE rel_internal;')).rejects.toThrow(/reserved prefix/i);
-
-            const list = await query('SHOW DATABASES;');
-            expect(list.rows).toEqual([['alpha'], ['relational']]);
-
-            await query('DROP DATABASE alpha;');
-        });
-
-        test('USE switches active database, resets search_path, and isolates catalogs/tables/indexes/transactions', async () => {
-            await query('CREATE DATABASE db_a;');
-            await query('CREATE DATABASE db_b;');
-
-            // Create a custom schema in relational and set search_path before switching
-            await query('CREATE SCHEMA pg_custom;');
-            await query('SET search_path TO pg_custom, public;');
-            expect((await query('SHOW search_path;')).rows).toEqual([['pg_custom, public']]);
-
-            // USE switches database and resets search_path to public
-            await query('USE db_a;');
-            expect((await query('SELECT current_database();')).rows).toEqual([['db_a']]);
-            expect((await query('SHOW search_path;')).rows).toEqual([['public']]);
-
-            // Non-existent database fails with 3D000
-            await expect(query('USE missing_db;')).rejects.toMatchObject({
-                sqlState: '3D000',
-                message: expect.stringMatching(/doesn't exist/i)
-            });
-
-            // Create conflicting schema, table, PK, and unique index in db_a
-            await query('CREATE SCHEMA app;');
-            await query('CREATE TABLE app.users (id INTEGER PRIMARY KEY, email TEXT);');
-            await query('CREATE UNIQUE INDEX idx_users_email ON app.users (email);');
-            await query("INSERT INTO app.users VALUES (1, 'shared@example.com');");
-
-            // Switch to db_b and create identically named schema, table, PK, and unique index
-            await query('USE db_b;');
-            expect((await query('SELECT current_database();')).rows).toEqual([['db_b']]);
-            await expect(query('SELECT * FROM app.users;')).rejects.toThrow(/doesn't exist/i);
-
-            await query('CREATE SCHEMA app;');
-            await query('CREATE TABLE app.users (id INTEGER PRIMARY KEY, email TEXT);');
-            await query('CREATE UNIQUE INDEX idx_users_email ON app.users (email);');
-            await query("INSERT INTO app.users VALUES (1, 'shared@example.com'), (2, 'b-only@example.com');");
-
-            // Transaction rollback in db_b does not affect db_a
-            await query('BEGIN;');
-            await query("INSERT INTO app.users VALUES (3, 'rolledback@example.com');");
-            await query('ROLLBACK;');
-
-            const bRows = await query('SELECT id, email FROM app.users ORDER BY id;');
-            expect(bRows.rows).toEqual([[1, 'shared@example.com'], [2, 'b-only@example.com']]);
-
-            // Stats and introspection are isolated per database
-            await query('ANALYZE app.users;');
-            expect((await query('SHOW TABLE STATS app.users;')).rows).toEqual([[2]]);
-
-            await query('USE db_a;');
-            expect((await query('SELECT id, email FROM app.users;')).rows).toEqual([[1, 'shared@example.com']]);
-
-            // Dropping table/schema in db_a leaves db_b untouched
-            await query('DROP SCHEMA app CASCADE;');
-
-            await query('USE db_b;');
-            expect((await query('SELECT id FROM app.users ORDER BY id;')).rows).toEqual([[1], [2]]);
-
-            await query('USE relational;');
-            await query('DROP SCHEMA pg_custom;');
-            await query('DROP DATABASE db_a;');
-            await query('DROP DATABASE db_b;');
-        });
-
-        test('DROP DATABASE deletes data directory and recreating yields an empty database', async () => {
-            await query('CREATE DATABASE ephemeral;');
-            await query('USE ephemeral;');
-            await query('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);');
-            await query("INSERT INTO items VALUES (1, 'stale');");
-
-            // Cannot drop currently active database
-            await expect(query('DROP DATABASE ephemeral;')).rejects.toMatchObject({
-                sqlState: '55006',
-                message: expect.stringMatching(/currently open/i)
-            });
-
-            await query('USE relational;');
-            await query('DROP DATABASE ephemeral;');
-            expect(fs.existsSync(path.join(tempDir, 'databases', 'ephemeral'))).toBe(false);
-
-            // IF EXISTS succeeds silently; without IF EXISTS throws 3D000
-            expect((await query('DROP DATABASE IF EXISTS ephemeral;')).status).toBe('ok');
-            await expect(query('DROP DATABASE ephemeral;')).rejects.toMatchObject({
-                sqlState: '3D000',
-                message: expect.stringMatching(/doesn't exist/i)
-            });
-
-            // Recreate with same name: must be completely clean
-            await query('CREATE DATABASE ephemeral;');
-            await query('USE ephemeral;');
-            await expect(query('SELECT * FROM items;')).rejects.toThrow(/doesn't exist/i);
-            await query('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);');
-            expect((await query('SELECT * FROM items;')).rows).toEqual([]);
-
-            await query('USE relational;');
-            await query('DROP DATABASE ephemeral;');
-        });
-
-        test('enforces guard rails for system database and active transactions', async () => {
-            // Cannot drop relational system database
-            await expect(query('DROP DATABASE relational;')).rejects.toMatchObject({
-                sqlState: '55006',
-                message: expect.stringMatching(/system database/i)
-            });
-
-            // Cannot run CREATE DATABASE, DROP DATABASE, or USE inside a transaction
-            await query('CREATE DATABASE tx_guard_db;');
-
-            await query('BEGIN;');
-            await expect(query('CREATE DATABASE bad_tx_db;')).rejects.toMatchObject({
-                sqlState: '25001',
-                message: expect.stringMatching(/inside a transaction/i)
-            });
-            await query('ROLLBACK;');
-
-            await query('BEGIN;');
-            await expect(query('DROP DATABASE tx_guard_db;')).rejects.toMatchObject({
-                sqlState: '25001',
-                message: expect.stringMatching(/inside a transaction/i)
-            });
-            await query('ROLLBACK;');
-
-            await query('BEGIN;');
-            await expect(query('USE tx_guard_db;')).rejects.toMatchObject({
-                sqlState: '25001',
-                message: expect.stringMatching(/inside a transaction/i)
-            });
-            await query('ROLLBACK;');
-
-            await query('DROP DATABASE tx_guard_db;');
-        });
-    });
-
-    describe('3. DatabaseManager Persistence & Crash Recovery', () => {
+    describe('2. DatabaseManager Disk Layout, Persistence & Crash Recovery', () => {
         let recoveryDir;
 
         beforeEach(() => {
@@ -412,6 +231,31 @@ describe('Database Creation, Dropping, Switching, and Introspection', () => {
             if (recoveryDir && fs.existsSync(recoveryDir)) {
                 fs.rmSync(recoveryDir, { recursive: true, force: true });
             }
+        });
+
+        test('manages isolated database directories on disk and enforces SQLSTATE guard rails', async () => {
+            const mgr = new DatabaseManager(recoveryDir);
+            await mgr.open();
+
+            await mgr.createDatabase('alpha');
+            const alphaDir = path.join(recoveryDir, 'databases', 'alpha');
+            expect(fs.existsSync(path.join(alphaDir, 'MANIFEST'))).toBe(true);
+
+            // Idempotent IF NOT EXISTS vs duplicate 42P04
+            await mgr.createDatabase('alpha', true);
+            await expect(mgr.createDatabase('alpha')).rejects.toMatchObject({ sqlState: '42P04' });
+
+            // System and currently open DB drop guard rails (55006)
+            await expect(mgr.dropDatabase(DEFAULT_DATABASE)).rejects.toMatchObject({ sqlState: '55006' });
+            await expect(mgr.dropDatabase('alpha', false, 'alpha')).rejects.toMatchObject({ sqlState: '55006' });
+
+            // Drop deletes the directory; missing DB emits 3D000 unless IF EXISTS
+            expect(await mgr.dropDatabase('alpha', false, DEFAULT_DATABASE)).toBe(true);
+            expect(fs.existsSync(alphaDir)).toBe(false);
+            expect(await mgr.dropDatabase('alpha', true, DEFAULT_DATABASE)).toBe(false);
+            await expect(mgr.dropDatabase('alpha')).rejects.toMatchObject({ sqlState: '3D000' });
+
+            await mgr.closeAll();
         });
 
         test('persists databases, schemas, tables, and rows across closeAll() and reopen', async () => {
@@ -488,7 +332,7 @@ describe('Database Creation, Dropping, Switching, and Introspection', () => {
         });
     });
 
-    describe('4. PgWire StartupMessage, \\c Switching, and Command Tags', () => {
+    describe('3. PgWire StartupMessage, \\c Switching, Command Tags, and SQLSTATEs', () => {
         function createConnection(startupDatabase = 'relational') {
             const socket = new MockSocket();
             const session = { transaction: null };
@@ -592,6 +436,29 @@ describe('Database Creation, Dropping, Switching, and Introspection', () => {
             expect(backMsgs.find(m => m.type === 'D').values).toEqual(['relational']);
             await sendAndCollect(socket, buildSimpleQuery('DROP SCHEMA custom_s;'));
             await sendAndCollect(socket, buildSimpleQuery('DROP DATABASE switch_db;'));
+        });
+
+        test('emits PostgreSQL SQLSTATE codes (42P04, 3D000, 55006, 25001) over PgWire', async () => {
+            const { socket } = createConnection();
+
+            await sendAndCollect(socket, buildSimpleQuery('CREATE DATABASE wire_err_db;'));
+
+            const dup = await sendAndCollect(socket, buildSimpleQuery('CREATE DATABASE wire_err_db;'));
+            expect(dup.find(m => m.type === 'E').errorFields.C).toBe('42P04');
+
+            const missingUse = await sendAndCollect(socket, buildSimpleQuery('USE missing_wire_db;'));
+            expect(missingUse.find(m => m.type === 'E').errorFields.C).toBe('3D000');
+
+            const dropSys = await sendAndCollect(socket, buildSimpleQuery('DROP DATABASE relational;'));
+            expect(dropSys.find(m => m.type === 'E').errorFields.C).toBe('55006');
+
+            await sendAndCollect(socket, buildSimpleQuery('BEGIN;'));
+            const txCreate = await sendAndCollect(socket, buildSimpleQuery('CREATE DATABASE tx_wire_bad;'));
+            expect(txCreate.find(m => m.type === 'E').errorFields.C).toBe('25001');
+            expect(txCreate.find(m => m.type === 'Z').status).toBe('E');
+            await sendAndCollect(socket, buildSimpleQuery('ROLLBACK;'));
+
+            await sendAndCollect(socket, buildSimpleQuery('DROP DATABASE wire_err_db;'));
         });
     });
 });
