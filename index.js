@@ -26,7 +26,7 @@ const server = net.createServer((socket) => {
                 const ast = parseSql(message.slice(0, message.length - 1));
 
                 if (!socket.session) {
-                    socket.session = { transaction: null, searchPath: ['public'] };
+                    socket.session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
                 }
 
                 response = await executeSql(ast, socket.session);

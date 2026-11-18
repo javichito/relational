@@ -209,6 +209,7 @@ export default class Lexer {
             'DESCRIBE',
             'TABLES',
             'SCHEMA',
+            'DATABASE',
             'INDEXES',
             'COLUMNS',
             'COLUMN',

@@ -1046,7 +1046,14 @@ export default class Parser {
             return this.parseCreateSchemaStatement();
         }
 
-        throw new Error(`Expected 'TABLE', 'INDEX', or 'SCHEMA' but got ${this.currentToken.value}`);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DATABASE') {
+            if (isUnique) {
+                throw new Error("Parser error: UNIQUE cannot be used with CREATE DATABASE");
+            }
+            return this.parseCreateDatabaseStatement();
+        }
+
+        throw new Error(`Expected 'TABLE', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
     }
 
     /**
@@ -1081,6 +1088,42 @@ export default class Parser {
         return {
             type: 'CREATE_SCHEMA_STATEMENT',
             schemaName,
+            ifNotExists
+        };
+    }
+
+    /**
+     * Parses CREATE DATABASE statement.
+     * Syntax: CREATE DATABASE [IF NOT EXISTS] database_name;
+     * @returns {Object} AST node for CREATE_DATABASE_STATEMENT
+     */
+    parseCreateDatabaseStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT DATABASE
+
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD); // IF
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'NOT') {
+                throw new Error("Parser error: Expected 'NOT' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // NOT
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+            ifNotExists = true;
+        }
+
+        const databaseName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'CREATE_DATABASE_STATEMENT',
+            databaseName,
             ifNotExists
         };
     }
@@ -1446,7 +1489,34 @@ export default class Parser {
             };
         }
 
-        throw new Error(`Expected 'TABLE', 'INDEX', or 'SCHEMA' but got ${this.currentToken.value}`);
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DATABASE') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT DATABASE
+
+            let ifExists = false;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                    throw new Error("Parser error: Expected 'EXISTS' after 'IF'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifExists = true;
+            }
+
+            const databaseName = this.currentToken.value;
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'DROP_DATABASE_STATEMENT',
+                databaseName,
+                ifExists
+            };
+        }
+
+        throw new Error(`Expected 'TABLE', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
     }
 
     parseInsertStatement() {
@@ -1713,6 +1783,14 @@ export default class Parser {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }
             return { type: 'SHOW_STATEMENT', target: 'SCHEMAS' };
+        }
+
+        if (typeof target === 'string' && target.toUpperCase() === 'DATABASES') {
+            this.eat(this.currentToken.type);
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'SHOW_STATEMENT', target: 'DATABASES' };
         }
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && target === 'ALL') {
@@ -2045,6 +2123,27 @@ export default class Parser {
         return node;
     }
 
+    /**
+     * Parses USE database statement.
+     * Syntax: USE database_name [;]
+     * @returns {Object} AST node for USE_DATABASE_STATEMENT
+     */
+    parseUseStatement() {
+        this.eat(this.currentToken.type); // EAT USE
+
+        const databaseName = this.currentToken.value;
+        this.eat(TOKEN_TYPES.IDENTIFIER);
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'USE_DATABASE_STATEMENT',
+            databaseName
+        };
+    }
+
     parse() {
         let ast = null;
 
@@ -2084,6 +2183,8 @@ export default class Parser {
             ast = this.parseAnalyzeStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SET') {
             ast = this.parseSetStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
+            ast = this.parseUseStatement();
         } else {
             throw new Error(`Parse error: Unexpected start of statement ${this.currentToken.value}`);
         }

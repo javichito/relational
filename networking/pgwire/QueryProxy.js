@@ -16,6 +16,9 @@ export class QueryProxy {
                 if (!Array.isArray(session.searchPath)) {
                     session.searchPath = ['public'];
                 }
+                if (!session.currentDatabase) {
+                    session.currentDatabase = 'relational';
+                }
                 if (session.trackFailedTransaction === undefined) {
                     session.trackFailedTransaction = true;
                 }
@@ -40,7 +43,11 @@ export class QueryProxy {
                 }
             }
 
-            const introspectionResult = IntrospectionHandler.handle(query, session, getCatalogReader());
+            const introspectionResult = IntrospectionHandler.handle(
+                query,
+                session,
+                getCatalogReader(session?.currentDatabase)
+            );
             if (introspectionResult) {
                 return callback(null, introspectionResult);
             }
@@ -77,6 +84,9 @@ export class QueryProxy {
                     'BEGIN_TRANSACTION': 'BEGIN',
                     'COMMIT_TRANSACTION': 'COMMIT',
                     'ROLLBACK_TRANSACTION': 'ROLLBACK',
+                    'CREATE_DATABASE_STATEMENT': 'CREATE DATABASE',
+                    'DROP_DATABASE_STATEMENT': 'DROP DATABASE',
+                    'USE_DATABASE_STATEMENT': 'USE',
                     'CREATE_SCHEMA_STATEMENT': 'CREATE SCHEMA',
                     'DROP_SCHEMA_STATEMENT': 'DROP SCHEMA',
                     'SET_STATEMENT': 'SET',
