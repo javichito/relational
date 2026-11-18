@@ -1,0 +1,253 @@
+# Databases: CREATE DATABASE, DROP DATABASE, USE, \c, SHOW DATABASES, current_database()
+
+# Ensure clean starting state
+statement ok
+USE relational
+
+statement ok
+DROP DATABASE IF EXISTS slt_db_a
+
+statement ok
+DROP DATABASE IF EXISTS slt_db_b
+
+statement ok
+DROP DATABASE IF EXISTS slt_ephemeral
+
+# Default database is relational
+query T
+SELECT current_database()
+----
+relational
+
+query T
+SHOW DATABASES
+----
+relational
+
+# CREATE DATABASE and IF NOT EXISTS
+statement ok
+CREATE DATABASE slt_db_a
+
+statement ok
+CREATE DATABASE IF NOT EXISTS slt_db_a
+
+statement error
+CREATE DATABASE slt_db_a
+
+statement error
+CREATE DATABASE rel_reserved_db
+
+statement ok
+CREATE DATABASE slt_db_b
+
+query T
+SHOW DATABASES
+----
+relational
+slt_db_a
+slt_db_b
+
+# USE and \c / \connect switching, plus search_path reset
+statement ok
+CREATE SCHEMA slt_pg_custom
+
+statement ok
+SET search_path TO slt_pg_custom, public
+
+query T
+SHOW search_path
+----
+slt_pg_custom, public
+
+statement ok
+USE slt_db_a
+
+query T
+SELECT current_database()
+----
+slt_db_a
+
+query T
+SHOW search_path
+----
+public
+
+statement error
+USE slt_nonexistent_db
+
+# Catalog, schema, table, PK, unique index, and DML isolation across databases
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE TABLE app.users (id INTEGER PRIMARY KEY, email TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_users_email ON app.users (email)
+
+statement ok
+INSERT INTO app.users VALUES (1, 'shared@example.com')
+
+query T
+\c slt_db_b
+----
+slt_db_b
+
+query T
+SELECT current_database()
+----
+slt_db_b
+
+statement error
+SELECT * FROM app.users
+
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE TABLE app.users (id INTEGER PRIMARY KEY, email TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_users_email ON app.users (email)
+
+statement ok
+INSERT INTO app.users VALUES (1, 'shared@example.com'), (2, 'b_only@example.com')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO app.users VALUES (3, 'rolledback@example.com')
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, email FROM app.users ORDER BY id
+----
+1	shared@example.com
+2	b_only@example.com
+
+# Switch back via \connect and verify slt_db_a isolation
+query T
+\connect slt_db_a
+----
+slt_db_a
+
+query IT
+SELECT id, email FROM app.users ORDER BY id
+----
+1	shared@example.com
+
+# Dropping schema in slt_db_a does not affect slt_db_b
+statement ok
+DROP SCHEMA app CASCADE
+
+statement ok
+USE slt_db_b
+
+query IT
+SELECT id, email FROM app.users ORDER BY id
+----
+1	shared@example.com
+2	b_only@example.com
+
+# Guard rails: cannot drop system database or currently open database
+statement error
+DROP DATABASE relational
+
+statement error
+DROP DATABASE slt_db_b
+
+# Guard rails: cannot run CREATE DATABASE, DROP DATABASE, or USE inside a transaction
+statement ok
+USE relational
+
+statement ok
+BEGIN
+
+statement error
+CREATE DATABASE slt_tx_bad
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error
+DROP DATABASE slt_db_a
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error
+USE slt_db_a
+
+statement ok
+ROLLBACK
+
+# DROP DATABASE, IF EXISTS, error on missing, and clean recreation
+statement ok
+CREATE DATABASE slt_ephemeral
+
+statement ok
+USE slt_ephemeral
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)
+
+statement ok
+INSERT INTO items VALUES (1, 'stale')
+
+statement ok
+USE relational
+
+statement ok
+DROP DATABASE slt_ephemeral
+
+statement ok
+DROP DATABASE IF EXISTS slt_ephemeral
+
+statement error
+DROP DATABASE slt_ephemeral
+
+statement ok
+CREATE DATABASE slt_ephemeral
+
+statement ok
+USE slt_ephemeral
+
+statement error
+SELECT * FROM items
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)
+
+query IT
+SELECT id, label FROM items
+----
+
+# Cleanup so cluster returns to initial state
+statement ok
+USE relational
+
+statement ok
+DROP SCHEMA IF EXISTS slt_pg_custom
+
+statement ok
+DROP DATABASE IF EXISTS slt_db_a
+
+statement ok
+DROP DATABASE IF EXISTS slt_db_b
+
+statement ok
+DROP DATABASE IF EXISTS slt_ephemeral
+
+query T
+SHOW DATABASES
+----
+relational
