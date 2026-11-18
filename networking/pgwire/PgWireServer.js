@@ -36,7 +36,7 @@ export class PgWireServer {
 
             socket.setTimeout(this.socketTimeoutMs);
 
-            const session = { transaction: null, searchPath: ['public'] };
+            const session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
 
             new ProtocolHandler(socket, (query, callback) => {
                 QueryProxy.execute(query, session, callback);

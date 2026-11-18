@@ -4,6 +4,7 @@ import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
+import { getDatabaseManager } from '../../execution-engine/index.js';
 
 const require = createRequire(import.meta.url);
 const { version: RELATIONAL_VERSION } = require('../../package.json');
@@ -241,6 +242,14 @@ export class ProtocolHandler {
      * and ReadyForQuery, informing the client about server configuration.
      */
     sendStartupMessages() {
+        if (this.session) {
+            const dbManager = getDatabaseManager();
+            if (this.startupParams.database && dbManager.hasDatabase(this.startupParams.database)) {
+                this.session.currentDatabase = this.startupParams.database;
+            } else {
+                this.session.currentDatabase = 'relational';
+            }
+        }
         const gucs = GucRegistry.ensureSession(this.session);
         if (this.startupParams.user) {
             try {

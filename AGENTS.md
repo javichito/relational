@@ -48,3 +48,6 @@ Guidance for AI coding agents working in `relational`.
 3. **JSDoc:** Every exported JavaScript function must have a JSDoc comment.
 4. **Comments:** Explain *why*, not *what*.
 5. **No partial work:** No `TODO`s or partial implementations.
+6. **Testing division (`sqllogictest` vs. Jest):**
+   - **SQL Logic Tests (`tests/sqllogictest/*.slt`):** Mandatory for any new or modified SQL syntax, DDL/DML, expressions/functions, types, optimizer plans (`EXPLAIN`), or introspection commands. If a behavior can be expressed as SQL input → rows/ok/error output, test it in `.slt`.
+   - **Jest (`tests/*.test.js`):** Reserve for behaviors `.slt` cannot express: on-disk storage/`MANIFEST` crash recovery, multi-client concurrency/OCC conflicts, raw PgWire wire framing/handshake/`SQLSTATE` codes, and white-box unit tests of internal data structures.

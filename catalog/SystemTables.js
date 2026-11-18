@@ -218,4 +218,18 @@ export class SystemTables {
             columnTypes: ['TEXT']
         };
     }
+
+    /**
+     * List all databases in the cluster.
+     * @param {string[]} databaseNames - Registered database names
+     * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
+     */
+    static getDatabasesList(databaseNames) {
+        const sorted = [...databaseNames].sort();
+        return {
+            rows: sorted.map(name => [name]),
+            columnNames: ['database_name'],
+            columnTypes: ['TEXT']
+        };
+    }
 }

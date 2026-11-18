@@ -691,6 +691,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     throw new ValidationError('VERSION takes no arguments');
                 }
                 return `Relational v${RELATIONAL_VERSION}`;
+            case 'CURRENT_DATABASE':
+                if (argsEvaluated.length > 0) {
+                    throw new ValidationError('CURRENT_DATABASE takes no arguments');
+                }
+                return session?.currentDatabase || 'relational';
             case 'CURRENT_SETTING': {
                 if (argsEvaluated.length < 1 || argsEvaluated.length > 2) {
                     throw new ValidationError(`current_setting takes 1 or 2 arguments, got ${argsEvaluated.length}`);

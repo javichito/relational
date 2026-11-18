@@ -37,18 +37,50 @@ export class IntrospectionHandler {
             return null;
         }
         const searchPath = session?.searchPath || ['public'];
-        return this._handleBackslashCommand(query, searchPath, catalog);
+        return this._handleBackslashCommand(query, session, searchPath, catalog);
     }
 
     /**
-     * Handles psql backslash commands: \dn, \dt, \dt schema.*, \dt *.*, \d table.
+     * Handles psql backslash commands: \c, \connect, \dn, \dt, \dt schema.*, \dt *.*, \d table.
      * @param {string} query
+     * @param {Object|null} session
      * @param {string[]} searchPath
      * @param {import('../../catalog/Catalog.js').Catalog} catalog
      * @returns {Object|null}
      */
-    static _handleBackslashCommand(query, searchPath, catalog) {
+    static _handleBackslashCommand(query, session, searchPath, catalog) {
         const trimmed = query.replace(/;+\s*$/, '').trim();
+
+        // \c[onnect] <database> — switch active database
+        const cMatch = trimmed.match(/^\\c(?:onnect)?(?:\s+(\S+))?\s*$/i);
+        if (cMatch) {
+            const targetDb = cMatch[1];
+            if (!targetDb) {
+                throw new ValidationError('Database name is required for \\c');
+            }
+            if (session?.transaction) {
+                const err = new ValidationError('Cannot switch database inside a transaction');
+                err.sqlState = '25001';
+                throw err;
+            }
+            if (catalog.hasDatabase && !catalog.hasDatabase(targetDb)) {
+                const err = new ValidationError(`Database ${targetDb} doesn't exist`);
+                err.sqlState = '3D000';
+                throw err;
+            }
+            if (session) {
+                session.currentDatabase = targetDb;
+                if (session.gucs) {
+                    session.gucs.reset('search_path');
+                }
+                session.searchPath = ['public'];
+            }
+            return formatQueryResult({
+                rows: [[targetDb]],
+                columnNames: ['current_database'],
+                columnTypes: ['TEXT']
+            });
+        }
 
         // \dn[+] — list schemas
         if (/^\\dn\+?\s*$/i.test(trimmed)) {

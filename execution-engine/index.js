@@ -1,5 +1,4 @@
 import evaluateExpression from './evaluateExpression.js';
-import { PlanExecutor } from './PlanExecutor.js';
 import { GucRegistry } from './GucRegistry.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
@@ -12,25 +11,38 @@ import {
     MAX_SAMPLE_SIZE, DEFAULT_NUM_BUCKETS
 } from '../catalog/Statistics.js';
 
-
-import { LSMTree } from '../storage/lsm/LSMTree.js';
-import { Catalog } from '../catalog/Catalog.js';
 import { SystemTables } from '../catalog/SystemTables.js';
-import { IndexManager } from '../storage/lsm/IndexManager.js';
-import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { randomUUID } from 'crypto';
-
-
-
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { Binder } from '../query-processor/binder/Binder.js';
+import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 
 export { ValidationError, DivisionByZeroError };
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const absoluteDataPath = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+
+const databaseManager = new DatabaseManager(absoluteDataPath);
+await databaseManager.open();
+
+/**
+ * Return the cluster DatabaseManager instance.
+ * @returns {DatabaseManager}
+ */
+export function getDatabaseManager() {
+    return databaseManager;
+}
+
 /**
  * Read-only catalog view for PgWire introspection (avoids exposing mutable Catalog methods).
+ * @param {string} [databaseName=DEFAULT_DATABASE] - Target database name
  * @returns {Object} Read-only catalog introspection interface
  */
-export function getCatalogReader() {
+export function getCatalogReader(databaseName = DEFAULT_DATABASE) {
+    const db = databaseManager.getDatabase(databaseName) || databaseManager.getDatabase(DEFAULT_DATABASE);
+    const catalog = db.catalog;
     return {
         getSchema: (name) => catalog.getSchema(name),
         getSchemasList: () => catalog.getSchemasList(),
@@ -38,115 +50,40 @@ export function getCatalogReader() {
         listTables: (schemaName) => catalog.listTables(schemaName),
         resolveTable: (schemaName, tableName) => catalog.resolveTable(schemaName, tableName),
         resolveTableBySearchPath: (tableName, searchPath) => catalog.resolveTableBySearchPath(tableName, searchPath),
-        getIndexesForTable: (tableName, schemaName) => catalog.getIndexesForTable(tableName, schemaName)
+        getIndexesForTable: (tableName, schemaName) => catalog.getIndexesForTable(tableName, schemaName),
+        hasDatabase: (name) => databaseManager.hasDatabase(name),
+        listDatabases: () => databaseManager.listDatabases()
     };
 }
 
-import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const absoluteDataPath = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-
-// Initialize LSM Tree
-const lsm = new LSMTree(absoluteDataPath);
-await lsm.open();
-
-// Initialize Catalog (replaces the old tables Map)
-const catalog = new Catalog(absoluteDataPath);
-await catalog.open();
-
-// Backward-compatible view for code that uses tables.get()/has()
-const tables = catalog.getTablesView();
-
-// Initialize UnifiedWal for atomic multi-LSM writes (primary + indexes)
-const unifiedWal = new UnifiedWal(absoluteDataPath);
-unifiedWal.register('primary', lsm);
-
-// Initialize IndexManager and register all index LSMs with UnifiedWal
-const indexManager = new IndexManager(absoluteDataPath);
-await indexManager.init(catalog.tables);
-for (const index of indexManager.getAllIndexes()) {
-    const idxSchema = index.indexDef.schema ?? 'public';
-    unifiedWal.register(`idx:${idxSchema}.${index.indexDef.name}`, index.lsm);
-}
-
-/**
- * Delete all keys in the primary LSM within [startKey, endKey) in batches.
- * @param {string} startKey - Inclusive start key
- * @param {string} endKey - Exclusive end key
- */
-async function deleteLsmKeysByRange(startKey, endKey) {
-    let deleteBatch = [];
-    const BATCH_SIZE = 1000;
-    for await (const entry of lsm.scan(startKey, endKey)) {
-        deleteBatch.push({ type: 'del', key: entry.key });
-        if (deleteBatch.length >= BATCH_SIZE) {
-            await lsm.batch(deleteBatch);
-            deleteBatch = [];
-        }
-    }
-    if (deleteBatch.length > 0) {
-        await lsm.batch(deleteBatch);
-    }
-}
-
-// Startup recovery: clean up incomplete DDL operations
-for (const pending of catalog.getPendingOps()) {
-    if (pending.type === 'CREATE') {
-        // Incomplete create: delete orphaned index files, clear pending
-        const idxSchema = pending.schema ?? pending.indexDef?.schema ?? 'public';
-        // eslint-disable-next-line no-await-in-loop
-        await indexManager.cleanupOrphanedIndex(pending.name, idxSchema);
-        // eslint-disable-next-line no-await-in-loop
-        await catalog.dropIndex(pending.name, true, idxSchema);
-    } else if (pending.type === 'DROP') {
-        // Incomplete drop: finish deletion
-        const idxSchema = pending.schema ?? 'public';
-        unifiedWal.unregister(`idx:${idxSchema}.${pending.name}`);
-        // eslint-disable-next-line no-await-in-loop
-        await indexManager.dropIndex(pending.name, true, idxSchema);
-        // eslint-disable-next-line no-await-in-loop
-        await catalog.dropIndex(pending.name, true, idxSchema);
-    } else if (pending.type === 'DROP_SCHEMA') {
-        const schemaName = pending.schemaName;
-        for (const idxName of pending.indexNames || []) {
-            unifiedWal.unregister(`idx:${schemaName}.${idxName}`);
-            // eslint-disable-next-line no-await-in-loop
-            await indexManager.dropIndex(idxName, true, schemaName);
-        }
-        if (catalog.getSchema(schemaName)) {
-            // eslint-disable-next-line no-await-in-loop
-            await catalog.dropSchema(schemaName, true);
-        }
-        // eslint-disable-next-line no-await-in-loop
-        await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`);
-        // eslint-disable-next-line no-await-in-loop
-        await catalog.clearSchemaDropPending(schemaName);
-    }
-}
-
-await unifiedWal.open();
-
-import Mutex from '../utils/Mutex.js';
-import { Binder } from '../query-processor/binder/Binder.js';
-
-const commitMutex = new Mutex();
-const planExecutor = new PlanExecutor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex);
-
 /**
  * Resolve a table by explicit schema name or by searching the session's searchPath.
+ * @param {import('../catalog/Catalog.js').Catalog} catalog - Target database catalog
  * @param {string|null|undefined} schemaName - Explicit schema name from AST
  * @param {string} tableName - Table name
  * @param {string[]} searchPath - Session search path
  * @returns {{ schema: string, table: import('../catalog/TableDescriptor.js').TableDescriptor }|null}
  */
-function resolveTableWithSchema(schemaName, tableName, searchPath) {
+function resolveTableWithSchema(catalog, schemaName, tableName, searchPath) {
     if (schemaName) {
         const table = catalog.resolveTable(schemaName, tableName);
         return table ? { schema: schemaName, table } : null;
     }
     return catalog.resolveTableBySearchPath(tableName, searchPath);
+}
+
+/**
+ * Format a tabular introspection result into the wire-protocol JSON response string.
+ * @param {{ rows: Array<Array>, columnNames: string[], columnTypes: string[] }} result - Tabular result
+ * @returns {string}
+ */
+function formatShowResult(result) {
+    const rowsStr = result.rows.map(row =>
+        '[' + row.map(v => v === null ? 'null' : JSON.stringify(v)).join(', ') + ']'
+    ).join(', ');
+    const colNamesStr = result.columnNames.map(n => `"${n}"`).join(', ');
+    const colTypesStr = result.columnTypes.map(t => `"${t}"`).join(', ');
+    return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 }
 
 /**
@@ -182,6 +119,9 @@ function rollbackTransactionState(session, gucs) {
 export default async (ast, session = null) => {
     const gucs = GucRegistry.ensureSession(session);
     const searchPath = session?.searchPath ?? gucs.getSearchPathArray();
+    if (session && !session.currentDatabase) {
+        session.currentDatabase = DEFAULT_DATABASE;
+    }
 
     // Once a transaction has failed, PostgreSQL rejects everything except COMMIT/ROLLBACK
     // until the client explicitly ends the transaction block.
@@ -217,11 +157,10 @@ export default async (ast, session = null) => {
 };
 
 async function executeStatement(ast, session, gucs, searchPath) {
-    // Phase 1: Semantic Analysis (Binding)
-    const binder = new Binder(catalog, searchPath);
-    const boundNode = binder.bind(ast);
-
     if (session && session.transaction && [
+        'CREATE_DATABASE_STATEMENT',
+        'DROP_DATABASE_STATEMENT',
+        'USE_DATABASE_STATEMENT',
         'CREATE_SCHEMA_STATEMENT',
         'DROP_SCHEMA_STATEMENT',
         'CREATE_TABLE_EXPRESSION',
@@ -230,8 +169,50 @@ async function executeStatement(ast, session, gucs, searchPath) {
         'DROP_INDEX_STATEMENT',
         'CHECKPOINT_STATEMENT'
     ].includes(ast.type)) {
-        throw new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
+        const err = new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
+        err.sqlState = '25001';
+        throw err;
     }
+
+    if (ast.type === 'CREATE_DATABASE_STATEMENT') {
+        await databaseManager.createDatabase(ast.databaseName, ast.ifNotExists);
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'DROP_DATABASE_STATEMENT') {
+        const currentDbName = session?.currentDatabase || DEFAULT_DATABASE;
+        await databaseManager.dropDatabase(ast.databaseName, ast.ifExists, currentDbName);
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'USE_DATABASE_STATEMENT') {
+        if (!databaseManager.hasDatabase(ast.databaseName)) {
+            const err = new ValidationError(`Database ${ast.databaseName} doesn't exist`);
+            err.sqlState = '3D000';
+            throw err;
+        }
+        if (session) {
+            session.currentDatabase = ast.databaseName;
+            gucs.reset('search_path');
+            session.searchPath = gucs.getSearchPathArray();
+        }
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'SHOW_STATEMENT' && ast.target === 'DATABASES') {
+        return formatShowResult(SystemTables.getDatabasesList(databaseManager.listDatabases()));
+    }
+
+    const currentDbName = session?.currentDatabase || DEFAULT_DATABASE;
+    const db = databaseManager.getDatabase(currentDbName);
+    if (!db) {
+        const err = new ValidationError(`Database ${currentDbName} doesn't exist`);
+        err.sqlState = '3D000';
+        throw err;
+    }
+
+    const { catalog, tables, lsm, indexManager, unifiedWal, commitMutex, planExecutor, deleteLsmKeysByRange } = db;
+
+    // Phase 1: Semantic Analysis (Binding)
+    const binder = new Binder(catalog, searchPath);
+    const boundNode = binder.bind(ast);
 
     if (ast.type === 'BEGIN_TRANSACTION') {
         if (session && session.transaction) {
@@ -523,7 +504,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
         return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
             if (resolved) {
                 const { schema: schemaName } = resolved;
                 assertWritableSchema(schemaName);
@@ -554,7 +535,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         if (boundNode && boundNode.type === 'BoundInsert') {
             schemaName = boundNode.schema;
         } else {
-            const resolved = resolveTableWithSchema(ast.schemaName, tableName, searchPath);
+            const resolved = resolveTableWithSchema(catalog, ast.schemaName, tableName, searchPath);
             schemaName = resolved ? resolved.schema : (ast.schemaName ?? 'public');
         }
         assertWritableSchema(schemaName);
@@ -740,7 +721,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         throw new ValidationError('DELETE statement was not bound');
     } else if (ast.type === 'CREATE_INDEX_STATEMENT') {
         return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
             if (!resolved) {
                 throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
             }
@@ -889,14 +870,14 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 result = SystemTables.getTablesList(catalog);
                 break;
             case 'COLUMNS': {
-                const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+                const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
                 if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
                 result = SystemTables.getColumnsList(catalog, ast.tableName, resolved.schema);
                 break;
             }
             case 'INDEXES': {
                 if (ast.tableName) {
-                    const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+                    const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
                     if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
                     result = SystemTables.getIndexesList(catalog, ast.tableName, resolved.schema);
                 } else {
@@ -906,7 +887,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
             }
             case 'CONSTRAINTS': {
                 if (ast.tableName) {
-                    const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+                    const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
                     if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
                     result = SystemTables.getConstraintsList(catalog, ast.tableName, resolved.schema);
                 } else {
@@ -918,15 +899,10 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 throw new ValidationError(`Unknown SHOW target: ${ast.target}`);
         }
 
-        const rowsStr = result.rows.map(row =>
-            '[' + row.map(v => v === null ? 'null' : JSON.stringify(v)).join(', ') + ']'
-        ).join(', ');
-        const colNamesStr = result.columnNames.map(n => `"${n}"`).join(', ');
-        const colTypesStr = result.columnTypes.map(t => `"${t}"`).join(', ');
-        return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
+        return formatShowResult(result);
 
     } else if (ast.type === 'SHOW_TABLE_STATS_STATEMENT') {
-        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
         if (!resolved) {
             throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
@@ -934,7 +910,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
 
     } else if (ast.type === 'ANALYZE_STATEMENT') {
-        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
         if (!resolved) {
             throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
@@ -1009,7 +985,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         return `{"status":"ok"}\0`;
 
     } else if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
-        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
         if (!resolved) {
             throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         }
@@ -1033,7 +1009,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
     } else if (ast.type === 'DESCRIBE_STATEMENT') {
-        const resolved = resolveTableWithSchema(ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
         if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
         const result = SystemTables.describeTable(catalog, ast.tableName, resolved.schema);
         if (!result) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
@@ -1075,7 +1051,5 @@ async function executeStatement(ast, session, gucs, searchPath) {
  * Called by the server's signal handler on SIGTERM/SIGINT.
  */
 export async function shutdown() {
-    await catalog.flushStats();
-    await unifiedWal.close();
-    await lsm.close();
+    await databaseManager.closeAll();
 }

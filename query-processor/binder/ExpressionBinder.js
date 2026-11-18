@@ -271,6 +271,12 @@ export class ExpressionBinder {
             }
         }
 
+        if (funcName === 'CURRENT_DATABASE') {
+            if (args.length > 0) {
+                throw new ValidationError('CURRENT_DATABASE takes no arguments');
+            }
+        }
+
         if (funcName === 'CURRENT_SETTING') {
             if (args.length < 1 || args.length > 2) {
                 throw new ValidationError(`CURRENT_SETTING takes 1 or 2 arguments, got ${args.length}`);

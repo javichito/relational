@@ -169,7 +169,13 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         }
-        if (expression.functionName?.toUpperCase() === 'VERSION' || expression.functionName?.toUpperCase() === 'PG_GET_USERBYID') return 'TEXT';
+        if (
+            expression.functionName?.toUpperCase() === 'VERSION' ||
+            expression.functionName?.toUpperCase() === 'PG_GET_USERBYID' ||
+            expression.functionName?.toUpperCase() === 'CURRENT_DATABASE'
+        ) {
+            return 'TEXT';
+        }
         return 'INTEGER';
     }
 
