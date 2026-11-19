@@ -23,7 +23,7 @@ describe('Checkpoint', () => {
             await runQuery(`INSERT INTO checkpoint_test VALUES (${i});`);
         }
 
-        const walPath = path.join(DATA_DIR, 'memtable.log');
+        const walPath = path.join(DATA_DIR, 'unified.log');
         // Ensure WAL exists and has size
         expect(fs.existsSync(walPath)).toBe(true);
         const walSizeBefore = fs.statSync(walPath).size;
