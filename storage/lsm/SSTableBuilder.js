@@ -1,6 +1,9 @@
 import fs from 'node:fs/promises';
+import path from 'path';
 import { BloomFilter } from './BloomFilter.js';
 import { encode as binaryEncode } from './BinaryCodec.js';
+import { fsyncDirectory } from './VersionSet.js';
+
 /**
  * @typedef {Object} Entry
  * @property {string} key
@@ -9,14 +12,36 @@ import { encode as binaryEncode } from './BinaryCodec.js';
 
 const BLOCK_SIZE = 16384;
 
+async function writeAll(fd, buf) {
+    let written = 0;
+    while (written < buf.length) {
+        // eslint-disable-next-line no-await-in-loop
+        const { bytesWritten } = await fd.write(buf, written, buf.length - written, null);
+        if (bytesWritten === 0) {
+            throw new Error('Short write (0 bytes) while writing SSTable');
+        }
+        written += bytesWritten;
+    }
+}
+
+/**
+ * Builds immutable, crash-safe SSTable files using write-to-temp, fsync, atomic rename,
+ * and directory fsync so partially written `.sst` files can never appear on disk.
+ */
 export class SSTableBuilder {
+    /**
+     * Materialize a sorted entry iterator into a durable SSTable file at `filePath`.
+     * @param {Iterable<Entry>|AsyncIterable<Entry>} iterator - Sorted entries to persist
+     * @param {string} filePath - Target `.sst` path
+     */
     static async build(iterator, filePath) {
-        // 1. Setup
-        const fd = await fs.open(filePath, 'w');
+        const tmpPath = `${filePath}.tmp`;
+        let fd = null;
 
         try {
-            const bloom = new BloomFilter(4096 * 8); // 4KB Bloom
-            const index = []; // { key: string, offset: number }
+            fd = await fs.open(tmpPath, 'w');
+            const bloom = new BloomFilter(4096 * 8);
+            const index = [];
             let currentBlock = [];
             let currentBlockSize = 0;
             let fileOffset = 0;
@@ -25,9 +50,8 @@ export class SSTableBuilder {
                 if (currentBlock.length === 0) return;
 
                 const blockBuf = SSTableBuilder.serializeBlock(currentBlock);
-                await fd.write(blockBuf, 0, blockBuf.length, null); // Append
+                await writeAll(fd, blockBuf);
 
-                // Index entry (last key in block -> start of block + length)
                 const lastKey = currentBlock[currentBlock.length - 1].key;
                 index.push({ key: lastKey, offset: fileOffset, length: blockBuf.length });
 
@@ -36,11 +60,9 @@ export class SSTableBuilder {
                 currentBlockSize = 0;
             };
 
-            // 2. Iterate and Write Data Blocks
             for await (const entry of iterator) {
                 bloom.add(entry.key);
 
-                // Calculate size overhead
                 const entrySize = 4 + 4 + Buffer.byteLength(entry.key) + (entry.value !== undefined ? binaryEncode(entry.value).length : 0);
 
                 currentBlock.push(entry);
@@ -52,39 +74,47 @@ export class SSTableBuilder {
             }
             await flushBlock();
 
-            // 3. Write Index Block
             const indexOffset = fileOffset;
             const indexBuf = SSTableBuilder.serializeIndex(index);
-            await fd.write(indexBuf, 0, indexBuf.length, null);
+            await writeAll(fd, indexBuf);
             fileOffset += indexBuf.length;
 
-            // 4. Write Bloom Filter
             const bloomOffset = fileOffset;
             const bloomBuf = bloom.serialize();
-            await fd.write(bloomBuf, 0, bloomBuf.length, null);
+            await writeAll(fd, bloomBuf);
             fileOffset += bloomBuf.length;
 
-            // 5. Write Footer
-            // [IndexOffset: 8][BloomOffset: 8][Magic: 8]
+            // Footer layout: [IndexOffset: 8][BloomOffset: 8][Magic: 8]
             const footer = Buffer.alloc(24);
             footer.writeBigUInt64BE(BigInt(indexOffset), 0);
             footer.writeBigUInt64BE(BigInt(bloomOffset), 8);
-            footer.writeBigUInt64BE(0x1234567890ABCDEfn, 16); // Magic
+            footer.writeBigUInt64BE(0x1234567890ABCDEfn, 16);
 
+            await writeAll(fd, footer);
 
-            // buffered in the kernel's page cache
-            await fd.write(footer, 0, footer.length, null);
-
-            // flushes the file's data to disk
+            // Sync file data before rename so the published file is complete even after power loss
             await fd.sync();
-        } finally {
             await fd.close();
+            fd = null;
+
+            await fs.rename(tmpPath, filePath);
+            await fsyncDirectory(path.dirname(filePath));
+        } catch (err) {
+            if (fd) {
+                await fd.close().catch(() => {});
+                fd = null;
+            }
+            await fs.unlink(tmpPath).catch(() => {});
+            throw err;
         }
     }
 
+    /**
+     * Serialize an array of sorted block entries into binary format.
+     * @param {Entry[]} entries
+     * @returns {Buffer}
+     */
     static serializeBlock(entries) {
-        // [Count: 4][Entry...]
-        // Entry: [KeyLen: 4][ValLen: 4][Key][Val]
         const parts = [];
         let len = 4;
         const countBuf = Buffer.alloc(4);
@@ -93,7 +123,6 @@ export class SSTableBuilder {
 
         for (const entry of entries) {
             const keyBuf = Buffer.from(entry.key);
-            // Handle logical updates vs deletes. Value might be object or { _type: 'DEL' }
             let valBuf = Buffer.alloc(0);
 
             if (entry.value !== undefined) {
@@ -113,9 +142,12 @@ export class SSTableBuilder {
         return Buffer.concat(parts, len);
     }
 
+    /**
+     * Serialize the sparse block index into binary format.
+     * @param {Array<{ key: string, offset: number, length: number }>} index
+     * @returns {Buffer}
+     */
     static serializeIndex(index) {
-        // [Count: 4][Entry...]
-        // Entry: [KeyLen: 4][Key][Offset: 8][Length: 4]
         const parts = [];
         let totalLen = 4;
         const countBuf = Buffer.alloc(4);
@@ -124,7 +156,7 @@ export class SSTableBuilder {
 
         for (const entry of index) {
             const keyBuf = Buffer.from(entry.key);
-            const meta = Buffer.alloc(16); // 4 + 8 + 4
+            const meta = Buffer.alloc(16);
             meta.writeUInt32BE(keyBuf.length, 0);
             meta.writeBigUInt64BE(BigInt(entry.offset), 4);
             meta.writeUInt32BE(entry.length, 12);

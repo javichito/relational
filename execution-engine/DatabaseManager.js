@@ -172,7 +172,8 @@ export class DatabaseManager {
         let indexManager = null;
 
         try {
-            lsm = new LSMTree(dbDir);
+            // Primary LSM is WAL-managed by UnifiedWal so it never collides on memtable.log
+            lsm = new LSMTree(dbDir, { externalWal: true });
             await lsm.open();
 
             catalog = new Catalog(dbDir);
@@ -193,17 +194,27 @@ export class DatabaseManager {
             const deleteLsmKeysByRange = async (startKey, endKey) => {
                 let deleteBatch = [];
                 const BATCH_SIZE = 1000;
+                const writeDeletes = async (batch) => {
+                    // Route deletions through UnifiedWal when open so DROP TABLE/SCHEMA stays WAL-durable
+                    if (unifiedWal.state === 'OPEN') {
+                        await unifiedWal.multiLSMBatch(new Map([['primary', batch]]));
+                    } else {
+                        await lsm.batch(batch);
+                    }
+                };
                 for await (const entry of lsm.scan(startKey, endKey)) {
                     deleteBatch.push({ type: 'del', key: entry.key });
                     if (deleteBatch.length >= BATCH_SIZE) {
-                        await lsm.batch(deleteBatch);
+                        await writeDeletes(deleteBatch);
                         deleteBatch = [];
                     }
                 }
                 if (deleteBatch.length > 0) {
-                    await lsm.batch(deleteBatch);
+                    await writeDeletes(deleteBatch);
                 }
             };
+
+            const pendingSchemaDrops = [];
 
             // Complete or roll back any interrupted DDL recorded in this database's MANIFEST
             for (const pending of catalog.getPendingOps()) {
@@ -231,14 +242,20 @@ export class DatabaseManager {
                         // eslint-disable-next-line no-await-in-loop
                         await catalog.dropSchema(schemaName, true);
                     }
-                    // eslint-disable-next-line no-await-in-loop
-                    await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`);
-                    // eslint-disable-next-line no-await-in-loop
-                    await catalog.clearSchemaDropPending(schemaName);
+                    pendingSchemaDrops.push(schemaName);
                 }
             }
 
             await unifiedWal.open();
+
+            // Delete rows for interrupted DROP SCHEMA after UnifiedWal replay so any replayed
+            // rows from the dropped schema are also durably removed.
+            for (const schemaName of pendingSchemaDrops) {
+                // eslint-disable-next-line no-await-in-loop
+                await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`);
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.clearSchemaDropPending(schemaName);
+            }
 
             const commitMutex = new Mutex();
             const planExecutor = new PlanExecutor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex);

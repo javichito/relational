@@ -1,33 +1,49 @@
 import fs from 'node:fs/promises';
+import path from 'path';
 import { BloomFilter } from './BloomFilter.js';
 import { decode as binaryDecode } from './BinaryCodec.js';
+import { parseSstId } from './VersionSet.js';
 
+/**
+ * Immutable sorted string table on disk with reference-counted reader safety
+ * so background compaction never closes or unlinks a file while scans/gets read it.
+ */
 export class SSTable {
-    constructor(filePath) {
+    /**
+     * @param {string} filePath - Absolute or relative path to the `.sst` file
+     * @param {number|null} [id=null] - Numeric SSTable ID (inferred from filename if omitted)
+     */
+    constructor(filePath, id = null) {
         this.filePath = filePath;
+        this.id = id ?? parseSstId(path.basename(filePath));
         /** @type {fs.FileHandle|null} */
         this.fd = null;
-        this.index = []; // { key: string, offset: number, length: number }
+        this.index = [];
         this.bloom = null;
+        this.refCount = 0;
+        this.markedForDeletion = false;
+        this._deletionPromise = null;
+        this._resolveDeletion = null;
+        this._rejectDeletion = null;
+        this._cleanupStarted = false;
+        this._deleted = false;
+        this._closePromise = null;
     }
 
+    /**
+     * Open the SSTable file and load its footer, sparse block index, and bloom filter.
+     */
     async open() {
         this.fd = await fs.open(this.filePath, 'r');
 
         try {
-            // Read Footer (Last 24 bytes)
             const stats = await this.fd.stat();
             const fileSize = stats.size;
             if (fileSize < 24) {
                 throw new Error(`SSTable too small/corrupt: ${this.filePath}`);
             }
 
-            const footerBuf = Buffer.alloc(24);
-            const { bytesRead: footerRead } = await this.fd.read(footerBuf, 0, 24, fileSize - 24);
-
-            if (footerRead !== 24) {
-                throw new Error(`Failed to read SSTable footer: ${this.filePath}`);
-            }
+            const footerBuf = await this._readExact(24, fileSize - 24);
 
             const indexOffset = Number(footerBuf.readBigUInt64BE(0));
             const bloomOffset = Number(footerBuf.readBigUInt64BE(8));
@@ -37,36 +53,86 @@ export class SSTable {
                 throw new Error('Invalid SSTable magic number');
             }
 
-            // Read Index
+            if (
+                indexOffset < 0 ||
+                bloomOffset < indexOffset ||
+                bloomOffset > fileSize - 24
+            ) {
+                throw new Error(`Corrupt SSTable footer offsets in ${this.filePath}`);
+            }
+
             const indexLen = bloomOffset - indexOffset;
-            const indexBuf = Buffer.alloc(indexLen);
-            await this.fd.read(indexBuf, 0, indexLen, indexOffset);
+            const indexBuf = await this._readExact(indexLen, indexOffset);
             this.index = SSTable.deserializeIndex(indexBuf);
 
-            // Read Bloom
             const bloomLen = fileSize - 24 - bloomOffset;
-            const bloomBuf = Buffer.alloc(bloomLen);
-            await this.fd.read(bloomBuf, 0, bloomLen, bloomOffset);
+            const bloomBuf = await this._readExact(bloomLen, bloomOffset);
             this.bloom = BloomFilter.deserialize(bloomBuf);
         } catch (err) {
-            if (this.fd) await this.fd.close();
-            this.fd = null;
+            if (this.fd) {
+                await this.fd.close().catch(() => {});
+                this.fd = null;
+            }
             throw err;
         }
     }
 
+    /**
+     * Read exactly `length` bytes starting at `position`, looping across POSIX short reads.
+     * @param {number} length
+     * @param {number} position
+     * @returns {Promise<Buffer>}
+     */
+    async _readExact(length, position) {
+        const buffer = Buffer.alloc(length);
+        let totalRead = 0;
+        while (totalRead < length) {
+            if (!this.fd) {
+                throw new Error(`SSTable is closed: ${this.filePath}`);
+            }
+            // eslint-disable-next-line no-await-in-loop
+            const { bytesRead } = await this.fd.read(
+                buffer,
+                totalRead,
+                length - totalRead,
+                position + totalRead
+            );
+            if (bytesRead === 0) {
+                throw new Error(
+                    `Unexpected EOF reading SSTable ${this.filePath} at offset ${position + totalRead} (expected ${length} bytes, got ${totalRead})`
+                );
+            }
+            totalRead += bytesRead;
+        }
+        return buffer;
+    }
+
+    /**
+     * Deserialize the sparse block index buffer into block metadata entries.
+     * @param {Buffer} buffer
+     * @returns {Array<{ key: string, offset: number, length: number }>}
+     */
     static deserializeIndex(buffer) {
+        if (buffer.length < 4) {
+            throw new Error('Corrupt SSTable index block: truncated count');
+        }
         const index = [];
         let offset = 0;
         const count = buffer.readUInt32BE(offset);
         offset += 4;
 
         for (let i = 0; i < count; i++) {
+            if (offset + 16 > buffer.length) {
+                throw new Error('Corrupt SSTable index block: truncated entry metadata');
+            }
             const keyLen = buffer.readUInt32BE(offset);
             const blockOffset = Number(buffer.readBigUInt64BE(offset + 4));
             const blockLen = buffer.readUInt32BE(offset + 12);
             offset += 16;
 
+            if (offset + keyLen > buffer.length) {
+                throw new Error('Corrupt SSTable index block: truncated key');
+            }
             const key = buffer.subarray(offset, offset + keyLen).toString();
             offset += keyLen;
 
@@ -75,13 +141,94 @@ export class SSTable {
         return index;
     }
 
-    async get(key) {
-        if (!this.bloom.mightContain(key)) return null;
+    /**
+     * Increment reader reference count so compaction defers closing/unlinking this file.
+     */
+    acquire() {
+        if (this.markedForDeletion || this._deleted) {
+            throw new Error(`Cannot acquire SSTable marked for deletion: ${this.filePath}`);
+        }
+        this.refCount += 1;
+    }
 
-        // Binary search in index to find block
-        // Index entry `key` is the LAST key in the block.
-        // We need the first entry where entry.key >= key.
-        let low = 0, high = this.index.length - 1;
+    /**
+     * Decrement reader reference count and execute deferred close+unlink once zero.
+     */
+    release() {
+        if (this.refCount <= 0) {
+            return;
+        }
+        this.refCount -= 1;
+        if (this.refCount === 0 && this.markedForDeletion) {
+            this._cleanupPendingDeletion();
+        }
+    }
+
+    /**
+     * Schedule this SSTable for close and unlink as soon as all active readers release it.
+     * @returns {Promise<void>} Resolves once the file has been closed and unlinked
+     */
+    markForDeletion() {
+        this.markedForDeletion = true;
+        if (!this._deletionPromise) {
+            this._deletionPromise = new Promise((resolve, reject) => {
+                this._resolveDeletion = resolve;
+                this._rejectDeletion = reject;
+            });
+            // Prevent unhandled rejections if the caller tracks deletion asynchronously
+            this._deletionPromise.catch(() => {});
+        }
+        if (this.refCount === 0) {
+            this._cleanupPendingDeletion();
+        }
+        return this._deletionPromise;
+    }
+
+    _cleanupPendingDeletion() {
+        if (this._cleanupStarted) {
+            return this._deletionPromise;
+        }
+        this._cleanupStarted = true;
+        (async () => {
+            try {
+                await this.close();
+                if (!this._deleted) {
+                    this._deleted = true;
+                    try {
+                        await fs.unlink(this.filePath);
+                    } catch (err) {
+                        if (err.code !== 'ENOENT') {
+                            throw err;
+                        }
+                    }
+                }
+                if (this._resolveDeletion) {
+                    this._resolveDeletion();
+                }
+            } catch (err) {
+                console.error(`Failed to delete retired SSTable ${this.filePath}:`, err);
+                if (this._rejectDeletion) {
+                    this._rejectDeletion(err);
+                }
+            }
+        })();
+        return this._deletionPromise;
+    }
+
+    /**
+     * Point-lookup a key in this SSTable.
+     * Returns `undefined` when absent so callers can distinguish a stored `null` value from a miss.
+     * @param {string} key
+     * @returns {Promise<any>}
+     */
+    async get(key) {
+        if (this.index.length === 0 || !this.bloom.mightContain(key)) {
+            return undefined;
+        }
+
+        // Index entry `key` is the last key in each block; locate the first block with entry.key >= key.
+        let low = 0;
+        let high = this.index.length - 1;
         let blockIndex = -1;
 
         while (low <= high) {
@@ -94,34 +241,49 @@ export class SSTable {
             }
         }
 
-        if (blockIndex === -1) return null; // Key > all keys in SSTable
-
-        // Read block
-        const block = await this.readBlock(this.index[blockIndex].offset, this.index[blockIndex].length);
-
-        // Scan block
-        for (const entry of block) {
-            if (entry.key === key) return entry.value;
+        if (blockIndex === -1) {
+            return undefined;
         }
 
-        return null;
+        const block = await this.readBlock(this.index[blockIndex].offset, this.index[blockIndex].length);
+
+        for (const entry of block) {
+            if (entry.key === key) {
+                return entry.value;
+            }
+        }
+
+        return undefined;
     }
 
+    /**
+     * Read and decode a full data block at the given file offset and byte length.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Array<{ key: string, value: any }>>}
+     */
     async readBlock(offset, length) {
-        const buffer = Buffer.alloc(length);
-        const { bytesRead } = await this.fd.read(buffer, 0, length, offset);
+        if (length < 4) {
+            throw new Error(`Corrupt SSTable block length ${length} in ${this.filePath}`);
+        }
+        const buffer = await this._readExact(length, offset);
 
-        // Parse block
         const entries = [];
         let pos = 0;
         const count = buffer.readUInt32BE(pos);
         pos += 4;
 
         for (let i = 0; i < count; i++) {
-            if (pos >= bytesRead) break;
+            if (pos + 8 > buffer.length) {
+                throw new Error(`Corrupt SSTable block in ${this.filePath}: truncated entry header at pos ${pos}`);
+            }
             const keyLen = buffer.readUInt32BE(pos);
             const valLen = buffer.readUInt32BE(pos + 4);
             pos += 8;
+
+            if (pos + keyLen + valLen > buffer.length) {
+                throw new Error(`Corrupt SSTable block in ${this.filePath}: entry exceeds block bounds at pos ${pos}`);
+            }
 
             const key = buffer.subarray(pos, pos + keyLen).toString();
             pos += keyLen;
@@ -140,11 +302,28 @@ export class SSTable {
         return entries;
     }
 
+    /**
+     * Async range iterator over `[startKey, endKey)`.
+     * Immediately exits without reading any blocks when `startKey` exceeds the final block's max key.
+     * @param {string|null} [startKey]
+     * @param {string|null} [endKey]
+     * @yields {{ key: string, value: any }}
+     */
     async *iterator(startKey, endKey) {
-        // Find start block index
+        if (this.index.length === 0) {
+            return;
+        }
+
         let startIndexIdx = 0;
         if (startKey) {
-            let low = 0, high = this.index.length - 1;
+            // Fast-exit when startKey falls past the final block so we avoid scanning from block 0
+            if (startKey > this.index[this.index.length - 1].key) {
+                return;
+            }
+
+            let low = 0;
+            let high = this.index.length - 1;
+            startIndexIdx = this.index.length;
             while (low <= high) {
                 const mid = (low + high) >>> 1;
                 if (this.index[mid].key >= startKey) {
@@ -153,6 +332,9 @@ export class SSTable {
                 } else {
                     low = mid + 1;
                 }
+            }
+            if (startIndexIdx >= this.index.length) {
+                return;
             }
         }
 
@@ -167,10 +349,21 @@ export class SSTable {
         }
     }
 
+    /**
+     * Close the underlying file descriptor (idempotent across concurrent callers).
+     */
     async close() {
-        if (this.fd) {
-            await this.fd.close();
-            this.fd = null;
+        if (this._closePromise) {
+            return this._closePromise;
         }
+        if (!this.fd) {
+            return;
+        }
+        const handle = this.fd;
+        this.fd = null;
+        this._closePromise = handle.close().finally(() => {
+            this._closePromise = null;
+        });
+        return this._closePromise;
     }
 }

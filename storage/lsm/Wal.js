@@ -1,8 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'path';
 import { encode as binaryEncode, decode as binaryDecode } from './BinaryCodec.js';
+import Mutex from '../../utils/Mutex.js';
 
-// Simple CRC32 implementation
+// Hard caps prevent corrupt length prefixes from triggering unbounded buffering or OOM during replay.
+export const MAX_WAL_RECORD_SIZE = 64 * 1024 * 1024; // 64 MB
+const MAX_KEY_LENGTH = 16 * 1024 * 1024; // 16 MB
+const MAX_VALUE_LENGTH = 64 * 1024 * 1024; // 64 MB
+const MAX_BATCH_ENTRIES = 1_000_000;
+const MAX_LSM_GROUPS = 4096;
+
 const crcTable = new Int32Array(256);
 for (let i = 0; i < 256; i++) {
     let c = i;
@@ -20,36 +27,52 @@ function crc32(buffer) {
     return (crc ^ -1) >>> 0;
 }
 
+/**
+ * Append-only, CRC32-protected Write-Ahead Log supporting single entries,
+ * single-LSM batches, and atomic multi-LSM batches.
+ */
 export class Wal {
-    constructor(directory) {
+    /**
+     * @param {string} directory - Directory containing the WAL file
+     * @param {string} [filename='memtable.log'] - WAL file name within directory
+     */
+    constructor(directory, filename = 'memtable.log') {
         this.directory = directory;
-        this.path = path.join(directory, 'memtable.log');
+        this.filename = filename;
+        this.path = path.join(directory, filename);
         /** @type {fs.FileHandle|null} */
         this.fd = null;
+        // Serialize file handle operations so truncate/reopen never races with appends.
+        this._ioMutex = new Mutex();
     }
 
+    /**
+     * Open (or create) the WAL file in append+read mode.
+     */
     async open() {
         await fs.mkdir(this.directory, { recursive: true });
         this.fd = await fs.open(this.path, 'a+');
     }
 
-    // Entry: { type: 'put'|'del', key: string, value: any }
+    /**
+     * Append a single put or delete record to the WAL and fsync it.
+     * @param {{ type: 'put'|'del', key: string, value?: any }} entry
+     */
     async append(entry) {
         const buf = this._serializeEntry(entry);
         await this._write(buf);
     }
 
+    /**
+     * Append an atomic single-LSM batch record (Type 2) and fsync it.
+     * @param {Array<{ type: 'put'|'del', key: string, value?: any }>} entries
+     */
     async appendBatch(entries) {
-        // Type 2 = Batch
-        // [Type: 1] [Count: 4] [Entries...] [CRC: 4]
-        // Entry: [Type: 1] [KeyLen: 4] [ValLen: 4] [Key] [Val]
-
         const parts = [];
-        let totalLen = 1 + 4; // Type + Count
+        let totalLen = 1 + 4;
 
-        // Header
         const header = Buffer.alloc(5);
-        header.writeUInt8(2, 0); // Type 2 = Batch
+        header.writeUInt8(2, 0);
         header.writeUInt32BE(entries.length, 1);
         parts.push(header);
 
@@ -64,12 +87,9 @@ export class Wal {
             totalLen += 1 + body.length;
         }
 
-        // CRC placeholder
         totalLen += 4;
 
         const buf = Buffer.concat(parts, totalLen);
-
-        // payload to CRC: 0 to end-4
         const dataToCrc = buf.subarray(0, totalLen - 4);
         const checksum = crc32(dataToCrc);
         buf.writeUInt32BE(checksum, totalLen - 4);
@@ -78,28 +98,25 @@ export class Wal {
     }
 
     /**
-     * Append a multi-LSM batch for atomic cross-LSM writes.
-     * Type 3 = Multi-LSM Batch
+     * Append an atomic cross-LSM batch record (Type 3) and fsync it.
      * Format: [Type: 1] [LSMCount: 2] [LSM Groups...] [CRC: 4]
      * LSM Group: [NameLen: 2] [Name] [EntryCount: 4] [Entries...]
      * Entry: [Type: 1] [KeyLen: 4] [ValLen: 4] [Key] [Val]
-     * 
-     * @param {Map<string, Array>} lsmBatches - Map of LSM name to entries
+     *
+     * @param {Map<string, Array<{ type: 'put'|'del', key: string, value?: any }>>} lsmBatches
      */
     async appendMultiLSMBatch(lsmBatches) {
         if (lsmBatches.size === 0) return;
 
         const parts = [];
-        let totalLen = 1 + 2; // Type + LSMCount
+        let totalLen = 1 + 2;
 
-        // Header: Type 3 + LSM count
         const header = Buffer.alloc(3);
-        header.writeUInt8(3, 0); // Type 3 = Multi-LSM Batch
+        header.writeUInt8(3, 0);
         header.writeUInt16BE(lsmBatches.size, 1);
         parts.push(header);
 
         for (const [lsmName, entries] of lsmBatches) {
-            // LSM name header
             const nameBuf = Buffer.from(lsmName, 'utf8');
             const lsmHeader = Buffer.alloc(2 + nameBuf.length + 4);
             lsmHeader.writeUInt16BE(nameBuf.length, 0);
@@ -108,7 +125,6 @@ export class Wal {
             parts.push(lsmHeader);
             totalLen += lsmHeader.length;
 
-            // Entries for this LSM
             for (const entry of entries) {
                 const entryHeader = Buffer.alloc(1);
                 entryHeader.writeUInt8(entry.type === 'put' ? 0 : 1, 0);
@@ -121,12 +137,9 @@ export class Wal {
             }
         }
 
-        // CRC placeholder
         totalLen += 4;
 
         const buf = Buffer.concat(parts, totalLen);
-
-        // CRC covers everything except the CRC itself
         const dataToCrc = buf.subarray(0, totalLen - 4);
         const checksum = crc32(dataToCrc);
         buf.writeUInt32BE(checksum, totalLen - 4);
@@ -135,7 +148,6 @@ export class Wal {
     }
 
     _serializeEntry(entry) {
-        // [Type: 1] [Body...] [CRC: 4]
         const body = this._serializeEntryBody(entry);
         const totalLen = 1 + body.length + 4;
         const buf = Buffer.alloc(totalLen);
@@ -151,7 +163,6 @@ export class Wal {
     }
 
     _serializeEntryBody(entry) {
-        // [KeyLen: 4] [ValLen: 4] [Key] [Val]
         const keyBuf = Buffer.from(entry.key);
         const valBuf = entry.type === 'put' ? binaryEncode(entry.value) : Buffer.alloc(0);
 
@@ -169,85 +180,131 @@ export class Wal {
     }
 
     async _write(buf) {
-        // Write to internal buffer
-        await this.fd.write(buf);
-        // FORCE SYNC TO DISK for ACID compliance
-        await this.fd.sync();
+        await this._ioMutex.runExclusive(async () => {
+            if (!this.fd) {
+                throw new Error(`Cannot write to closed WAL: ${this.path}`);
+            }
+            let written = 0;
+            while (written < buf.length) {
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesWritten } = await this.fd.write(buf, written, buf.length - written);
+                if (bytesWritten === 0) {
+                    throw new Error(`WAL write made no progress for ${this.path}`);
+                }
+                written += bytesWritten;
+            }
+            // Force durability to disk before acknowledging write completion
+            await this.fd.sync();
+        });
     }
 
     /**
-     * Replay WAL entries for recovery.
+     * Replay WAL entries for crash recovery, truncating any corrupt or partial tail.
      * @param {Function} callback - Called for single/batch entries: callback(entry)
-     * @param {Function} multiLsmCallback - Called for multi-LSM entries: multiLsmCallback(lsmName, entry)
+     * @param {Function|null} [multiLsmCallback=null] - Called for multi-LSM entries: multiLsmCallback(lsmName, entry)
+     * @returns {Promise<number>} Number of valid WAL records replayed
      */
     async replay(callback, multiLsmCallback = null) {
         let handle = null;
         try {
             handle = await fs.open(this.path, 'r+');
         } catch (e) {
-            if (e.code === 'ENOENT') return; // File doesn't exist, nothing to replay
+            if (e.code === 'ENOENT') return 0;
             throw e;
         }
 
+        let recordCount = 0;
+
         try {
-            const CHUNK_SIZE = 64 * 1024; // 64KB chunks
+            const CHUNK_SIZE = 64 * 1024;
             const readBuf = Buffer.alloc(CHUNK_SIZE);
             let buffer = Buffer.alloc(0);
-            let offset = 0; // Logical offset in file for error reporting
+            let offset = 0;
+
+            const truncateTail = async (reason) => {
+                console.error(`WAL Corruption (${reason}) detected at offset ${offset}. Truncating remainder.`);
+                await handle.truncate(offset);
+                await handle.sync();
+            };
 
             while (true) {
                 // eslint-disable-next-line no-await-in-loop
-                const { bytesRead } = await handle.read(readBuf, 0, CHUNK_SIZE, null); // null position -> current
+                const { bytesRead } = await handle.read(readBuf, 0, CHUNK_SIZE, null);
                 if (bytesRead === 0) break;
 
-                // Append new data to holding buffer
                 buffer = Buffer.concat([buffer, readBuf.subarray(0, bytesRead)]);
 
-                // Try to parse as many records as possible
                 while (buffer.length > 0) {
                     const type = buffer.readUInt8(0);
                     let consumed = 0;
 
-                    if (type === 2) { // BATCH
-                        if (buffer.length < 5) break; // Need more data for header
+                    if (type === 2) {
+                        if (buffer.length < 5) break;
                         const count = buffer.readUInt32BE(1);
 
-                        // To validate batch, we must parse it fully. 
-                        // Scan ahead to find total length
-                        let tempOffset = 5;
-                        let valid = true;
+                        if (count > MAX_BATCH_ENTRIES) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await truncateTail(`Batch count ${count} exceeds limit`);
+                            return recordCount;
+                        }
 
-                        // We need to calculate expected length to see if we have full batch in buffer
-                        // This requires "dry run" parsing of entries
+                        let tempOffset = 5;
+                        let needMore = false;
+                        let corrupt = false;
+
                         for (let i = 0; i < count; i++) {
-                            if (buffer.length < tempOffset + 9) { valid = false; break; }
+                            if (buffer.length < tempOffset + 9) {
+                                if (tempOffset + 9 + 4 > MAX_WAL_RECORD_SIZE) {
+                                    corrupt = true;
+                                } else {
+                                    needMore = true;
+                                }
+                                break;
+                            }
+                            const entryType = buffer.readUInt8(tempOffset);
+                            if (entryType !== 0 && entryType !== 1) {
+                                corrupt = true;
+                                break;
+                            }
                             const keyLen = buffer.readUInt32BE(tempOffset + 1);
                             const valLen = buffer.readUInt32BE(tempOffset + 5);
                             const entryLen = 1 + 8 + keyLen + valLen;
 
-                            if (buffer.length < tempOffset + entryLen) { valid = false; break; }
+                            if (
+                                keyLen > MAX_KEY_LENGTH ||
+                                valLen > MAX_VALUE_LENGTH ||
+                                tempOffset + entryLen + 4 > MAX_WAL_RECORD_SIZE
+                            ) {
+                                corrupt = true;
+                                break;
+                            }
+
+                            if (buffer.length < tempOffset + entryLen) {
+                                needMore = true;
+                                break;
+                            }
                             tempOffset += entryLen;
                         }
 
-                        if (!valid) break; // Need more data
+                        if (corrupt) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await truncateTail('Invalid batch entry header or length');
+                            return recordCount;
+                        }
+                        if (needMore) break;
 
-                        // Check CRC
-                        const totalBatchLen = tempOffset + 4; // Payload + CRC
+                        const totalBatchLen = tempOffset + 4;
                         if (buffer.length < totalBatchLen) break;
 
                         const dataBuf = buffer.subarray(0, totalBatchLen - 4);
                         const storedCrc = buffer.readUInt32BE(totalBatchLen - 4);
 
                         if (crc32(dataBuf) !== storedCrc) {
-                            console.error(`WAL Corruption (Batch) detected at offset ${offset}. Truncating remainder.`);
                             // eslint-disable-next-line no-await-in-loop
-                            await handle.truncate(offset);
-                            // eslint-disable-next-line no-await-in-loop
-                            await handle.sync();
-                            return;
+                            await truncateTail('Batch CRC mismatch');
+                            return recordCount;
                         }
 
-                        // Apply batch
                         let entryOffset = 5;
                         for (let i = 0; i < count; i++) {
                             const entryType = buffer.readUInt8(entryOffset);
@@ -270,36 +327,84 @@ export class Wal {
                         }
 
                         consumed = totalBatchLen;
+                        recordCount += 1;
 
-                    } else if (type === 3) { // MULTI-LSM BATCH
-                        if (buffer.length < 3) break; // Need header
+                    } else if (type === 3) {
+                        if (buffer.length < 3) break;
                         const lsmCount = buffer.readUInt16BE(1);
 
-                        // Dry run to calculate total length
+                        if (lsmCount > MAX_LSM_GROUPS) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await truncateTail(`Multi-LSM group count ${lsmCount} exceeds limit`);
+                            return recordCount;
+                        }
+
                         let tempOffset = 3;
-                        let valid = true;
+                        let needMore = false;
+                        let corrupt = false;
 
                         for (let lsmIdx = 0; lsmIdx < lsmCount; lsmIdx++) {
-                            if (buffer.length < tempOffset + 2) { valid = false; break; }
+                            if (buffer.length < tempOffset + 2) {
+                                needMore = true;
+                                break;
+                            }
                             const nameLen = buffer.readUInt16BE(tempOffset);
-                            if (buffer.length < tempOffset + 2 + nameLen + 4) { valid = false; break; }
+                            if (tempOffset + 2 + nameLen + 4 + 4 > MAX_WAL_RECORD_SIZE) {
+                                corrupt = true;
+                                break;
+                            }
+                            if (buffer.length < tempOffset + 2 + nameLen + 4) {
+                                needMore = true;
+                                break;
+                            }
                             const entryCount = buffer.readUInt32BE(tempOffset + 2 + nameLen);
+                            if (entryCount > MAX_BATCH_ENTRIES) {
+                                corrupt = true;
+                                break;
+                            }
                             tempOffset += 2 + nameLen + 4;
 
                             for (let i = 0; i < entryCount; i++) {
-                                if (buffer.length < tempOffset + 9) { valid = false; break; }
+                                if (buffer.length < tempOffset + 9) {
+                                    if (tempOffset + 9 + 4 > MAX_WAL_RECORD_SIZE) {
+                                        corrupt = true;
+                                    } else {
+                                        needMore = true;
+                                    }
+                                    break;
+                                }
+                                const entryType = buffer.readUInt8(tempOffset);
+                                if (entryType !== 0 && entryType !== 1) {
+                                    corrupt = true;
+                                    break;
+                                }
                                 const keyLen = buffer.readUInt32BE(tempOffset + 1);
                                 const valLen = buffer.readUInt32BE(tempOffset + 5);
                                 const entryLen = 1 + 8 + keyLen + valLen;
-                                if (buffer.length < tempOffset + entryLen) { valid = false; break; }
+                                if (
+                                    keyLen > MAX_KEY_LENGTH ||
+                                    valLen > MAX_VALUE_LENGTH ||
+                                    tempOffset + entryLen + 4 > MAX_WAL_RECORD_SIZE
+                                ) {
+                                    corrupt = true;
+                                    break;
+                                }
+                                if (buffer.length < tempOffset + entryLen) {
+                                    needMore = true;
+                                    break;
+                                }
                                 tempOffset += entryLen;
                             }
-                            if (!valid) break;
+                            if (corrupt || needMore) break;
                         }
 
-                        if (!valid) break; // Need more data
+                        if (corrupt) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await truncateTail('Invalid Multi-LSM entry header or length');
+                            return recordCount;
+                        }
+                        if (needMore) break;
 
-                        // Check CRC
                         const totalBatchLen = tempOffset + 4;
                         if (buffer.length < totalBatchLen) break;
 
@@ -307,15 +412,11 @@ export class Wal {
                         const storedCrc = buffer.readUInt32BE(totalBatchLen - 4);
 
                         if (crc32(dataBuf) !== storedCrc) {
-                            console.error(`WAL Corruption (Multi-LSM) detected at offset ${offset}. Truncating remainder.`);
                             // eslint-disable-next-line no-await-in-loop
-                            await handle.truncate(offset);
-                            // eslint-disable-next-line no-await-in-loop
-                            await handle.sync();
-                            return;
+                            await truncateTail('Multi-LSM CRC mismatch');
+                            return recordCount;
                         }
 
-                        // Apply multi-LSM batch
                         let entryOffset = 3;
                         for (let lsmIdx = 0; lsmIdx < lsmCount; lsmIdx++) {
                             const nameLen = buffer.readUInt16BE(entryOffset);
@@ -339,12 +440,10 @@ export class Wal {
                                     }
                                 }
 
-                                // Call with lsmName for multi-LSM entries
                                 if (multiLsmCallback) {
                                     // eslint-disable-next-line no-await-in-loop
                                     await multiLsmCallback(lsmName, { type: entryType === 0 ? 'put' : 'del', key, value });
                                 } else if (lsmName === 'primary') {
-                                    // Fallback: only replay primary LSM entries
                                     // eslint-disable-next-line no-await-in-loop
                                     await callback({ type: entryType === 0 ? 'put' : 'del', key, value });
                                 }
@@ -353,25 +452,33 @@ export class Wal {
                         }
 
                         consumed = totalBatchLen;
+                        recordCount += 1;
 
-                    } else { // SINGLE ENTRY
-                        if (buffer.length < 9) break; // Need header
+                    } else if (type === 0 || type === 1) {
+                        if (buffer.length < 9) break;
                         const keyLen = buffer.readUInt32BE(1);
                         const valLen = buffer.readUInt32BE(5);
                         const totalRecordLen = 9 + keyLen + valLen + 4;
 
-                        if (buffer.length < totalRecordLen) break; // Need more data
+                        if (
+                            keyLen > MAX_KEY_LENGTH ||
+                            valLen > MAX_VALUE_LENGTH ||
+                            totalRecordLen > MAX_WAL_RECORD_SIZE
+                        ) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await truncateTail('Single entry length exceeds limit');
+                            return recordCount;
+                        }
+
+                        if (buffer.length < totalRecordLen) break;
 
                         const dataBuf = buffer.subarray(0, totalRecordLen - 4);
                         const storedCrc = buffer.readUInt32BE(totalRecordLen - 4);
 
                         if (crc32(dataBuf) !== storedCrc) {
-                            console.error(`WAL Corruption (Single) detected at offset ${offset}. Truncating remainder.`);
                             // eslint-disable-next-line no-await-in-loop
-                            await handle.truncate(offset);
-                            // eslint-disable-next-line no-await-in-loop
-                            await handle.sync();
-                            return;
+                            await truncateTail('Single entry CRC mismatch');
+                            return recordCount;
                         }
 
                         const key = buffer.subarray(9, 9 + keyLen).toString();
@@ -388,40 +495,83 @@ export class Wal {
                         // eslint-disable-next-line no-await-in-loop
                         await callback({ type: type === 0 ? 'put' : 'del', key, value });
                         consumed = totalRecordLen;
+                        recordCount += 1;
+
+                    } else {
+                        // Reject unknown record type bytes immediately so corrupt bytes never misparse lengths
+                        // eslint-disable-next-line no-await-in-loop
+                        await truncateTail(`Invalid record type ${type}`);
+                        return recordCount;
                     }
 
-                    // Advance buffer
                     buffer = buffer.subarray(consumed);
                     offset += consumed;
                 }
+
+                // Guard against an incomplete/malformed tail exceeding the maximum allowed record size
+                if (buffer.length > MAX_WAL_RECORD_SIZE) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await truncateTail(`Buffered tail exceeds ${MAX_WAL_RECORD_SIZE} bytes`);
+                    return recordCount;
+                }
             }
 
-            // If buffer is not empty here, we have incomplete data at EOF (corrupt tail or partial write)
             if (buffer.length > 0) {
                 console.warn(`WAL Warning: ${buffer.length} bytes of incomplete data at end of file. Truncating.`);
                 await handle.truncate(offset);
                 await handle.sync();
             }
 
+            return recordCount;
         } finally {
             if (handle) await handle.close();
         }
     }
 
+    /**
+     * Truncate the WAL file to zero bytes and fsync it.
+     */
     async truncate() {
+        await this._ioMutex.runExclusive(async () => {
+            await this._truncateUnlocked();
+        });
+    }
+
+    /**
+     * Conditionally truncate the WAL under the internal I/O mutex so concurrent
+     * appends cannot slip between the emptiness check and the truncation.
+     * @param {() => boolean} predicate - Must return true while holding the I/O lock to proceed
+     * @returns {Promise<boolean>} True if truncation was performed
+     */
+    async truncateIf(predicate) {
+        return this._ioMutex.runExclusive(async () => {
+            if (!predicate()) {
+                return false;
+            }
+            await this._truncateUnlocked();
+            return true;
+        });
+    }
+
+    async _truncateUnlocked() {
         if (this.fd) {
             await this.fd.truncate(0);
             await this.fd.sync();
-            // Reopen to reset offset
+            // Reopen in append mode so the file offset resets cleanly on all platforms
             await this.fd.close();
             this.fd = await fs.open(this.path, 'a+');
         }
     }
 
+    /**
+     * Close the WAL file descriptor.
+     */
     async close() {
-        if (this.fd) {
-            await this.fd.close();
-            this.fd = null;
-        }
+        await this._ioMutex.runExclusive(async () => {
+            if (this.fd) {
+                await this.fd.close();
+                this.fd = null;
+            }
+        });
     }
 }
