@@ -128,6 +128,18 @@ const TIMESTAMPTZ_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?
 const INTERVAL_PARTS_REGEX = /(-?\d+)\s*(years?|months?|days?|hours?|minutes?|seconds?|mins?|secs?)/gi;
 
 /**
+ * Creates an error carrying a PostgreSQL SQLSTATE code for value parsing and constraint failures.
+ * @param {string} message - Human-readable error message
+ * @param {string} sqlState - 5-character PostgreSQL SQLSTATE code
+ * @returns {Error}
+ */
+function valueError(message, sqlState) {
+    const err = new Error(message);
+    err.sqlState = sqlState;
+    return err;
+}
+
+/**
  * Validates a date string and returns the number of days in the month.
  */
 function getDaysInMonth(year, month) {
@@ -143,18 +155,18 @@ function getDaysInMonth(year, month) {
 export const parseDate = (str) => {
     const match = DATE_REGEX.exec(str);
     if (!match) {
-        throw new Error(`Invalid DATE format: '${str}'. Expected YYYY-MM-DD.`);
+        throw valueError(`Invalid DATE format: '${str}'. Expected YYYY-MM-DD.`, '22007');
     }
     const year = parseInt(match[1], 10);
     const month = parseInt(match[2], 10);
     const day = parseInt(match[3], 10);
 
     if (month < 1 || month > 12) {
-        throw new Error(`Invalid month ${month} in DATE '${str}'.`);
+        throw valueError(`Invalid month ${month} in DATE '${str}'.`, '22008');
     }
     const maxDay = getDaysInMonth(year, month);
     if (day < 1 || day > maxDay) {
-        throw new Error(`Invalid day ${day} for month ${month} in DATE '${str}'.`);
+        throw valueError(`Invalid day ${day} for month ${month} in DATE '${str}'.`, '22008');
     }
     return new DateValue(str);
 };
@@ -168,7 +180,7 @@ export const parseDate = (str) => {
 export const parseTime = (str) => {
     const match = TIME_REGEX.exec(str);
     if (!match) {
-        throw new Error(`Invalid TIME format: '${str}'. Expected HH:MM:SS[.fraction].`);
+        throw valueError(`Invalid TIME format: '${str}'. Expected HH:MM:SS[.fraction].`, '22007');
     }
     const hour = parseInt(match[1], 10);
     const minute = parseInt(match[2], 10);
@@ -176,13 +188,13 @@ export const parseTime = (str) => {
     const fraction = match[4] || '';
 
     if (hour < 0 || hour > 23) {
-        throw new Error(`Invalid hour ${hour} in TIME '${str}'.`);
+        throw valueError(`Invalid hour ${hour} in TIME '${str}'.`, '22008');
     }
     if (minute < 0 || minute > 59) {
-        throw new Error(`Invalid minute ${minute} in TIME '${str}'.`);
+        throw valueError(`Invalid minute ${minute} in TIME '${str}'.`, '22008');
     }
     if (second < 0 || second > 59) {
-        throw new Error(`Invalid second ${second} in TIME '${str}'.`);
+        throw valueError(`Invalid second ${second} in TIME '${str}'.`, '22008');
     }
 
     // Normalize fractional seconds to 6 digits (microseconds) for consistent sorting
@@ -204,7 +216,7 @@ export const parseTime = (str) => {
 export const parseTimestamp = (str) => {
     const match = TIMESTAMP_REGEX.exec(str);
     if (!match) {
-        throw new Error(`Invalid TIMESTAMP format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction].`);
+        throw valueError(`Invalid TIMESTAMP format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction].`, '22007');
     }
     const year = parseInt(match[1], 10);
     const month = parseInt(match[2], 10);
@@ -215,20 +227,20 @@ export const parseTimestamp = (str) => {
     const fraction = match[7] || '';
 
     if (month < 1 || month > 12) {
-        throw new Error(`Invalid month ${month} in TIMESTAMP '${str}'.`);
+        throw valueError(`Invalid month ${month} in TIMESTAMP '${str}'.`, '22008');
     }
     const maxDay = getDaysInMonth(year, month);
     if (day < 1 || day > maxDay) {
-        throw new Error(`Invalid day ${day} for month ${month} in TIMESTAMP '${str}'.`);
+        throw valueError(`Invalid day ${day} for month ${month} in TIMESTAMP '${str}'.`, '22008');
     }
     if (hour < 0 || hour > 23) {
-        throw new Error(`Invalid hour ${hour} in TIMESTAMP '${str}'.`);
+        throw valueError(`Invalid hour ${hour} in TIMESTAMP '${str}'.`, '22008');
     }
     if (minute < 0 || minute > 59) {
-        throw new Error(`Invalid minute ${minute} in TIMESTAMP '${str}'.`);
+        throw valueError(`Invalid minute ${minute} in TIMESTAMP '${str}'.`, '22008');
     }
     if (second < 0 || second > 59) {
-        throw new Error(`Invalid second ${second} in TIMESTAMP '${str}'.`);
+        throw valueError(`Invalid second ${second} in TIMESTAMP '${str}'.`, '22008');
     }
 
     // Normalize to T separator and 6-digit fractional seconds for consistent sorting
@@ -247,7 +259,7 @@ export const parseTimestamp = (str) => {
 export const parseTimestampTZ = (str) => {
     const match = TIMESTAMPTZ_REGEX.exec(str);
     if (!match) {
-        throw new Error(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM).`);
+        throw valueError(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM).`, '22007');
     }
 
     // Manually validate components to prevent Date constructor silent rollover
@@ -259,26 +271,26 @@ export const parseTimestampTZ = (str) => {
     const second = parseInt(match[6], 10);
 
     if (month < 1 || month > 12) {
-        throw new Error(`Invalid month ${month} in TIMESTAMPTZ '${str}'.`);
+        throw valueError(`Invalid month ${month} in TIMESTAMPTZ '${str}'.`, '22008');
     }
     const maxDay = getDaysInMonth(year, month);
     if (day < 1 || day > maxDay) {
-        throw new Error(`Invalid day ${day} for month ${month} in TIMESTAMPTZ '${str}'.`);
+        throw valueError(`Invalid day ${day} for month ${month} in TIMESTAMPTZ '${str}'.`, '22008');
     }
     if (hour < 0 || hour > 23) {
-        throw new Error(`Invalid hour ${hour} in TIMESTAMPTZ '${str}'.`);
+        throw valueError(`Invalid hour ${hour} in TIMESTAMPTZ '${str}'.`, '22008');
     }
     if (minute < 0 || minute > 59) {
-        throw new Error(`Invalid minute ${minute} in TIMESTAMPTZ '${str}'.`);
+        throw valueError(`Invalid minute ${minute} in TIMESTAMPTZ '${str}'.`, '22008');
     }
     if (second < 0 || second > 59) {
-        throw new Error(`Invalid second ${second} in TIMESTAMPTZ '${str}'.`);
+        throw valueError(`Invalid second ${second} in TIMESTAMPTZ '${str}'.`, '22008');
     }
 
     // Parse to convert to UTC (now safe after validation)
     const date = new Date(str);
     if (isNaN(date.getTime())) {
-        throw new Error(`Invalid TIMESTAMPTZ value: '${str}'.`);
+        throw valueError(`Invalid TIMESTAMPTZ value: '${str}'.`, '22007');
     }
     // Store as UTC in ISO 8601 format
     return new TimestampTZValue(date.toISOString());
@@ -293,7 +305,7 @@ export const parseTimestampTZ = (str) => {
 export const parseInterval = (str) => {
     const normalized = str.trim().toLowerCase();
     if (!normalized) {
-        throw new Error(`Invalid INTERVAL: empty string.`);
+        throw valueError(`Invalid INTERVAL: empty string.`, '22007');
     }
 
     // Check if it's already ISO 8601 duration format (P[n]Y[n]M[n]D[T[n]H[n]M[n]S])
@@ -301,11 +313,11 @@ export const parseInterval = (str) => {
         // Validate ISO 8601 duration structure
         const isoDurationRegex = /^p(?:(\d+)y)?(?:(\d+)m)?(?:(\d+)d)?(?:t(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?)?$/;
         if (!isoDurationRegex.test(normalized)) {
-            throw new Error(`Invalid ISO 8601 duration format: '${str}'.`);
+            throw valueError(`Invalid ISO 8601 duration format: '${str}'.`, '22007');
         }
         // Ensure at least one component is present (not just "P" or "PT")
         if (normalized === 'p' || normalized === 'pt') {
-            throw new Error(`Invalid INTERVAL: '${str}' has no duration components.`);
+            throw valueError(`Invalid INTERVAL: '${str}' has no duration components.`, '22007');
         }
         return new IntervalValue(str.toUpperCase());
     }
@@ -331,7 +343,7 @@ export const parseInterval = (str) => {
     }
 
     if (!matched) {
-        throw new Error(`Invalid INTERVAL format: '${str}'.`);
+        throw valueError(`Invalid INTERVAL format: '${str}'.`, '22007');
     }
 
     // Convert to ISO 8601 duration format for storage
@@ -656,7 +668,7 @@ export function validateAndCastValue(value, colDef) {
 
     // NOT NULL constraint check
     if (colDef.notNull && (value === null || value === undefined)) {
-        throw new Error(`NULL value not allowed for column ${colDef.name}`);
+        throw valueError(`NULL value not allowed for column ${colDef.name}`, '23502');
     }
 
     // Allow NULL for nullable columns
@@ -667,65 +679,65 @@ export function validateAndCastValue(value, colDef) {
     // Integer types with range validation
     if (columnType === 'INTEGER' || columnType === 'INT') {
         if (valueType !== 'INTEGER' && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into INTEGER column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into INTEGER column ${colDef.name}`, '42804');
         }
         if (valueType === 'INTEGER' && (value < -2147483648 || value > 2147483647)) {
-            throw new Error(`Value ${value} is out of range for INTEGER (-2147483648 to 2147483647)`);
+            throw valueError(`Value ${value} is out of range for INTEGER (-2147483648 to 2147483647)`, '22003');
         }
     } else if (columnType === 'SMALLINT') {
         if (valueType !== 'INTEGER' && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into SMALLINT column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into SMALLINT column ${colDef.name}`, '42804');
         }
         if (valueType === 'INTEGER' && (value < -32768 || value > 32767)) {
-            throw new Error(`Value ${value} is out of range for SMALLINT (-32768 to 32767)`);
+            throw valueError(`Value ${value} is out of range for SMALLINT (-32768 to 32767)`, '22003');
         }
     } else if (columnType === 'BIGINT') {
         // BIGINT accepts both INTEGER and BIGINT values
         if (!isInteger(value) && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into BIGINT column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into BIGINT column ${colDef.name}`, '42804');
         }
         // Coerce to BigInt for proper 8-byte integer storage
         if (valueType !== 'NULL') {
             const bigVal = toBigInt(value);
             if (bigVal < -9223372036854775808n || bigVal > 9223372036854775807n) {
-                throw new Error(`Value ${value} is out of range for BIGINT`);
+                throw valueError(`Value ${value} is out of range for BIGINT`, '22003');
             }
             return bigVal;
         }
     } else if (columnType === 'BOOLEAN') {
         if (valueType !== 'BOOLEAN' && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into BOOLEAN column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into BOOLEAN column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'DECIMAL' || columnType === 'NUMERIC') {
         if (!isNumeric(value) && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'REAL') {
         // REAL: 4-byte float with overflow detection
         if (!isNumeric(value) && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into REAL column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into REAL column ${colDef.name}`, '42804');
         }
         if (valueType !== 'NULL') {
             const floatVal = toFloat32(value);
             // Check for overflow (value becomes Infinity) or non-finite inputs
             if (!Number.isFinite(floatVal)) {
-                throw new Error(`Value is out of range for REAL (±3.4e38)`);
+                throw valueError(`Value is out of range for REAL (±3.4e38)`, '22003');
             }
             return floatVal;
         }
     } else if (columnType === 'DOUBLE PRECISION') {
         // DOUBLE PRECISION: 8-byte float (native JS number)
         if (!isNumeric(value) && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into DOUBLE PRECISION column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into DOUBLE PRECISION column ${colDef.name}`, '42804');
         }
         const floatVal = toFloat(value);
         if (valueType !== 'NULL' && !Number.isFinite(floatVal)) {
-            throw new Error(`Value is out of range for DOUBLE PRECISION`);
+            throw valueError(`Value is out of range for DOUBLE PRECISION`, '22003');
         }
         return floatVal;
     } else if (columnType === 'VARCHAR' || columnType === 'CHAR' || columnType === 'TEXT') {
         if (valueType !== 'STRING' && valueType !== 'NULL') {
-            throw new Error(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
         }
 
         if (valueType === 'STRING') {
@@ -733,7 +745,7 @@ export function validateAndCastValue(value, colDef) {
             const maxLength = colDef.maxLength;
             if (maxLength) {
                 if (value.length > maxLength) {
-                    throw new Error(`Value too long for type ${columnType}(${maxLength})`);
+                    throw valueError(`Value too long for type ${columnType}(${maxLength})`, '22001');
                 }
 
                 // For CHAR, pad with spaces to the exact length
@@ -744,7 +756,7 @@ export function validateAndCastValue(value, colDef) {
 
             // Enforce 16KB limit on the final (potentially padded) value
             if (Buffer.byteLength(value, 'utf8') > MAX_STRING_LENGTH) {
-                throw new Error(`String value exceeds maximum size of 16KB`);
+                throw valueError(`String value exceeds maximum size of 16KB`, '22001');
             }
         }
     } else if (columnType === 'DATE') {
@@ -753,13 +765,9 @@ export function validateAndCastValue(value, colDef) {
         } else if (isDate(value)) {
             return value;
         } else if (valueType === 'STRING') {
-            try {
-                return parseDate(value);
-            } catch (e) {
-                throw new Error(e.message);
-            }
+            return parseDate(value);
         } else {
-            throw new Error(`Cannot store ${valueType} into DATE column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into DATE column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'TIME') {
         if (valueType === 'NULL') {
@@ -767,13 +775,9 @@ export function validateAndCastValue(value, colDef) {
         } else if (isTime(value)) {
             return value;
         } else if (valueType === 'STRING') {
-            try {
-                return parseTime(value);
-            } catch (e) {
-                throw new Error(e.message);
-            }
+            return parseTime(value);
         } else {
-            throw new Error(`Cannot store ${valueType} into TIME column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into TIME column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'TIMESTAMP') {
         if (valueType === 'NULL') {
@@ -781,13 +785,9 @@ export function validateAndCastValue(value, colDef) {
         } else if (isTimestamp(value)) {
             return value;
         } else if (valueType === 'STRING') {
-            try {
-                return parseTimestamp(value);
-            } catch (e) {
-                throw new Error(e.message);
-            }
+            return parseTimestamp(value);
         } else {
-            throw new Error(`Cannot store ${valueType} into TIMESTAMP column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into TIMESTAMP column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'TIMESTAMPTZ') {
         if (valueType === 'NULL') {
@@ -795,13 +795,9 @@ export function validateAndCastValue(value, colDef) {
         } else if (isTimestampTZ(value)) {
             return value;
         } else if (valueType === 'STRING') {
-            try {
-                return parseTimestampTZ(value);
-            } catch (e) {
-                throw new Error(e.message);
-            }
+            return parseTimestampTZ(value);
         } else {
-            throw new Error(`Cannot store ${valueType} into TIMESTAMPTZ column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into TIMESTAMPTZ column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'INTERVAL') {
         if (valueType === 'NULL') {
@@ -809,13 +805,9 @@ export function validateAndCastValue(value, colDef) {
         } else if (isInterval(value)) {
             return value;
         } else if (valueType === 'STRING') {
-            try {
-                return parseInterval(value);
-            } catch (e) {
-                throw new Error(e.message);
-            }
+            return parseInterval(value);
         } else {
-            throw new Error(`Cannot store ${valueType} into INTERVAL column ${colDef.name}`);
+            throw valueError(`Cannot store ${valueType} into INTERVAL column ${colDef.name}`, '42804');
         }
     }
 

@@ -52,7 +52,7 @@ export class PhysicalUpdate extends PhysicalNode {
                 const colIndex = table.columns.findIndex(c => c.name === update.column);
                 if (colIndex === -1) {
                     handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(`Column ${update.column} does not exist in table ${table.name}`);
+                    throw new ValidationError(`Column ${update.column} does not exist in table ${table.name}`, '42703');
                 }
 
                 let newValue;
@@ -86,7 +86,7 @@ export class PhysicalUpdate extends PhysicalNode {
                     newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
                 } catch (err) {
                     handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(err.message);
+                    throw new ValidationError(err.message, err.sqlState);
                 }
             }
 
@@ -94,7 +94,7 @@ export class PhysicalUpdate extends PhysicalNode {
                 const colDef = table.columns[i];
                 if (colDef.notNull && (newRow[i] === null || newRow[i] === undefined)) {
                     handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(`NULL value not allowed for column ${colDef.name}`);
+                    throw new ValidationError(`NULL value not allowed for column ${colDef.name}`, '23502');
                 }
             }
 
@@ -106,7 +106,7 @@ export class PhysicalUpdate extends PhysicalNode {
                 const pkValue = newRow[pkColIndex];
                 if (pkValue === null || pkValue === undefined) {
                     handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`);
+                    throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`, '23502');
                 }
 
                 const pkDataType = table.columns[pkColIndex].dataType;
@@ -141,7 +141,7 @@ export class PhysicalUpdate extends PhysicalNode {
                     // eslint-disable-next-line no-await-in-loop
                     const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(newRow, table, this.tableName, encodedPk, this.schema);
                     if (uniqueViolation.violated) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
+                        throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`, '23505');
                     }
 
                     const indexEntries = ctx.indexManager.buildUpdateEntriesGrouped(row, newRow, encodedPk, newEncodedPk, table, this.tableName, this.schema);
@@ -151,10 +151,10 @@ export class PhysicalUpdate extends PhysicalNode {
                     }
 
                     if (pkWasUpdated && newKey !== key) {
-                        if (usedNewKeys.has(newKey)) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        if (usedNewKeys.has(newKey)) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                         // eslint-disable-next-line no-await-in-loop
                         const existing = await ctx.lsm.get(newKey);
-                        if (existing !== null) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                        if (existing !== null) throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                         usedNewKeys.add(newKey);
                         primaryEntries.push({ type: 'del', key: key });
                         primaryEntries.push({ type: 'put', key: newKey, value: toStorageRow(newRow) });

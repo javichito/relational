@@ -30,7 +30,7 @@ export class Binder {
         if (schemaName) {
             const table = this.catalog.resolveTable(schemaName, tableName);
             if (!table) {
-                throw new ValidationError(`Table ${schemaName}.${tableName} doesn't exist`);
+                throw new ValidationError(`Table ${schemaName}.${tableName} doesn't exist`, '42P01');
             }
             return { schema: schemaName, table };
         }
@@ -40,7 +40,7 @@ export class Binder {
             : [...this.searchPath, 'pg_catalog'];
         const resolved = this.catalog.resolveTableBySearchPath(tableName, effectiveSearchPath);
         if (!resolved) {
-            throw new ValidationError(`Table ${tableName} doesn't exist`);
+            throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
         }
         return resolved;
     }
@@ -73,17 +73,17 @@ export class Binder {
             case 'CREATE_SCHEMA_STATEMENT':
             case 'DROP_SCHEMA_STATEMENT':
                 if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
-                    throw new ValidationError(`Cannot modify system schema ${ast.schemaName}`);
+                    throw new ValidationError(`Cannot modify system schema ${ast.schemaName}`, '42501');
                 }
                 return ast;
             case 'CREATE_TABLE_EXPRESSION':
                 if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
-                    throw new ValidationError(`Cannot create table in system schema ${ast.schemaName}`);
+                    throw new ValidationError(`Cannot create table in system schema ${ast.schemaName}`, '42501');
                 }
                 return ast;
             case 'DROP_INDEX_STATEMENT':
                 if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
-                    throw new ValidationError(`Cannot drop index in system schema ${ast.schemaName}`);
+                    throw new ValidationError(`Cannot drop index in system schema ${ast.schemaName}`, '42501');
                 }
                 return ast;
             case 'DROP_TABLE_EXPRESSION':
@@ -91,7 +91,7 @@ export class Binder {
             case 'ANALYZE_STATEMENT': {
                 const targetSchema = ast.schemaName || null;
                 if (targetSchema === 'pg_catalog' || targetSchema === 'information_schema') {
-                    throw new ValidationError(`Cannot modify virtual system table ${targetSchema}.${ast.tableName}`);
+                    throw new ValidationError(`Cannot modify virtual system table ${targetSchema}.${ast.tableName}`, '42501');
                 }
                 const effectivePath = this.searchPath.includes('pg_catalog')
                     ? this.searchPath
@@ -100,7 +100,7 @@ export class Binder {
                     ? { schema: targetSchema, table: this.catalog.resolveTable(targetSchema, ast.tableName) }
                     : this.catalog.resolveTableBySearchPath(ast.tableName, effectivePath);
                 if (resolved?.table?.isVirtual) {
-                    throw new ValidationError(`Cannot modify virtual system table ${resolved.schema}.${resolved.table.name}`);
+                    throw new ValidationError(`Cannot modify virtual system table ${resolved.schema}.${resolved.table.name}`, '42501');
                 }
                 return ast;
             }
@@ -182,10 +182,10 @@ export class Binder {
             const whereExpr = ast.where.type === 'WHERE_CLAUSE' ? ast.where.expression : ast.where;
             boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
             if (!TypeSystem.isBoolean(boundWhere.dataType) && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`);
+                throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`, '42804');
             }
             if (this.expressionBinder.hasAggregates(boundWhere)) {
-                throw new ValidationError('Aggregate functions are not allowed in WHERE');
+                throw new ValidationError('Aggregate functions are not allowed in WHERE', '42803');
             }
         }
 
@@ -201,7 +201,7 @@ export class Binder {
             const havingExpr = ast.having.type === 'HAVING_CLAUSE' ? ast.having.expression : ast.having;
             boundHaving = this.expressionBinder.bindExpression(havingExpr, context);
             if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`);
+                throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`, '42804');
             }
         }
 
@@ -304,10 +304,10 @@ export class Binder {
             const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
             boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
             if (!TypeSystem.isBoolean(boundWhere.dataType) && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`);
+                throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`, '42804');
             }
             if (this.expressionBinder.hasAggregates(boundWhere)) {
-                throw new ValidationError('Aggregate functions are not allowed in WHERE');
+                throw new ValidationError('Aggregate functions are not allowed in WHERE', '42803');
             }
         }
 
@@ -325,7 +325,7 @@ export class Binder {
             const havingExpr = node.having.type === 'HAVING_CLAUSE' ? node.having.expression : node.having;
             boundHaving = this.expressionBinder.bindExpression(havingExpr, context);
             if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`);
+                throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`, '42804');
             }
         }
 
@@ -365,7 +365,7 @@ export class Binder {
     bindInsert(node) {
         const { schema, table } = this.resolveTable(node.schemaName || null, node.tableName);
         if (table.isVirtual) {
-            throw new ValidationError(`Cannot insert into virtual system table ${schema}.${table.name}`);
+            throw new ValidationError(`Cannot insert into virtual system table ${schema}.${table.name}`, '42501');
         }
 
         const hasExplicitColumns = !!node.columns;
@@ -376,20 +376,20 @@ export class Binder {
         const columnMap = columns.map(colName => {
             const normalizedName = colName.toLowerCase();
             if (seen.has(normalizedName)) {
-                throw new ValidationError(`Column '${colName}' specified more than once`);
+                throw new ValidationError(`Column '${colName}' specified more than once`, '42701');
             }
             seen.add(normalizedName);
             const index = table.columns.findIndex(c => c.name.toLowerCase() === normalizedName);
-            if (index === -1) throw new ValidationError(`Column ${colName} doesn't exist in table ${node.tableName}`);
+            if (index === -1) throw new ValidationError(`Column ${colName} doesn't exist in table ${node.tableName}`, '42703');
             return { index, def: table.columns[index] };
         });
 
         const values = rawRows.map(row => {
             if (hasExplicitColumns && row.length !== columns.length) {
-                throw new ValidationError(`Number of inserted values (${row.length}) does not match number of columns (${columns.length}) in table ${node.tableName}`);
+                throw new ValidationError(`Number of inserted values (${row.length}) does not match number of columns (${columns.length}) in table ${node.tableName}`, '42601');
             }
             if (row.length > table.columns.length) {
-                throw new ValidationError(`Too many values (${row.length}) for table ${node.tableName} with ${table.columns.length} columns`);
+                throw new ValidationError(`Too many values (${row.length}) for table ${node.tableName} with ${table.columns.length} columns`, '42601');
             }
 
             const fullRow = Array.from({ length: table.columns.length }, () => ({ type: 'LITERAL', value: null, dataType: 'NULL' }));
@@ -400,7 +400,7 @@ export class Binder {
                 const boundVal = this.expressionBinder.bindExpression(val, new BindingContext(this.catalog));
 
                 if (!TypeSystem.isCompatible(targetColDef.dataType, boundVal.dataType)) {
-                    throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`);
+                    throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`, '42804');
                 }
                 fullRow[targetColIndex] = boundVal;
             });
@@ -424,7 +424,7 @@ export class Binder {
         const alias = tableRef.alias || null;
         const { schema, table } = this.resolveTable(schemaName, name);
         if (table.isVirtual) {
-            throw new ValidationError(`Cannot update virtual system table ${schema}.${table.name}`);
+            throw new ValidationError(`Cannot update virtual system table ${schema}.${table.name}`, '42501');
         }
 
         context.registerTable(alias || name, table, schema);
@@ -440,7 +440,7 @@ export class Binder {
             const value = this.expressionBinder.bindExpression(u.value, context);
 
             if (!TypeSystem.isCompatible(column.dataType, value.dataType)) {
-                throw new ValidationError(`Column ${column.name} expects ${column.dataType}, but got ${value.dataType}`);
+                throw new ValidationError(`Column ${column.name} expects ${column.dataType}, but got ${value.dataType}`, '42804');
             }
 
             return { column: column.name, value };
@@ -485,7 +485,7 @@ export class Binder {
         const alias = tableRef.alias || null;
         const { schema, table } = this.resolveTable(schemaName, name);
         if (table.isVirtual) {
-            throw new ValidationError(`Cannot delete from virtual system table ${schema}.${table.name}`);
+            throw new ValidationError(`Cannot delete from virtual system table ${schema}.${table.name}`, '42501');
         }
 
         context.registerTable(alias || name, table, schema);
@@ -553,7 +553,7 @@ export class Binder {
                 if (node.condition.type === 'ON_CONDITION') {
                     condition = this.expressionBinder.bindExpression(node.condition.expression, context);
                     if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
-                        throw new ValidationError(`JOIN condition must be a boolean expression, but got ${condition.dataType}`);
+                        throw new ValidationError(`JOIN condition must be a boolean expression, but got ${condition.dataType}`, '42804');
                     }
                 } else {
                     condition = node.condition;
@@ -585,7 +585,7 @@ export class Binder {
             if (!this.isValidGroupByExpression(expr, groupExpressions)) {
                 let name = 'Expression';
                 if (expr.type === 'BoundColumn') name = `Column '${expr.column}'`;
-                throw new ValidationError(`${name} must appear in the GROUP BY clause or be used in an aggregate function`);
+                throw new ValidationError(`${name} must appear in the GROUP BY clause or be used in an aggregate function`, '42803');
             }
         });
     }
@@ -742,7 +742,8 @@ export class Binder {
 
         if (leftColumns.length !== rightColumns.length) {
             throw new ValidationError(
-                `Each ${node.operator} query must have the same number of columns`
+                `Each ${node.operator} query must have the same number of columns`,
+                '42601'
             );
         }
 
@@ -751,7 +752,8 @@ export class Binder {
             const rightType = rightColumns[i].dataType;
             if (!TypeSystem.isCompatible(leftType, rightType)) {
                 throw new ValidationError(
-                    `${node.operator} types ${leftType} and ${rightType} cannot be matched`
+                    `${node.operator} types ${leftType} and ${rightType} cannot be matched`,
+                    '42804'
                 );
             }
         }
@@ -809,10 +811,10 @@ export class Binder {
         if (limitNode) {
             boundLimit = this.expressionBinder.bindExpression(limitNode, context);
             if (!TypeSystem.isNumeric(boundLimit.dataType) && boundLimit.dataType !== 'NULL') {
-                throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`);
+                throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`, '42804');
             }
             if (this._isNegativeConstant(boundLimit)) {
-                throw new ValidationError('LIMIT must not be negative');
+                throw new ValidationError('LIMIT must not be negative', '2201W');
             }
         }
 
@@ -820,10 +822,10 @@ export class Binder {
         if (offsetNode) {
             boundOffset = this.expressionBinder.bindExpression(offsetNode, context);
             if (!TypeSystem.isNumeric(boundOffset.dataType) && boundOffset.dataType !== 'NULL') {
-                throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`);
+                throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`, '42804');
             }
             if (this._isNegativeConstant(boundOffset)) {
-                throw new ValidationError('OFFSET must not be negative');
+                throw new ValidationError('OFFSET must not be negative', '2201X');
             }
         }
 
@@ -864,7 +866,7 @@ export class Binder {
             if (expr.type === 'LITERAL' && expr.dataType === 'NUMBER') {
                 const pos = expr.value;
                 if (!Number.isInteger(pos) || pos < 1 || pos > outputColumns.length) {
-                    throw new ValidationError(`ORDER BY position ${pos} is not in select list`);
+                    throw new ValidationError(`ORDER BY position ${pos} is not in select list`, '42P10');
                 }
                 return {
                     columnIndex: pos - 1,
@@ -883,7 +885,7 @@ export class Binder {
                 expr.right?.type === 'LITERAL' &&
                 expr.right?.dataType === 'NUMBER'
             ) {
-                throw new ValidationError(`ORDER BY position -${expr.right.value} is not in select list`);
+                throw new ValidationError(`ORDER BY position -${expr.right.value} is not in select list`, '42P10');
             }
 
             if (expr.type === 'IDENTIFIER') {
@@ -895,10 +897,10 @@ export class Binder {
                     }
                 }
                 if (matches.length === 0) {
-                    throw new ValidationError(`Unknown column: ${expr.value}`);
+                    throw new ValidationError(`Unknown column: ${expr.value}`, '42703');
                 }
                 if (matches.length > 1) {
-                    throw new ValidationError(`ORDER BY '${expr.value}' is ambiguous`);
+                    throw new ValidationError(`ORDER BY '${expr.value}' is ambiguous`, '42702');
                 }
                 const columnIndex = matches[0];
                 return {
@@ -914,7 +916,7 @@ export class Binder {
                 };
             }
 
-            throw new ValidationError('ORDER BY on set operation can only reference output column names or positions');
+            throw new ValidationError('ORDER BY on set operation can only reference output column names or positions', '0A000');
         });
     }
 

@@ -92,7 +92,7 @@ function formatShowResult(result) {
  */
 function assertWritableSchema(schemaName) {
     if (schemaName && (schemaName.startsWith('rel_') || schemaName === 'pg_catalog' || schemaName === 'information_schema')) {
-        throw new ValidationError(`Cannot modify system schema ${schemaName}`);
+        throw new ValidationError(`Cannot modify system schema ${schemaName}`, '42501');
     }
 }
 
@@ -216,7 +216,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
 
     if (ast.type === 'BEGIN_TRANSACTION') {
         if (session && session.transaction) {
-            throw new ValidationError('Transaction already in progress');
+            throw new ValidationError('Transaction already in progress', '25001');
         }
         if (session) {
             session.transaction = {
@@ -231,7 +231,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'COMMIT_TRANSACTION') {
         if (!session || !session.transaction) {
-            throw new ValidationError('No active transaction');
+            throw new ValidationError('No active transaction', '25P01');
         }
 
         return await commitMutex.runExclusive(async () => {
@@ -253,7 +253,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                             if (pkColIndex >= 0) {
                                 const pkValue = row[pkColIndex];
                                 if (pkValue === null || pkValue === undefined) {
-                                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`, '23502');
                                 }
                                 const pkDataType = table.columns[pkColIndex].dataType;
                                 encodedPk = encodePrimaryKey(pkValue, pkDataType);
@@ -262,7 +262,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                                 // eslint-disable-next-line no-await-in-loop
                                 const existing = await lsm.get(key);
                                 if (existing !== null) {
-                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                                 }
                             } else {
                                 encodedPk = randomUUID();
@@ -273,7 +273,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                             // eslint-disable-next-line no-await-in-loop
                             const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, write.tableName, null, schemaName);
                             if (uniqueViolation.violated) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
+                                throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`, '23505');
                             }
 
                             primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
@@ -297,7 +297,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                             // eslint-disable-next-line no-await-in-loop
                             const currentVal = await lsm.get(update.key);
                             if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(update.oldRow))) {
-                                throw new ValidationError('Serialization Error: Concurrent update detected');
+                                throw new ValidationError('Serialization Error: Concurrent update detected', '40001');
                             }
 
                             // Extract old encodedPK from key
@@ -309,7 +309,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                             if (update.pkWasUpdated && pkColIndex >= 0) {
                                 const newPkValue = update.newRow[pkColIndex];
                                 if (newPkValue === null || newPkValue === undefined) {
-                                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`, '23502');
                                 }
                                 const pkDataType = table.columns[pkColIndex].dataType;
                                 newEncodedPk = encodePrimaryKey(newPkValue, pkDataType);
@@ -319,7 +319,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                                     // eslint-disable-next-line no-await-in-loop
                                     const existing = await lsm.get(newKey);
                                     if (existing !== null) {
-                                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                                     }
                                     primaryEntries.push({ type: 'del', key: update.key });
                                     primaryEntries.push({ type: 'put', key: newKey, value: toStorageRow(update.newRow) });
@@ -334,7 +334,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                             // eslint-disable-next-line no-await-in-loop
                             const uniqueViolation = await indexManager.checkUniqueConstraints(update.newRow, table, write.tableName, oldEncodedPk, schemaName);
                             if (uniqueViolation.violated) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
+                                throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`, '23505');
                             }
 
                             // Build index update entries (delete old + insert new)
@@ -354,7 +354,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                             // eslint-disable-next-line no-await-in-loop
                             const currentVal = await lsm.get(del.key);
                             if (JSON.stringify(currentVal) !== JSON.stringify(toStorageRow(del.oldRow))) {
-                                throw new ValidationError('Serialization Error: Concurrent modification detected');
+                                throw new ValidationError('Serialization Error: Concurrent modification detected', '40001');
                             }
 
                             // Extract encodedPK from key
@@ -417,7 +417,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         });
     } else if (ast.type === 'ROLLBACK_TRANSACTION') {
         if (!session || !session.transaction) {
-            throw new ValidationError('No active transaction');
+            throw new ValidationError('No active transaction', '25P01');
         }
         rollbackTransactionState(session, gucs);
         return `{"status":"ok"}\0`;
@@ -427,21 +427,21 @@ async function executeStatement(ast, session, gucs, searchPath) {
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_SCHEMA_STATEMENT') {
         if (ast.schemaName.startsWith('rel_')) {
-            throw new ValidationError(`Schema name cannot start with reserved prefix 'rel_'`);
+            throw new ValidationError(`Schema name cannot start with reserved prefix 'rel_'`, '42939');
         }
         return await commitMutex.runExclusive(async () => {
             if (catalog.getSchema(ast.schemaName)) {
                 if (ast.ifNotExists) {
                     return `{"status":"ok"}\0`;
                 }
-                throw new ValidationError(`Schema ${ast.schemaName} already exists`);
+                throw new ValidationError(`Schema ${ast.schemaName} already exists`, '42P06');
             }
             await catalog.createSchema(ast.schemaName);
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'DROP_SCHEMA_STATEMENT') {
         if (ast.schemaName.startsWith('rel_') || ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
-            throw new ValidationError(`Cannot drop system schema ${ast.schemaName}`);
+            throw new ValidationError(`Cannot drop system schema ${ast.schemaName}`, '42501');
         }
         return await commitMutex.runExclusive(async () => {
             const schema = catalog.getSchema(ast.schemaName);
@@ -449,10 +449,10 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 if (ast.ifExists) {
                     return `{"status":"ok"}\0`;
                 }
-                throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`);
+                throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
             }
             if (schema.tables.size > 0 && !ast.cascade) {
-                throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`);
+                throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`, '2BP01');
             }
 
             const schemaIndexes = [];
@@ -487,15 +487,15 @@ async function executeStatement(ast, session, gucs, searchPath) {
             if (!targetSchema) {
                 targetSchema = searchPath.find(s => !s.startsWith('rel_') && s !== 'pg_catalog' && s !== 'information_schema' && catalog.getSchema(s));
                 if (!targetSchema) {
-                    throw new ValidationError('No schema has been selected to create in');
+                    throw new ValidationError('No schema has been selected to create in', '3F000');
                 }
             }
             assertWritableSchema(targetSchema);
             if (!catalog.getSchema(targetSchema)) {
-                throw new ValidationError(`Schema ${targetSchema} doesn't exist`);
+                throw new ValidationError(`Schema ${targetSchema} doesn't exist`, '3F000');
             }
             if (catalog.resolveTable(targetSchema, ast.tableName)) {
-                throw new ValidationError(`Table ${ast.tableName} already exists`);
+                throw new ValidationError(`Table ${ast.tableName} already exists`, '42P07');
             }
             const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
             await catalog.createTable(targetSchema, ast.tableName, columns);
@@ -524,7 +524,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
                 await deleteLsmKeysByRange(startKey, endKey);
             } else if (!ifExists) {
-                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
             }
             return `{"status":"ok"}\0`;
         });
@@ -542,7 +542,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         const table = catalog.resolveTable(schemaName, tableName);
 
         if (!table) {
-            throw new ValidationError(`Table ${tableName} doesn't exist`);
+            throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
         }
 
         let rows;
@@ -558,7 +558,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
 
         rows.forEach(row => {
             if (row.length > table.columns.length) {
-                throw new ValidationError(`Number of values is bigger than the number of columns in the table ${ast.tableName}`);
+                throw new ValidationError(`Number of values is bigger than the number of columns in the table ${ast.tableName}`, '42601');
             }
 
             for (let i = 0; i < row.length; i++) {
@@ -567,7 +567,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 try {
                     row[i] = validateAndCastValue(row[i], colDef);
                 } catch (err) {
-                    throw new ValidationError(err.message);
+                    throw new ValidationError(err.message, err.sqlState);
                 }
             }
 
@@ -575,7 +575,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
             for (let i = row.length; i < table.columns.length; i++) {
                 const colDef = table.columns[i];
                 if (colDef.notNull) {
-                    throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`);
+                    throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
                 }
             }
         });
@@ -598,20 +598,20 @@ async function executeStatement(ast, session, gucs, searchPath) {
                     for (const row of rows) {
                         const pkValue = row[pkColIndex];
                         if (pkValue === null || pkValue === undefined) {
-                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`, '23502');
                         }
                         const encodedPk = encodePrimaryKey(pkValue, pkDataType);
                         const storageKey = buildRowKey(tableName, encodedPk, schemaName);
 
                         // Check transaction-local Set first (catches duplicates within same txn)
                         if (txnPkSet.has(encodedPk)) {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                         }
                         // Then check database (catches conflicts with existing data)
                         // eslint-disable-next-line no-await-in-loop
                         const existing = await lsm.get(storageKey);
                         if (existing !== null) {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                         }
                         // Track this PK in the transaction-local Set
                         txnPkSet.add(encodedPk);
@@ -651,7 +651,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                     if (pkColIndex >= 0) {
                         const pkValue = row[pkColIndex];
                         if (pkValue === null || pkValue === undefined) {
-                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`);
+                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`, '23502');
                         }
                         // Type-specific encoding for storage efficiency
                         const pkDataType = table.columns[pkColIndex].dataType;
@@ -660,13 +660,13 @@ async function executeStatement(ast, session, gucs, searchPath) {
 
                         // Check batch-local Set first (catches duplicates within same INSERT)
                         if (batchPkSet.has(encodedPk)) {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                         }
                         // Then check database
                         // eslint-disable-next-line no-await-in-loop
                         const existing = await lsm.get(key);
                         if (existing !== null) {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`);
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
                         }
                         batchPkSet.add(encodedPk);
                     } else {
@@ -678,7 +678,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                     // eslint-disable-next-line no-await-in-loop
                     const uniqueViolation = await indexManager.checkUniqueConstraints(row, table, tableName, null, schemaName);
                     if (uniqueViolation.violated) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`);
+                        throw new ValidationError(`Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`, '23505');
                     }
 
                     primaryEntries.push({ type: 'put', key, value: toStorageRow(row) });
@@ -723,13 +723,13 @@ async function executeStatement(ast, session, gucs, searchPath) {
         return await commitMutex.runExclusive(async () => {
             const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
             if (!resolved) {
-                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
             }
             const { schema: schemaName, table } = resolved;
             assertWritableSchema(schemaName);
 
             if (catalog.hasIndex(ast.indexName, schemaName)) {
-                throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`);
+                throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
             }
 
             // Build index definition from AST
@@ -759,6 +759,13 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 unifiedWal.unregister(`idx:${schemaName}.${indexDef.name}`);
                 await indexManager.cleanupOrphanedIndex(indexDef.name, schemaName);
                 await catalog.dropIndex(indexDef.name, true, schemaName);
+                if (!err.sqlState && err.message) {
+                    if (/duplicate values/i.test(err.message)) {
+                        err.sqlState = '23505';
+                    } else if (/Column .+ does not exist/i.test(err.message)) {
+                        err.sqlState = '42703';
+                    }
+                }
                 throw err;
             }
 
@@ -790,7 +797,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
             if (!existingIndex) {
                 if (!ifExists) {
                     const displayName = explicitSchema ? `${explicitSchema}.${indexName}` : indexName;
-                    throw new ValidationError(`Index ${displayName} doesn't exist`);
+                    throw new ValidationError(`Index ${displayName} doesn't exist`, '42704');
                 }
                 return `{"status":"ok"}\0`;
             }
@@ -833,6 +840,11 @@ async function executeStatement(ast, session, gucs, searchPath) {
         if (paramName === 'search_path' && session) {
             session.searchPath = gucs.getSearchPathArray();
         }
+        // Outside a transaction block, PostgreSQL mirrors default_transaction_isolation
+        // in transaction_isolation so SHOW TRANSACTION ISOLATION LEVEL stays in sync.
+        if (paramName === 'default_transaction_isolation' && !tx) {
+            gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
+        }
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'SHOW_STATEMENT') {
         let result;
@@ -871,14 +883,14 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 break;
             case 'COLUMNS': {
                 const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
-                if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
                 result = SystemTables.getColumnsList(catalog, ast.tableName, resolved.schema);
                 break;
             }
             case 'INDEXES': {
                 if (ast.tableName) {
                     const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
-                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
                     result = SystemTables.getIndexesList(catalog, ast.tableName, resolved.schema);
                 } else {
                     result = SystemTables.getIndexesList(catalog);
@@ -888,7 +900,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
             case 'CONSTRAINTS': {
                 if (ast.tableName) {
                     const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
-                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
                     result = SystemTables.getConstraintsList(catalog, ast.tableName, resolved.schema);
                 } else {
                     result = SystemTables.getConstraintsList(catalog);
@@ -896,7 +908,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
                 break;
             }
             default:
-                throw new ValidationError(`Unknown SHOW target: ${ast.target}`);
+                throw new ValidationError(`Unknown SHOW target: ${ast.target}`, '42601');
         }
 
         return formatShowResult(result);
@@ -904,7 +916,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
     } else if (ast.type === 'SHOW_TABLE_STATS_STATEMENT') {
         const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
         if (!resolved) {
-            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         }
         const rowCount = catalog.getRowCount(`${resolved.schema}.${ast.tableName}`);
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
@@ -912,12 +924,12 @@ async function executeStatement(ast, session, gucs, searchPath) {
     } else if (ast.type === 'ANALYZE_STATEMENT') {
         const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
         if (!resolved) {
-            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         }
 
         const { schema: schemaName, table } = resolved;
         if (table.isVirtual) {
-            throw new ValidationError(`Cannot analyze virtual system table ${schemaName}.${ast.tableName}`);
+            throw new ValidationError(`Cannot analyze virtual system table ${schemaName}.${ast.tableName}`, '42501');
         }
         const statsKey = `${schemaName}.${ast.tableName}`;
         const indexes = catalog.getIndexesForTable(ast.tableName, schemaName);
@@ -987,7 +999,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
     } else if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
         const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
         if (!resolved) {
-            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         }
         const colStats = catalog.getColumnStats(`${resolved.schema}.${ast.tableName}`);
         const rows = [];
@@ -1010,9 +1022,9 @@ async function executeStatement(ast, session, gucs, searchPath) {
 
     } else if (ast.type === 'DESCRIBE_STATEMENT') {
         const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
-        if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+        if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         const result = SystemTables.describeTable(catalog, ast.tableName, resolved.schema);
-        if (!result) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`);
+        if (!result) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
 
         const rowsStr = result.rows.map(row =>
             '[' + row.map(v => v === null ? 'null' : JSON.stringify(v)).join(', ') + ']'
@@ -1026,7 +1038,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         const innerBound = target.statement;
 
         if (!innerBound || !['BoundSelect', 'BoundUpdate', 'BoundDelete'].includes(innerBound.type)) {
-            throw new ValidationError('EXPLAIN currently only supports SELECT, UPDATE and DELETE statements');
+            throw new ValidationError('EXPLAIN currently only supports SELECT, UPDATE and DELETE statements', '0A000');
         }
 
         if (target.analyze) {
@@ -1042,7 +1054,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         // Fallback for unbound SELECT (shouldn't happen since Binder handles SELECT_STATEMENT)
         throw new ValidationError('SELECT statement was not bound');
     } else {
-        throw new ValidationError(`Unsupported statement type: ${ast.type}`);
+        throw new ValidationError(`Unsupported statement type: ${ast.type}`, '0A000');
     }
 }
 

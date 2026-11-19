@@ -1,0 +1,139 @@
+# SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL
+
+# Default isolation level
+query T
+SHOW default_transaction_isolation
+----
+read committed
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+read committed
+
+# READ UNCOMMITTED
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+
+query T
+SHOW default_transaction_isolation
+----
+read uncommitted
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+read uncommitted
+
+# READ COMMITTED
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+query T
+SHOW default_transaction_isolation
+----
+read committed
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+read committed
+
+# REPEATABLE READ
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+query T
+SHOW default_transaction_isolation
+----
+repeatable read
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+repeatable read
+
+# SERIALIZABLE
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+query T
+SHOW default_transaction_isolation
+----
+serializable
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+serializable
+
+# Case-insensitive syntax
+statement ok
+set session characteristics as transaction isolation level Repeatable Read
+
+query T
+SHOW default_transaction_isolation
+----
+repeatable read
+
+# Inside a transaction: updates default_transaction_isolation for subsequent transactions
+statement ok
+BEGIN
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+repeatable read
+
+query T
+SHOW default_transaction_isolation
+----
+serializable
+
+statement ok
+COMMIT
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+serializable
+
+# Rolling back a transaction reverts session characteristic changes made inside it
+statement ok
+BEGIN
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+
+statement ok
+ROLLBACK
+
+query T
+SHOW default_transaction_isolation
+----
+serializable
+
+# Error on invalid isolation levels and malformed syntax
+statement error
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SNAPSHOT
+
+statement error
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL INVALID_LEVEL
+
+statement error
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL
+
+statement error
+SET SESSION CHARACTERISTICS TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+# Reset to default
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+query T
+SHOW default_transaction_isolation
+----
+read committed

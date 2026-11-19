@@ -159,11 +159,9 @@ export class ProtocolHandler {
                         this.state = STATE_AWAITING_AUTH;
                     } else {
                         // Trust mode — no authentication required
-                        this.state = STATE_AUTHENTICATED;
-                        this.socket.write(MessageBuilder.authenticationOk());
-                        this.sendStartupMessages();
-                        this.state = STATE_READY;
-                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                        if (!this.completeStartup()) {
+                            return;
+                        }
                     }
                 } else if (this.state === STATE_AWAITING_AUTH) {
                     // Expecting a PasswordMessage: type(1) + length(4) + payload
@@ -196,11 +194,9 @@ export class ProtocolHandler {
 
                     if (this.authenticator.verifyMD5Response(this.authSalt, username, clientHash)) {
                         console.log('PGWire: MD5 authentication successful.');
-                        this.state = STATE_AUTHENTICATED;
-                        this.socket.write(MessageBuilder.authenticationOk());
-                        this.sendStartupMessages();
-                        this.state = STATE_READY;
-                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                        if (!this.completeStartup()) {
+                            return;
+                        }
                     } else {
                         console.error('PGWire: MD5 authentication failed.');
                         this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
@@ -238,17 +234,65 @@ export class ProtocolHandler {
     }
 
     /**
+     * Validates and resolves the target database from StartupMessage parameters.
+     * Rejects explicit non-existent database names with FATAL SQLSTATE 3D000 and closes the socket.
+     * When database is omitted or empty, uses `startupParams.user` if a matching database exists,
+     * otherwise defaults to `'relational'`.
+     * @returns {string|null} Resolved database name, or null if rejected
+     */
+    resolveStartupDatabase() {
+        const dbManager = getDatabaseManager();
+        const requestedDb = this.startupParams.database;
+
+        if (requestedDb !== undefined && requestedDb !== '') {
+            if (!dbManager.hasDatabase(requestedDb)) {
+                console.error(`PGWire: Requested database "${requestedDb}" does not exist.`);
+                this.socket.write(
+                    MessageBuilder.errorResponse('FATAL', '3D000', `database "${requestedDb}" does not exist`)
+                );
+                this.socket.end();
+                return null;
+            }
+            return requestedDb;
+        }
+
+        // PostgreSQL defaults omitted database to the user name when a matching database exists
+        const startupUser = this.startupParams.user;
+        if (startupUser && dbManager.hasDatabase(startupUser)) {
+            return startupUser;
+        }
+        return 'relational';
+    }
+
+    /**
+     * Completes startup after authentication succeeds (or in trust mode): validates the target
+     * database, sends AuthenticationOk, startup ParameterStatus messages, BackendKeyData, and
+     * ReadyForQuery.
+     * @returns {boolean} True when startup succeeded; false when connection was rejected and closed
+     */
+    completeStartup() {
+        const targetDb = this.resolveStartupDatabase();
+        if (targetDb === null) {
+            return false;
+        }
+        if (this.session) {
+            this.session.currentDatabase = targetDb;
+        }
+        this.state = STATE_AUTHENTICATED;
+        this.socket.write(MessageBuilder.authenticationOk());
+        this.sendStartupMessages();
+        this.state = STATE_READY;
+        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+        return true;
+    }
+
+    /**
      * Sends ParameterStatus and BackendKeyData messages between AuthenticationOk
      * and ReadyForQuery, informing the client about server configuration.
      */
     sendStartupMessages() {
-        if (this.session) {
-            const dbManager = getDatabaseManager();
-            if (this.startupParams.database && dbManager.hasDatabase(this.startupParams.database)) {
-                this.session.currentDatabase = this.startupParams.database;
-            } else {
-                this.session.currentDatabase = 'relational';
-            }
+        if (this.session && !this.session.currentDatabase) {
+            this.session.currentDatabase = 'relational';
         }
         const gucs = GucRegistry.ensureSession(this.session);
         if (this.startupParams.user) {

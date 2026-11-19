@@ -2,6 +2,9 @@ import net from 'net';
 import { ProtocolHandler } from './ProtocolHandler.js';
 import { QueryProxy } from './QueryProxy.js';
 import { Authenticator } from './Authenticator.js';
+import { parseSocketTimeoutMs } from '../../utils/config.js';
+
+export { parseSocketTimeoutMs };
 
 /**
  * PostgreSQL Wire Protocol Server
@@ -9,16 +12,16 @@ import { Authenticator } from './Authenticator.js';
  */
 export class PgWireServer {
     /**
-     * Creates a new PgWireServer
-     * @param {number} port 
-     * @param {string} host 
-     * @param {number} socketTimeoutMs - Idle socket timeout in milliseconds
-     * @param {{ user?: string, password?: string }} authConfig - Optional MD5 auth credentials; omit for trust mode
+     * Creates a new PgWireServer.
+     * @param {number|string} [port=5432] - Listening TCP port
+     * @param {string} [host='127.0.0.1'] - Bind address
+     * @param {number|string} [socketTimeoutMs=0] - Idle socket timeout in ms (0 disables idle disconnects)
+     * @param {{ user?: string, password?: string }} [authConfig={}] - Optional MD5 auth credentials; omit for trust mode
      */
-    constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 30000, authConfig = {}) {
+    constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 0, authConfig = {}) {
         this.port = port;
         this.host = host;
-        this.socketTimeoutMs = socketTimeoutMs;
+        this.socketTimeoutMs = parseSocketTimeoutMs(socketTimeoutMs, 0);
         this.server = null;
 
         this.authenticator = (authConfig.user && authConfig.password)
@@ -34,7 +37,14 @@ export class PgWireServer {
             const client = `${socket.remoteAddress}:${socket.remotePort}`;
             console.log(`[PgWire] Client connected: ${client}`);
 
-            socket.setTimeout(this.socketTimeoutMs);
+            // Only arm idle timeouts when explicitly configured so pooled connections stay alive by default
+            if (this.socketTimeoutMs > 0) {
+                socket.setTimeout(this.socketTimeoutMs);
+                socket.on('timeout', () => {
+                    console.error(`[PgWire] Client ${client} timed out after ${this.socketTimeoutMs} ms`);
+                    socket.end();
+                });
+            }
 
             const session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
 
@@ -48,11 +58,6 @@ export class PgWireServer {
 
             socket.on('error', (error) => {
                 console.error(`[PgWire] Socket error for client ${client}: ${error.message}`);
-            });
-
-            socket.on('timeout', () => {
-                console.error(`[PgWire] Client ${client} timed out after ${this.socketTimeoutMs} ms`);
-                socket.end();
             });
         });
 

@@ -517,7 +517,7 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
             );
             const badColErr = badColMsgs.find(m => m.type === 'E');
             expect(badColErr).toBeDefined();
-            expect(badColErr.raw).toMatch(/42703|42601/);
+            expect(badColErr.raw).toContain('42703');
 
             // \d nonexistent raises 42P01
             const missingTableMsgs = await sendAndCollect(conn.socket, buildSimpleQuery('\\d nonexistent_tbl'));
