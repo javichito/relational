@@ -1,5 +1,6 @@
 import { SecondaryIndex } from './SecondaryIndex.js';
 import { buildRowKey, buildRowScanRange, resolveSchemaAndName } from './keyUtils.js';
+import { fromStorageRow, serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { mkdir, rm } from 'node:fs/promises';
 import path from 'path';
 
@@ -155,7 +156,9 @@ export class IndexManager {
 
             const { startKey, endKey } = buildRowScanRange(rawTableName, schemaName);
             for await (const entry of lsm.scan(startKey, endKey)) {
-                const row = entry.value;
+                // Primary LSM stores serialized type wrappers ({ __bigint, __decimal, ... });
+                // restore runtime values so unique checks and index encoders match INSERT/UPDATE.
+                const row = fromStorageRow(entry.value);
 
                 // Extract encoded PK from storage key
                 const keyParts = entry.key.split(':');
@@ -171,7 +174,7 @@ export class IndexManager {
                     // Skip NULL values for unique check (SQL semantics)
                     const hasNull = indexedValues.some(v => v === null || v === undefined);
                     if (!hasNull) {
-                        const valueKey = JSON.stringify(indexedValues);
+                        const valueKey = serializeKeyValue(indexedValues);
                         if (seenValues.has(valueKey)) {
                             throw new Error(`Cannot create unique index: duplicate values found`);
                         }

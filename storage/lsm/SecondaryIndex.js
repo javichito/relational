@@ -1,17 +1,39 @@
 import { LSMTree } from './LSMTree.js';
 import path from 'path';
+import {
+    Decimal,
+    isDecimal,
+    fromStorageValue,
+    toStorageValue,
+    parseDate,
+    parseTime,
+    parseTimestamp,
+    parseTimestampTZ
+} from '../../execution-engine/ValueUtils.js';
+
+// ASCII ordering invariants for lexicographically sortable index keys:
+// '!' (33) < '"' (34) < '#' (35) < '$' (36) < '%' (37) < '/' (47) < '0'-'9' (48-57) < ':' (58) < 'a'-'z' (97-122)
+const NULL_TAG = '!';
+const NON_NULL_MIN = '"';
+const COL_SEP = '#';
+const PK_SEP = '$';
+const PK_SEP_NEXT = '%';
+const DECIMAL_EXP_BIAS = 500000;
+const DECIMAL_EXP_MAX = 999999;
 
 /**
  * SecondaryIndex wraps an LSMTree for storing secondary index entries.
- * 
- * Index Key Format: idx:{indexName}|{encodedIndexedCols}|{encodedPK}
+ *
+ * Index Key Format: idx:{indexName}|{encodedCol1}#{encodedCol2}${encodedPK}
  *   - prefix: Fixed prefix for index identification
- *   - | separator: Chosen because it's not in hex encoding output
- *   - encodedIndexedCols: Order-preserving encoding of indexed column values
+ *   - '#' (ASCII 35): Column separator, strictly less than '/' (47) and '0' (48) so shorter
+ *     variable-length encodings (TEXT, NUMERIC, temporal) sort before longer ones
+ *   - '$' (ASCII 36): PK separator, strictly less than '/' (47) and '0' (48) and absent from
+ *     all encoded column values and primary keys
  *   - encodedPK: Primary key uniquifier (prevents collisions for non-unique indexes)
- * 
+ *
  * Index Value: For covering indexes, stores INCLUDE column values. Otherwise empty.
- * 
+ *
  * State Machine: CLOSED → OPEN → CLOSED
  */
 export class SecondaryIndex {
@@ -57,14 +79,14 @@ export class SecondaryIndex {
 
     /**
      * Encodes indexed column values for lexicographic ordering.
-     * Uses type-prefixed encoding for correct sort semantics.
-     * @param {Array} values - Values for indexed columns
+     * Supports partial prefixes (values.length <= columnDefs.length) for composite index range scans.
+     * @param {Array} values - Values for leading indexed columns
      * @param {Array} columnDefs - Column definitions with dataType
      * @returns {string} Encoded key component
      */
     encodeIndexedValues(values, columnDefs) {
-        if (values.length !== columnDefs.length) {
-            throw new Error(`Value count (${values.length}) doesn't match column count (${columnDefs.length})`);
+        if (values.length > columnDefs.length) {
+            throw new Error(`Value count (${values.length}) exceeds column count (${columnDefs.length})`);
         }
 
         const parts = [];
@@ -73,8 +95,49 @@ export class SecondaryIndex {
             const colDef = columnDefs[i];
             parts.push(this._encodeValue(value, colDef?.dataType || 'TEXT'));
         }
-        // Use ~ as separator within encoded values (safe because hex encoding doesn't produce it)
-        return parts.join('~');
+        return parts.join(COL_SEP);
+    }
+
+    /**
+     * Encode an arbitrary-precision NUMERIC/DECIMAL value into an order-preserving string.
+     * Canonicalizes scale and signed zero (-0 == 0, 20.00 == 20) so equality and UNIQUE checks
+     * behave identically across decimal representations.
+     * @param {Decimal|number|bigint|string} value - Numeric value to encode
+     * @returns {string} Sortable decimal encoding prefixed with 'm'
+     */
+    _encodeDecimal(value) {
+        const raw = typeof value === 'bigint' ? value.toString() : value;
+        const dec = isDecimal(raw) ? raw : new Decimal(raw);
+        if (!dec.isFinite()) {
+            throw new Error(`Cannot encode non-finite NUMERIC value: ${value}`);
+        }
+        // Check zero before sign because Decimal('-0').isNeg() is true
+        if (dec.isZero()) {
+            return 'm1';
+        }
+
+        const exp = dec.e;
+        const biased = exp + DECIMAL_EXP_BIAS;
+        if (biased < 0 || biased > DECIMAL_EXP_MAX) {
+            throw new Error(`NUMERIC exponent out of indexable range: ${exp}`);
+        }
+
+        const [mantissaPart] = dec.abs().toExponential().split('e');
+        const digits = mantissaPart.replace('.', '').replace(/0+$/, '');
+
+        if (dec.isNeg()) {
+            const invExp = String(DECIMAL_EXP_MAX - biased).padStart(6, '0');
+            let compDigits = '';
+            for (let i = 0; i < digits.length; i++) {
+                compDigits += String(9 - (digits.charCodeAt(i) - 48));
+            }
+            // ':' (ASCII 58) > '9' (57) ensures shorter negative mantissas sort greater (e.g. -1.2 > -1.23)
+            return `m0${invExp}${compDigits}:`;
+        }
+
+        const expStr = String(biased).padStart(6, '0');
+        // '/' (ASCII 47) < '0' (48) ensures shorter positive mantissas sort smaller (e.g. 1.2 < 1.23)
+        return `m2${expStr}${digits}/`;
     }
 
     /**
@@ -85,8 +148,10 @@ export class SecondaryIndex {
      * @returns {string} Encoded value
      */
     _encodeValue(value, dataType) {
-        if (value === null || value === undefined) {
-            return 'n'; // NULL sorts first
+        const val = fromStorageValue(value);
+        if (val === null || val === undefined) {
+            // '!' (ASCII 33) sorts strictly before every non-null type tag ('b'..'t')
+            return NULL_TAG;
         }
 
         const normalizedType = dataType.toUpperCase();
@@ -94,30 +159,35 @@ export class SecondaryIndex {
         switch (normalizedType) {
             case 'SMALLINT': {
                 const buf = Buffer.alloc(2);
-                const unsigned = (Number(value) & 0xFFFF) ^ 0x8000;
+                const unsigned = (Number(val) & 0xFFFF) ^ 0x8000;
                 buf.writeUInt16BE(unsigned);
                 return 'h' + buf.toString('hex');
             }
             case 'INTEGER':
             case 'INT': {
                 const buf = Buffer.alloc(4);
-                const unsigned = (Number(value) >>> 0) ^ 0x80000000;
+                const unsigned = (Number(val) >>> 0) ^ 0x80000000;
                 buf.writeUInt32BE(unsigned >>> 0);
                 return 'l' + buf.toString('hex');
             }
             case 'BIGINT': {
                 const buf = Buffer.alloc(8);
-                const bigVal = typeof value === 'bigint' ? value : BigInt(value);
+                const bigVal = typeof val === 'bigint' ? val : BigInt(val);
                 const unsigned = BigInt.asUintN(64, bigVal) ^ 0x8000000000000000n;
                 buf.writeBigUInt64BE(unsigned);
                 return 'q' + buf.toString('hex');
             }
+            case 'NUMERIC':
+            case 'DECIMAL': {
+                return this._encodeDecimal(val);
+            }
             case 'REAL': {
-                // IEEE 754 single-precision float encoding for lexicographic order
                 const buf = Buffer.alloc(4);
-                buf.writeFloatBE(Number(value));
+                let num = Math.fround(Number(val));
+                // Canonicalize -0.0 to +0.0 so both hash/sort identically
+                if (Object.is(num, -0) || num === 0) num = 0;
+                buf.writeFloatBE(num);
                 let bits = buf.readUInt32BE();
-                // Flip sign bit, and if negative, flip all bits
                 if (bits & 0x80000000) {
                     bits = ~bits >>> 0;
                 } else {
@@ -129,11 +199,11 @@ export class SecondaryIndex {
             case 'DOUBLE PRECISION':
             case 'DOUBLE':
             case 'FLOAT': {
-                // IEEE 754 double-precision float encoding for lexicographic order
                 const buf = Buffer.alloc(8);
-                buf.writeDoubleBE(Number(value));
+                let num = Number(val);
+                if (Object.is(num, -0) || num === 0) num = 0;
+                buf.writeDoubleBE(num);
                 let bits = buf.readBigUInt64BE();
-                // Flip sign bit, and if negative, flip all bits
                 if (bits & 0x8000000000000000n) {
                     bits = ~bits & 0xFFFFFFFFFFFFFFFFn;
                 } else {
@@ -143,20 +213,30 @@ export class SecondaryIndex {
                 return 'd' + buf.toString('hex');
             }
             case 'BOOLEAN': {
-                return 'b' + (value ? '1' : '0');
+                return 'b' + (val ? '1' : '0');
             }
             case 'DATE':
             case 'TIMESTAMP':
             case 'TIMESTAMPTZ':
             case 'TIME': {
-                // Temporal types: store as sortable string (ISO format is already sortable)
-                const str = String(value);
+                let str;
+                if (typeof val === 'string') {
+                    try {
+                        if (normalizedType === 'DATE') str = parseDate(val).toString();
+                        else if (normalizedType === 'TIME') str = parseTime(val).toString();
+                        else if (normalizedType === 'TIMESTAMP') str = parseTimestamp(val).toString();
+                        else str = parseTimestampTZ(val).toString();
+                    } catch {
+                        str = val;
+                    }
+                } else {
+                    str = String(val);
+                }
                 const bytes = Buffer.from(str, 'utf8');
                 return 't' + bytes.toString('hex');
             }
             default: {
-                // String types: hex-encode for safe key storage
-                const bytes = Buffer.from(String(value), 'utf8');
+                const bytes = Buffer.from(String(val), 'utf8');
                 return 's' + bytes.toString('hex');
             }
         }
@@ -180,8 +260,7 @@ export class SecondaryIndex {
         });
 
         const encodedIndexCols = this.encodeIndexedValues(indexedValues, columnDefs);
-        // Use | as separator - safe because hex encoding and ~ don't produce it
-        return `idx:${this.indexDef.name}|${encodedIndexCols}|${encodedPK}`;
+        return `idx:${this.indexDef.name}|${encodedIndexCols}${PK_SEP}${encodedPK}`;
     }
 
     /**
@@ -192,14 +271,14 @@ export class SecondaryIndex {
      */
     buildIndexValue(row, table) {
         if (!this.indexDef.includeColumns || this.indexDef.includeColumns.length === 0) {
-            return {}; // Empty object for non-covering indexes
+            return {};
         }
 
         const result = {};
         for (const colName of this.indexDef.includeColumns) {
             const colIdx = table.columns.findIndex(c => c.name === colName);
             if (colIdx >= 0) {
-                result[colName] = row[colIdx];
+                result[colName] = toStorageValue(row[colIdx]);
             }
         }
         return result;
@@ -261,13 +340,18 @@ export class SecondaryIndex {
     }
 
     /**
-     * Scan index entries matching a prefix of indexed column values.
-     * For exact-match scans, includes the delimiter to prevent matching prefix values.
-     * @param {Array} startValues - Start values for indexed columns (partial OK)
-     * @param {Array} endValues - End values for indexed columns (partial OK)
+     * Scan index entries matching an exact or range bound on a prefix of indexed column values.
+     * Supports asymmetric composite prefix bounds (e.g. a = 1 AND b > 5) and strict/inclusive
+     * endpoints with optional leading-NULL skipping on range columns.
+     * @param {Array} startValues - Lower bound values for leading indexed columns (empty = unbounded)
+     * @param {Array} endValues - Upper bound values for leading indexed columns (empty = unbounded)
      * @param {Array} columnDefs - Column definitions for encoding
      * @param {Object} [options] - Scan options
-     * @param {boolean} [options.exactMatch=true] - If true, only match exact values (not prefixes)
+     * @param {boolean} [options.startInclusive=true] - Include startValues (>=) vs exclude (>)
+     * @param {boolean} [options.endInclusive=true] - Include endValues (<=) vs exclude (<)
+     * @param {boolean} [options.excludeNulls=false] - Skip NULL entries on the unbounded range column
+     * @param {Array} [options.startColumnDefs] - Optional column definitions for startValues
+     * @param {Array} [options.endColumnDefs] - Optional column definitions for endValues
      * @yields {Object} Index entries with key and value
      */
     async *scan(startValues, endValues, columnDefs, options = {}) {
@@ -275,33 +359,48 @@ export class SecondaryIndex {
             throw new Error('Cannot scan: index is not open');
         }
 
-        const { exactMatch = true } = options;
-
-        const startEncoded = startValues && startValues.length > 0
-            ? this.encodeIndexedValues(startValues, columnDefs)
-            : '';
-        const endEncoded = endValues && endValues.length > 0
-            ? this.encodeIndexedValues(endValues, columnDefs)
-            : '\xFF'; // High byte, sorts after all valid encoded values
+        const {
+            startInclusive = true,
+            endInclusive = true,
+            excludeNulls = false,
+            startColumnDefs = null,
+            endColumnDefs = null
+        } = options;
 
         const prefix = `idx:${this.indexDef.name}|`;
+        const totalCols = this.indexDef.columns.length;
+        const hasStart = Array.isArray(startValues) && startValues.length > 0;
+        const hasEnd = Array.isArray(endValues) && endValues.length > 0;
 
-        let startKey, endKey;
-        if (exactMatch) {
-            // If we matched all index columns, the encoded value is immediately followed by '|'
-            // If we matched a partial prefix of the index, the next character MUST be '~'
-            // This precise delimiter prevents prefix-matching (e.g. 'y' matching 'yellow')
-            const isPartial = startValues && startValues.length > 0 && startValues.length < this.indexDef.columns.length;
-            const startSuffix = isPartial ? '~' : '|';
-            const endSuffix = isPartial ? '~\xFF' : '|\xFF';
+        // Immediately after k encoded columns in a stored key lies '#' (if k < totalCols) or '$' (if k == totalCols).
+        // Stepping the separator by +1 ('$' or '%') stays strictly below '/' (47) and '0' (48),
+        // cleanly separating exact values from longer prefixes without false matches.
+        const sepFor = (count) => (count < totalCols ? COL_SEP : PK_SEP);
+        const sepNextFor = (count) => (count < totalCols ? PK_SEP : PK_SEP_NEXT);
 
-            startKey = prefix + startEncoded + startSuffix;
-            endKey = prefix + endEncoded + endSuffix;
+        let startKey;
+        if (hasStart) {
+            const sDefs = startColumnDefs || columnDefs.slice(0, startValues.length);
+            const startEncoded = this.encodeIndexedValues(startValues, sDefs);
+            const suffix = startInclusive ? sepFor(startValues.length) : sepNextFor(startValues.length);
+            const nullSkip = (excludeNulls && startInclusive && startValues.length < totalCols) ? NON_NULL_MIN : '';
+            startKey = prefix + startEncoded + suffix + nullSkip;
         } else {
-            // Prefix scan: match any key that starts with the encoded value
-            // Used for LIKE 'value%' queries
-            startKey = prefix + startEncoded;
-            endKey = prefix + endEncoded + '\xFF';
+            startKey = excludeNulls ? prefix + NON_NULL_MIN : prefix;
+        }
+
+        let endKey;
+        if (hasEnd) {
+            const eDefs = endColumnDefs || columnDefs.slice(0, endValues.length);
+            const endEncoded = this.encodeIndexedValues(endValues, eDefs);
+            const suffix = endInclusive ? sepNextFor(endValues.length) : sepFor(endValues.length);
+            endKey = prefix + endEncoded + suffix;
+        } else {
+            endKey = prefix + '\xFF';
+        }
+
+        if (startKey >= endKey) {
+            return;
         }
 
         yield* this.lsm.scan(startKey, endKey);
@@ -313,13 +412,11 @@ export class SecondaryIndex {
      * @returns {string} Encoded primary key portion
      */
     extractPKFromKey(indexKey) {
-        // Format: idx:{name}|{encodedCols}|{encodedPK}
-        // Split on | and take the last part
-        const pipeIndex = indexKey.lastIndexOf('|');
-        if (pipeIndex === -1) {
+        const sepIndex = indexKey.lastIndexOf(PK_SEP);
+        if (sepIndex === -1) {
             throw new Error(`Invalid index key format: ${indexKey}`);
         }
-        return indexKey.substring(pipeIndex + 1);
+        return indexKey.substring(sepIndex + 1);
     }
 
     /**
@@ -354,16 +451,17 @@ export class SecondaryIndex {
         });
 
         const encodedCols = this.encodeIndexedValues(indexedValues, columnDefs);
-        const prefix = `idx:${this.indexDef.name}|${encodedCols}|`;
+        const startKey = `idx:${this.indexDef.name}|${encodedCols}${PK_SEP}`;
+        const endKey = `idx:${this.indexDef.name}|${encodedCols}${PK_SEP_NEXT}`;
 
-        for await (const entry of this.lsm.scan(prefix, prefix + '\xFF')) {
+        for await (const entry of this.lsm.scan(startKey, endKey)) {
             if (excludePK) {
                 const entryPK = this.extractPKFromKey(entry.key);
                 if (entryPK === excludePK) {
-                    continue; // Skip the row being updated
+                    continue;
                 }
             }
-            return true; // Found a conflicting entry
+            return true;
         }
 
         return false;

@@ -60,36 +60,29 @@ export class PredicatePushdown {
         if (node.type === 'LogicalJoin') {
             const leftTables = this._getTablesInSubtree(node.children[0]);
             const rightTables = this._getTablesInSubtree(node.children[1]);
-            const conditionTables = this._getTablesInCondition(condition);
+            const { tables: conditionTables, hasSubquery, hasOuterRef, unpushable } = this._analyzeCondition(condition);
 
-            const dependsOnLeft = conditionTables.some(t => leftTables.has(t));
-            const dependsOnRight = conditionTables.some(t => rightTables.has(t));
+            // Never push subqueries, outer-correlated predicates, or unrecognized expressions below a join:
+            // pre-join scans yield flat single-table rows that break correlated outer-row keying,
+            // and pushing an unrecognized node risks misclassifying cross-table dependencies.
+            if (hasSubquery || hasOuterRef || unpushable || conditionTables.length === 0) {
+                return new LogicalFilter(node, condition);
+            }
 
-            if (dependsOnLeft && !dependsOnRight && node.joinType !== 'RIGHT' && node.joinType !== 'FULL') {
+            const allInLeft = conditionTables.every(t => leftTables.has(t));
+            const allInRight = conditionTables.every(t => rightTables.has(t));
+
+            // Pushing a filter to the nullable side of an outer join changes unmatched-row NULL semantics.
+            if (allInLeft && !allInRight && node.joinType !== 'RIGHT' && node.joinType !== 'FULL') {
                 const newLeft = this._pushSingleFilterDown(condition, node.children[0]);
                 return this._cloneNodeWithChildren(node, [newLeft, node.children[1]]);
             }
 
-            if (dependsOnRight && !dependsOnLeft && node.joinType !== 'LEFT' && node.joinType !== 'FULL') {
+            if (allInRight && !allInLeft && node.joinType !== 'LEFT' && node.joinType !== 'FULL') {
                 const newRight = this._pushSingleFilterDown(condition, node.children[1]);
                 return this._cloneNodeWithChildren(node, [node.children[0], newRight]);
             }
 
-            // Pushing WHERE clauses to the right side of a LEFT JOIN is unsafe. Unmatched 
-            // rows from the left table generate NULLs for the right side, so a filter evaluated
-            // prior to the join would incorrectly omit evaluation on these unmatched rows.
-            if (node.joinType === 'INNER') {
-                if (!dependsOnRight && conditionTables.length > 0) {
-                    return this._cloneNodeWithChildren(node, [this._pushSingleFilterDown(condition, node.children[0]), node.children[1]]);
-                }
-                if (!dependsOnLeft && conditionTables.length > 0) {
-                    return this._cloneNodeWithChildren(node, [node.children[0], this._pushSingleFilterDown(condition, node.children[1])]);
-                }
-            } else if (node.joinType === 'LEFT') {
-                if (!dependsOnRight && conditionTables.length > 0) {
-                    return this._cloneNodeWithChildren(node, [this._pushSingleFilterDown(condition, node.children[0]), node.children[1]]);
-                }
-            }
             return new LogicalFilter(node, condition);
         }
 
@@ -151,31 +144,175 @@ export class PredicatePushdown {
         }
     }
 
-    _getTablesInCondition(expr) {
+    _analyzeCondition(expr) {
         const tables = new Set();
-        this._collectTablesFromExpr(expr, tables);
-        return Array.from(tables).map(t => t.toLowerCase());
+        const flags = { hasSubquery: false, hasOuterRef: false, unpushable: false };
+        this._collectTablesFromExpr(expr, tables, 0, flags);
+        return {
+            tables: Array.from(tables).map(t => t.toLowerCase()),
+            ...flags
+        };
     }
 
-    _collectTablesFromExpr(expr, tables) {
+    _getTablesInCondition(expr) {
+        return this._analyzeCondition(expr).tables;
+    }
+
+    _collectTablesFromExpr(expr, tables, subqueryDepth = 0, flags = null) {
         if (!expr) return;
-        if (expr.type === 'BoundColumn') {
-            if (expr.table) {
-                tables.add(expr.table);
+
+        switch (expr.type) {
+            case 'BoundLiteral':
+            case 'BoundStar':
+                return;
+
+            case 'BoundColumn': {
+                const level = expr.outerLevel || 0;
+                if (subqueryDepth === 0) {
+                    if (level > 0) {
+                        if (flags) flags.hasOuterRef = true;
+                    } else if (expr.table) {
+                        tables.add(expr.table);
+                    }
+                } else if (level === subqueryDepth) {
+                    if (expr.table) {
+                        tables.add(expr.table);
+                    }
+                } else if (level > subqueryDepth) {
+                    if (flags) flags.hasOuterRef = true;
+                }
+                return;
             }
-        } else if (expr.type === 'BoundBinaryExpression') {
-            this._collectTablesFromExpr(expr.left, tables);
-            this._collectTablesFromExpr(expr.right, tables);
-        } else if (expr.type === 'BoundUnaryExpression') {
-            this._collectTablesFromExpr(expr.operand || expr.right, tables);
-        } else if (expr.type === 'BoundInListExpression') {
-            this._collectTablesFromExpr(expr.left, tables);
-            for (const val of expr.values || []) {
-                this._collectTablesFromExpr(val, tables);
-            }
-        } else if (expr.type === 'BoundFunctionCall' || expr.type === 'BoundFunction') {
-            for (const arg of expr.args || []) {
-                this._collectTablesFromExpr(arg, tables);
+
+            case 'BoundBinaryExpression':
+                this._collectTablesFromExpr(expr.left, tables, subqueryDepth, flags);
+                this._collectTablesFromExpr(expr.right, tables, subqueryDepth, flags);
+                return;
+
+            case 'BoundUnaryExpression':
+                this._collectTablesFromExpr(expr.operand || expr.right, tables, subqueryDepth, flags);
+                return;
+
+            case 'BoundInListExpression':
+                this._collectTablesFromExpr(expr.left, tables, subqueryDepth, flags);
+                for (const val of expr.values || []) {
+                    this._collectTablesFromExpr(val, tables, subqueryDepth, flags);
+                }
+                return;
+
+            case 'BoundFunctionCall':
+            case 'BoundFunction':
+                for (const arg of expr.args || expr.arguments || []) {
+                    this._collectTablesFromExpr(arg, tables, subqueryDepth, flags);
+                }
+                return;
+
+            case 'BoundCastExpression':
+                this._collectTablesFromExpr(expr.expression, tables, subqueryDepth, flags);
+                return;
+
+            case 'BoundCoalesceExpression':
+                for (const arg of expr.arguments || []) {
+                    this._collectTablesFromExpr(arg, tables, subqueryDepth, flags);
+                }
+                return;
+
+            case 'BoundNullIfExpression':
+                this._collectTablesFromExpr(expr.left, tables, subqueryDepth, flags);
+                this._collectTablesFromExpr(expr.right, tables, subqueryDepth, flags);
+                return;
+
+            case 'BoundCaseExpression':
+                if (expr.baseExpression) {
+                    this._collectTablesFromExpr(expr.baseExpression, tables, subqueryDepth, flags);
+                }
+                for (const c of expr.cases || []) {
+                    this._collectTablesFromExpr(c.condition, tables, subqueryDepth, flags);
+                    this._collectTablesFromExpr(c.result, tables, subqueryDepth, flags);
+                }
+                if (expr.elseResult) {
+                    this._collectTablesFromExpr(expr.elseResult, tables, subqueryDepth, flags);
+                }
+                return;
+
+            case 'BoundBetweenExpression':
+                this._collectTablesFromExpr(expr.left, tables, subqueryDepth, flags);
+                this._collectTablesFromExpr(expr.lowerBound, tables, subqueryDepth, flags);
+                this._collectTablesFromExpr(expr.upperBound, tables, subqueryDepth, flags);
+                return;
+
+            case 'BoundIsNullExpression':
+                this._collectTablesFromExpr(expr.left, tables, subqueryDepth, flags);
+                return;
+
+            case 'BoundLikeExpression':
+                this._collectTablesFromExpr(expr.left || expr.expression, tables, subqueryDepth, flags);
+                this._collectTablesFromExpr(expr.right || expr.pattern, tables, subqueryDepth, flags);
+                return;
+
+            case 'BoundScalarSubquery':
+            case 'BoundSubqueryExists':
+                if (flags) flags.hasSubquery = true;
+                this._collectTablesFromSubquery(expr.subquery, tables, subqueryDepth + 1, flags);
+                return;
+
+            case 'BoundSubqueryIn':
+            case 'BoundSubqueryAny':
+            case 'BoundSubqueryAll':
+                if (flags) flags.hasSubquery = true;
+                this._collectTablesFromExpr(expr.left, tables, subqueryDepth, flags);
+                this._collectTablesFromSubquery(expr.subquery, tables, subqueryDepth + 1, flags);
+                return;
+
+            default:
+                // Conservatively block pushdown on unknown node types rather than risking missed table references.
+                if (flags) flags.unpushable = true;
+        }
+    }
+
+    _collectTablesFromSubquery(boundNode, tables, subqueryDepth, flags) {
+        if (!boundNode) return;
+
+        if (boundNode.type === 'BoundSetOperation') {
+            this._collectTablesFromSubquery(boundNode.left, tables, subqueryDepth, flags);
+            this._collectTablesFromSubquery(boundNode.right, tables, subqueryDepth, flags);
+            return;
+        }
+
+        if (boundNode.from) {
+            this._collectTablesFromBoundFrom(boundNode.from, tables, subqueryDepth, flags);
+        }
+
+        for (const se of boundNode.selectList || []) {
+            this._collectTablesFromExpr(se.boundExpression || se.expression, tables, subqueryDepth, flags);
+        }
+        if (boundNode.where) {
+            this._collectTablesFromExpr(boundNode.where, tables, subqueryDepth, flags);
+        }
+        for (const gb of boundNode.groupBy || []) {
+            this._collectTablesFromExpr(gb, tables, subqueryDepth, flags);
+        }
+        if (boundNode.having) {
+            this._collectTablesFromExpr(boundNode.having, tables, subqueryDepth, flags);
+        }
+        for (const ob of boundNode.orderBy || []) {
+            this._collectTablesFromExpr(ob.expression, tables, subqueryDepth, flags);
+        }
+        if (boundNode.limit) {
+            this._collectTablesFromExpr(boundNode.limit, tables, subqueryDepth, flags);
+        }
+        if (boundNode.offset) {
+            this._collectTablesFromExpr(boundNode.offset, tables, subqueryDepth, flags);
+        }
+    }
+
+    _collectTablesFromBoundFrom(fromNode, tables, subqueryDepth, flags) {
+        if (!fromNode) return;
+        if (fromNode.type === 'BoundJoin') {
+            this._collectTablesFromBoundFrom(fromNode.left, tables, subqueryDepth, flags);
+            this._collectTablesFromBoundFrom(fromNode.right, tables, subqueryDepth, flags);
+            if (fromNode.condition) {
+                this._collectTablesFromExpr(fromNode.condition, tables, subqueryDepth, flags);
             }
         }
     }

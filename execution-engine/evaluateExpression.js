@@ -122,6 +122,7 @@ const applyComparisonOp = (operator, cmp) => {
 const toDecimal = (val) => {
     if (val === null) return null;
     if (isDecimal(val)) return val;
+    if (typeof val === 'bigint') return new Decimal(val.toString());
     if (typeof val === 'number' || typeof val === 'string') return new Decimal(val);
     return val;
 };
@@ -131,7 +132,7 @@ const toDecimal = (val) => {
  * @param {*} left - Left operand.
  * @param {*} right - Right operand.
  * @param {string} op - Operation: '+', '-', '*', '/'
- * @returns {Decimal|number|null} Result of operation.
+ * @returns {Decimal|number|bigint|null} Result of operation.
  */
 const doArithmetic = (left, right, op) => {
     if (left === null || right === null) return null;
@@ -144,6 +145,26 @@ const doArithmetic = (left, right, op) => {
             case '-': return l.minus(r);
             case '*': return l.times(r);
             case '/': return l.div(r);
+        }
+    }
+    if (typeof left === 'bigint' || typeof right === 'bigint') {
+        if ((typeof left === 'number' && !Number.isInteger(left)) || (typeof right === 'number' && !Number.isInteger(right))) {
+            const l = toDecimal(left);
+            const r = toDecimal(right);
+            switch (op) {
+                case '+': return l.plus(r);
+                case '-': return l.minus(r);
+                case '*': return l.times(r);
+                case '/': return l.div(r);
+            }
+        }
+        const l = typeof left === 'bigint' ? left : BigInt(left);
+        const r = typeof right === 'bigint' ? right : BigInt(right);
+        switch (op) {
+            case '+': return l + r;
+            case '-': return l - r;
+            case '*': return l * r;
+            case '/': return l / r;
         }
     }
     // Pure integer arithmetic: keep Math.trunc for division
@@ -476,9 +497,10 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers.`);
             }
         } else if (isRelationalOperation) {
-            // Allow numeric, boolean, or same temporal types for comparison
+            // Allow numeric, boolean, string, or matching temporal types for comparison
             const bothNumeric = (isNumeric(left) || left === null) && (isNumeric(right) || right === null);
             const bothBoolean = (typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null);
+            const bothString = (typeof left === 'string' || left === null) && (typeof right === 'string' || right === null);
 
             // For temporal types, enforce same-type comparison (PostgreSQL behavior)
             const leftTemporalType = getTemporalType(left);
@@ -489,8 +511,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
             }
 
-            if (!(bothNumeric || bothBoolean || bothTemporal)) {
-                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers, booleans, or matching temporal types.`);
+            if (!(bothNumeric || bothBoolean || bothString || bothTemporal)) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers, booleans, strings, or matching temporal types.`);
             }
         } else if (isLogicalOperation) {
             if ((typeof left !== 'boolean' && left !== null) || (typeof right !== 'boolean' && right !== null)) {
@@ -517,9 +539,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             }
         }
 
-        // Check division by zero for both number and Decimal
+        // Check division by zero for number, BigInt, and Decimal
         if (expression.operator === TOKEN_TYPES.SLASH) {
-            const rightIsZero = isDecimal(right) ? right.isZero() : right === 0;
+            const rightIsZero = isDecimal(right)
+                ? right.isZero()
+                : (typeof right === 'bigint' ? right === 0n : right === 0);
             if (isNumeric(right) && rightIsZero) {
                 throw new DivisionByZeroError();
             }
@@ -666,6 +690,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 }
                 if (argsEvaluated[0] === null) return null;
                 if (!isNumeric(argsEvaluated[0])) throw new ValidationError(`Invalid argument type for ABS: ${typeof argsEvaluated[0]}. Must be numeric.`);
+                if (typeof argsEvaluated[0] === 'bigint') return argsEvaluated[0] < 0n ? -argsEvaluated[0] : argsEvaluated[0];
                 return isDecimal(argsEvaluated[0]) ? argsEvaluated[0].abs() : Math.abs(argsEvaluated[0]);
             case 'MOD':
                 if (argsEvaluated.length !== 2) throw new ValidationError(`Invalid number of arguments for MOD, expected 2 but got ${argsEvaluated.length}`);
@@ -675,6 +700,18 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     const decB = toDecimal(argsEvaluated[1]);
                     if (decB.isZero()) throw new DivisionByZeroError();
                     return toDecimal(argsEvaluated[0]).mod(decB);
+                }
+                if (typeof argsEvaluated[0] === 'bigint' || typeof argsEvaluated[1] === 'bigint') {
+                    if ((typeof argsEvaluated[0] === 'number' && !Number.isInteger(argsEvaluated[0])) ||
+                        (typeof argsEvaluated[1] === 'number' && !Number.isInteger(argsEvaluated[1]))) {
+                        const decB = toDecimal(argsEvaluated[1]);
+                        if (decB.isZero()) throw new DivisionByZeroError();
+                        return toDecimal(argsEvaluated[0]).mod(decB);
+                    }
+                    const bigA = typeof argsEvaluated[0] === 'bigint' ? argsEvaluated[0] : BigInt(argsEvaluated[0]);
+                    const bigB = typeof argsEvaluated[1] === 'bigint' ? argsEvaluated[1] : BigInt(argsEvaluated[1]);
+                    if (bigB === 0n) throw new DivisionByZeroError();
+                    return bigA % bigB;
                 }
                 if (argsEvaluated[1] === 0) throw new DivisionByZeroError();
                 return argsEvaluated[0] % argsEvaluated[1];

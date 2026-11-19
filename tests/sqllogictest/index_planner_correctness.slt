@@ -1,0 +1,473 @@
+# Regression tests for PR 4 (#185):
+# SecondaryIndex key encodings (NUMERIC, TEXT, NULL, float -0.0, composite bounds),
+# string relational comparisons, BIGINT in GROUP BY / set operations / UNIQUE indexes,
+# PredicatePushdown across complex expressions & subqueries, and Sort Elimination guards.
+
+# ───────────────────────────────────────────
+# 1. Indexed NUMERIC range & ordering
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS num_t
+
+statement ok
+CREATE TABLE num_t (id INTEGER PRIMARY KEY, price NUMERIC)
+
+statement ok
+INSERT INTO num_t VALUES (1, -100.5), (2, -20.00), (3, -1.23), (4, -1.2), (5, 0), (6, 1.2), (7, 1.23), (8, 5), (9, 20), (10, 100), (11, NULL)
+
+statement ok
+CREATE INDEX idx_num_price ON num_t (price)
+
+query IR
+SELECT id, price FROM num_t WHERE price >= 20 ORDER BY price ASC
+----
+9	20
+10	100
+
+query IR
+SELECT id, price FROM num_t WHERE price > 20 ORDER BY price ASC
+----
+10	100
+
+query IR
+SELECT id, price FROM num_t WHERE price < 20 ORDER BY price ASC
+----
+1	-100.5
+2	-20
+3	-1.23
+4	-1.2
+5	0
+6	1.2
+7	1.23
+8	5
+
+query IR
+SELECT id, price FROM num_t WHERE price >= 1.2 AND price <= 20 ORDER BY price ASC
+----
+6	1.2
+7	1.23
+8	5
+9	20
+
+query I
+SELECT id FROM num_t WHERE price = 20.00
+----
+9
+
+query I
+SELECT id FROM num_t WHERE price = NULL
+----
+
+# UNIQUE index on NUMERIC rejects equivalent values across scales (20 vs 20.00)
+statement ok
+DROP TABLE IF EXISTS num_uniq
+
+statement ok
+CREATE TABLE num_uniq (id INTEGER PRIMARY KEY, amt NUMERIC)
+
+statement ok
+CREATE UNIQUE INDEX idx_num_uniq ON num_uniq (amt)
+
+statement ok
+INSERT INTO num_uniq VALUES (1, 20)
+
+statement error
+INSERT INTO num_uniq VALUES (2, 20.00)
+
+statement ok
+INSERT INTO num_uniq VALUES (3, NULL), (4, NULL)
+
+# ───────────────────────────────────────────
+# 2. Indexed TEXT range, prefix separation & string comparisons
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS txt_t
+
+statement ok
+CREATE TABLE txt_t (id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO txt_t VALUES (1, ''), (2, 'a'), (3, 'aa'), (4, 'ab'), (5, 'abc'), (6, 'b'), (7, NULL)
+
+statement ok
+CREATE INDEX idx_txt_name ON txt_t (name)
+
+query IT
+SELECT id, name FROM txt_t WHERE name < 'ab' ORDER BY name ASC
+----
+1	(empty)
+2	a
+3	aa
+
+query IT
+SELECT id, name FROM txt_t WHERE name <= 'ab' ORDER BY name ASC
+----
+1	(empty)
+2	a
+3	aa
+4	ab
+
+query IT
+SELECT id, name FROM txt_t WHERE name > 'a' ORDER BY name ASC
+----
+3	aa
+4	ab
+5	abc
+6	b
+
+query IT
+SELECT id, name FROM txt_t WHERE name >= 'ab' AND name < 'b' ORDER BY name ASC
+----
+4	ab
+5	abc
+
+query I
+SELECT id FROM txt_t WHERE name = 'a'
+----
+2
+
+query I
+SELECT id FROM txt_t WHERE name = NULL
+----
+
+# ───────────────────────────────────────────
+# 3. Composite index equality + one-sided range & NULL handling
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS comp_t
+
+statement ok
+CREATE TABLE comp_t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO comp_t VALUES (1, 1, NULL), (2, 1, 2), (3, 1, 5), (4, 1, 6), (5, 1, 10), (6, 2, 1), (7, 2, 8)
+
+statement ok
+CREATE INDEX idx_comp_ab ON comp_t (a, b)
+
+query II
+SELECT id, b FROM comp_t WHERE a = 1 AND b > 5 ORDER BY b ASC
+----
+4	6
+5	10
+
+query II
+SELECT id, b FROM comp_t WHERE a = 1 AND b >= 5 ORDER BY b ASC
+----
+3	5
+4	6
+5	10
+
+query II
+SELECT id, b FROM comp_t WHERE a = 1 AND b < 5 ORDER BY b ASC
+----
+2	2
+
+query II
+SELECT id, b FROM comp_t WHERE a = 1 AND b <= 5 ORDER BY b ASC
+----
+2	2
+3	5
+
+# ORDER BY a, b ASC on nullable b must preserve NULLS LAST (PostgreSQL default)
+query II
+SELECT id, b FROM comp_t WHERE a = 1 ORDER BY a, b ASC
+----
+2	2
+3	5
+4	6
+5	10
+1	NULL
+
+# Composite with TEXT prefix + INTEGER range must not leak 'ab' when matching a = 'a'
+statement ok
+DROP TABLE IF EXISTS comp_txt_t
+
+statement ok
+CREATE TABLE comp_txt_t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER)
+
+statement ok
+INSERT INTO comp_txt_t VALUES (1, 'a', 3), (2, 'a', 7), (3, 'a', NULL), (4, 'ab', 8), (5, 'ab', 2)
+
+statement ok
+CREATE INDEX idx_comp_txt_ab ON comp_txt_t (a, b)
+
+query ITI
+SELECT id, a, b FROM comp_txt_t WHERE a = 'a' AND b > 5
+----
+2	a	7
+
+query ITI
+SELECT id, a, b FROM comp_txt_t WHERE a = 'a' AND b < 5
+----
+1	a	3
+
+# ───────────────────────────────────────────
+# 4. DOUBLE PRECISION / REAL -0.0 normalization
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS flt_t
+
+statement ok
+CREATE TABLE flt_t (id INTEGER PRIMARY KEY, d DOUBLE PRECISION)
+
+statement ok
+CREATE UNIQUE INDEX idx_flt_d ON flt_t (d)
+
+statement ok
+INSERT INTO flt_t VALUES (1, 0.0)
+
+statement error
+INSERT INTO flt_t VALUES (2, -0.0)
+
+# ───────────────────────────────────────────
+# 5. BIGINT in GROUP BY, Set Operations, and CREATE UNIQUE INDEX
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS big_t1
+
+statement ok
+DROP TABLE IF EXISTS big_t2
+
+statement ok
+CREATE TABLE big_t1 (id INTEGER PRIMARY KEY, grp BIGINT, val BIGINT)
+
+statement ok
+INSERT INTO big_t1 VALUES (1, 9007199254740992, 10), (2, 9007199254740992, 20), (3, 9007199254740993, 5)
+
+query III
+SELECT grp, COUNT(*), SUM(val) FROM big_t1 GROUP BY grp ORDER BY grp ASC
+----
+9007199254740992	2	30
+9007199254740993	1	5
+
+statement ok
+CREATE TABLE big_t2 (id INTEGER PRIMARY KEY, grp BIGINT)
+
+statement ok
+INSERT INTO big_t2 VALUES (1, 9007199254740993), (2, 9007199254740994)
+
+query I
+SELECT grp FROM big_t1 UNION SELECT grp FROM big_t2 ORDER BY 1 ASC
+----
+9007199254740992
+9007199254740993
+9007199254740994
+
+query I
+SELECT grp FROM big_t1 INTERSECT SELECT grp FROM big_t2
+----
+9007199254740993
+
+query I
+SELECT grp FROM big_t1 EXCEPT SELECT grp FROM big_t2
+----
+9007199254740992
+
+# CREATE UNIQUE INDEX backfill on BIGINT (distinct values + NULLs succeed, duplicates fail)
+statement ok
+DROP TABLE IF EXISTS big_uniq
+
+statement ok
+CREATE TABLE big_uniq (id INTEGER PRIMARY KEY, k BIGINT)
+
+statement ok
+INSERT INTO big_uniq VALUES (1, 9007199254740992), (2, 9007199254740993), (3, NULL), (4, NULL)
+
+statement ok
+CREATE UNIQUE INDEX idx_big_uniq ON big_uniq (k)
+
+query I
+SELECT id FROM big_uniq WHERE k = 9007199254740993
+----
+2
+
+statement error
+INSERT INTO big_uniq VALUES (5, 9007199254740992)
+
+statement ok
+DROP TABLE IF EXISTS big_dup
+
+statement ok
+CREATE TABLE big_dup (id INTEGER PRIMARY KEY, k BIGINT)
+
+statement ok
+INSERT INTO big_dup VALUES (1, 9007199254740992), (2, 9007199254740992)
+
+statement error
+CREATE UNIQUE INDEX idx_big_dup ON big_dup (k)
+
+# ───────────────────────────────────────────
+# 6. Sort elimination safety with non-column ORDER BY over indexed column
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS sort_t
+
+statement ok
+CREATE TABLE sort_t (id INTEGER PRIMARY KEY, a INTEGER)
+
+statement ok
+INSERT INTO sort_t VALUES (1, 30), (2, 10), (3, 20)
+
+statement ok
+CREATE INDEX idx_sort_a ON sort_t (a)
+
+query II
+SELECT id, a FROM sort_t WHERE a > 5 ORDER BY a + 1
+----
+2	10
+3	20
+1	30
+
+query II
+SELECT a, id FROM sort_t WHERE a > 5 ORDER BY 1
+----
+10	2
+20	3
+30	1
+
+query II
+SELECT id, a FROM sort_t WHERE a > 5 ORDER BY COALESCE(a, 0)
+----
+2	10
+3	20
+1	30
+
+# ───────────────────────────────────────────
+# 7. PredicatePushdown across CAST, COALESCE, CASE, BETWEEN, IS NULL & subqueries
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS ja
+
+statement ok
+DROP TABLE IF EXISTS jb
+
+statement ok
+DROP TABLE IF EXISTS jc
+
+statement ok
+CREATE TABLE ja (id INTEGER PRIMARY KEY, x INTEGER)
+
+statement ok
+CREATE TABLE jb (id INTEGER PRIMARY KEY, y INTEGER, s TEXT)
+
+statement ok
+CREATE TABLE jc (id INTEGER PRIMARY KEY, z INTEGER)
+
+statement ok
+INSERT INTO ja VALUES (1, 10), (2, 0), (3, 30)
+
+statement ok
+INSERT INTO jb VALUES (1, 10, '10'), (2, NULL, '0'), (3, 99, '30')
+
+statement ok
+INSERT INTO jc VALUES (1, 10), (2, 99)
+
+query II
+SELECT ja.id, ja.x FROM ja JOIN jb ON ja.id = jb.id WHERE ja.x = COALESCE(jb.y, 0) ORDER BY ja.id
+----
+1	10
+2	0
+
+query II
+SELECT ja.id, ja.x FROM ja JOIN jb ON ja.id = jb.id WHERE ja.x = jb.s::INTEGER ORDER BY ja.id
+----
+1	10
+2	0
+3	30
+
+query II
+SELECT ja.id, ja.x FROM ja JOIN jb ON ja.id = jb.id WHERE ja.x = CASE WHEN jb.y IS NULL THEN 0 ELSE jb.y END ORDER BY ja.id
+----
+1	10
+2	0
+
+query II
+SELECT ja.id, ja.x FROM ja JOIN jb ON ja.id = jb.id WHERE ja.x BETWEEN COALESCE(jb.y, 0) AND 20 ORDER BY ja.id
+----
+1	10
+2	0
+
+query I
+SELECT ja.id FROM ja LEFT JOIN jb ON ja.id = jb.id WHERE jb.y IS NULL ORDER BY ja.id
+----
+2
+
+query I
+SELECT ja.id FROM ja JOIN jb ON ja.id = jb.id WHERE EXISTS (SELECT 1 FROM jc WHERE jc.z = jb.y AND jc.id = ja.id) ORDER BY ja.id
+----
+1
+
+# Cleanup
+statement ok
+DROP INDEX IF EXISTS idx_num_price
+
+statement ok
+DROP INDEX IF EXISTS idx_num_uniq
+
+statement ok
+DROP INDEX IF EXISTS idx_txt_name
+
+statement ok
+DROP INDEX IF EXISTS idx_comp_ab
+
+statement ok
+DROP INDEX IF EXISTS idx_comp_txt_ab
+
+statement ok
+DROP INDEX IF EXISTS idx_flt_d
+
+statement ok
+DROP INDEX IF EXISTS idx_big_uniq
+
+statement ok
+DROP INDEX IF EXISTS idx_sort_a
+
+statement ok
+DROP TABLE IF EXISTS num_t
+
+statement ok
+DROP TABLE IF EXISTS num_uniq
+
+statement ok
+DROP TABLE IF EXISTS txt_t
+
+statement ok
+DROP TABLE IF EXISTS comp_t
+
+statement ok
+DROP TABLE IF EXISTS comp_txt_t
+
+statement ok
+DROP TABLE IF EXISTS flt_t
+
+statement ok
+DROP TABLE IF EXISTS big_t1
+
+statement ok
+DROP TABLE IF EXISTS big_t2
+
+statement ok
+DROP TABLE IF EXISTS big_uniq
+
+statement ok
+DROP TABLE IF EXISTS big_dup
+
+statement ok
+DROP TABLE IF EXISTS sort_t
+
+statement ok
+DROP TABLE IF EXISTS ja
+
+statement ok
+DROP TABLE IF EXISTS jb
+
+statement ok
+DROP TABLE IF EXISTS jc

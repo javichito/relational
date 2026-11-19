@@ -1,7 +1,7 @@
 import { TOKEN_TYPES } from "../parser/index.js";
 import ValidationError from "./errors/ValidationError.js";
 import findTable from "./findTable.js";
-import { normalizeTypeName, isNumericType, isTemporalType } from "./TypeUtils.js";
+import { normalizeTypeName, isNumericType, isTemporalType, isTextType } from "./TypeUtils.js";
 
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
@@ -124,9 +124,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         } else if (isRelationalOperation) {
-            // Allow numeric, boolean, or matching temporal types
+            // Allow numeric, boolean, text, or matching temporal types
             const bothNumeric = (isNumericType(leftType) || leftType === 'NULL') && (isNumericType(rightType) || rightType === 'NULL');
             const bothBoolean = ['BOOLEAN', 'NULL'].includes(leftType) && ['BOOLEAN', 'NULL'].includes(rightType);
+            const bothText = (isTextType(leftType) || leftType === 'NULL') && (isTextType(rightType) || rightType === 'NULL');
             const leftIsTemporal = isTemporalType(leftType) || leftType === 'NULL';
             const rightIsTemporal = isTemporalType(rightType) || rightType === 'NULL';
             const bothTemporal = leftIsTemporal && rightIsTemporal;
@@ -136,8 +137,8 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
                 throw new ValidationError(`Cannot compare ${leftType} with ${rightType}. Temporal types must match.`);
             }
 
-            if (!(bothNumeric || bothBoolean || bothTemporal)) {
-                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers, booleans, or matching temporal types.`);
+            if (!(bothNumeric || bothBoolean || bothText || bothTemporal)) {
+                throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers, booleans, strings, or matching temporal types.`);
             }
             return 'BOOLEAN';
         } else if (isLogicalOperation) {

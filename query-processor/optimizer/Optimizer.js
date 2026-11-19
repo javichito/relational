@@ -203,7 +203,9 @@ export class Optimizer {
      * @returns {boolean}
      */
     canEliminateSort(physicalNode, sortExpressions) {
-        if (!physicalNode) return false;
+        if (!physicalNode || !Array.isArray(sortExpressions) || sortExpressions.length === 0) {
+            return false;
+        }
 
         // Traverse down through operations that don't change row ordering
         let currentNode = physicalNode;
@@ -219,6 +221,9 @@ export class Optimizer {
             if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
                 return false;
             }
+            if (!sortExpr.expression || sortExpr.expression.type !== 'BoundColumn' || !sortExpr.expression.column) {
+                return false;
+            }
         }
 
         const indexColumns = currentNode.indexDescriptor.columns;
@@ -226,11 +231,27 @@ export class Optimizer {
             return false;
         }
 
+        const scanBounds = currentNode.scanBounds || {};
+        const boundColCount = Math.max(
+            scanBounds.startValues?.length || 0,
+            scanBounds.endValues?.length || 0
+        );
+        const tableCols = currentNode.tableDescriptor?.columns || [];
+
         for (let i = 0; i < sortExpressions.length; i++) {
             const sortExpr = sortExpressions[i];
             const colName = sortExpr.expression.column.toLowerCase();
             if (colName !== indexColumns[i].toLowerCase()) {
                 return false;
+            }
+
+            // SecondaryIndex places NULL first ('!'), whereas SQL ASC places NULL last;
+            // only eliminate sort when predicates or NOT NULL guarantee no NULLs in this column.
+            if (i >= boundColCount) {
+                const colDef = tableCols.find(c => c.name.toLowerCase() === colName);
+                if (!colDef || (!colDef.notNull && !colDef.primaryKey)) {
+                    return false;
+                }
             }
         }
 
@@ -315,6 +336,11 @@ export class Optimizer {
             return null;
         }
 
+        // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
+        if (value.value === null || value.value === undefined) {
+            return null;
+        }
+
         if (EQUALITY_OPS.has(operator)) {
             normalizedOp = 'EQ';
         } else if (RANGE_OPS.has(operator)) {
@@ -352,6 +378,38 @@ export class Optimizer {
     }
 
     /**
+     * Checks whether a predicate literal can be faithfully encoded for an index column
+     * without truncation or overflow (e.g. rejects fractional/out-of-range literals on integer columns).
+     *
+     * @param {*} value - Literal value from predicate
+     * @param {Object} colDef - Column definition with dataType
+     * @returns {boolean}
+     */
+    _isValueIndexableForColumn(value, colDef) {
+        if (value === null || value === undefined) return false;
+
+        const dataType = (colDef?.dataType || 'TEXT').toUpperCase();
+        switch (dataType) {
+            case 'SMALLINT':
+                if (typeof value === 'bigint') return value >= -32768n && value <= 32767n;
+                return typeof value === 'number' && Number.isInteger(value) && value >= -32768 && value <= 32767;
+            case 'INTEGER':
+            case 'INT':
+                if (typeof value === 'bigint') return value >= -2147483648n && value <= 2147483647n;
+                return typeof value === 'number' && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+            case 'BIGINT':
+                if (typeof value === 'bigint') {
+                    return value >= -9223372036854775808n && value <= 9223372036854775807n;
+                }
+                return typeof value === 'number' && Number.isSafeInteger(value);
+            case 'BOOLEAN':
+                return typeof value === 'boolean';
+            default:
+                return true;
+        }
+    }
+
+    /**
      * Scores an index against a set of predicates and builds scan bounds.
      * Only considers the leading prefix of index columns that have predicates.
      *
@@ -369,6 +427,9 @@ export class Optimizer {
         const startColumnDefs = [];
         const endColumnDefs = [];
         let exactMatch = true;
+        let startInclusive = true;
+        let endInclusive = true;
+        let excludeNulls = false;
 
         for (let i = 0; i < indexColumns.length; i++) {
             const idxCol = indexColumns[i].toLowerCase();
@@ -381,7 +442,7 @@ export class Optimizer {
             );
             if (!colDef) break;
 
-            const eqPred = matching.find(p => p.operator === 'EQ');
+            const eqPred = matching.find(p => p.operator === 'EQ' && this._isValueIndexableForColumn(p.value, colDef));
             if (eqPred) {
                 startValues.push(eqPred.value);
                 endValues.push(eqPred.value);
@@ -392,19 +453,24 @@ export class Optimizer {
                 continue;
             }
 
-            const gtPred = matching.find(p => p.operator === 'GT' || p.operator === 'GTE');
-            const ltPred = matching.find(p => p.operator === 'LT' || p.operator === 'LTE');
+            const gtPred = matching.find(p => (p.operator === 'GT' || p.operator === 'GTE') && this._isValueIndexableForColumn(p.value, colDef));
+            const ltPred = matching.find(p => (p.operator === 'LT' || p.operator === 'LTE') && this._isValueIndexableForColumn(p.value, colDef));
 
             if (gtPred || ltPred) {
                 exactMatch = false;
                 if (gtPred) {
                     startValues.push(gtPred.value);
                     startColumnDefs.push(colDef);
+                    startInclusive = gtPred.operator === 'GTE';
                     coveredPredicates.push(gtPred);
+                } else {
+                    // Upper-only range (< or <=) has no lower bound; skip NULL entries since NULL < x is UNKNOWN.
+                    excludeNulls = true;
                 }
                 if (ltPred) {
                     endValues.push(ltPred.value);
                     endColumnDefs.push(colDef);
+                    endInclusive = ltPred.operator === 'LTE';
                     coveredPredicates.push(ltPred);
                 }
                 break;
@@ -421,7 +487,16 @@ export class Optimizer {
             isUnique: indexDesc.unique && coveredPredicates.every(p => p.operator === 'EQ'),
             coveredPredicates,
             exactPredicates,
-            scanBounds: { startValues, endValues, startColumnDefs, endColumnDefs, exactMatch }
+            scanBounds: {
+                startValues,
+                endValues,
+                startColumnDefs,
+                endColumnDefs,
+                exactMatch,
+                startInclusive,
+                endInclusive,
+                excludeNulls
+            }
         };
     }
 

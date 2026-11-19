@@ -1,4 +1,5 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
+import { serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import { PhysicalFilter } from './PhysicalFilter.js';
 
@@ -33,7 +34,7 @@ export class PhysicalAggregate extends PhysicalNode {
                         ));
                     }
                 }
-                groupKey = JSON.stringify(keyValues);
+                groupKey = serializeKeyValue(keyValues);
             }
             if (!groups.has(groupKey)) {
                 groups.set(groupKey, { isGroup: true, rows: [], key: groupKey });
