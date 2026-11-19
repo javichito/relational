@@ -25,7 +25,16 @@ export class PhysicalIndexScan extends PhysicalNode {
         const tableSchema = this.tableDescriptor?.schema ?? 'public';
         const indexSchema = this.indexDescriptor?.schema ?? tableSchema;
         const secondaryIndex = ctx.indexManager.getIndex(this.indexDescriptor.name, indexSchema);
-        const { startValues, endValues, startColumnDefs, endColumnDefs, exactMatch } = this.scanBounds;
+        const {
+            startValues,
+            endValues,
+            startColumnDefs,
+            endColumnDefs,
+            exactMatch,
+            startInclusive = true,
+            endInclusive = true,
+            excludeNulls = false
+        } = this.scanBounds;
 
         let maxYields = null;
         if (this.limitExpr || this.offsetExpr) {
@@ -43,13 +52,19 @@ export class PhysicalIndexScan extends PhysicalNode {
             }
         }
 
-        // SecondaryIndex.scan() takes a single columnDefs; use whichever side
-        // is longer — the empty side defaults to start/end of keyspace in scan().
+        // SecondaryIndex.scan() uses per-side columnDefs when start and end prefix lengths differ.
         const columnDefs = startColumnDefs.length >= endColumnDefs.length
             ? startColumnDefs : endColumnDefs;
 
         let yielded = 0;
-        for await (const entry of secondaryIndex.scan(startValues, endValues, columnDefs, { exactMatch })) {
+        for await (const entry of secondaryIndex.scan(startValues, endValues, columnDefs, {
+            exactMatch,
+            startInclusive,
+            endInclusive,
+            excludeNulls,
+            startColumnDefs,
+            endColumnDefs
+        })) {
             if (maxYields !== null && yielded >= maxYields) break;
 
             const encodedPK = secondaryIndex.extractPKFromKey(entry.key);

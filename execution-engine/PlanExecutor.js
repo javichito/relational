@@ -1,6 +1,6 @@
 import evaluateExpression, { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
-import { compareValues, isDecimal, toOutputValue } from './ValueUtils.js';
+import { compareValues, isDecimal, serializeKeyValue, toOutputValue } from './ValueUtils.js';
 import ValidationError from './errors/ValidationError.js';
 import processFromClause from './processFromClause.js';
 import { LogicalPlanner } from '../query-processor/planner/LogicalPlanner.js';
@@ -304,7 +304,7 @@ export class PlanExecutor {
      * @returns {Array<Array>} Result rows.
      */
     _applySetOperation(operator, all, leftRows, rightRows) {
-        const rowKey = (row) => JSON.stringify(row);
+        const rowKey = (row) => serializeKeyValue(row);
 
         if (operator === 'UNION') {
             if (all) {

@@ -543,8 +543,8 @@ export const compareValues = (a, b) => {
 
     // Handle Decimal comparisons using Decimal.js methods
     if (isDecimal(a) || isDecimal(b)) {
-        const decA = isDecimal(a) ? a : new Decimal(a);
-        const decB = isDecimal(b) ? b : new Decimal(b);
+        const decA = isDecimal(a) ? a : new Decimal(typeof a === 'bigint' ? a.toString() : a);
+        const decB = isDecimal(b) ? b : new Decimal(typeof b === 'bigint' ? b.toString() : b);
         if (decA.lt(decB)) return -1;
         if (decA.gt(decB)) return 1;
         return 0;
@@ -568,6 +568,71 @@ export const compareValues = (a, b) => {
     if (a > b) return 1;
     return 0;
 };
+
+/**
+ * Serializes any SQL runtime value (or tuple of values) into a canonical,
+ * collision-free string key suitable for Map/Set lookups in GROUP BY,
+ * set operations, and UNIQUE index backfills. Handles BigInt, Decimal,
+ * temporal wrappers, and arrays without throwing JSON.stringify TypeErrors.
+ * @param {*} value - Runtime value or array of values.
+ * @returns {string} Canonical equality key.
+ */
+export function serializeKeyValue(value) {
+    if (value === null || value === undefined) {
+        return 'null';
+    }
+
+    if (typeof value === 'boolean') {
+        return value ? 'bool:true' : 'bool:false';
+    }
+
+    if (typeof value === 'bigint') {
+        const dec = new Decimal(value.toString());
+        return dec.isZero() ? 'num:0' : `num:${dec.toExponential()}`;
+    }
+
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value)) {
+            return `num:${String(value)}`;
+        }
+        // Normalize -0 and cross-type numeric values (INTEGER/BIGINT/NUMERIC) via canonical Decimal form.
+        const dec = new Decimal(value === 0 ? 0 : value);
+        return dec.isZero() ? 'num:0' : `num:${dec.toExponential()}`;
+    }
+
+    if (isDecimal(value)) {
+        return value.isZero() ? 'num:0' : `num:${value.toExponential()}`;
+    }
+
+    if (typeof value === 'string') {
+        return `str:${JSON.stringify(value)}`;
+    }
+
+    if (isDate(value)) return `date:${value.value}`;
+    if (isTime(value)) return `time:${value.value}`;
+    if (isTimestamp(value)) return `timestamp:${value.value}`;
+    if (isTimestampTZ(value)) return `timestamptz:${value.value}`;
+    if (isInterval(value)) return `interval:${value.value}`;
+    if (value instanceof Date) return `jsdate:${value.toISOString()}`;
+
+    if (Array.isArray(value)) {
+        return `[${value.map(serializeKeyValue).join(',')}]`;
+    }
+
+    if (typeof value === 'object') {
+        // Unwrap storage-tagged values if a caller passed raw storage objects.
+        const unwrapped = fromStorageValue(value);
+        if (unwrapped !== value) {
+            return serializeKeyValue(unwrapped);
+        }
+        const entries = Object.keys(value)
+            .sort()
+            .map(k => `${JSON.stringify(k)}:${serializeKeyValue(value[k])}`);
+        return `{${entries.join(',')}}`;
+    }
+
+    return `other:${String(value)}`;
+}
 
 export { Decimal };
 

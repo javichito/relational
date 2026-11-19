@@ -1,3 +1,4 @@
+import { serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 /**
@@ -112,13 +113,13 @@ export class PhysicalSetOperation extends PhysicalNode {
     }
 
     /**
-     * Serializes a row's projected values for identity comparison.
-     * JSON.stringify treats null identity correctly for set operations.
+     * Serializes a row's projected values for identity comparison across all SQL types
+     * (including BigInt, Decimal, temporal wrappers, and NULL).
      * @param {Object} row - A row with _projected array.
      * @returns {string} Serialized row key.
      */
     _rowKey(row) {
-        return JSON.stringify(row._projected);
+        return serializeKeyValue(row._projected);
     }
 
     toString() {
