@@ -5,16 +5,14 @@ import { fromStorageRow } from "./ValueUtils.js";
 import { buildRowScanRange } from "../storage/lsm/keyUtils.js";
 
 /**
- * Process FROM clause and return an iterator over rows.
- * @param {Object} fromClause - FROM clause AST node
+ * Process FROM clause and return column metadata and a lazy row iterator.
+ * @param {Object} node - FROM clause AST node
  * @param {Map} tables - Table schemas
  * @param {import('../storage/lsm/LSMTree.js').LSMTree} lsm - Primary LSM
- * @param {Object} [indexAccess] - Optional index access info from IndexManager.analyzeWhereForIndex
- * @param {import('../storage/lsm/SecondaryIndex.js').SecondaryIndex} indexAccess.index - Index to use
- * @param {any} indexAccess.value - Value to lookup
- * @param {import('../storage/lsm/IndexManager.js').IndexManager} indexAccess.indexManager - IndexManager for lookup
+ * @param {Object|null} [indexAccess=null] - Optional index access info from IndexManager.analyzeWhereForIndex
+ * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp
  */
-const processFromClause = async (node, tables, lsm, indexAccess = null) => {
+const processFromClause = async (node, tables, lsm, indexAccess = null, readTs = Infinity) => {
     const fromNode = node.from || node;
     const type = fromNode.type;
 
@@ -47,7 +45,8 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
                         table,
                         tableName,
                         lsm,
-                        schemaName
+                        schemaName,
+                        readTs
                     )) {
                         yield fromStorageRow(row);
                     }
@@ -68,7 +67,7 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
         const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
         const iterator = (async function* () {
             try {
-                for await (const entry of lsm.scan(startKey, endKey)) {
+                for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
                     yield fromStorageRow(entry.value);
                 }
             } catch (e) {
@@ -97,8 +96,8 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
             }
         }
 
-        const leftData = await processFromClause(leftNode, tables, lsm);
-        const rightData = await processFromClause(rightNode, tables, lsm);
+        const leftData = await processFromClause(leftNode, tables, lsm, null, readTs);
+        const rightData = await processFromClause(rightNode, tables, lsm, null, readTs);
 
         const joinedColumns = [...leftData.columns, ...rightData.columns];
 
@@ -116,11 +115,6 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
             }
         }
 
-        // Materialize Right Side
-        const rightRows = [];
-        for await (const r of rightData.iterator) rightRows.push(r);
-
-        const matchedRightIndices = new Set();
         const joinType = fromNode.joinType;
 
         const getJoinRowKey = (n) => {
@@ -133,6 +127,11 @@ const processFromClause = async (node, tables, lsm, indexAccess = null) => {
         const rightKey = getJoinRowKey(rightNode);
 
         const iterator = (async function* () {
+            // Defer materialization until iteration so metadata-only callers (PlanExecutor) avoid extra scans
+            const rightRows = [];
+            for await (const r of rightData.iterator) rightRows.push(r);
+            const matchedRightIndices = new Set();
+
             const leftDataIter = leftData.iterator;
             for await (const leftRow of leftDataIter) {
                 let matchFound = false;

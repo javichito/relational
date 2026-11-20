@@ -1,4 +1,5 @@
 import { LSMTree } from './LSMTree.js';
+import { encodeVersionedKey, MVCC_TOMBSTONE } from './mvccUtils.js';
 import path from 'path';
 import {
     Decimal,
@@ -49,12 +50,24 @@ export class SecondaryIndex {
      * @param {string[]} indexDef.includeColumns - Covering columns (payload only)
      * @param {boolean} indexDef.unique - Whether this is a unique index
      * @param {string} [indexDef.schema='public'] - Schema name
+     * @param {Object} [options]
+     * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC GC watermark provider
      */
-    constructor(baseDir, indexDef) {
+    constructor(baseDir, indexDef, options = {}) {
         this.indexDef = indexDef;
         const schemaName = indexDef.schema ?? 'public';
         this.directory = path.join(baseDir, 'indexes', `${schemaName}.${indexDef.name}`);
-        this.lsm = new LSMTree(this.directory);
+        this.lsm = new LSMTree(this.directory, {
+            getSafeGcTs: options.getSafeGcTs ?? null
+        });
+    }
+
+    /**
+     * Configure or clear the MVCC safe GC watermark provider on this index's LSM tree.
+     * @param {(() => number|null)|null} provider
+     */
+    setSafeGcTsProvider(provider) {
+        this.lsm.setSafeGcTsProvider(provider);
     }
 
     get state() {
@@ -289,41 +302,63 @@ export class SecondaryIndex {
      * @param {Array} row - Full row data
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp (null for unversioned legacy writes)
      * @returns {Object} Batch entry { type: 'put', key, value }
      */
-    buildInsertEntry(row, encodedPK, table) {
-        const key = this.buildIndexKey(row, encodedPK, table);
+    buildInsertEntry(row, encodedPK, table, commitTs = null) {
+        const logicalKey = this.buildIndexKey(row, encodedPK, table);
+        const key = commitTs !== null && commitTs !== undefined
+            ? encodeVersionedKey(logicalKey, commitTs)
+            : logicalKey;
         const value = this.buildIndexValue(row, table);
         return { type: 'put', key, value };
     }
 
     /**
      * Generates batch entries for deleting a row from this index.
+     * When `commitTs` is provided, writes an MVCC tombstone put so older snapshots still see
+     * the pre-delete index entry until compaction GC reclaims it.
      * @param {Array} row - Row being deleted
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
-     * @returns {Object} Batch entry { type: 'del', key }
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp (null for physical delete)
+     * @returns {Object} Batch entry
      */
-    buildDeleteEntry(row, encodedPK, table) {
-        const key = this.buildIndexKey(row, encodedPK, table);
-        return { type: 'del', key };
+    buildDeleteEntry(row, encodedPK, table, commitTs = null) {
+        const logicalKey = this.buildIndexKey(row, encodedPK, table);
+        if (commitTs !== null && commitTs !== undefined) {
+            return { type: 'put', key: encodeVersionedKey(logicalKey, commitTs), value: MVCC_TOMBSTONE };
+        }
+        return { type: 'del', key: logicalKey };
     }
 
     /**
      * Generates batch entries for updating a row in this index.
-     * This is a delete of the old entry + insert of the new entry.
+     * Emits a delete of the old entry + insert of the new entry; under MVCC, skips unchanged
+     * non-covering entries to avoid redundant tombstones at the same versioned key.
      * @param {Array} oldRow - Old row data
      * @param {Array} newRow - New row data
      * @param {string} oldEncodedPK - Encoded old primary key
      * @param {string} newEncodedPK - Encoded new primary key
      * @param {Object} table - Table schema
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp
      * @returns {Object[]} Array of batch entries
      */
-    buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table) {
-        const entries = [];
-        entries.push(this.buildDeleteEntry(oldRow, oldEncodedPK, table));
-        entries.push(this.buildInsertEntry(newRow, newEncodedPK, table));
-        return entries;
+    buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, commitTs = null) {
+        if (commitTs !== null && commitTs !== undefined) {
+            const oldKey = this.buildIndexKey(oldRow, oldEncodedPK, table);
+            const newKey = this.buildIndexKey(newRow, newEncodedPK, table);
+            if (oldKey === newKey) {
+                if (!this.indexDef.includeColumns || this.indexDef.includeColumns.length === 0) {
+                    return [];
+                }
+                return [this.buildInsertEntry(newRow, newEncodedPK, table, commitTs)];
+            }
+        }
+        return [
+            this.buildDeleteEntry(oldRow, oldEncodedPK, table, commitTs),
+            this.buildInsertEntry(newRow, newEncodedPK, table, commitTs)
+        ];
     }
 
     /**
@@ -340,25 +375,15 @@ export class SecondaryIndex {
     }
 
     /**
-     * Scan index entries matching an exact or range bound on a prefix of indexed column values.
-     * Supports asymmetric composite prefix bounds (e.g. a = 1 AND b > 5) and strict/inclusive
-     * endpoints with optional leading-NULL skipping on range columns.
+     * Compute the exact half-open logical key range `[startKey, endKey)` for an index scan.
+     * Shared by LSM scans and transaction write-overlay filtering so both enforce identical bounds.
      * @param {Array} startValues - Lower bound values for leading indexed columns (empty = unbounded)
      * @param {Array} endValues - Upper bound values for leading indexed columns (empty = unbounded)
      * @param {Array} columnDefs - Column definitions for encoding
-     * @param {Object} [options] - Scan options
-     * @param {boolean} [options.startInclusive=true] - Include startValues (>=) vs exclude (>)
-     * @param {boolean} [options.endInclusive=true] - Include endValues (<=) vs exclude (<)
-     * @param {boolean} [options.excludeNulls=false] - Skip NULL entries on the unbounded range column
-     * @param {Array} [options.startColumnDefs] - Optional column definitions for startValues
-     * @param {Array} [options.endColumnDefs] - Optional column definitions for endValues
-     * @yields {Object} Index entries with key and value
+     * @param {Object} [options] - Scan bound options
+     * @returns {{ startKey: string, endKey: string }}
      */
-    async *scan(startValues, endValues, columnDefs, options = {}) {
-        if (this.#state !== 'OPEN') {
-            throw new Error('Cannot scan: index is not open');
-        }
-
+    computeScanRange(startValues, endValues, columnDefs, options = {}) {
         const {
             startInclusive = true,
             endInclusive = true,
@@ -399,11 +424,63 @@ export class SecondaryIndex {
             endKey = prefix + '\xFF';
         }
 
+        return { startKey, endKey };
+    }
+
+    /**
+     * Scan index entries matching an exact or range bound on a prefix of indexed column values.
+     * Supports asymmetric composite prefix bounds (e.g. a = 1 AND b > 5) and strict/inclusive
+     * endpoints with optional leading-NULL skipping on range columns.
+     * @param {Array} startValues - Lower bound values for leading indexed columns (empty = unbounded)
+     * @param {Array} endValues - Upper bound values for leading indexed columns (empty = unbounded)
+     * @param {Array} columnDefs - Column definitions for encoding
+     * @param {Object} [options] - Scan options
+     * @param {boolean} [options.startInclusive=true] - Include startValues (>=) vs exclude (>)
+     * @param {boolean} [options.endInclusive=true] - Include endValues (<=) vs exclude (<)
+     * @param {boolean} [options.excludeNulls=false] - Skip NULL entries on the unbounded range column
+     * @param {Array} [options.startColumnDefs] - Optional column definitions for startValues
+     * @param {Array} [options.endColumnDefs] - Optional column definitions for endValues
+     * @param {number} [options.readTs] - Optional MVCC read timestamp (when omitted, runs unversioned raw scan)
+     * @yields {Object} Index entries with key and value
+     */
+    async *scan(startValues, endValues, columnDefs, options = {}) {
+        if (this.#state !== 'OPEN') {
+            throw new Error('Cannot scan: index is not open');
+        }
+
+        const { startKey, endKey } = this.computeScanRange(startValues, endValues, columnDefs, options);
         if (startKey >= endKey) {
             return;
         }
 
-        yield* this.lsm.scan(startKey, endKey);
+        if (options.readTs !== undefined) {
+            yield* this.lsm.scanVersioned(startKey, endKey, options.readTs);
+        } else {
+            yield* this.lsm.scan(startKey, endKey);
+        }
+    }
+
+    /**
+     * MVCC snapshot-consistent range scan over this secondary index.
+     * Defaults `readTs` to `Infinity` (latest committed state) and supports legacy unversioned entries.
+     * @param {Array} startValues - Lower bound values for leading indexed columns (empty = unbounded)
+     * @param {Array} endValues - Upper bound values for leading indexed columns (empty = unbounded)
+     * @param {Array} columnDefs - Column definitions for encoding
+     * @param {Object} [options] - Scan options including optional `readTs`
+     * @yields {{ key: string, value: any, txId: number }}
+     */
+    async *scanVersioned(startValues, endValues, columnDefs, options = {}) {
+        if (this.#state !== 'OPEN') {
+            throw new Error('Cannot scan: index is not open');
+        }
+
+        const { startKey, endKey } = this.computeScanRange(startValues, endValues, columnDefs, options);
+        if (startKey >= endKey) {
+            return;
+        }
+
+        const readTs = options.readTs ?? Infinity;
+        yield* this.lsm.scanVersioned(startKey, endKey, readTs);
     }
 
     /**
@@ -420,14 +497,18 @@ export class SecondaryIndex {
     }
 
     /**
-     * Check for unique constraint violation.
-     * For unique indexes, checks if any entry exists with the same indexed values.
+     * Check for unique constraint violation against MVCC snapshot state and optional
+     * transaction write-overlay / pending batch overrides.
      * @param {Array} row - Row to check
      * @param {Object} table - Table schema
-     * @param {string} excludePK - PK to exclude (for UPDATE scenarios)
+     * @param {string|null} [excludePK=null] - PK to exclude (for UPDATE scenarios)
+     * @param {Object} [options] - Optional MVCC and overlay context
+     * @param {number} [options.readTs=Infinity] - Snapshot timestamp to inspect
+     * @param {Set<string>|null} [options.overlayExcludedPKs=null] - Committed PKs superseded or deleted by active tx/batch
+     * @param {Array<{ encodedPk: string, row: Array }>|null} [options.overlayAddedRows=null] - Pending live rows in active tx/batch
      * @returns {Promise<boolean>} True if violation exists
      */
-    async hasUniqueViolation(row, table, excludePK = null) {
+    async hasUniqueViolation(row, table, excludePK = null, options = {}) {
         if (!this.indexDef.unique) {
             return false;
         }
@@ -436,32 +517,54 @@ export class SecondaryIndex {
             throw new Error('Cannot check unique constraint: index is not open');
         }
 
-        const indexedValues = this.indexDef.columns.map(colName => {
-            const colIdx = table.columns.findIndex(c => c.name === colName);
-            return colIdx >= 0 ? row[colIdx] : null;
-        });
+        const {
+            readTs = Infinity,
+            overlayExcludedPKs = null,
+            overlayAddedRows = null
+        } = options;
+
+        const colIndices = this.indexDef.columns.map(colName =>
+            table.columns.findIndex(c => c.name === colName)
+        );
+        const indexedValues = colIndices.map(colIdx => (colIdx >= 0 ? row[colIdx] : null));
 
         // If any indexed value is NULL, unique constraint doesn't apply (SQL semantics)
         if (indexedValues.some(v => v === null || v === undefined)) {
             return false;
         }
 
-        const columnDefs = this.indexDef.columns.map(colName => {
-            return table.columns.find(c => c.name === colName);
-        });
+        const columnDefs = this.indexDef.columns.map(colName =>
+            table.columns.find(c => c.name === colName)
+        );
 
         const encodedCols = this.encodeIndexedValues(indexedValues, columnDefs);
         const startKey = `idx:${this.indexDef.name}|${encodedCols}${PK_SEP}`;
         const endKey = `idx:${this.indexDef.name}|${encodedCols}${PK_SEP_NEXT}`;
 
-        for await (const entry of this.lsm.scan(startKey, endKey)) {
-            if (excludePK) {
-                const entryPK = this.extractPKFromKey(entry.key);
-                if (entryPK === excludePK) {
-                    continue;
-                }
+        for await (const entry of this.lsm.scanVersioned(startKey, endKey, readTs)) {
+            const entryPK = this.extractPKFromKey(entry.key);
+            if (excludePK && entryPK === excludePK) {
+                continue;
+            }
+            if (overlayExcludedPKs && overlayExcludedPKs.has(entryPK)) {
+                continue;
             }
             return true;
+        }
+
+        if (overlayAddedRows && overlayAddedRows.length > 0) {
+            for (const ov of overlayAddedRows) {
+                if (excludePK && ov.encodedPk === excludePK) {
+                    continue;
+                }
+                const ovValues = colIndices.map(colIdx => (colIdx >= 0 ? ov.row[colIdx] : null));
+                if (ovValues.some(v => v === null || v === undefined)) {
+                    continue;
+                }
+                if (this.encodeIndexedValues(ovValues, columnDefs) === encodedCols) {
+                    return true;
+                }
+            }
         }
 
         return false;

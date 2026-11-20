@@ -18,8 +18,10 @@ export class UnifiedWal {
 
     /**
      * @param {string} dataDir - Root data directory for this database
+     * @param {Object} [options]
+     * @param {((entry: { type: string, key: string, value?: any }) => void)|null} [options.onReplayEntry=null] - Optional hook invoked for each WAL entry replayed during recovery
      */
-    constructor(dataDir) {
+    constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
         this.wal = new Wal(dataDir, UNIFIED_WAL_FILENAME);
         /** @type {Map<string, import('./LSMTree.js').LSMTree>} */
@@ -27,6 +29,8 @@ export class UnifiedWal {
         this._writeMutex = new Mutex();
         this._checkpointMutex = new Mutex();
         this._writeSeq = 0;
+        /** @type {((entry: { type: string, key: string, value?: any }) => void)|null} */
+        this.onReplayEntry = typeof options.onReplayEntry === 'function' ? options.onReplayEntry : null;
     }
 
     /**
@@ -345,6 +349,9 @@ export class UnifiedWal {
         const missingLsms = new Set();
 
         const applyEntryToLsm = async (lsm, entry) => {
+            if (this.onReplayEntry) {
+                this.onReplayEntry(entry);
+            }
             if (typeof lsm.applyExternalBatchSync === 'function') {
                 lsm.applyExternalBatchSync([entry]);
             } else {

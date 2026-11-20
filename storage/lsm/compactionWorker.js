@@ -8,7 +8,7 @@ if (!parentPort) throw new Error('Must be run as a worker');
 parentPort.on('message', async (task) => {
     const sstables = [];
     try {
-        const { files, output } = task;
+        const { files, output, safeGcTs = null } = task;
 
         for (let i = 0; i < files.length; i++) {
             const sst = new SSTable(files[i]);
@@ -32,7 +32,9 @@ parentPort.on('message', async (task) => {
             if (!res.done) it.next = res.value;
         }
 
-        const mergeIter = Merger.merge(iterators);
+        const mergeIter = (safeGcTs !== null && safeGcTs !== undefined)
+            ? Merger.mergeWithGc(iterators, safeGcTs)
+            : Merger.merge(iterators);
         await SSTableBuilder.build(mergeIter, output);
 
         parentPort.postMessage({ status: 'done', output });

@@ -19,12 +19,16 @@ export class IndexManager {
 
     /**
      * @param {string} dataDir - Base data directory
+     * @param {Object} [options]
+     * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC safe GC watermark provider wired into each index LSM
      */
-    constructor(dataDir) {
+    constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
         this.indexesDir = path.join(dataDir, 'indexes');
         this.indexes = new Map();       // indexName -> SecondaryIndex
         this.tableIndexes = new Map();  // tableName -> Set<indexName>
+        /** @type {(() => number|null)|null} */
+        this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
     }
 
     get state() {
@@ -89,7 +93,9 @@ export class IndexManager {
             schema: schemaName
         };
 
-        const index = new SecondaryIndex(this.dataDir, normalizedDef);
+        const index = new SecondaryIndex(this.dataDir, normalizedDef, {
+            getSafeGcTs: this.getSafeGcTs
+        });
         await index.open();
 
         this.indexes.set(qualifiedIndexName, index);
@@ -101,17 +107,22 @@ export class IndexManager {
     }
 
     /**
-     * Create a new index, backfilling from existing data.
+     * Create a new index, backfilling from existing MVCC-visible data.
      * Uses a single-pass scan with in-memory dedup for better performance.
      * @param {Object} indexDef - Index definition from AST
      * @param {Object} table - Table schema
      * @param {Object} lsm - Primary LSMTree for scanning existing rows
+     * @param {Object} [options] - Optional MVCC backfill options
+     * @param {number} [options.readTs=Infinity] - Snapshot timestamp used to scan primary rows
+     * @param {number|null} [options.commitTs=null] - Commit timestamp for backfilled index entries (null for unversioned legacy mode)
      * @returns {Promise<SecondaryIndex>} The created index
      */
-    async createIndex(indexDef, table, lsm) {
+    async createIndex(indexDef, table, lsm, options = {}) {
         if (this.#state !== 'OPEN') {
             throw new Error(`Cannot create index: IndexManager state is ${this.#state}`);
         }
+
+        const { readTs = Infinity, commitTs = null } = options;
 
         // Validate columns exist
         for (const colName of indexDef.columns) {
@@ -143,7 +154,9 @@ export class IndexManager {
             throw new Error(`Index ${rawIndexName} already exists`);
         }
 
-        const index = new SecondaryIndex(this.dataDir, normalizedDef);
+        const index = new SecondaryIndex(this.dataDir, normalizedDef, {
+            getSafeGcTs: this.getSafeGcTs
+        });
         await index.open();
 
         try {
@@ -155,7 +168,7 @@ export class IndexManager {
             let batch = [];
 
             const { startKey, endKey } = buildRowScanRange(rawTableName, schemaName);
-            for await (const entry of lsm.scan(startKey, endKey)) {
+            for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
                 // Primary LSM stores serialized type wrappers ({ __bigint, __decimal, ... });
                 // restore runtime values so unique checks and index encoders match INSERT/UPDATE.
                 const row = fromStorageRow(entry.value);
@@ -182,7 +195,7 @@ export class IndexManager {
                     }
                 }
 
-                const indexEntry = index.buildInsertEntry(row, encodedPK, table);
+                const indexEntry = index.buildInsertEntry(row, encodedPK, table, commitTs);
                 batch.push(indexEntry);
 
                 if (batch.length >= BATCH_SIZE) {
@@ -288,12 +301,13 @@ export class IndexManager {
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp
      * @returns {Object[]} Batch entries for all indexes (flat array)
      */
-    buildInsertEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+    buildInsertEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const entries = [];
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            entries.push(index.buildInsertEntry(row, encodedPK, table));
+            entries.push(index.buildInsertEntry(row, encodedPK, table, commitTs));
         }
         return entries;
     }
@@ -305,12 +319,13 @@ export class IndexManager {
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp
      * @returns {Map<string, Object[]>} Map of qualified index key to entries
      */
-    buildInsertEntriesGrouped(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+    buildInsertEntriesGrouped(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const grouped = new Map();
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            const entry = index.buildInsertEntry(row, encodedPK, table);
+            const entry = index.buildInsertEntry(row, encodedPK, table, commitTs);
             const idxSchema = index.indexDef.schema ?? 'public';
             const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);
@@ -326,12 +341,13 @@ export class IndexManager {
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp
      * @returns {Object[]} Batch entries for all indexes (flat array)
      */
-    buildDeleteEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+    buildDeleteEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const entries = [];
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            entries.push(index.buildDeleteEntry(row, encodedPK, table));
+            entries.push(index.buildDeleteEntry(row, encodedPK, table, commitTs));
         }
         return entries;
     }
@@ -343,12 +359,13 @@ export class IndexManager {
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp
      * @returns {Map<string, Object[]>} Map of qualified index key to entries
      */
-    buildDeleteEntriesGrouped(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+    buildDeleteEntriesGrouped(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const grouped = new Map();
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            const entry = index.buildDeleteEntry(row, encodedPK, table);
+            const entry = index.buildDeleteEntry(row, encodedPK, table, commitTs);
             const idxSchema = index.indexDef.schema ?? 'public';
             const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);
@@ -366,12 +383,13 @@ export class IndexManager {
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp
      * @returns {Object[]} Batch entries for all indexes (flat array)
      */
-    buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+    buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const entries = [];
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            entries.push(...index.buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table));
+            entries.push(...index.buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, commitTs));
         }
         return entries;
     }
@@ -385,12 +403,14 @@ export class IndexManager {
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number|null} [commitTs=null] - MVCC commit timestamp
      * @returns {Map<string, Object[]>} Map of qualified index key to entries
      */
-    buildUpdateEntriesGrouped(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+    buildUpdateEntriesGrouped(oldRow, newRow, oldEncodedPK, newEncodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const grouped = new Map();
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            const entries = index.buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table);
+            const entries = index.buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, commitTs);
+            if (entries.length === 0) continue;
             const idxSchema = index.indexDef.schema ?? 'public';
             const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);
@@ -404,15 +424,16 @@ export class IndexManager {
      * @param {Array} row - Row to check
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
-     * @param {string} [excludePK=null] - PK to exclude (for UPDATE)
+     * @param {string|null} [excludePK=null] - PK to exclude (for UPDATE)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {Object} [options] - Optional MVCC readTs and transaction overlay overrides
      * @returns {Promise<{violated: boolean, indexName: string|null}>}
      */
-    async checkUniqueConstraints(row, table, tableName, excludePK = null, schemaName = table?.schema ?? 'public') {
+    async checkUniqueConstraints(row, table, tableName, excludePK = null, schemaName = table?.schema ?? 'public', options = {}) {
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
             if (index.indexDef.unique) {
                 // eslint-disable-next-line no-await-in-loop
-                const hasViolation = await index.hasUniqueViolation(row, table, excludePK);
+                const hasViolation = await index.hasUniqueViolation(row, table, excludePK, options);
                 if (hasViolation) {
                     return { violated: true, indexName: index.indexDef.name };
                 }
@@ -430,14 +451,15 @@ export class IndexManager {
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number} [readTs=Infinity] - Snapshot timestamp to inspect
      * @returns {Promise<{valid: boolean, indexName: string|null}>}
      */
-    async validateOldIndexEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public') {
+    async validateOldIndexEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public', readTs = Infinity) {
         const indexes = this.getIndexesForTable(tableName, schemaName);
         for (const index of indexes) {
-            const indexKey = index.buildInsertEntry(row, encodedPK, table).key;
+            const indexKey = index.buildIndexKey(row, encodedPK, table);
             // eslint-disable-next-line no-await-in-loop -- Sequential validation required for OCC
-            const existing = await index.lsm.get(indexKey);
+            const existing = await index.lsm.getVersioned(indexKey, readTs);
             if (existing === null) {
                 return { valid: false, indexName: index.indexDef.name };
             }
@@ -488,16 +510,17 @@ export class IndexManager {
 
     /**
      * Perform an index scan and lookup rows from primary LSM.
-     * Filters out tombstones (deleted rows).
+     * Filters out tombstones (deleted rows) at the requested MVCC read timestamp.
      * @param {SecondaryIndex} index - Index to scan
      * @param {any} value - Value to match
      * @param {Object} table - Table schema
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {import('./LSMTree.js').LSMTree} primaryLsm - Primary data LSM
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp
      * @yields {Array} Rows matching the condition
      */
-    async *lookupByIndex(index, value, table, tableName, primaryLsm, schemaName = table?.schema ?? 'public') {
+    async *lookupByIndex(index, value, table, tableName, primaryLsm, schemaName = table?.schema ?? 'public', readTs = Infinity) {
         if (this.#state !== 'OPEN') {
             throw new Error(`Cannot lookup: IndexManager state is ${this.#state}`);
         }
@@ -510,13 +533,13 @@ export class IndexManager {
         });
 
         // Scan index for entries matching the value
-        for await (const entry of index.scan([value], [value], columnDefs)) {
+        for await (const entry of index.scanVersioned([value], [value], columnDefs, { readTs })) {
             // Extract PK from index key
             const encodedPK = index.extractPKFromKey(entry.key);
 
             // Lookup full row from primary LSM
             const rowKey = buildRowKey(tableName, encodedPK, schemaName);
-            const rowData = await primaryLsm.get(rowKey);
+            const rowData = await primaryLsm.getVersioned(rowKey, readTs);
 
             // Filter out deleted rows (tombstones return null)
             if (rowData !== null && rowData !== undefined) {

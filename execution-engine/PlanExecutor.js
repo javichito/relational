@@ -14,33 +14,34 @@ import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdow
  * SELECT pipeline: BoundSelect → LogicalPlanner → Optimizer → execute() → format
  */
 export class PlanExecutor {
-    constructor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex) {
+    constructor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager = null) {
         this.catalog = catalog;
         this.tables = tables;
         this.lsm = lsm;
         this.indexManager = indexManager;
         this.unifiedWal = unifiedWal;
         this.commitMutex = commitMutex;
+        this.txManager = txManager;
         this.logicalPlanner = new LogicalPlanner();
         this.optimizer = new Optimizer(catalog);
         this.predicatePushdown = new PredicatePushdown();
     }
 
-    async executeSelect(boundNode, session = null) {
+    async executeSelect(boundNode, session = null, readTs = Infinity) {
         // Set operations are handled by a dedicated path
         if (boundNode.type === 'BoundSetOperation') {
-            return this.executeSetOperation(boundNode, session);
+            return this.executeSetOperation(boundNode, session, readTs);
         }
 
         const fromClause = boundNode.from;
 
         // No FROM clause (e.g. SELECT 1, SELECT 1+2)
         if (!fromClause) {
-            return this.executeSelectNoFrom(boundNode, session);
+            return this.executeSelectNoFrom(boundNode, session, readTs);
         }
 
         // Build column metadata via processFromClause (reuses existing column resolution)
-        const { columns } = await processFromClause(fromClause, this.tables, this.lsm);
+        const { columns } = await processFromClause(fromClause, this.tables, this.lsm, null, readTs);
         const selectExpressions = boundNode.selectList;
 
         // Plan and optimize
@@ -54,11 +55,14 @@ export class PlanExecutor {
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
+            txManager: this.txManager,
+            readTs,
             columns,
             selectExpressions,
             fromClause: boundNode,
             session,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session)
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
         };
 
         // For JOINs, set up left/right column counts for NULL padding
@@ -82,10 +86,11 @@ export class PlanExecutor {
      * Column names are taken from the leftmost SELECT per PostgreSQL spec.
      * @param {Object} boundNode - A BoundSetOperation node from the binder.
      * @param {Object|null} [session] - Session context.
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
      * @returns {Promise<string>} Wire-protocol JSON result string.
      */
-    async executeSetOperation(boundNode, session = null) {
-        const resultRows = await this._collectSetOperationRows(boundNode, session);
+    async executeSetOperation(boundNode, session = null, readTs = Infinity) {
+        const resultRows = await this._collectSetOperationRows(boundNode, session, null, [], readTs);
         const leftSelectList = this._getLeftmostSelectList(boundNode);
         return this.formatSetOperationResult(resultRows, leftSelectList);
     }
@@ -97,18 +102,19 @@ export class PlanExecutor {
      * @param {Object|null} [session] - Session context.
      * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
      * @param {Array} [outerColumns] - Optional outer columns for correlated subqueries.
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _collectSetOperationRows(node, session = null, outerRow = null, outerColumns = []) {
+    async _collectSetOperationRows(node, session = null, outerRow = null, outerColumns = [], readTs = Infinity) {
         if (node.type === 'BoundSetOperation') {
-            const leftRows = await this._collectSetOperationRows(node.left, session, outerRow, outerColumns);
-            const rightRows = await this._collectSetOperationRows(node.right, session, outerRow, outerColumns);
+            const leftRows = await this._collectSetOperationRows(node.left, session, outerRow, outerColumns, readTs);
+            const rightRows = await this._collectSetOperationRows(node.right, session, outerRow, outerColumns, readTs);
             const combined = this._applySetOperation(node.operator, node.all, leftRows, rightRows);
             return this._applySetOperationModifiers(combined, node, session);
         }
 
         // BoundSelect — execute as a standalone query and collect projected values
-        return this._executeSelectAsProjectedRows(node, session, outerRow, outerColumns);
+        return this._executeSelectAsProjectedRows(node, session, outerRow, outerColumns, readTs);
     }
 
     /**
@@ -117,9 +123,10 @@ export class PlanExecutor {
      * @param {Object|null} [session] - Session context.
      * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
      * @param {Array} [outerColumns] - Optional outer columns for correlated subqueries.
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _executeSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = []) {
+    async _executeSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = [], readTs = Infinity) {
         if (!boundSelect.from) {
             const values = [];
             for (const se of boundSelect.selectList) {
@@ -127,7 +134,8 @@ export class PlanExecutor {
                 // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                 const val = await evaluateExpressionAsync(
                     this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
-                    (innerBoundSelect, innerRow, innerColumns) => this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session),
+                    (innerBoundSelect, innerRow, innerColumns) =>
+                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs),
                     false,
                     session
                 );
@@ -138,7 +146,7 @@ export class PlanExecutor {
             return this._applyModifierList(rows, boundSelect.outerModifiers, session);
         }
 
-        const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm);
+        const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm, null, readTs);
         const mergedColumns = outerColumns.length > 0 ? [...columns, ...outerColumns] : columns;
         const selectExpressions = boundSelect.selectList;
 
@@ -151,12 +159,15 @@ export class PlanExecutor {
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
+            txManager: this.txManager,
+            readTs,
             columns: mergedColumns,
             selectExpressions,
             fromClause: boundSelect,
             outerRow,
             session,
-            subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) => this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session)
+            subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -440,11 +451,13 @@ export class PlanExecutor {
      * @param {Object} boundSelect - A BoundSelect node from the binder.
      * @param {Object} [outerRow] - The current outer row (for correlated subqueries).
      * @param {Array} [outerColumns] - Column descriptors from the outer scope.
+     * @param {Object|null} [session=null] - Session context.
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp inherited from outer statement.
      * @returns {Promise<Array<Array>>} Array of value tuples, one per result row.
      */
-    async executeSubquery(boundSelect, outerRow = null, outerColumns = [], session = null) {
+    async executeSubquery(boundSelect, outerRow = null, outerColumns = [], session = null, readTs = Infinity) {
         if (boundSelect.type === 'BoundSetOperation') {
-            return this._collectSetOperationRows(boundSelect, session, outerRow, outerColumns);
+            return this._collectSetOperationRows(boundSelect, session, outerRow, outerColumns, readTs);
         }
 
         if (!boundSelect.from) {
@@ -457,7 +470,7 @@ export class PlanExecutor {
                 const val = await evaluateExpressionAsync(
                     this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
                     (innerBoundSelect, innerRow, innerColumns) =>
-                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session),
+                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs),
                     false,
                     session
                 );
@@ -466,7 +479,7 @@ export class PlanExecutor {
             return [values];
         }
 
-        const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm);
+        const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm, null, readTs);
 
         // Merge outer-scope columns so BoundColumn resolution finds outer references
         const mergedColumns = [...columns, ...outerColumns];
@@ -481,13 +494,15 @@ export class PlanExecutor {
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
+            txManager: this.txManager,
+            readTs,
             columns: mergedColumns,
             selectExpressions,
             fromClause: boundSelect,
             outerRow,
             session,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
-                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session)
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -519,7 +534,7 @@ export class PlanExecutor {
         return this.formatExplainResult(planText);
     }
 
-    async explainAnalyzeStatement(boundNode) {
+    async explainAnalyzeStatement(boundNode, session = null, readTs = Infinity) {
         const fromClause = boundNode.from;
 
         if (!fromClause) {
@@ -527,7 +542,7 @@ export class PlanExecutor {
             return this.explainStatement(boundNode);
         }
 
-        const { columns } = await processFromClause(fromClause, this.tables, this.lsm);
+        const { columns } = await processFromClause(fromClause, this.tables, this.lsm, null, readTs);
         const selectExpressions = boundNode.selectList;
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
@@ -539,10 +554,14 @@ export class PlanExecutor {
             lsm: this.lsm,
             tables: this.tables,
             indexManager: this.indexManager,
+            txManager: this.txManager,
+            readTs,
+            session,
             columns,
             selectExpressions,
             fromClause: boundNode,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns)
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
         };
 
         if (fromClause.type === 'BoundJoin') {
@@ -703,7 +722,7 @@ export class PlanExecutor {
         return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${tableOids.join(', ')}],"column_attr_nums":[${columnAttrNums.join(', ')}]${extraStr}}\0`;
     }
 
-    async executeSelectNoFrom(boundNode, session = null) {
+    async executeSelectNoFrom(boundNode, session = null, readTs = Infinity) {
         const selectExpressions = boundNode.selectList;
         const values = [];
         for (const se of selectExpressions) {
@@ -711,7 +730,8 @@ export class PlanExecutor {
             // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
             const val = await evaluateExpressionAsync(
                 this.tables, expr, {}, [], [], null,
-                (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session),
+                (boundSelect, outerRow, outerColumns) =>
+                    this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs),
                 false,
                 session
             );
@@ -741,14 +761,14 @@ export class PlanExecutor {
         return `{"status":"ok","rows":[[${result}]],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
     }
 
-    async executeUpdate(boundNode, session) {
+    async executeUpdate(boundNode, session, readTs = Infinity) {
         const fromClause = boundNode.from;
         const schemaName = boundNode.schema ?? 'public';
 
         const table = boundNode.tableDescriptor || this.tables.get(`${schemaName}.${boundNode.table}`);
         let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
         if (fromClause) {
-            const fromData = await processFromClause(fromClause, this.tables, this.lsm);
+            const fromData = await processFromClause(fromClause, this.tables, this.lsm, null, readTs);
             columns = [...columns, ...fromData.columns];
         }
 
@@ -763,11 +783,14 @@ export class PlanExecutor {
             indexManager: this.indexManager,
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
+            txManager: this.txManager,
+            readTs,
             session,
             columns,
             selectExpressions: [],
             fromClause: null,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session)
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
         };
 
         if (fromClause) {
@@ -793,14 +816,14 @@ export class PlanExecutor {
         return `{"status":"ok","command":"UPDATE ${rowCount}","rowCount":${rowCount}}\0`;
     }
 
-    async executeDelete(boundNode, session) {
+    async executeDelete(boundNode, session, readTs = Infinity) {
         const usingClause = boundNode.using;
         const schemaName = boundNode.schema ?? 'public';
 
         const table = boundNode.tableDescriptor || this.tables.get(`${schemaName}.${boundNode.table}`);
         let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
         if (usingClause) {
-            const usingData = await processFromClause(usingClause, this.tables, this.lsm);
+            const usingData = await processFromClause(usingClause, this.tables, this.lsm, null, readTs);
             columns = [...columns, ...usingData.columns];
         }
 
@@ -815,11 +838,14 @@ export class PlanExecutor {
             indexManager: this.indexManager,
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
+            txManager: this.txManager,
+            readTs,
             session,
             columns,
             selectExpressions: [],
             fromClause: null,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns) => this.executeSubquery(boundSelect, outerRow, outerColumns, session)
+            subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
         };
 
         if (usingClause) {

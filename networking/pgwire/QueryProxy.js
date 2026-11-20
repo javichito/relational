@@ -1,5 +1,10 @@
 import parseSql from '../../parser/index.js';
-import executeSql, { ValidationError, DivisionByZeroError, getCatalogReader } from '../../execution-engine/index.js';
+import executeSql, {
+    ValidationError,
+    DivisionByZeroError,
+    getCatalogReader,
+    releaseTransactionSnapshot
+} from '../../execution-engine/index.js';
 import { RELATIONAL_VERSION } from '../../utils/version.js';
 import { IntrospectionHandler } from './IntrospectionHandler.js';
 
@@ -178,6 +183,7 @@ export class QueryProxy {
             console.error('Error executing query via pgwire:', e);
             // Parse/introspection errors before executeSql must still abort an active transaction
             if (session && session.transaction) {
+                releaseTransactionSnapshot(session.transaction);
                 session.transaction.failed = true;
             }
             e.code = classifySqlState(e);

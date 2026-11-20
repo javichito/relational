@@ -5,7 +5,9 @@ import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { Catalog } from '../catalog/Catalog.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
+import { decodeVersionedKey } from '../storage/lsm/mvccUtils.js';
 import { PlanExecutor } from './PlanExecutor.js';
+import { TransactionManager } from './TransactionManager.js';
 import ValidationError from './errors/ValidationError.js';
 
 export const DEFAULT_DATABASE = 'relational';
@@ -170,10 +172,15 @@ export class DatabaseManager {
         let catalog = null;
         let unifiedWal = null;
         let indexManager = null;
+        let txManager = null;
 
         try {
+            txManager = new TransactionManager(dbDir);
+            await txManager.open();
+            const getSafeGcTs = () => txManager.getSafeGcTs();
+
             // Primary LSM is WAL-managed by UnifiedWal so it never collides on memtable.log
-            lsm = new LSMTree(dbDir, { externalWal: true });
+            lsm = new LSMTree(dbDir, { externalWal: true, getSafeGcTs });
             await lsm.open();
 
             catalog = new Catalog(dbDir);
@@ -181,10 +188,17 @@ export class DatabaseManager {
 
             const tables = catalog.getTablesView();
 
-            unifiedWal = new UnifiedWal(dbDir);
+            unifiedWal = new UnifiedWal(dbDir, {
+                onReplayEntry: (entry) => {
+                    const { txId, isVersioned } = decodeVersionedKey(entry.key);
+                    if (isVersioned) {
+                        txManager.observeReplayedTs(txId);
+                    }
+                }
+            });
             unifiedWal.register('primary', lsm);
 
-            indexManager = new IndexManager(dbDir);
+            indexManager = new IndexManager(dbDir, { getSafeGcTs });
             await indexManager.init(catalog.tables);
             for (const index of indexManager.getAllIndexes()) {
                 const idxSchema = index.indexDef.schema ?? 'public';
@@ -202,7 +216,8 @@ export class DatabaseManager {
                         await lsm.batch(batch);
                     }
                 };
-                for await (const entry of lsm.scan(startKey, endKey)) {
+                // Scan raw keys so every historical MVCC version and tombstone is physically removed
+                for await (const entry of lsm.scanRaw(startKey, endKey)) {
                     deleteBatch.push({ type: 'del', key: entry.key });
                     if (deleteBatch.length >= BATCH_SIZE) {
                         await writeDeletes(deleteBatch);
@@ -248,6 +263,31 @@ export class DatabaseManager {
 
             await unifiedWal.open();
 
+            // If TX_EPOCH was missing on disk, scan SSTable keys so recovered MVCC timestamps
+            // still advance the watermark above any pre-existing persisted version.
+            if (!txManager.hadEpochFile) {
+                if (lsm.sstables.length > 0) {
+                    for await (const entry of lsm.scanRaw(null, null)) {
+                        const { txId, isVersioned } = decodeVersionedKey(entry.key);
+                        if (isVersioned) {
+                            txManager.observeReplayedTs(txId);
+                        }
+                    }
+                }
+                for (const index of indexManager.getAllIndexes()) {
+                    if (index.lsm.sstables.length > 0) {
+                        // eslint-disable-next-line no-await-in-loop
+                        for await (const entry of index.lsm.scanRaw(null, null)) {
+                            const { txId, isVersioned } = decodeVersionedKey(entry.key);
+                            if (isVersioned) {
+                                txManager.observeReplayedTs(txId);
+                            }
+                        }
+                    }
+                }
+            }
+            await txManager.finalizeRecovery();
+
             // Delete rows for interrupted DROP SCHEMA after UnifiedWal replay so any replayed
             // rows from the dropped schema are also durably removed.
             for (const schemaName of pendingSchemaDrops) {
@@ -258,7 +298,7 @@ export class DatabaseManager {
             }
 
             const commitMutex = new Mutex();
-            const planExecutor = new PlanExecutor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex);
+            const planExecutor = new PlanExecutor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager);
 
             return {
                 name,
@@ -269,11 +309,15 @@ export class DatabaseManager {
                 unifiedWal,
                 indexManager,
                 commitMutex,
+                txManager,
                 planExecutor,
                 deleteLsmKeysByRange
             };
         } catch (err) {
             // Release any partially opened handles so failed database creation can delete dbDir cleanly
+            if (txManager) {
+                txManager.close();
+            }
             if (unifiedWal && unifiedWal.state !== 'CLOSED') {
                 await unifiedWal.close().catch(() => {});
             }
@@ -366,6 +410,7 @@ export class DatabaseManager {
                 this.persistedDatabases.delete(name);
 
                 // Close unifiedWal while LSMs are still open so its flush/truncate succeeds cleanly
+                ctx.txManager?.close();
                 await ctx.unifiedWal.close();
                 await ctx.indexManager.close();
                 await ctx.lsm.close();
@@ -410,6 +455,7 @@ export class DatabaseManager {
      */
     async closeAll() {
         for (const ctx of this.databases.values()) {
+            ctx.txManager?.close();
             // eslint-disable-next-line no-await-in-loop
             await ctx.catalog.flushStats();
             // eslint-disable-next-line no-await-in-loop
