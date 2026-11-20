@@ -134,6 +134,7 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
         case 'PhysicalProject':
         case 'PhysicalLimit':
         case 'PhysicalAggregate':
+        case 'PhysicalLockRows':
         case 'PhysicalUpdate':
         case 'PhysicalDelete': {
             const inputRows = _estimateInputRows(physicalNode.children[0], catalog);

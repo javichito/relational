@@ -320,42 +320,43 @@ describe('MVCC Storage Versioning, Snapshot Isolation, RYOW & Compaction GC (#10
             expect((await runSql('SELECT id FROM si_accounts WHERE id = 12;', s3)).rows).toEqual([[12]]);
         });
 
-        test('First-committer-wins conflict detection throws SQLSTATE 40001 on concurrent UPDATE/DELETE and 23505 on concurrent duplicate INSERT', async () => {
+        test('First-updater-wins conflict detection throws SQLSTATE 40001 on concurrent UPDATE/DELETE and 23505 on concurrent duplicate INSERT', async () => {
             const s1 = { transaction: null };
             const s2 = { transaction: null };
 
-            // Concurrent UPDATE conflict (40001)
+            // Concurrent UPDATE conflict under REPEATABLE READ (40001)
             await runSql('BEGIN;', s1);
-            await runSql('UPDATE si_accounts SET bal = bal + 10 WHERE id = 1;', s1);
-            await runSql('UPDATE si_accounts SET bal = bal + 20 WHERE id = 1;', s1);
+            await runSql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;', s1);
+            await runSql('SELECT bal FROM si_accounts WHERE id = 1;', s1);
 
             await runSql('BEGIN;', s2);
             await runSql('UPDATE si_accounts SET bal = 555 WHERE id = 1;', s2);
             await runSql('COMMIT;', s2);
 
-            await expect(runSql('COMMIT;', s1)).rejects.toMatchObject({
+            await expect(runSql('UPDATE si_accounts SET bal = bal + 10 WHERE id = 1;', s1)).rejects.toMatchObject({
                 sqlState: '40001',
                 message: expect.stringMatching(/concurrent update/i)
             });
             expect(s1.transaction).toBeNull();
             expect((await runSql('SELECT bal FROM si_accounts WHERE id = 1;', s2)).rows).toEqual([[555]]);
 
-            // Concurrent DELETE vs UPDATE conflict (40001)
+            // Concurrent DELETE vs UPDATE conflict under REPEATABLE READ (40001)
             await runSql('BEGIN;', s1);
-            await runSql('DELETE FROM si_accounts WHERE id = 2;', s1);
+            await runSql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;', s1);
+            await runSql('SELECT bal FROM si_accounts WHERE id = 2;', s1);
 
             await runSql('UPDATE si_accounts SET bal = 222 WHERE id = 2;', s2);
 
-            await expect(runSql('COMMIT;', s1)).rejects.toMatchObject({ sqlState: '40001' });
+            await expect(runSql('DELETE FROM si_accounts WHERE id = 2;', s1)).rejects.toMatchObject({ sqlState: '40001' });
             expect((await runSql('SELECT bal FROM si_accounts WHERE id = 2;', s2)).rows).toEqual([[222]]);
 
-            // Concurrent duplicate PK INSERT (23505 at COMMIT)
+            // Concurrent duplicate PK INSERT (blocks on PK row lock, then 23505 after holder commits)
             await runSql('BEGIN;', s1);
             await runSql("INSERT INTO si_accounts VALUES (50, 'S1User', 50, 'gold');", s1);
 
-            await runSql("INSERT INTO si_accounts VALUES (50, 'S2User', 60, 'gold');", s2);
-
-            await expect(runSql('COMMIT;', s1)).rejects.toMatchObject({ sqlState: '23505' });
+            const s2DupInsert = runSql("INSERT INTO si_accounts VALUES (50, 'S2User', 60, 'gold');", s2);
+            await runSql('COMMIT;', s1);
+            await expect(s2DupInsert).rejects.toMatchObject({ sqlState: '23505' });
 
             // Concurrent duplicate UNIQUE index INSERT (23505 at COMMIT)
             await runSql('BEGIN;', s1);

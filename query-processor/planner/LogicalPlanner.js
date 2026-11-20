@@ -8,6 +8,7 @@ import {
     LogicalLimit,
     LogicalSort,
     LogicalAggregate,
+    LogicalLockRows,
     LogicalInsert,
     LogicalUpdate,
     LogicalDelete,
@@ -40,8 +41,6 @@ export class LogicalPlanner {
     }
 
     planSelect(node) {
-        // Build plan from bottom up: Scan/Join -> Filter -> Aggregate -> Project -> Sort -> Limit
-
         // 1. Base: FROM clause (Scan or Join)
         let root = this.planFrom(node.from);
 
@@ -49,6 +48,41 @@ export class LogicalPlanner {
         if (node.where) {
             root = new LogicalFilter(root, node.where);
         }
+
+        // Row-locking queries follow PostgreSQL plan placement:
+        // Scan/Join -> Filter -> Sort -> LockRows -> Limit/Offset -> Project
+        // so rows rejected by WHERE are never locked, SKIP LOCKED feeds Limit the next
+        // unlocked row, and Project observes rows refreshed by EvalPlanQual.
+        if (node.forLock) {
+            if (node.orderBy && node.orderBy.length > 0) {
+                root = new LogicalSort(root, node.orderBy);
+            }
+
+            root = new LogicalLockRows(root, node.forLock.lockMode, node.forLock.option, node.where);
+
+            if (node.limit !== null || node.offset !== null) {
+                root = new LogicalLimit(root, node.limit, node.offset);
+            }
+
+            if (node.outerModifiers) {
+                for (const mod of node.outerModifiers) {
+                    if (mod.orderBy && mod.orderBy.length > 0) {
+                        root = new LogicalSort(root, mod.orderBy);
+                    }
+                    if (mod.limit !== null || mod.offset !== null) {
+                        root = new LogicalLimit(root, mod.limit, mod.offset);
+                    }
+                }
+            }
+
+            if (node.selectList && node.selectList.length > 0) {
+                root = new LogicalProject(root, node.selectList);
+            }
+
+            return root;
+        }
+
+        // Standard (non-locking) plan: Scan/Join -> Filter -> Aggregate -> Project -> Sort -> Limit
 
         // 3. Aggregate: GROUP BY / HAVING / implicit aggregates
         if (node.hasAggregates || node.groupBy) {
@@ -124,7 +158,7 @@ export class LogicalPlanner {
             root = new LogicalFilter(root, node.where);
         }
 
-        return new LogicalUpdate(root, node.table, node.updates, node.returning, node.schema);
+        return new LogicalUpdate(root, node.table, node.updates, node.returning, node.schema, node.where);
     }
 
     planDelete(node) {
@@ -138,7 +172,7 @@ export class LogicalPlanner {
             root = new LogicalFilter(root, node.where);
         }
 
-        return new LogicalDelete(root, node.table, node.returning, node.schema);
+        return new LogicalDelete(root, node.table, node.returning, node.schema, node.where);
     }
 
     /**

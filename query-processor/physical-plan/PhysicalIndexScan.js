@@ -92,7 +92,21 @@ export class PhysicalIndexScan extends PhysicalNode {
             readTs
         };
 
-        const writeOverlay = ctx.session?.transaction?.writeOverlay;
+        const tx = ctx.session?.transaction || null;
+        const writeOverlay = tx?.writeOverlay;
+        const ssiTxId = (tx && tx.isolationLevel === 'serializable' && ctx.ssiManager) ? tx.txId : null;
+        if (ssiTxId !== null) {
+            const { startKey: ssiStartKey, endKey: ssiEndKey } = secondaryIndex.computeScanRange(
+                startValues, endValues, columnDefs, scanOptions
+            );
+            ctx.ssiManager.recordIndexRange(
+                ssiTxId,
+                `idx:${indexSchema}.${this.indexDescriptor.name}`,
+                ssiStartKey,
+                ssiEndKey
+            );
+        }
+
         const tableOverlayKeys = new Set();
         const overlayPuts = [];
 
@@ -117,6 +131,9 @@ export class PhysicalIndexScan extends PhysicalNode {
                 const rowKey = buildRowKey(this.tableName, encodedPK, tableSchema);
                 const rowMeta = await ctx.lsm.getVersionedWithMeta(rowKey, readTs);
                 if (rowMeta !== null) {
+                    if (ssiTxId !== null) {
+                        ctx.ssiManager.recordReadKey(ssiTxId, rowKey);
+                    }
                     const row = fromStorageRow(rowMeta.value);
                     row._meta = { key: rowKey, txId: rowMeta.txId };
                     yield row;
@@ -180,6 +197,9 @@ export class PhysicalIndexScan extends PhysicalNode {
                     // eslint-disable-next-line no-await-in-loop
                     comm = await nextCommitted();
                     if (rowMeta !== null) {
+                        if (ssiTxId !== null) {
+                            ctx.ssiManager.recordReadKey(ssiTxId, currentComm.rowKey);
+                        }
                         const row = fromStorageRow(rowMeta.value);
                         row._meta = { key: currentComm.rowKey, txId: rowMeta.txId };
                         yield row;
@@ -187,6 +207,9 @@ export class PhysicalIndexScan extends PhysicalNode {
                     }
                 } else {
                     const ov = overlayIndexEntries[ovIdx++];
+                    if (ssiTxId !== null) {
+                        ctx.ssiManager.recordReadKey(ssiTxId, ov.rowKey);
+                    }
                     const row = [...ov.entry.row];
                     row._meta = { key: ov.rowKey, txId: ov.entry.baseTxId, fromOverlay: true };
                     yield row;

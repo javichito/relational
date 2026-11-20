@@ -377,17 +377,21 @@ describe('3. PgWireServer Defaults, Startup 3D000 Validation, SQLSTATEs, and Ses
         await expect(execProxy('SET nonexistent_guc_var = 1;', s1)).rejects.toMatchObject({ code: '42704' });
         await expect(execProxy('SET statement_timeout = -5;', s1)).rejects.toMatchObject({ code: '22023' });
 
-        // Serialization / OCC conflict on concurrent UPDATE -> 40001
+        // Serialization / first-updater-wins conflict on concurrent UPDATE under REPEATABLE READ -> 40001
         await execProxy('BEGIN;', s1);
-        await execProxy('UPDATE st_users SET age = 99 WHERE id = 1;', s1);
+        await execProxy('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;', s1);
+        await execProxy('SELECT age FROM st_users WHERE id = 1;', s1);
         await execProxy('UPDATE st_users SET age = 55 WHERE id = 1;', s2);
-        await expect(execProxy('COMMIT;', s1)).rejects.toMatchObject({ code: '40001' });
+        await expect(execProxy('UPDATE st_users SET age = 99 WHERE id = 1;', s1)).rejects.toMatchObject({ code: '40001' });
+        await execProxy('ROLLBACK;', s1);
 
-        // Serialization / OCC conflict on concurrent DELETE -> 40001
+        // Serialization / first-updater-wins conflict on concurrent DELETE under REPEATABLE READ -> 40001
         await execProxy('BEGIN;', s1);
-        await execProxy('DELETE FROM st_users WHERE id = 2;', s1);
+        await execProxy('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;', s1);
+        await execProxy('SELECT age FROM st_users WHERE id = 2;', s1);
         await execProxy('UPDATE st_users SET age = 77 WHERE id = 2;', s2);
-        await expect(execProxy('COMMIT;', s1)).rejects.toMatchObject({ code: '40001' });
+        await expect(execProxy('DELETE FROM st_users WHERE id = 2;', s1)).rejects.toMatchObject({ code: '40001' });
+        await execProxy('ROLLBACK;', s1);
 
         // DDL inside transaction -> 25001, followed by aborted transaction -> 25P02
         await execProxy('BEGIN;', s1);

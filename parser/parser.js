@@ -110,8 +110,6 @@ export default class Parser {
             offset = limitClause.offset;
         }
 
-        // Locking clauses are parsed for ORM/driver compatibility but
-        // not enforced — row-level locking is not yet implemented
         const forLock = this.parseLockingClause();
 
         return { orderBy, limit, offset, forLock };
@@ -263,10 +261,8 @@ export default class Parser {
     }
 
     /**
-     * Parses optional row-level locking clauses (FOR UPDATE, FOR SHARE, etc.).
-     * These are recognized for compatibility with ORMs and client drivers that
-     * emit them, but the clauses are not enforced since row-level locking is
-     * not yet implemented.
+     * Parses optional row-level locking clauses (FOR UPDATE, FOR SHARE,
+     * FOR NO KEY UPDATE, FOR KEY SHARE) with optional NOWAIT or SKIP LOCKED modifiers.
      * @returns {{ lockMode: string, option: string|null } | null}
      */
     parseLockingClause() {

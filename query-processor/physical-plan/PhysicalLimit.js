@@ -22,6 +22,10 @@ export class PhysicalLimit extends PhysicalNode {
             limitVal = coerceLimitOffsetValue(rawLimit, 'LIMIT');
         }
 
+        if (limitVal !== null && limitVal <= 0) {
+            return;
+        }
+
         let index = 0;
         let yielded = 0;
         for await (const row of this.children[0].execute(ctx)) {
@@ -29,10 +33,12 @@ export class PhysicalLimit extends PhysicalNode {
                 index++;
                 continue;
             }
-            if (limitVal !== null && yielded >= limitVal) break;
             yield row;
             yielded++;
             index++;
+            // Stop before pulling an extra row from the child so PhysicalLockRows
+            // never acquires a lock on a row beyond the LIMIT boundary.
+            if (limitVal !== null && yielded >= limitVal) break;
         }
     }
 

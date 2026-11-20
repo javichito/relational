@@ -1,6 +1,7 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
-import { encodePrimaryKey, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
+import { encodePrimaryKey, fromStorageRow, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
+import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
@@ -9,34 +10,94 @@ import { PhysicalNode } from './PhysicalNode.js';
 /**
  * Transitions an active transaction to failed state ('E') when trackFailedTransaction
  * is enabled (PgWire), or rolls it back immediately for legacy TCP JSON clients,
- * releasing any pinned MVCC snapshot in either case.
+ * releasing any pinned MVCC snapshot, held row locks, and active SSI state.
  * @param {Object|null} session - Active session object
  */
 function handleUpdateTransactionError(session) {
     if (!session?.transaction) return;
-    if (session.transaction.snapshot && session.transaction.txManager) {
-        session.transaction.txManager.releaseSnapshot(session.transaction.snapshot);
-        session.transaction.snapshot = null;
+    const tx = session.transaction;
+    if (tx.snapshot && tx.txManager) {
+        tx.txManager.releaseSnapshot(tx.snapshot);
+        tx.snapshot = null;
+    }
+    if (tx.lockManager) {
+        tx.lockManager.releaseAll(tx.txId);
+    }
+    if (!tx.committed && tx.ssiRegistered && tx.ssiManager) {
+        tx.ssiManager.abortTransaction(tx.txId);
+        tx.ssiRegistered = false;
     }
     if (session.trackFailedTransaction) {
-        session.transaction.failed = true;
+        tx.failed = true;
         return;
     }
-    if (session.transaction.preTxGucs) {
+    if (tx.preTxGucs) {
         const gucs = GucRegistry.ensureSession(session);
-        gucs.restore(session.transaction.preTxGucs);
+        gucs.restore(tx.preTxGucs);
         session.searchPath = gucs.getSearchPathArray();
     }
     session.transaction = null;
 }
 
+/**
+ * Replaces the target table's row within a single-table or joined `rowData` container.
+ * @param {Array|Object} rowData - Original row container
+ * @param {Array} replacementRow - Refreshed or updated target row
+ * @param {string} qualifiedKey - `{schema}.{table}` key
+ * @param {string} tableName - Unqualified table name
+ * @param {string|null|undefined} targetAlias - Optional target table alias
+ * @returns {Array|Object}
+ */
+function replaceTargetRow(rowData, replacementRow, qualifiedKey, tableName, targetAlias) {
+    if (!Array.isArray(rowData) && typeof rowData === 'object' && rowData !== null) {
+        const cloned = { ...rowData };
+        if (Object.hasOwn(rowData, qualifiedKey)) cloned[qualifiedKey] = replacementRow;
+        if (Object.hasOwn(rowData, tableName)) cloned[tableName] = replacementRow;
+        if (targetAlias && Object.hasOwn(rowData, targetAlias)) cloned[targetAlias] = replacementRow;
+        return cloned;
+    }
+    return replacementRow;
+}
+
 export class PhysicalUpdate extends PhysicalNode {
-    constructor(input, tableName, updates, returning, schema = 'public') {
+    /**
+     * @param {PhysicalNode} input - Child operator supplying candidate rows
+     * @param {string} tableName - Target table name
+     * @param {Array<Object>} updates - Bound SET assignments
+     * @param {Array<Object>|null} returning - Optional RETURNING list
+     * @param {string} [schema='public'] - Target schema name
+     * @param {Object|null} [filterPredicate=null] - Original bound WHERE expression for EvalPlanQual
+     */
+    constructor(input, tableName, updates, returning, schema = 'public', filterPredicate = null) {
         super('PhysicalUpdate', [input]);
         this.tableName = tableName;
         this.updates = updates;
         this.returning = returning;
         this.schema = schema ?? 'public';
+        this.filterPredicate = filterPredicate;
+    }
+
+    /**
+     * Re-evaluates the original WHERE predicate against an EvalPlanQual-refreshed row.
+     * @param {Array|Object} evalRow - Refreshed row data
+     * @param {Object} ctx - Execution context
+     * @returns {Promise<boolean>}
+     * @private
+     */
+    async _matchesWhere(evalRow, ctx) {
+        if (!this.filterPredicate) {
+            return true;
+        }
+        const matched = ctx.subqueryExecutor
+            ? await evaluateExpressionAsync(
+                ctx.tables, this.filterPredicate, evalRow, ctx.columns, ctx.selectExpressions,
+                ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
+            )
+            : evaluateExpression(
+                ctx.tables, this.filterPredicate, evalRow, ctx.columns, ctx.selectExpressions,
+                ctx.fromClause, false, ctx.session, ctx.params
+            );
+        return Boolean(matched);
     }
 
     async *execute(ctx) {
@@ -46,9 +107,9 @@ export class PhysicalUpdate extends PhysicalNode {
         const qualifiedKey = `${this.schema}.${this.tableName}`;
         const targetAlias = ctx.fromClause?.left?.alias;
 
-        // Materialize all matched updates before mutating writeOverlay or storage to avoid
-        // the Halloween problem and ensure multi-row constraint validation is atomic.
-        const plannedUpdates = [];
+        // Materialize candidate rows before acquiring write locks or mutating storage to
+        // prevent the Halloween problem and sort keys deterministically to avoid bulk-update deadlocks.
+        const candidates = [];
         const seenSourceKeys = new Set();
 
         for await (const rowData of this.children[0].execute(ctx)) {
@@ -59,354 +120,439 @@ export class PhysicalUpdate extends PhysicalNode {
             }
             seenSourceKeys.add(key);
 
-            const baseTxId = row._meta.txId ?? null;
-            const newRow = [...row];
-            let pkWasUpdated = false;
-
-            for (const update of this.updates) {
-                const colIndex = table.columns.findIndex(c => c.name === update.column);
-                if (colIndex === -1) {
-                    handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(`Column ${update.column} does not exist in table ${table.name}`, '42703');
-                }
-
-                let newValue;
-                if (update.value.type === 'DEFAULT') {
-                    newValue = table.columns[colIndex].default !== undefined ? table.columns[colIndex].default : null;
-                } else if (update.value.type === 'NULL') {
-                    newValue = null;
-                } else {
-                    try {
-                        if (ctx.subqueryExecutor) {
-                            // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
-                            newValue = await evaluateExpressionAsync(
-                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
-                            );
-                        } else {
-                            newValue = evaluateExpression(
-                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session, ctx.params
-                            );
-                        }
-                    } catch (err) {
-                        handleUpdateTransactionError(ctx.session);
-                        throw err;
-                    }
-                }
-
-                if (colIndex === pkColIndex && newRow[colIndex] !== newValue) {
-                    pkWasUpdated = true;
-                }
-
-                try {
-                    newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
-                } catch (err) {
-                    handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(err.message, err.sqlState);
-                }
-            }
-
-            for (let i = 0; i < table.columns.length; i++) {
-                const colDef = table.columns[i];
-                if (colDef.notNull && (newRow[i] === null || newRow[i] === undefined)) {
-                    handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(`NULL value not allowed for column ${colDef.name}`, '23502');
-                }
-            }
-
-            const encodedPk = key.split(':').slice(2).join(':');
-            let newEncodedPk = encodedPk;
-            let newKey = key;
-
-            if (pkWasUpdated && pkColIndex >= 0) {
-                const pkValue = newRow[pkColIndex];
-                if (pkValue === null || pkValue === undefined) {
-                    handleUpdateTransactionError(ctx.session);
-                    throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`, '23502');
-                }
-
-                const pkDataType = table.columns[pkColIndex].dataType;
-                newEncodedPk = encodePrimaryKey(pkValue, pkDataType);
-                newKey = buildRowKey(this.tableName, newEncodedPk, this.schema);
-            }
-
-            let yieldedRow;
-            if (!Array.isArray(rowData) && typeof rowData === 'object') {
-                yieldedRow = { ...rowData };
-                if (Object.hasOwn(rowData, qualifiedKey)) yieldedRow[qualifiedKey] = newRow;
-                if (Object.hasOwn(rowData, this.tableName)) yieldedRow[this.tableName] = newRow;
-                if (targetAlias && Object.hasOwn(rowData, targetAlias)) yieldedRow[targetAlias] = newRow;
-            } else {
-                yieldedRow = newRow;
-            }
-
-            plannedUpdates.push({
-                key,
-                newKey,
+            candidates.push({
+                rowData,
                 row,
-                newRow,
-                encodedPk,
-                newEncodedPk,
-                pkWasUpdated,
-                pkColName,
-                baseTxId,
-                yieldedRow
+                key,
+                scannedTxId: row._meta.txId ?? null
             });
         }
 
-        if (plannedUpdates.length === 0) {
+        if (candidates.length === 0) {
             return;
         }
 
-        if (ctx.session && ctx.session.transaction) {
-            const readTs = ctx.readTs ?? Infinity;
-            const stagedOverlay = new Map(ctx.session.transaction.writeOverlay);
+        candidates.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
 
-            try {
-                // Phase 1: vacate moved primary keys first so in-statement PK swaps succeed cleanly
-                for (const u of plannedUpdates) {
-                    if (u.newKey === u.key) continue;
+        const tx = ctx.session?.transaction || null;
+        const isAutocommit = !tx;
+        const lockTxId = tx
+            ? tx.txId
+            : (ctx.lockManager && ctx.txManager ? ctx.txManager.allocateEphemeralTxId() : null);
+        const isolationLevel = tx ? (tx.isolationLevel || 'read committed') : 'read committed';
+        const isSnapshotIsolation = isolationLevel === 'repeatable read' || isolationLevel === 'serializable';
+        const timeoutMs = parseLockTimeoutMs(ctx.gucs?.getOrNull('lock_timeout'));
+        const readTs = ctx.readTs ?? Infinity;
+        const plannedUpdates = [];
 
-                    const prev = stagedOverlay.get(u.key);
-                    if (prev && prev.isNew) {
-                        stagedOverlay.delete(u.key);
-                    } else if (prev) {
-                        stagedOverlay.set(u.key, {
-                            type: 'del',
-                            schemaName: this.schema,
-                            tableName: this.tableName,
-                            encodedPk: u.encodedPk,
-                            row: null,
-                            baseRow: prev.baseRow,
-                            baseTxId: prev.baseTxId,
-                            isNew: false
-                        });
-                    } else {
-                        stagedOverlay.set(u.key, {
-                            type: 'del',
-                            schemaName: this.schema,
-                            tableName: this.tableName,
-                            encodedPk: u.encodedPk,
-                            row: null,
-                            baseRow: u.row,
-                            baseTxId: u.baseTxId,
-                            isNew: false
-                        });
+        try {
+            for (const candidate of candidates) {
+                const { rowData, row, key, scannedTxId } = candidate;
+                const alreadyHeld = (ctx.lockManager && lockTxId !== null)
+                    ? ctx.lockManager.hasLock(lockTxId, key)
+                    : false;
+
+                if (ctx.lockManager && lockTxId !== null) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.lockManager.acquire(lockTxId, key, 'EXCLUSIVE', { timeoutMs });
+                }
+
+                let effectiveRow = row;
+                let effectiveRowData = rowData;
+                let effectiveBaseTxId = scannedTxId;
+
+                if (!tx?.writeOverlay?.has(key)) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const latest = await ctx.lsm.getVersionedWithMeta(key, Infinity);
+                    const concurrentlyModified =
+                        latest === null ||
+                        latest.txId > readTs ||
+                        latest.txId !== scannedTxId;
+
+                    if (concurrentlyModified) {
+                        if (isSnapshotIsolation) {
+                            handleUpdateTransactionError(ctx.session);
+                            throw new ValidationError(
+                                'could not serialize access due to concurrent update',
+                                '40001'
+                            );
+                        }
+                        if (latest === null) {
+                            if (!alreadyHeld && ctx.lockManager && lockTxId !== null) {
+                                ctx.lockManager.releaseKey(lockTxId, key);
+                            }
+                            continue;
+                        }
+
+                        effectiveRow = fromStorageRow(latest.value);
+                        effectiveRow._meta = { key, txId: latest.txId };
+                        effectiveBaseTxId = latest.txId;
+                        effectiveRowData = replaceTargetRow(rowData, effectiveRow, qualifiedKey, this.tableName, targetAlias);
+
+                        // eslint-disable-next-line no-await-in-loop
+                        if (!(await this._matchesWhere(effectiveRowData, ctx))) {
+                            if (!alreadyHeld && ctx.lockManager && lockTxId !== null) {
+                                ctx.lockManager.releaseKey(lockTxId, key);
+                            }
+                            continue;
+                        }
                     }
                 }
 
-                // Phase 2: place updated rows at their target primary keys
-                for (const u of plannedUpdates) {
-                    if (u.newKey === u.key) {
+                // Evaluate SET expressions against the locked (and possibly EPQ-refreshed) row
+                const newRow = [...effectiveRow];
+                let pkWasUpdated = false;
+
+                for (const update of this.updates) {
+                    const colIndex = table.columns.findIndex(c => c.name === update.column);
+                    if (colIndex === -1) {
+                        handleUpdateTransactionError(ctx.session);
+                        throw new ValidationError(`Column ${update.column} does not exist in table ${table.name}`, '42703');
+                    }
+
+                    let newValue;
+                    if (update.value.type === 'DEFAULT') {
+                        newValue = table.columns[colIndex].default !== undefined ? table.columns[colIndex].default : null;
+                    } else if (update.value.type === 'NULL') {
+                        newValue = null;
+                    } else {
+                        try {
+                            if (ctx.subqueryExecutor) {
+                                // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                                newValue = await evaluateExpressionAsync(
+                                    ctx.tables, update.value, effectiveRowData, ctx.columns,
+                                    ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
+                                );
+                            } else {
+                                newValue = evaluateExpression(
+                                    ctx.tables, update.value, effectiveRowData, ctx.columns,
+                                    ctx.selectExpressions, ctx.fromClause, false, ctx.session, ctx.params
+                                );
+                            }
+                        } catch (err) {
+                            handleUpdateTransactionError(ctx.session);
+                            throw err;
+                        }
+                    }
+
+                    if (colIndex === pkColIndex && newRow[colIndex] !== newValue) {
+                        pkWasUpdated = true;
+                    }
+
+                    try {
+                        newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
+                    } catch (err) {
+                        handleUpdateTransactionError(ctx.session);
+                        throw new ValidationError(err.message, err.sqlState);
+                    }
+                }
+
+                for (let i = 0; i < table.columns.length; i++) {
+                    const colDef = table.columns[i];
+                    if (colDef.notNull && (newRow[i] === null || newRow[i] === undefined)) {
+                        handleUpdateTransactionError(ctx.session);
+                        throw new ValidationError(`NULL value not allowed for column ${colDef.name}`, '23502');
+                    }
+                }
+
+                const encodedPk = key.split(':').slice(2).join(':');
+                let newEncodedPk = encodedPk;
+                let newKey = key;
+
+                if (pkWasUpdated && pkColIndex >= 0) {
+                    const pkValue = newRow[pkColIndex];
+                    if (pkValue === null || pkValue === undefined) {
+                        handleUpdateTransactionError(ctx.session);
+                        throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`, '23502');
+                    }
+
+                    const pkDataType = table.columns[pkColIndex].dataType;
+                    newEncodedPk = encodePrimaryKey(pkValue, pkDataType);
+                    newKey = buildRowKey(this.tableName, newEncodedPk, this.schema);
+                }
+
+                const yieldedRow = replaceTargetRow(effectiveRowData, newRow, qualifiedKey, this.tableName, targetAlias);
+
+                plannedUpdates.push({
+                    key,
+                    newKey,
+                    row: effectiveRow,
+                    newRow,
+                    encodedPk,
+                    newEncodedPk,
+                    pkWasUpdated,
+                    pkColName,
+                    baseTxId: effectiveBaseTxId,
+                    yieldedRow
+                });
+            }
+
+            if (plannedUpdates.length === 0) {
+                return;
+            }
+
+            // Acquire EXCLUSIVE locks on moved primary keys in sorted order OUTSIDE commitMutex
+            if (ctx.lockManager && lockTxId !== null) {
+                const movedNewKeys = [...new Set(
+                    plannedUpdates.filter(u => u.newKey !== u.key).map(u => u.newKey)
+                )].sort();
+                for (const destKey of movedNewKeys) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.lockManager.acquire(lockTxId, destKey, 'EXCLUSIVE', { timeoutMs });
+                }
+            }
+
+            if (tx) {
+                const stagedOverlay = new Map(tx.writeOverlay);
+                const constraintReadTs = isSnapshotIsolation ? readTs : Infinity;
+
+                try {
+                    // Phase 1: vacate moved primary keys first so in-statement PK swaps succeed cleanly
+                    for (const u of plannedUpdates) {
+                        if (u.newKey === u.key) continue;
+
                         const prev = stagedOverlay.get(u.key);
-                        if (prev) {
-                            stagedOverlay.set(u.key, { ...prev, type: 'put', row: u.newRow });
-                        } else {
+                        if (prev && prev.isNew) {
+                            stagedOverlay.delete(u.key);
+                        } else if (prev) {
                             stagedOverlay.set(u.key, {
-                                type: 'put',
+                                type: 'del',
                                 schemaName: this.schema,
                                 tableName: this.tableName,
                                 encodedPk: u.encodedPk,
-                                row: u.newRow,
+                                row: null,
+                                baseRow: prev.baseRow,
+                                baseTxId: prev.baseTxId,
+                                isNew: false
+                            });
+                        } else {
+                            stagedOverlay.set(u.key, {
+                                type: 'del',
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                encodedPk: u.encodedPk,
+                                row: null,
                                 baseRow: u.row,
                                 baseTxId: u.baseTxId,
                                 isNew: false
                             });
                         }
-                    } else {
-                        const target = stagedOverlay.get(u.newKey);
-                        if (target && target.type === 'put') {
+                    }
+
+                    // Phase 2: place updated rows at their target primary keys
+                    for (const u of plannedUpdates) {
+                        if (u.newKey === u.key) {
+                            const prev = stagedOverlay.get(u.key);
+                            if (prev) {
+                                stagedOverlay.set(u.key, { ...prev, type: 'put', row: u.newRow });
+                            } else {
+                                stagedOverlay.set(u.key, {
+                                    type: 'put',
+                                    schemaName: this.schema,
+                                    tableName: this.tableName,
+                                    encodedPk: u.encodedPk,
+                                    row: u.newRow,
+                                    baseRow: u.row,
+                                    baseTxId: u.baseTxId,
+                                    isNew: false
+                                });
+                            }
+                        } else {
+                            const target = stagedOverlay.get(u.newKey);
+                            if (target && target.type === 'put') {
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
+                            }
+                            if (target && target.type === 'del') {
+                                // Reusing a key deleted earlier in this transaction preserves the original
+                                // committed baseRow/baseTxId for commit-time OCC and index updates.
+                                stagedOverlay.set(u.newKey, {
+                                    type: 'put',
+                                    schemaName: this.schema,
+                                    tableName: this.tableName,
+                                    encodedPk: u.newEncodedPk,
+                                    row: u.newRow,
+                                    baseRow: target.baseRow,
+                                    baseTxId: target.baseTxId,
+                                    isNew: false
+                                });
+                            } else {
+                                // eslint-disable-next-line no-await-in-loop
+                                const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, constraintReadTs);
+                                if (existing !== null) {
+                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
+                                }
+                                stagedOverlay.set(u.newKey, {
+                                    type: 'put',
+                                    schemaName: this.schema,
+                                    tableName: this.tableName,
+                                    encodedPk: u.newEncodedPk,
+                                    row: u.newRow,
+                                    baseRow: null,
+                                    baseTxId: null,
+                                    isNew: true
+                                });
+                            }
+                        }
+                    }
+
+                    // Phase 3: validate secondary UNIQUE constraints against committed state + staged overlay
+                    const overlayExcludedPKs = new Set();
+                    const overlayLiveRows = [];
+                    for (const entry of stagedOverlay.values()) {
+                        if (entry.schemaName === this.schema && entry.tableName === this.tableName) {
+                            if (!entry.isNew) {
+                                overlayExcludedPKs.add(entry.encodedPk);
+                            }
+                            if (entry.type === 'put') {
+                                overlayLiveRows.push({ encodedPk: entry.encodedPk, row: entry.row });
+                            }
+                        }
+                    }
+
+                    for (const u of plannedUpdates) {
+                        const otherLiveRows = overlayLiveRows.filter(r => r.encodedPk !== u.newEncodedPk);
+                        // eslint-disable-next-line no-await-in-loop
+                        const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(
+                            u.newRow,
+                            table,
+                            this.tableName,
+                            u.newEncodedPk,
+                            this.schema,
+                            { readTs: constraintReadTs, overlayExcludedPKs, overlayAddedRows: otherLiveRows }
+                        );
+                        if (uniqueViolation.violated) {
+                            throw new ValidationError(
+                                `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
+                                '23505'
+                            );
+                        }
+                    }
+
+                    tx.writeOverlay = stagedOverlay;
+                } catch (err) {
+                    handleUpdateTransactionError(ctx.session);
+                    throw err;
+                }
+            } else {
+                // Autocommit mode: validate OCC + constraints, allocate commitTs, apply durably, publish commitTs
+                await ctx.commitMutex.runExclusive(async () => {
+                    const vacatedOldKeys = new Set(plannedUpdates.map(u => u.key));
+                    const vacatedOldPks = new Set(plannedUpdates.map(u => u.encodedPk));
+                    const usedNewKeys = new Set();
+
+                    for (const u of plannedUpdates) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const latest = await ctx.lsm.getVersionedWithMeta(u.key, Infinity);
+                        if (
+                            latest === null ||
+                            latest.txId !== u.baseTxId ||
+                            (u.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(u.row)))
+                        ) {
+                            throw new ValidationError(
+                                'Serialization Error: could not serialize access due to concurrent update',
+                                '40001'
+                            );
+                        }
+                    }
+
+                    for (const u of plannedUpdates) {
+                        if (usedNewKeys.has(u.newKey)) {
                             throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
                         }
-                        if (target && target.type === 'del') {
-                            // Reusing a key deleted earlier in this transaction preserves the original
-                            // committed baseRow/baseTxId for commit-time OCC and index updates.
-                            stagedOverlay.set(u.newKey, {
-                                type: 'put',
-                                schemaName: this.schema,
-                                tableName: this.tableName,
-                                encodedPk: u.newEncodedPk,
-                                row: u.newRow,
-                                baseRow: target.baseRow,
-                                baseTxId: target.baseTxId,
-                                isNew: false
-                            });
-                        } else {
+                        if (u.newKey !== u.key && !vacatedOldKeys.has(u.newKey)) {
                             // eslint-disable-next-line no-await-in-loop
-                            const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, readTs);
+                            const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, Infinity);
                             if (existing !== null) {
                                 throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
                             }
-                            stagedOverlay.set(u.newKey, {
-                                type: 'put',
-                                schemaName: this.schema,
-                                tableName: this.tableName,
-                                encodedPk: u.newEncodedPk,
-                                row: u.newRow,
-                                baseRow: null,
-                                baseTxId: null,
-                                isNew: true
-                            });
                         }
+                        usedNewKeys.add(u.newKey);
                     }
-                }
 
-                // Phase 3: validate secondary UNIQUE constraints against snapshot + staged overlay
-                const overlayExcludedPKs = new Set();
-                const overlayLiveRows = [];
-                for (const entry of stagedOverlay.values()) {
-                    if (entry.schemaName === this.schema && entry.tableName === this.tableName) {
-                        if (!entry.isNew) {
-                            overlayExcludedPKs.add(entry.encodedPk);
-                        }
-                        if (entry.type === 'put') {
-                            overlayLiveRows.push({ encodedPk: entry.encodedPk, row: entry.row });
-                        }
-                    }
-                }
-
-                for (const u of plannedUpdates) {
-                    const otherLiveRows = overlayLiveRows.filter(r => r.encodedPk !== u.newEncodedPk);
-                    // eslint-disable-next-line no-await-in-loop
-                    const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(
-                        u.newRow,
-                        table,
-                        this.tableName,
-                        u.newEncodedPk,
-                        this.schema,
-                        { readTs, overlayExcludedPKs, overlayAddedRows: otherLiveRows }
-                    );
-                    if (uniqueViolation.violated) {
-                        throw new ValidationError(
-                            `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                            '23505'
+                    const allNewRows = plannedUpdates.map(u => ({ encodedPk: u.newEncodedPk, row: u.newRow }));
+                    for (const u of plannedUpdates) {
+                        const otherNewRows = allNewRows.filter(r => r.encodedPk !== u.newEncodedPk);
+                        // eslint-disable-next-line no-await-in-loop
+                        const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(
+                            u.newRow,
+                            table,
+                            this.tableName,
+                            u.newEncodedPk,
+                            this.schema,
+                            { readTs: Infinity, overlayExcludedPKs: vacatedOldPks, overlayAddedRows: otherNewRows }
                         );
+                        if (uniqueViolation.violated) {
+                            throw new ValidationError(
+                                `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
+                                '23505'
+                            );
+                        }
                     }
-                }
 
-                ctx.session.transaction.writeOverlay = stagedOverlay;
-            } catch (err) {
-                handleUpdateTransactionError(ctx.session);
-                throw err;
-            }
+                    const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
+                    const primaryDeletes = [];
+                    const primaryPuts = [];
+                    const indexDeletes = new Map();
+                    const indexPuts = new Map();
 
-            for (const u of plannedUpdates) {
-                yield u.yieldedRow;
-            }
-            return;
-        }
+                    for (const u of plannedUpdates) {
+                        if (u.newKey !== u.key) {
+                            if (commitTs !== null) {
+                                primaryDeletes.push({
+                                    type: 'put',
+                                    key: encodeVersionedKey(u.key, commitTs),
+                                    value: MVCC_TOMBSTONE
+                                });
+                            } else {
+                                primaryDeletes.push({ type: 'del', key: u.key });
+                            }
+                        }
 
-        // Autocommit mode: validate OCC + constraints, allocate commitTs, apply durably, publish commitTs
-        await ctx.commitMutex.runExclusive(async () => {
-            const vacatedOldKeys = new Set(plannedUpdates.map(u => u.key));
-            const vacatedOldPks = new Set(plannedUpdates.map(u => u.encodedPk));
-            const usedNewKeys = new Set();
-
-            for (const u of plannedUpdates) {
-                // eslint-disable-next-line no-await-in-loop
-                const latest = await ctx.lsm.getVersionedWithMeta(u.key, Infinity);
-                if (
-                    latest === null ||
-                    latest.txId !== u.baseTxId ||
-                    (u.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(u.row)))
-                ) {
-                    throw new ValidationError(
-                        'Serialization Error: could not serialize access due to concurrent update',
-                        '40001'
-                    );
-                }
-            }
-
-            for (const u of plannedUpdates) {
-                if (usedNewKeys.has(u.newKey)) {
-                    throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
-                }
-                if (u.newKey !== u.key && !vacatedOldKeys.has(u.newKey)) {
-                    // eslint-disable-next-line no-await-in-loop
-                    const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, Infinity);
-                    if (existing !== null) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
-                    }
-                }
-                usedNewKeys.add(u.newKey);
-            }
-
-            const allNewRows = plannedUpdates.map(u => ({ encodedPk: u.newEncodedPk, row: u.newRow }));
-            for (const u of plannedUpdates) {
-                const otherNewRows = allNewRows.filter(r => r.encodedPk !== u.newEncodedPk);
-                // eslint-disable-next-line no-await-in-loop
-                const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(
-                    u.newRow,
-                    table,
-                    this.tableName,
-                    u.newEncodedPk,
-                    this.schema,
-                    { readTs: Infinity, overlayExcludedPKs: vacatedOldPks, overlayAddedRows: otherNewRows }
-                );
-                if (uniqueViolation.violated) {
-                    throw new ValidationError(
-                        `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                        '23505'
-                    );
-                }
-            }
-
-            const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
-            const primaryDeletes = [];
-            const primaryPuts = [];
-            const indexDeletes = new Map();
-            const indexPuts = new Map();
-
-            for (const u of plannedUpdates) {
-                if (u.newKey !== u.key) {
-                    if (commitTs !== null) {
-                        primaryDeletes.push({
+                        primaryPuts.push({
                             type: 'put',
-                            key: encodeVersionedKey(u.key, commitTs),
-                            value: MVCC_TOMBSTONE
+                            key: commitTs !== null ? encodeVersionedKey(u.newKey, commitTs) : u.newKey,
+                            value: toStorageRow(u.newRow)
                         });
-                    } else {
-                        primaryDeletes.push({ type: 'del', key: u.key });
-                    }
-                }
 
-                primaryPuts.push({
-                    type: 'put',
-                    key: commitTs !== null ? encodeVersionedKey(u.newKey, commitTs) : u.newKey,
-                    value: toStorageRow(u.newRow)
+                        const idxEntries = ctx.indexManager.buildUpdateEntriesGrouped(
+                            u.row, u.newRow, u.encodedPk, u.newEncodedPk, table, this.tableName, this.schema, commitTs
+                        );
+                        for (const [indexName, entries] of idxEntries) {
+                            for (const entry of entries) {
+                                const isDel = entry.type === 'del' || entry.value?._mvccDel === true;
+                                const bucket = isDel ? indexDeletes : indexPuts;
+                                if (!bucket.has(indexName)) bucket.set(indexName, []);
+                                bucket.get(indexName).push(entry);
+                            }
+                        }
+                    }
+
+                    // Place tombstones before puts so simultaneous key swaps overwrite tombstones cleanly
+                    const lsmBatches = new Map();
+                    lsmBatches.set('primary', [...primaryDeletes, ...primaryPuts]);
+                    const allIndexNames = new Set([...indexDeletes.keys(), ...indexPuts.keys()]);
+                    for (const indexName of allIndexNames) {
+                        const merged = [
+                            ...(indexDeletes.get(indexName) || []),
+                            ...(indexPuts.get(indexName) || [])
+                        ];
+                        if (merged.length > 0) {
+                            lsmBatches.set(indexName, merged);
+                        }
+                    }
+
+                    await ctx.unifiedWal.multiLSMBatch(lsmBatches);
+                    if (ctx.txManager && commitTs !== null) {
+                        ctx.txManager.publishCommitTs(commitTs);
+                    }
                 });
-
-                const idxEntries = ctx.indexManager.buildUpdateEntriesGrouped(
-                    u.row, u.newRow, u.encodedPk, u.newEncodedPk, table, this.tableName, this.schema, commitTs
-                );
-                for (const [indexName, entries] of idxEntries) {
-                    for (const entry of entries) {
-                        const isDel = entry.type === 'del' || entry.value?._mvccDel === true;
-                        const bucket = isDel ? indexDeletes : indexPuts;
-                        if (!bucket.has(indexName)) bucket.set(indexName, []);
-                        bucket.get(indexName).push(entry);
-                    }
-                }
             }
-
-            // Place tombstones before puts so simultaneous key swaps overwrite tombstones cleanly
-            const lsmBatches = new Map();
-            lsmBatches.set('primary', [...primaryDeletes, ...primaryPuts]);
-            const allIndexNames = new Set([...indexDeletes.keys(), ...indexPuts.keys()]);
-            for (const indexName of allIndexNames) {
-                const merged = [
-                    ...(indexDeletes.get(indexName) || []),
-                    ...(indexPuts.get(indexName) || [])
-                ];
-                if (merged.length > 0) {
-                    lsmBatches.set(indexName, merged);
-                }
+        } finally {
+            // Release ephemeral autocommit locks strictly AFTER commitMutex has published commitTs
+            if (isAutocommit && lockTxId !== null && ctx.lockManager) {
+                ctx.lockManager.releaseAll(lockTxId);
             }
-
-            await ctx.unifiedWal.multiLSMBatch(lsmBatches);
-            if (ctx.txManager && commitTs !== null) {
-                ctx.txManager.publishCommitTs(commitTs);
-            }
-        });
+        }
 
         for (const u of plannedUpdates) {
             yield u.yieldedRow;

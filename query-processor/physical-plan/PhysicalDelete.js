@@ -1,14 +1,67 @@
+import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
+import { fromStorageRow, toStorageRow } from '../../execution-engine/ValueUtils.js';
+import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
-import { toStorageRow } from '../../execution-engine/ValueUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
+/**
+ * Replaces the target table's row within a single-table or joined `rowData` container.
+ * @param {Array|Object} rowData - Original row container
+ * @param {Array} replacementRow - Refreshed target row
+ * @param {string} qualifiedKey - `{schema}.{table}` key
+ * @param {string} tableName - Unqualified table name
+ * @param {string|null|undefined} targetAlias - Optional target table alias
+ * @returns {Array|Object}
+ */
+function replaceTargetRow(rowData, replacementRow, qualifiedKey, tableName, targetAlias) {
+    if (!Array.isArray(rowData) && typeof rowData === 'object' && rowData !== null) {
+        const cloned = { ...rowData };
+        if (Object.hasOwn(rowData, qualifiedKey)) cloned[qualifiedKey] = replacementRow;
+        if (Object.hasOwn(rowData, tableName)) cloned[tableName] = replacementRow;
+        if (targetAlias && Object.hasOwn(rowData, targetAlias)) cloned[targetAlias] = replacementRow;
+        return cloned;
+    }
+    return replacementRow;
+}
+
 export class PhysicalDelete extends PhysicalNode {
-    constructor(input, tableName, returning, schema = 'public') {
+    /**
+     * @param {PhysicalNode} input - Child operator supplying candidate rows
+     * @param {string} tableName - Target table name
+     * @param {Array<Object>|null} returning - Optional RETURNING list
+     * @param {string} [schema='public'] - Target schema name
+     * @param {Object|null} [filterPredicate=null] - Original bound WHERE expression for EvalPlanQual
+     */
+    constructor(input, tableName, returning, schema = 'public', filterPredicate = null) {
         super('PhysicalDelete', [input]);
         this.tableName = tableName;
         this.returning = returning;
         this.schema = schema ?? 'public';
+        this.filterPredicate = filterPredicate;
+    }
+
+    /**
+     * Re-evaluates the original WHERE predicate against an EvalPlanQual-refreshed row.
+     * @param {Array|Object} evalRow - Refreshed row data
+     * @param {Object} ctx - Execution context
+     * @returns {Promise<boolean>}
+     * @private
+     */
+    async _matchesWhere(evalRow, ctx) {
+        if (!this.filterPredicate) {
+            return true;
+        }
+        const matched = ctx.subqueryExecutor
+            ? await evaluateExpressionAsync(
+                ctx.tables, this.filterPredicate, evalRow, ctx.columns, ctx.selectExpressions,
+                ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
+            )
+            : evaluateExpression(
+                ctx.tables, this.filterPredicate, evalRow, ctx.columns, ctx.selectExpressions,
+                ctx.fromClause, false, ctx.session, ctx.params
+            );
+        return Boolean(matched);
     }
 
     async *execute(ctx) {
@@ -16,8 +69,9 @@ export class PhysicalDelete extends PhysicalNode {
         const qualifiedKey = `${this.schema}.${this.tableName}`;
         const targetAlias = ctx.fromClause?.left?.alias;
 
-        // Collect all matched deletes before mutating writeOverlay or storage
-        const plannedDeletes = [];
+        // Collect all matched deletes before locking or mutating storage and sort keys
+        // deterministically to prevent deadlocks across concurrent multi-row deletes.
+        const candidates = [];
         const seenKeys = new Set();
 
         for await (const rowData of this.children[0].execute(ctx)) {
@@ -28,107 +82,191 @@ export class PhysicalDelete extends PhysicalNode {
             }
             seenKeys.add(key);
 
-            const encodedPk = key.split(':').slice(2).join(':');
-            const baseTxId = row._meta.txId ?? null;
-            plannedDeletes.push({ key, row, encodedPk, baseTxId, yieldedRow: rowData });
+            candidates.push({
+                key,
+                row,
+                rowData,
+                encodedPk: key.split(':').slice(2).join(':'),
+                scannedTxId: row._meta.txId ?? null
+            });
         }
 
-        if (plannedDeletes.length === 0) {
+        if (candidates.length === 0) {
             return;
         }
 
-        if (ctx.session && ctx.session.transaction) {
-            const writeOverlay = ctx.session.transaction.writeOverlay;
+        candidates.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
 
-            for (const del of plannedDeletes) {
-                const prev = writeOverlay.get(del.key);
-                if (prev && prev.isNew) {
-                    // Row was created in this same transaction — deleting it is a net no-op
-                    writeOverlay.delete(del.key);
-                } else if (prev) {
-                    // Preserve original committed baseRow/baseTxId from earlier UPDATE in this tx
-                    writeOverlay.set(del.key, {
-                        type: 'del',
-                        schemaName: this.schema,
-                        tableName: this.tableName,
-                        encodedPk: del.encodedPk,
-                        row: null,
-                        baseRow: prev.baseRow,
-                        baseTxId: prev.baseTxId,
-                        isNew: false
-                    });
-                } else {
-                    writeOverlay.set(del.key, {
-                        type: 'del',
-                        schemaName: this.schema,
-                        tableName: this.tableName,
-                        encodedPk: del.encodedPk,
-                        row: null,
-                        baseRow: del.row,
-                        baseTxId: del.baseTxId,
-                        isNew: false
-                    });
+        const tx = ctx.session?.transaction || null;
+        const isAutocommit = !tx;
+        const lockTxId = tx
+            ? tx.txId
+            : (ctx.lockManager && ctx.txManager ? ctx.txManager.allocateEphemeralTxId() : null);
+        const isolationLevel = tx ? (tx.isolationLevel || 'read committed') : 'read committed';
+        const isSnapshotIsolation = isolationLevel === 'repeatable read' || isolationLevel === 'serializable';
+        const timeoutMs = parseLockTimeoutMs(ctx.gucs?.getOrNull('lock_timeout'));
+        const readTs = ctx.readTs ?? Infinity;
+        const plannedDeletes = [];
+
+        try {
+            for (const candidate of candidates) {
+                const { key, row, rowData, encodedPk, scannedTxId } = candidate;
+                const alreadyHeld = (ctx.lockManager && lockTxId !== null)
+                    ? ctx.lockManager.hasLock(lockTxId, key)
+                    : false;
+
+                if (ctx.lockManager && lockTxId !== null) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.lockManager.acquire(lockTxId, key, 'EXCLUSIVE', { timeoutMs });
                 }
+
+                let effectiveRow = row;
+                let effectiveRowData = rowData;
+                let effectiveBaseTxId = scannedTxId;
+
+                if (!tx?.writeOverlay?.has(key)) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const latest = await ctx.lsm.getVersionedWithMeta(key, Infinity);
+                    const concurrentlyModified =
+                        latest === null ||
+                        latest.txId > readTs ||
+                        latest.txId !== scannedTxId;
+
+                    if (concurrentlyModified) {
+                        if (isSnapshotIsolation) {
+                            throw new ValidationError(
+                                'could not serialize access due to concurrent update',
+                                '40001'
+                            );
+                        }
+                        if (latest === null) {
+                            if (!alreadyHeld && ctx.lockManager && lockTxId !== null) {
+                                ctx.lockManager.releaseKey(lockTxId, key);
+                            }
+                            continue;
+                        }
+
+                        effectiveRow = fromStorageRow(latest.value);
+                        effectiveRow._meta = { key, txId: latest.txId };
+                        effectiveBaseTxId = latest.txId;
+                        effectiveRowData = replaceTargetRow(rowData, effectiveRow, qualifiedKey, this.tableName, targetAlias);
+
+                        // eslint-disable-next-line no-await-in-loop
+                        if (!(await this._matchesWhere(effectiveRowData, ctx))) {
+                            if (!alreadyHeld && ctx.lockManager && lockTxId !== null) {
+                                ctx.lockManager.releaseKey(lockTxId, key);
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                plannedDeletes.push({
+                    key,
+                    row: effectiveRow,
+                    encodedPk,
+                    baseTxId: effectiveBaseTxId,
+                    yieldedRow: effectiveRowData
+                });
             }
 
-            for (const del of plannedDeletes) {
-                yield del.yieldedRow;
+            if (plannedDeletes.length === 0) {
+                return;
             }
-            return;
+
+            if (tx) {
+                const writeOverlay = tx.writeOverlay;
+
+                for (const del of plannedDeletes) {
+                    const prev = writeOverlay.get(del.key);
+                    if (prev && prev.isNew) {
+                        // Row was created in this same transaction — deleting it is a net no-op
+                        writeOverlay.delete(del.key);
+                    } else if (prev) {
+                        // Preserve original committed baseRow/baseTxId from earlier UPDATE in this tx
+                        writeOverlay.set(del.key, {
+                            type: 'del',
+                            schemaName: this.schema,
+                            tableName: this.tableName,
+                            encodedPk: del.encodedPk,
+                            row: null,
+                            baseRow: prev.baseRow,
+                            baseTxId: prev.baseTxId,
+                            isNew: false
+                        });
+                    } else {
+                        writeOverlay.set(del.key, {
+                            type: 'del',
+                            schemaName: this.schema,
+                            tableName: this.tableName,
+                            encodedPk: del.encodedPk,
+                            row: null,
+                            baseRow: del.row,
+                            baseTxId: del.baseTxId,
+                            isNew: false
+                        });
+                    }
+                }
+            } else {
+                // Autocommit mode: validate OCC, allocate commitTs, write MVCC tombstones, publish commitTs
+                await ctx.commitMutex.runExclusive(async () => {
+                    for (const del of plannedDeletes) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const latest = await ctx.lsm.getVersionedWithMeta(del.key, Infinity);
+                        if (
+                            latest === null ||
+                            latest.txId !== del.baseTxId ||
+                            (del.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(del.row)))
+                        ) {
+                            throw new ValidationError(
+                                'Serialization Error: could not serialize access due to concurrent update',
+                                '40001'
+                            );
+                        }
+                    }
+
+                    const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
+                    const primaryEntries = [];
+                    const allIndexEntries = new Map();
+
+                    for (const del of plannedDeletes) {
+                        const indexEntries = ctx.indexManager.buildDeleteEntriesGrouped(
+                            del.row, del.encodedPk, table, this.tableName, this.schema, commitTs
+                        );
+                        for (const [indexName, entries] of indexEntries) {
+                            if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
+                            allIndexEntries.get(indexName).push(...entries);
+                        }
+
+                        if (commitTs !== null) {
+                            primaryEntries.push({
+                                type: 'put',
+                                key: encodeVersionedKey(del.key, commitTs),
+                                value: MVCC_TOMBSTONE
+                            });
+                        } else {
+                            primaryEntries.push({ type: 'del', key: del.key });
+                        }
+                    }
+
+                    const lsmBatches = new Map();
+                    lsmBatches.set('primary', primaryEntries);
+                    for (const [indexName, entries] of allIndexEntries) {
+                        lsmBatches.set(indexName, entries);
+                    }
+                    await ctx.unifiedWal.multiLSMBatch(lsmBatches);
+                    if (ctx.txManager && commitTs !== null) {
+                        ctx.txManager.publishCommitTs(commitTs);
+                    }
+                    ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
+                });
+            }
+        } finally {
+            // Release ephemeral autocommit locks strictly AFTER commitMutex has published commitTs
+            if (isAutocommit && lockTxId !== null && ctx.lockManager) {
+                ctx.lockManager.releaseAll(lockTxId);
+            }
         }
-
-        // Autocommit mode: validate OCC, allocate commitTs, write MVCC tombstones, publish commitTs
-        await ctx.commitMutex.runExclusive(async () => {
-            for (const del of plannedDeletes) {
-                // eslint-disable-next-line no-await-in-loop
-                const latest = await ctx.lsm.getVersionedWithMeta(del.key, Infinity);
-                if (
-                    latest === null ||
-                    latest.txId !== del.baseTxId ||
-                    (del.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(del.row)))
-                ) {
-                    throw new ValidationError(
-                        'Serialization Error: could not serialize access due to concurrent update',
-                        '40001'
-                    );
-                }
-            }
-
-            const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
-            const primaryEntries = [];
-            const allIndexEntries = new Map();
-
-            for (const del of plannedDeletes) {
-                const indexEntries = ctx.indexManager.buildDeleteEntriesGrouped(
-                    del.row, del.encodedPk, table, this.tableName, this.schema, commitTs
-                );
-                for (const [indexName, entries] of indexEntries) {
-                    if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
-                    allIndexEntries.get(indexName).push(...entries);
-                }
-
-                if (commitTs !== null) {
-                    primaryEntries.push({
-                        type: 'put',
-                        key: encodeVersionedKey(del.key, commitTs),
-                        value: MVCC_TOMBSTONE
-                    });
-                } else {
-                    primaryEntries.push({ type: 'del', key: del.key });
-                }
-            }
-
-            const lsmBatches = new Map();
-            lsmBatches.set('primary', primaryEntries);
-            for (const [indexName, entries] of allIndexEntries) {
-                lsmBatches.set(indexName, entries);
-            }
-            await ctx.unifiedWal.multiLSMBatch(lsmBatches);
-            if (ctx.txManager && commitTs !== null) {
-                ctx.txManager.publishCommitTs(commitTs);
-            }
-            ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
-        });
 
         for (const del of plannedDeletes) {
             yield del.yieldedRow;
