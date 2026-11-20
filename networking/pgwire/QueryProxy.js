@@ -15,25 +15,29 @@ const SQLSTATE_PATTERNS = [
     { pattern: /could not obtain lock|canceling statement due to lock timeout/i, code: '55P03' },
     { pattern: /Serialization Error:|could not serialize access/i, code: '40001' },
     { pattern: /Duplicate key value violates unique constraint|Cannot create unique index:\s*duplicate values/i, code: '23505' },
-    { pattern: /NULL value not allowed|Missing value for NOT NULL/i, code: '23502' },
-    { pattern: /Table .+ (?:doesn't|does not) exist|Unknown table:/i, code: '42P01' },
-    { pattern: /Table .+ already exists/i, code: '42P07' },
+    { pattern: /violates foreign key constraint/i, code: '23503' },
+    { pattern: /NULL value not allowed|Missing value for NOT NULL|violates not-null constraint/i, code: '23502' },
+    { pattern: /there is no unique constraint matching given keys|there is no primary key for referenced table|number of referencing and referenced columns for foreign key/i, code: '42830' },
+    { pattern: /Multiple primary keys for table/i, code: '42P16' },
+    { pattern: /cannot drop .+ because other objects depend on it|is not empty and cascade is false/i, code: '2BP01' },
+    { pattern: /Table .+ (?:doesn't|does not) exist|Referenced table .+ does not exist|Unknown table:/i, code: '42P01' },
+    { pattern: /Table .+ already exists|Relation .+ already exists/i, code: '42P07' },
     { pattern: /Schema .+ (?:doesn't|does not) exist|No schema has been selected/i, code: '3F000' },
     { pattern: /Schema .+ already exists/i, code: '42P06' },
     { pattern: /Index .+ already exists/i, code: '42P07' },
     { pattern: /Index .+ (?:doesn't|does not) exist/i, code: '42704' },
-    { pattern: /Column .+ (?:does not|doesn't) exist|Unknown column:|Column .+ not found/i, code: '42703' },
+    { pattern: /Column .+ (?:does not|doesn't) exist|Column .+ named in key does not exist|Unknown column:|Column .+ not found/i, code: '42703' },
     { pattern: /Column reference .+ is ambiguous|ORDER BY .+ is ambiguous/i, code: '42702' },
     { pattern: /Database .+ (?:doesn't|does not) exist/i, code: '3D000' },
     { pattern: /Database .+ already exists/i, code: '42P04' },
     { pattern: /there is no parameter \$\d+/i, code: '42P02' },
     { pattern: /Invalid input syntax for type/i, code: '22P02' },
-    { pattern: /invalid value for parameter/i, code: '22023' },
+    { pattern: /invalid value for parameter|precision for type float must be between 1 and 53/i, code: '22023' },
     { pattern: /unrecognized configuration parameter/i, code: '42704' },
     { pattern: /division by zero/i, code: '22012' },
     { pattern: /current transaction is aborted/i, code: '25P02' },
     { pattern: /inside a transaction|Transaction already in progress/i, code: '25001' },
-    { pattern: /^(?:Parse(?:r)?|Lexer) error:|Unterminated string literal|Unknown keyword:/i, code: '42601' }
+    { pattern: /^(?:Parse(?:r)?|Lexer) error:|Unterminated string literal|Unterminated block comment|Unknown keyword:/i, code: '42601' }
 ];
 
 /**
@@ -187,6 +191,15 @@ export class QueryProxy {
             throw parseErr;
         }
 
+        if (!ast) {
+            return {
+                isEmpty: true,
+                paramOids: [],
+                inferredParamTypes: [],
+                resultFields: null
+            };
+        }
+
         const clientParamTypes = clientParamOids.map(oid => oidToInternalType(oid));
         const { inferredParamTypes, resultColumns } = describeSql(ast, session, clientParamTypes);
 
@@ -281,6 +294,10 @@ export class QueryProxy {
                     parseErr.sqlState = '42601';
                 }
                 throw parseErr;
+            }
+
+            if (!ast) {
+                return callback(null, []);
             }
 
             const params = options?.params ?? null;

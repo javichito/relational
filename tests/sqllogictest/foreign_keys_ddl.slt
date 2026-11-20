@@ -1,0 +1,462 @@
+# Foreign Key Constraints, Table-Level CONSTRAINT Clauses, FLOAT Aliases, and SQL Comments
+
+# ============================================================================
+# 1. SQL Comments (-- single-line and /* ... */ block comments, including nested)
+# ============================================================================
+
+statement ok
+-- Single-line comment before statement
+DROP TABLE IF EXISTS fk_child
+
+statement ok
+/* Block comment before statement */ DROP TABLE IF EXISTS fk_parent /* trailing block comment */
+
+statement ok
+/* Outer comment /* nested inner comment */ still outer */
+CREATE TABLE fk_parent (
+    id INTEGER PRIMARY KEY, -- inline comment after column
+    name VARCHAR(64) NOT NULL /* inline block comment */
+)
+
+statement ok
+INSERT INTO fk_parent VALUES (1, 'Alice--not-a-comment'), (2, 'Bob/*also-literal*/')
+
+query IT
+SELECT -- select list comment
+    id, /* mid-query comment */ name
+FROM fk_parent
+WHERE id > 0 -- trailing comment
+ORDER BY id
+----
+1	Alice--not-a-comment
+2	Bob/*also-literal*/
+
+statement ok
+DROP TABLE fk_parent
+
+# ============================================================================
+# 2. Floating-Point Type Aliases (FLOAT, FLOAT(p), FLOAT4, FLOAT8, REAL, DOUBLE, DOUBLE PRECISION)
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS float_aliases_test
+
+statement ok
+CREATE TABLE float_aliases_test (
+    id INTEGER PRIMARY KEY,
+    c_float FLOAT NOT NULL,
+    c_float24 FLOAT(24) NOT NULL,
+    c_float53 FLOAT(53) NOT NULL,
+    c_float4 FLOAT4 NOT NULL,
+    c_float8 FLOAT8 NOT NULL,
+    c_real REAL NOT NULL,
+    c_double DOUBLE NOT NULL,
+    c_double_prec DOUBLE PRECISION NOT NULL
+)
+
+statement ok
+INSERT INTO float_aliases_test VALUES (1, 10.5, 20.25, 30.125, 1.5, 2.5, 3.5, 4.5, 5.5)
+
+query IRRRRRRRR
+SELECT id, c_float, c_float24, c_float53, c_float4, c_float8, c_real, c_double, c_double_prec FROM float_aliases_test
+----
+1	10.5	20.25	30.125	1.5	2.5	3.5	4.5	5.5
+
+query RRRRR
+SELECT CAST('12.75' AS FLOAT), CAST(42 AS FLOAT(53)), '3.5'::FLOAT8, '2.25'::DOUBLE, '1.25'::FLOAT4
+----
+12.75	42	3.5	2.25	1.25
+
+# Invalid FLOAT(p) precision outside 1..53
+statement error
+CREATE TABLE bad_float_low (x FLOAT(0))
+
+statement error
+CREATE TABLE bad_float_high (x FLOAT(54))
+
+statement ok
+DROP TABLE float_aliases_test
+
+# ============================================================================
+# 3. BenchBase SmallBank Exact DDL & All 6 Transaction Profiles
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS checking
+
+statement ok
+DROP TABLE IF EXISTS savings
+
+statement ok
+DROP TABLE IF EXISTS accounts
+
+statement ok
+CREATE TABLE accounts (
+    custid bigint      NOT NULL,
+    name   varchar(64) NOT NULL,
+    CONSTRAINT pk_accounts PRIMARY KEY (custid)
+)
+
+statement ok
+CREATE INDEX idx_accounts_name ON accounts (name)
+
+statement ok
+CREATE TABLE savings (
+    custid bigint NOT NULL,
+    bal    float  NOT NULL,
+    CONSTRAINT pk_savings PRIMARY KEY (custid),
+    FOREIGN KEY (custid) REFERENCES accounts (custid)
+)
+
+statement ok
+CREATE TABLE checking (
+    custid bigint NOT NULL,
+    bal    float  NOT NULL,
+    CONSTRAINT pk_checking PRIMARY KEY (custid),
+    FOREIGN KEY (custid) REFERENCES accounts (custid)
+)
+
+# Introspect constraints on SmallBank tables
+query TTTT
+SHOW CONSTRAINTS FROM accounts
+----
+accounts_name_not_null	accounts	NOT_NULL	name
+pk_accounts	accounts	PRIMARY_KEY	custid
+
+query TTTT
+SHOW CONSTRAINTS FROM savings
+----
+pk_savings	savings	PRIMARY_KEY	custid
+savings_bal_not_null	savings	NOT_NULL	bal
+savings_custid_fkey	savings	FOREIGN_KEY	custid
+
+# Load SmallBank accounts, savings, and checking
+statement ok
+INSERT INTO accounts VALUES (1, 'customer_0001'), (2, 'customer_0002'), (3, 'customer_0003')
+
+statement ok
+INSERT INTO savings VALUES (1, 1000.0), (2, 2000.0), (3, 3000.0)
+
+statement ok
+INSERT INTO checking VALUES (1, 500.0), (2, 750.0), (3, 250.0)
+
+# Foreign key violation when inserting savings/checking for non-existent account
+statement error
+INSERT INTO savings VALUES (999, 100.0)
+
+statement error
+INSERT INTO checking VALUES (999, 100.0)
+
+# Profile 1: Balance (lookup by name, then read savings + checking)
+query IT
+SELECT custid, name FROM accounts WHERE name = 'customer_0001'
+----
+1	customer_0001
+
+query R
+SELECT bal FROM savings WHERE custid = 1
+----
+1000
+
+query R
+SELECT bal FROM checking WHERE custid = 1
+----
+500
+
+# Profile 2: DepositChecking (bal = bal + 150.25)
+statement ok
+BEGIN
+
+statement ok
+UPDATE checking SET bal = bal + 150.25 WHERE custid = 1
+
+statement ok
+COMMIT
+
+query R
+SELECT bal FROM checking WHERE custid = 1
+----
+650.25
+
+# Profile 3: TransactSavings (bal = bal - 200.0)
+statement ok
+BEGIN
+
+statement ok
+UPDATE savings SET bal = bal - 200.0 WHERE custid = 1
+
+statement ok
+COMMIT
+
+query R
+SELECT bal FROM savings WHERE custid = 1
+----
+800
+
+# Profile 4: WriteCheck (check total balance, deduct with overdraft penalty if needed)
+statement ok
+BEGIN
+
+statement ok
+UPDATE checking SET bal = bal - 100.25 WHERE custid = 1
+
+statement ok
+COMMIT
+
+query R
+SELECT bal FROM checking WHERE custid = 1
+----
+550
+
+# Profile 5: SendPayment (transfer 250.0 from checking custid 2 to custid 3)
+statement ok
+BEGIN
+
+statement ok
+UPDATE checking SET bal = bal - 250.0 WHERE custid = 2
+
+statement ok
+UPDATE checking SET bal = bal + 250.0 WHERE custid = 3
+
+statement ok
+COMMIT
+
+query IR
+SELECT custid, bal FROM checking ORDER BY custid
+----
+1	550
+2	500
+3	500
+
+# Profile 6: Amalgamate (zero custid 1 savings=800 and checking=550, credit 1350 to custid 2 checking)
+statement ok
+BEGIN
+
+statement ok
+UPDATE savings SET bal = 0.0 WHERE custid = 1
+
+statement ok
+UPDATE checking SET bal = 0.0 WHERE custid = 1
+
+statement ok
+UPDATE checking SET bal = bal + 1350.0 WHERE custid = 2
+
+statement ok
+COMMIT
+
+query IR
+SELECT custid, bal FROM savings ORDER BY custid
+----
+1	0
+2	2000
+3	3000
+
+query IR
+SELECT custid, bal FROM checking ORDER BY custid
+----
+1	0
+2	1850
+3	500
+
+# Cannot delete an account that still has savings/checking rows (NO ACTION default)
+statement error
+DELETE FROM accounts WHERE custid = 1
+
+# Cannot drop accounts while savings and checking depend on it without CASCADE
+statement error
+DROP TABLE accounts
+
+# Dropping child tables first allows dropping accounts cleanly (SmallBank DDL drop order)
+statement ok
+DROP TABLE IF EXISTS checking
+
+statement ok
+DROP TABLE IF EXISTS savings
+
+statement ok
+DROP TABLE IF EXISTS accounts
+
+# ============================================================================
+# 4. Column-Level REFERENCES, NULL FK Values (MATCH SIMPLE), and Table-Level UNIQUE
+# ============================================================================
+
+statement ok
+CREATE TABLE departments (
+    dept_id INTEGER,
+    code VARCHAR(16) NOT NULL,
+    CONSTRAINT pk_departments PRIMARY KEY (dept_id),
+    CONSTRAINT uq_departments_code UNIQUE (code)
+)
+
+statement ok
+CREATE TABLE employees (
+    emp_id INTEGER PRIMARY KEY,
+    dept_id INTEGER REFERENCES departments (dept_id),
+    dept_code VARCHAR(16) CONSTRAINT fk_emp_code REFERENCES departments (code),
+    email VARCHAR(64) UNIQUE
+)
+
+statement ok
+INSERT INTO departments VALUES (10, 'ENG'), (20, 'SALES')
+
+# Valid child insert matching both PK and UNIQUE parent columns
+statement ok
+INSERT INTO employees VALUES (1, 10, 'ENG', 'alice@corp.test')
+
+# MATCH SIMPLE: NULL in foreign key columns is allowed even without matching parent
+statement ok
+INSERT INTO employees VALUES (2, NULL, NULL, 'bob@corp.test')
+
+# Column-level UNIQUE constraint is enforced
+statement error
+INSERT INTO employees VALUES (3, 10, 'ENG', 'alice@corp.test')
+
+# Table-level UNIQUE constraint on departments(code) is enforced
+statement error
+INSERT INTO departments VALUES (30, 'ENG')
+
+# Invalid FK referencing non-existent dept_id or dept_code fails with 23503
+statement error
+INSERT INTO employees VALUES (4, 99, 'ENG', 'charlie@corp.test')
+
+statement error
+INSERT INTO employees VALUES (5, 10, 'HR', 'dave@corp.test')
+
+# Child UPDATE to valid parent key or NULL succeeds; invalid parent key fails
+statement ok
+UPDATE employees SET dept_id = 20, dept_code = 'SALES' WHERE emp_id = 1
+
+statement error
+UPDATE employees SET dept_id = 999 WHERE emp_id = 1
+
+statement ok
+UPDATE employees SET dept_id = NULL, dept_code = NULL WHERE emp_id = 1
+
+query IITT
+SELECT emp_id, dept_id, dept_code, email FROM employees ORDER BY emp_id
+----
+1	NULL	NULL	alice@corp.test
+2	NULL	NULL	bob@corp.test
+
+statement ok
+DROP TABLE employees
+
+statement ok
+DROP TABLE departments
+
+# ============================================================================
+# 5. Referential Actions: ON DELETE / ON UPDATE CASCADE, SET NULL, RESTRICT
+# ============================================================================
+
+statement ok
+CREATE TABLE orgs (
+    org_id INTEGER PRIMARY KEY,
+    org_name TEXT NOT NULL
+)
+
+statement ok
+CREATE TABLE teams (
+    team_id INTEGER PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    lead_org_id INTEGER,
+    CONSTRAINT fk_teams_org FOREIGN KEY (org_id) REFERENCES orgs (org_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT fk_teams_lead_org FOREIGN KEY (lead_org_id) REFERENCES orgs (org_id) ON DELETE SET NULL ON UPDATE SET NULL
+)
+
+statement ok
+CREATE TABLE members (
+    member_id INTEGER PRIMARY KEY,
+    team_id INTEGER NOT NULL REFERENCES teams (team_id) ON DELETE CASCADE ON UPDATE CASCADE
+)
+
+statement ok
+INSERT INTO orgs VALUES (1, 'Core'), (2, 'Cloud'), (3, 'Labs')
+
+statement ok
+INSERT INTO teams VALUES (100, 1, 2), (200, 2, 3)
+
+statement ok
+INSERT INTO members VALUES (1001, 100), (1002, 100), (2001, 200)
+
+# ON UPDATE CASCADE on orgs(org_id = 1 -> 10) updates teams.org_id to 10
+statement ok
+UPDATE orgs SET org_id = 10 WHERE org_id = 1
+
+query III
+SELECT team_id, org_id, lead_org_id FROM teams ORDER BY team_id
+----
+100	10	2
+200	2	3
+
+# ON UPDATE CASCADE on teams(team_id = 100 -> 150) cascades to members.team_id
+statement ok
+UPDATE teams SET team_id = 150 WHERE team_id = 100
+
+query II
+SELECT member_id, team_id FROM members ORDER BY member_id
+----
+1001	150
+1002	150
+2001	200
+
+# ON UPDATE SET NULL on orgs(org_id = 3 -> 30) sets teams.lead_org_id to NULL
+statement ok
+UPDATE orgs SET org_id = 30 WHERE org_id = 3
+
+query III
+SELECT team_id, org_id, lead_org_id FROM teams ORDER BY team_id
+----
+150	10	2
+200	2	NULL
+
+# Multi-level ON DELETE CASCADE inside a transaction: deleting org_id = 10 deletes team 150 and members 1001, 1002
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM orgs WHERE org_id = 10
+
+query III
+SELECT team_id, org_id, lead_org_id FROM teams ORDER BY team_id
+----
+200	2	NULL
+
+query II
+SELECT member_id, team_id FROM members ORDER BY member_id
+----
+2001	200
+
+statement ok
+ROLLBACK
+
+# After ROLLBACK, org 10, team 150, and members 1001 & 1002 are intact
+query II
+SELECT member_id, team_id FROM members ORDER BY member_id
+----
+1001	150
+1002	150
+2001	200
+
+# Commit the multi-level ON DELETE CASCADE
+statement ok
+DELETE FROM orgs WHERE org_id = 10
+
+query III
+SELECT team_id, org_id, lead_org_id FROM teams ORDER BY team_id
+----
+200	2	NULL
+
+query II
+SELECT member_id, team_id FROM members ORDER BY member_id
+----
+2001	200
+
+# DROP TABLE ... CASCADE removes dependent FK constraints on child tables
+statement ok
+DROP TABLE orgs CASCADE
+
+statement ok
+DROP TABLE members
+
+statement ok
+DROP TABLE teams

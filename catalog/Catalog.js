@@ -210,10 +210,37 @@ export class Catalog {
                 }
                 const columns = edit.columns.map(c => ColumnDescriptor.fromJSON(c));
                 const oid = edit.oid ?? this._allocateOid();
-                const table = new TableDescriptor(edit.name, columns, edit.primaryKey, schemaName, oid);
+                const table = new TableDescriptor(edit.name, columns, edit.primaryKey, schemaName, oid, false, {
+                    primaryKeyConstraintName: edit.primaryKeyConstraintName ?? null,
+                    foreignKeys: edit.foreignKeys ?? []
+                });
                 schema.tables.set(edit.name, table);
                 this._recordOid(oid, 'table', table);
                 this.stats.initTable(`${schemaName}.${edit.name}`);
+                break;
+            }
+            case 'UPDATE_TABLE_CONSTRAINTS': {
+                const schemaName = edit.schema ?? 'public';
+                const schema = this.schemas.get(schemaName);
+                if (schema) {
+                    const table = schema.tables.get(edit.name);
+                    if (table) {
+                        if (edit.foreignKeys !== undefined) {
+                            table.foreignKeys = edit.foreignKeys.map(fk => ({
+                                name: fk.name,
+                                columns: [...fk.columns],
+                                refSchema: fk.refSchema ?? schemaName,
+                                refTable: fk.refTable,
+                                refColumns: [...fk.refColumns],
+                                onDelete: fk.onDelete ?? 'NO ACTION',
+                                onUpdate: fk.onUpdate ?? 'NO ACTION'
+                            }));
+                        }
+                        if (edit.primaryKeyConstraintName !== undefined) {
+                            table.primaryKeyConstraintName = edit.primaryKeyConstraintName;
+                        }
+                    }
+                }
                 break;
             }
             case 'DROP_TABLE': {
@@ -361,7 +388,9 @@ export class Catalog {
                         name: table.name,
                         oid: table.oid,
                         columns: table.columns.map(c => c.toJSON()),
-                        primaryKey: table.primaryKey
+                        primaryKey: table.primaryKey,
+                        ...(table.primaryKeyConstraintName && { primaryKeyConstraintName: table.primaryKeyConstraintName }),
+                        ...(table.foreignKeys.length > 0 && { foreignKeys: table.foreignKeys })
                     });
                 }
             }
@@ -615,9 +644,10 @@ export class Catalog {
      * @param {string} schemaOrName - Schema name or Table name
      * @param {string|Object[]} nameOrColumnDefs - Table name or Column definitions
      * @param {Object[]} [columnDefs] - Column definitions if schema is specified
+     * @param {Object} [options={}] - Optional constraint metadata (primaryKeyConstraintName, foreignKeys)
      * @returns {Promise<TableDescriptor>}
      */
-    async createTable(schemaOrName, nameOrColumnDefs, columnDefs = null) {
+    async createTable(schemaOrName, nameOrColumnDefs, columnDefs = null, options = {}) {
         let schemaName = 'public';
         let name = schemaOrName;
         let cols = nameOrColumnDefs;
@@ -643,6 +673,8 @@ export class Catalog {
         const pkCol = columns.find(c => c.primaryKey);
         const primaryKey = pkCol?.name ?? null;
         const oid = this._allocateOid();
+        const primaryKeyConstraintName = options.primaryKeyConstraintName ?? null;
+        const foreignKeys = Array.isArray(options.foreignKeys) ? options.foreignKeys : [];
 
         const edit = {
             type: 'CREATE_TABLE',
@@ -650,13 +682,37 @@ export class Catalog {
             name,
             oid,
             columns: columns.map(c => c.toJSON()),
-            primaryKey
+            primaryKey,
+            ...(primaryKeyConstraintName && { primaryKeyConstraintName }),
+            ...(foreignKeys.length > 0 && { foreignKeys })
         };
 
         await this._appendEdit(edit);
         this._applyEdit(edit);
 
         return schema.tables.get(name);
+    }
+
+    /**
+     * Persist updated foreign key constraints for an existing table in MANIFEST.
+     * Used when DROP TABLE ... CASCADE removes referencing foreign keys from child tables.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {Array<Object>} foreignKeys - Updated foreign key descriptors
+     */
+    async updateTableForeignKeys(schema, name, foreignKeys) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        const edit = {
+            type: 'UPDATE_TABLE_CONSTRAINTS',
+            schema,
+            name,
+            foreignKeys
+        };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
     }
 
     /**
@@ -915,6 +971,8 @@ export class Catalog {
                 maxLength: c.maxLength
             })),
             primaryKey: table.primaryKey,
+            primaryKeyConstraintName: table.primaryKeyConstraintName,
+            foreignKeys: table.foreignKeys,
             indexes: [...table.indexes.values()].map(i => ({
                 name: i.name,
                 columns: [...i.columns],

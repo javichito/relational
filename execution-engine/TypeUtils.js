@@ -6,7 +6,7 @@
 
 export const NUMERIC_TYPES = new Set([
     'INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'NUMBER',
-    'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION'
+    'NUMERIC', 'DECIMAL', 'REAL', 'DOUBLE PRECISION', 'FLOAT', 'FLOAT4', 'FLOAT8', 'DOUBLE'
 ]);
 
 export const TEMPORAL_TYPES = new Set([

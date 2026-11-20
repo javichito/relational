@@ -1217,14 +1217,19 @@ export default class Parser {
 
         // Normalize type names to uppercase to ensure compatibility with case-preserved identifiers.
         columnType = columnType.toUpperCase();
+        const isFloatWithPrecision = columnType === 'FLOAT';
 
         // Handle compound types: CHARACTER VARYING, DOUBLE PRECISION
         if (columnType === 'CHARACTER' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VARYING') {
             columnType = 'VARCHAR';
             this.eat(TOKEN_TYPES.KEYWORD);
-        } else if (columnType === 'DOUBLE' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRECISION') {
+        } else if (columnType === 'DOUBLE') {
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRECISION') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+            }
             columnType = 'DOUBLE PRECISION';
-            this.eat(TOKEN_TYPES.KEYWORD);
+        } else if (columnType === 'FLOAT') {
+            columnType = 'DOUBLE PRECISION';
         } else if (columnType === 'CHARACTER') {
             columnType = 'CHAR';
         } else if (columnType === 'BPCHAR') {
@@ -1266,37 +1271,57 @@ export default class Parser {
             columnType = 'DOUBLE PRECISION';
         }
 
-        // Handle length/precision specifier: VARCHAR(n), CHAR(n), NUMERIC(p), NUMERIC(p,s)
+        // Handle length/precision specifier: VARCHAR(n), CHAR(n), NUMERIC(p), NUMERIC(p,s), FLOAT(p)
         let maxLength = null;
         let scale = null;
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
-                throw new Error('Parser error: Expected length specifier in type definition');
-            }
-            maxLength = this.currentToken.value;
-            if (typeof maxLength !== 'number' || maxLength <= 0 || !Number.isInteger(maxLength)) {
-                throw new Error('Parser error: Length specifier must be a positive integer');
-            }
-            if (maxLength > MAX_STRING_LENGTH) {
-                throw new Error(`Parser error: Length ${maxLength} exceeds maximum of ${MAX_STRING_LENGTH}`);
-            }
-            this.eat(TOKEN_TYPES.NUMBER);
-
-            // Handle optional scale for NUMERIC/DECIMAL: NUMERIC(precision, scale)
-            if (this.currentToken.type === TOKEN_TYPES.COMMA) {
-                this.eat(TOKEN_TYPES.COMMA);
-                if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
-                    throw new Error('Parser error: Expected scale specifier in type definition');
+            if (isFloatWithPrecision) {
+                if (this.currentToken.type === TOKEN_TYPES.MINUS || this.currentToken.type === TOKEN_TYPES.PLUS) {
+                    this.eat(this.currentToken.type);
+                    const err = new Error('Parser error: precision for type float must be between 1 and 53');
+                    err.sqlState = '22023';
+                    throw err;
                 }
-                scale = this.currentToken.value;
-                if (typeof scale !== 'number' || scale < 0 || !Number.isInteger(scale)) {
-                    throw new Error('Parser error: Scale specifier must be a non-negative integer');
+                if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
+                    throw new Error('Parser error: Expected precision specifier in FLOAT type definition');
+                }
+                const floatPrec = this.currentToken.value;
+                this.eat(TOKEN_TYPES.NUMBER);
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                if (typeof floatPrec !== 'number' || !Number.isInteger(floatPrec) || floatPrec < 1 || floatPrec > 53) {
+                    const err = new Error('Parser error: precision for type float must be between 1 and 53');
+                    err.sqlState = '22023';
+                    throw err;
+                }
+            } else {
+                if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
+                    throw new Error('Parser error: Expected length specifier in type definition');
+                }
+                maxLength = this.currentToken.value;
+                if (typeof maxLength !== 'number' || maxLength <= 0 || !Number.isInteger(maxLength)) {
+                    throw new Error('Parser error: Length specifier must be a positive integer');
+                }
+                if (maxLength > MAX_STRING_LENGTH) {
+                    throw new Error(`Parser error: Length ${maxLength} exceeds maximum of ${MAX_STRING_LENGTH}`);
                 }
                 this.eat(TOKEN_TYPES.NUMBER);
-            }
 
-            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                // Handle optional scale for NUMERIC/DECIMAL: NUMERIC(precision, scale)
+                if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
+                        throw new Error('Parser error: Expected scale specifier in type definition');
+                    }
+                    scale = this.currentToken.value;
+                    if (typeof scale !== 'number' || scale < 0 || !Number.isInteger(scale)) {
+                        throw new Error('Parser error: Scale specifier must be a non-negative integer');
+                    }
+                    this.eat(TOKEN_TYPES.NUMBER);
+                }
+
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            }
         }
 
         // CHAR without length defaults to CHAR(1) per PostgreSQL spec
@@ -1309,6 +1334,114 @@ export default class Parser {
         return result;
     }
 
+    /**
+     * Parses a referential action clause (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`).
+     * @returns {'NO ACTION'|'RESTRICT'|'CASCADE'|'SET NULL'|'SET DEFAULT'}
+     */
+    _parseReferentialAction() {
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NO') {
+            this.eat(TOKEN_TYPES.KEYWORD); // NO
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'ACTION') {
+                throw new Error(`Parser error: Expected 'ACTION' after 'NO', got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // ACTION
+            return 'NO ACTION';
+        }
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RESTRICT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return 'RESTRICT';
+        }
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CASCADE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return 'CASCADE';
+        }
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SET') {
+            this.eat(TOKEN_TYPES.KEYWORD); // SET
+            if (this.currentToken.type === TOKEN_TYPES.NULL) {
+                this.eat(TOKEN_TYPES.NULL);
+                return 'SET NULL';
+            }
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                return 'SET DEFAULT';
+            }
+            throw new Error(`Parser error: Expected 'NULL' or 'DEFAULT' after 'SET', got ${this.currentToken.value}`);
+        }
+        throw new Error(`Parser error: Invalid referential action '${this.currentToken.value}'`);
+    }
+
+    /**
+     * Parses a `REFERENCES ref_table [(ref_col[, ...])] [ON DELETE action] [ON UPDATE action]` clause.
+     * Assumes the `REFERENCES` keyword has already been consumed.
+     * @returns {{ refSchema: string|null, refTable: string, refColumns: string[]|null, onDelete: string, onUpdate: string }}
+     */
+    _parseReferencesClause() {
+        const { schemaName: refSchema, tableName: refTable } = this.parseQualifiedTableName();
+
+        let refColumns = null;
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            refColumns = this._parseParenthesizedColumnList();
+        }
+
+        let onDelete = 'NO ACTION';
+        let onUpdate = 'NO ACTION';
+        let hasOnDelete = false;
+        let hasOnUpdate = false;
+
+        while (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ON') {
+            this.eat(TOKEN_TYPES.KEYWORD); // ON
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
+                if (hasOnDelete) {
+                    throw new Error("Parser error: Duplicate ON DELETE clause in FOREIGN KEY constraint");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // DELETE
+                onDelete = this._parseReferentialAction();
+                hasOnDelete = true;
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
+                if (hasOnUpdate) {
+                    throw new Error("Parser error: Duplicate ON UPDATE clause in FOREIGN KEY constraint");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // UPDATE
+                onUpdate = this._parseReferentialAction();
+                hasOnUpdate = true;
+            } else {
+                throw new Error(`Parser error: Expected 'DELETE' or 'UPDATE' after 'ON', got ${this.currentToken.value}`);
+            }
+        }
+
+        return { refSchema, refTable, refColumns, onDelete, onUpdate };
+    }
+
+    /**
+     * Parses a non-empty parenthesized list of column names: `(col1, col2, ...)`.
+     * @returns {string[]}
+     */
+    _parseParenthesizedColumnList() {
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        const colNames = [];
+        const readColName = () => {
+            if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+                const name = this.currentToken.value;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+                return name;
+            }
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+                const name = this.currentToken.value.toLowerCase();
+                this.eat(TOKEN_TYPES.KEYWORD);
+                return name;
+            }
+            throw new Error(`Parser error: Expected column name, got ${this.currentToken.value}`);
+        };
+
+        colNames.push(readColName());
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            colNames.push(readColName());
+        }
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        return colNames;
+    }
+
     parseCreateTableStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
         const { schemaName, tableName } = this.parseQualifiedTableName();
@@ -1316,22 +1449,33 @@ export default class Parser {
 
         const columns = new Set();
         const expressions = [];
+        const foreignKeys = [];
+        const uniqueConstraints = [];
+        const deferredTablePrimaryKeys = [];
         let primaryKeyColumn = null;
+        let primaryKeyConstraintName = null;
 
-        // Helper to parse a single column definition
+        const validPKTypes = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'];
+
         const parseColumnDef = () => {
             const colName = this.currentToken.value;
             this.eat(TOKEN_TYPES.IDENTIFIER);
             const typeInfo = this.parseColumnType();
 
-            // Parse constraints in any order: NOT NULL, PRIMARY KEY can appear in either sequence
             let isPrimaryKey = false;
             let isNotNull = false;
+            let isUnique = false;
 
-            while (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
-                if (this.currentToken.value === 'NOT') {
+            while (this.currentToken.type === TOKEN_TYPES.KEYWORD || this.currentToken.type === TOKEN_TYPES.NULL) {
+                let constraintName = null;
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
+                    this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINT
+                    constraintName = this.currentToken.value;
+                    this.eat(TOKEN_TYPES.IDENTIFIER);
+                }
+
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
                     this.eat(TOKEN_TYPES.KEYWORD); // NOT
-                    // NULL is tokenized as TOKEN_TYPES.NULL, not KEYWORD
                     if (this.currentToken.type !== TOKEN_TYPES.NULL) {
                         throw new Error("Parser error: Expected 'NULL' after 'NOT'");
                     }
@@ -1340,7 +1484,9 @@ export default class Parser {
                         throw new Error('Parser error: Duplicate NOT NULL constraint');
                     }
                     isNotNull = true;
-                } else if (this.currentToken.value === 'PRIMARY') {
+                } else if (this.currentToken.type === TOKEN_TYPES.NULL) {
+                    this.eat(TOKEN_TYPES.NULL); // NULL (explicitly nullable)
+                } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
                     this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
                     if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
                         throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
@@ -1348,17 +1494,47 @@ export default class Parser {
                     this.eat(TOKEN_TYPES.KEYWORD); // KEY
                     isPrimaryKey = true;
 
-                    // Only integer and character types can be primary keys
-                    const validPKTypes = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'];
                     if (!validPKTypes.includes(typeInfo.dataType)) {
                         throw new Error(`Parser error: Data type ${typeInfo.dataType} cannot be used as a primary key`);
                     }
 
                     if (primaryKeyColumn !== null) {
-                        throw new Error('Parser error: Multiple primary keys are not allowed');
+                        const err = new Error(`Multiple primary keys for table "${tableName}" are not allowed`);
+                        err.sqlState = '42P16';
+                        throw err;
                     }
                     primaryKeyColumn = colName;
+                    if (constraintName) {
+                        primaryKeyConstraintName = constraintName;
+                    }
+                } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UNIQUE') {
+                    this.eat(TOKEN_TYPES.KEYWORD); // UNIQUE
+                    isUnique = true;
+                    uniqueConstraints.push({
+                        name: constraintName || `${tableName}_${colName}_key`,
+                        columns: [colName]
+                    });
+                } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'REFERENCES') {
+                    this.eat(TOKEN_TYPES.KEYWORD); // REFERENCES
+                    const refInfo = this._parseReferencesClause();
+                    if (refInfo.refColumns && refInfo.refColumns.length !== 1) {
+                        const err = new Error('foreign key constraint cannot have multiple referenced columns for a single column');
+                        err.sqlState = '42830';
+                        throw err;
+                    }
+                    foreignKeys.push({
+                        name: constraintName || `${tableName}_${colName}_fkey`,
+                        columns: [colName],
+                        refSchema: refInfo.refSchema,
+                        refTable: refInfo.refTable,
+                        refColumns: refInfo.refColumns,
+                        onDelete: refInfo.onDelete,
+                        onUpdate: refInfo.onUpdate
+                    });
                 } else {
+                    if (constraintName !== null) {
+                        throw new Error(`Parser error: Unexpected token '${this.currentToken.value}' after CONSTRAINT ${constraintName}`);
+                    }
                     break;
                 }
             }
@@ -1374,17 +1550,90 @@ export default class Parser {
                 dataType: typeInfo.dataType,
                 ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
                 ...(isPrimaryKey && { primaryKey: true }),
-                ...(isNotNull && { notNull: true })
+                ...(isNotNull && { notNull: true }),
+                ...(isUnique && { unique: true })
             });
         };
 
-        // Parse first column
-        parseColumnDef();
+        const parseTableConstraint = () => {
+            let constraintName = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINT
+                constraintName = this.currentToken.value;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+            }
 
-        // Parse remaining columns
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
+                this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                    throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // KEY
+                const keyCols = this._parseParenthesizedColumnList();
+                deferredTablePrimaryKeys.push({ constraintName, columns: keyCols });
+                return;
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UNIQUE') {
+                this.eat(TOKEN_TYPES.KEYWORD); // UNIQUE
+                const uniqCols = this._parseParenthesizedColumnList();
+                uniqueConstraints.push({
+                    name: constraintName || `${tableName}_${uniqCols.join('_')}_key`,
+                    columns: uniqCols
+                });
+                return;
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FOREIGN') {
+                this.eat(TOKEN_TYPES.KEYWORD); // FOREIGN
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                    throw new Error("Parser error: Expected 'KEY' after 'FOREIGN'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // KEY
+                const fkCols = this._parseParenthesizedColumnList();
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'REFERENCES') {
+                    throw new Error("Parser error: Expected 'REFERENCES' in FOREIGN KEY constraint");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // REFERENCES
+                const refInfo = this._parseReferencesClause();
+                if (refInfo.refColumns && refInfo.refColumns.length !== fkCols.length) {
+                    const err = new Error('number of referencing and referenced columns for foreign key disagree');
+                    err.sqlState = '42830';
+                    throw err;
+                }
+                foreignKeys.push({
+                    name: constraintName || `${tableName}_${fkCols.join('_')}_fkey`,
+                    columns: fkCols,
+                    refSchema: refInfo.refSchema,
+                    refTable: refInfo.refTable,
+                    refColumns: refInfo.refColumns,
+                    onDelete: refInfo.onDelete,
+                    onUpdate: refInfo.onUpdate
+                });
+                return;
+            }
+
+            throw new Error(`Parser error: Expected PRIMARY KEY, UNIQUE, or FOREIGN KEY in table constraint, got ${this.currentToken.value}`);
+        };
+
+        const parseTableElement = () => {
+            if (
+                this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                ['CONSTRAINT', 'PRIMARY', 'FOREIGN', 'UNIQUE'].includes(this.currentToken.value)
+            ) {
+                parseTableConstraint();
+            } else {
+                parseColumnDef();
+            }
+        };
+
+        // Parse first element (column or table constraint)
+        parseTableElement();
+
+        // Parse remaining comma-separated elements
         while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
-            parseColumnDef();
+            parseTableElement();
         }
 
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
@@ -1393,11 +1642,72 @@ export default class Parser {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
 
+        // Resolve and validate table-level PRIMARY KEY constraints against declared columns
+        for (const pkDef of deferredTablePrimaryKeys) {
+            if (primaryKeyColumn !== null) {
+                const err = new Error(`Multiple primary keys for table "${tableName}" are not allowed`);
+                err.sqlState = '42P16';
+                throw err;
+            }
+            for (const pkColName of pkDef.columns) {
+                if (!columns.has(pkColName)) {
+                    const err = new Error(`Column "${pkColName}" named in key does not exist`);
+                    err.sqlState = '42703';
+                    throw err;
+                }
+            }
+            if (pkDef.columns.length !== 1) {
+                const err = new Error('Composite primary keys are not supported');
+                err.sqlState = '0A000';
+                throw err;
+            }
+            const pkColName = pkDef.columns[0];
+            const colExpr = expressions.find(e => e.type === 'COLUMN_DEFINITION' && e.name === pkColName);
+            if (!validPKTypes.includes(colExpr.dataType)) {
+                throw new Error(`Parser error: Data type ${colExpr.dataType} cannot be used as a primary key`);
+            }
+            colExpr.primaryKey = true;
+            colExpr.notNull = true;
+            primaryKeyColumn = pkColName;
+            if (pkDef.constraintName) {
+                primaryKeyConstraintName = pkDef.constraintName;
+            }
+        }
+
+        // Validate table-level UNIQUE constraint column existence
+        for (const uq of uniqueConstraints) {
+            for (const colName of uq.columns) {
+                if (!columns.has(colName)) {
+                    const err = new Error(`Column "${colName}" named in key does not exist`);
+                    err.sqlState = '42703';
+                    throw err;
+                }
+            }
+            if (uq.columns.length === 1) {
+                const colExpr = expressions.find(e => e.type === 'COLUMN_DEFINITION' && e.name === uq.columns[0]);
+                if (colExpr) colExpr.unique = true;
+            }
+        }
+
+        // Validate child column existence in FOREIGN KEY constraints
+        for (const fk of foreignKeys) {
+            for (const colName of fk.columns) {
+                if (!columns.has(colName)) {
+                    const err = new Error(`Column "${colName}" referenced in foreign key constraint does not exist`);
+                    err.sqlState = '42703';
+                    throw err;
+                }
+            }
+        }
+
         return {
             type: 'CREATE_TABLE_EXPRESSION',
             expressions,
             schemaName,
-            tableName
+            tableName,
+            ...(primaryKeyConstraintName && { primaryKeyConstraintName }),
+            ...(uniqueConstraints.length > 0 && { uniqueConstraints }),
+            ...(foreignKeys.length > 0 && { foreignKeys })
         };
     }
 
@@ -1418,6 +1728,17 @@ export default class Parser {
 
             const { schemaName, tableName } = this.parseQualifiedTableName();
 
+            let cascade = false;
+            if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'cascade') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CASCADE')) {
+                this.eat(this.currentToken.type);
+                cascade = true;
+            } else if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'restrict') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RESTRICT')) {
+                this.eat(this.currentToken.type);
+                cascade = false;
+            }
+
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }
@@ -1426,7 +1747,8 @@ export default class Parser {
                 type: 'DROP_TABLE_EXPRESSION',
                 expressions,
                 schemaName,
-                tableName
+                tableName,
+                ...(cascade && { cascade: true })
             };
         }
 
@@ -2186,6 +2508,16 @@ export default class Parser {
 
     parse() {
         let ast = null;
+
+        if (this.currentToken.type === TOKEN_TYPES.EOF) {
+            return null;
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+            if (this.currentToken.type === TOKEN_TYPES.EOF) {
+                return null;
+            }
+        }
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'EXPLAIN') {
             ast = this.parseExplainStatement();
