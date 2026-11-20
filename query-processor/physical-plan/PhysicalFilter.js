@@ -14,11 +14,11 @@ export class PhysicalFilter extends PhysicalNode {
             let conditionValue;
             if (ctx.subqueryExecutor) {
                 conditionValue = await evaluateExpressionAsync(
-                    ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                    ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
                 );
             } else {
                 conditionValue = evaluateExpression(
-                    ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                    ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session, ctx.params
                 );
             }
             if (conditionValue) yield row;

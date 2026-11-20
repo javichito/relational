@@ -1,4 +1,5 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import { coerceLimitOffsetValue } from '../../execution-engine/ParameterUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalLimit extends PhysicalNode {
@@ -11,13 +12,14 @@ export class PhysicalLimit extends PhysicalNode {
     async *execute(ctx) {
         let offsetVal = 0;
         if (this.offset) {
-            offsetVal = evaluateExpression(ctx.tables, this.offset, {}, [], [], ctx.fromClause);
-            if (offsetVal === null) offsetVal = 0;
+            const rawOffset = evaluateExpression(ctx.tables, this.offset, {}, [], [], ctx.fromClause, false, ctx.session, ctx.params);
+            offsetVal = coerceLimitOffsetValue(rawOffset, 'OFFSET');
         }
 
         let limitVal = null;
         if (this.limit) {
-            limitVal = evaluateExpression(ctx.tables, this.limit, {}, [], [], ctx.fromClause);
+            const rawLimit = evaluateExpression(ctx.tables, this.limit, {}, [], [], ctx.fromClause, false, ctx.session, ctx.params);
+            limitVal = coerceLimitOffsetValue(rawLimit, 'LIMIT');
         }
 
         let index = 0;

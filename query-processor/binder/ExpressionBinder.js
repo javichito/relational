@@ -13,13 +13,23 @@ export class ExpressionBinder {
         this.binder = binder;
     }
     /**
+     * Checks whether a bound data type is concrete enough to infer a parameter's type.
+     * @param {string|null|undefined} dataType
+     * @returns {boolean}
+     */
+    _isConcreteType(dataType) {
+        return Boolean(dataType && dataType !== 'UNKNOWN' && dataType !== 'NULL' && dataType !== 'ANY');
+    }
+
+    /**
      * Bind an AST expression to a bound representation.
      * @param {Object} expr - AST expression node.
      * @param {import('./BindingContext.js').BindingContext} context - Scope context.
      * @param {Map} [aliases] - Optional select aliases for resolution.
+     * @param {string|null} [expectedType=null] - Optional contextual SQL type hint for parameter inference.
      * @returns {Object} BoundExpression.
      */
-    bindExpression(expr, context, aliases = null) {
+    bindExpression(expr, context, aliases = null, expectedType = null) {
         if (!expr) return null;
 
         if (expr.type === 'ASTERISK' || (expr.type === 'SELECT_EXPRESSION' && expr.expression.type === 'ASTERISK')) {
@@ -27,7 +37,23 @@ export class ExpressionBinder {
         }
 
         if (expr.type === 'SELECT_EXPRESSION') {
-            return this.bindExpression(expr.expression, context, aliases);
+            return this.bindExpression(expr.expression, context, aliases, expectedType);
+        }
+
+        if (expr.type === 'PARAMETER') {
+            if (!Number.isInteger(expr.index) || expr.index < 1) {
+                throw new ValidationError(`There is no parameter $${expr.index}`, '42P02');
+            }
+            const node = {
+                type: 'BoundParameter',
+                index: expr.index,
+                dataType: 'UNKNOWN'
+            };
+            const existing = this.binder.registerParameter(expr.index, node);
+            if (existing === 'UNKNOWN' && this._isConcreteType(expectedType)) {
+                this.binder.inferParameterType(expr.index, expectedType);
+            }
+            return node;
         }
 
         if (expr.type === 'LITERAL') {
@@ -80,15 +106,15 @@ export class ExpressionBinder {
         }
 
         if (expr.type === 'BINARY_EXPRESSION') {
-            return this.bindBinaryExpression(expr, context, aliases);
+            return this.bindBinaryExpression(expr, context, aliases, expectedType);
         }
 
         if (expr.type === 'UNARY_EXPRESSION') {
-            return this.bindUnaryExpression(expr, context, aliases);
+            return this.bindUnaryExpression(expr, context, aliases, expectedType);
         }
 
         if (expr.type === 'FUNCTION_CALL') {
-            return this.bindFunctionCall(expr, context, aliases);
+            return this.bindFunctionCall(expr, context, aliases, expectedType);
         }
 
         if (expr.type === 'BETWEEN_EXPRESSION') {
@@ -100,7 +126,7 @@ export class ExpressionBinder {
         }
 
         if (expr.type === 'CASE_EXPRESSION') {
-            return this.bindCaseExpression(expr, context, aliases);
+            return this.bindCaseExpression(expr, context, aliases, expectedType);
         }
 
         if (expr.type === 'SUBQUERY_EXISTS') {
@@ -117,13 +143,25 @@ export class ExpressionBinder {
 
         if (expr.type === 'IN_LIST_EXPRESSION') {
             const left = this.bindExpression(expr.left, context, aliases);
+            const leftHint = this._isConcreteType(left.dataType) ? left.dataType : null;
             const values = expr.values.map(v => {
-                const boundVal = this.bindExpression(v, context, aliases);
+                const boundVal = this.bindExpression(v, context, aliases, leftHint);
+                return boundVal;
+            });
+            if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
+                const firstConcrete = values.find(v => this._isConcreteType(v.dataType));
+                if (firstConcrete) {
+                    this.binder.inferParameterType(left.index, firstConcrete.dataType);
+                }
+            }
+            for (const boundVal of values) {
+                if (boundVal.type === 'BoundParameter' && !this._isConcreteType(boundVal.dataType) && this._isConcreteType(left.dataType)) {
+                    this.binder.inferParameterType(boundVal.index, left.dataType);
+                }
                 if (!TypeSystem.isCompatible(left.dataType, boundVal.dataType)) {
                     throw new ValidationError(`IN list type mismatch: ${left.dataType} and ${boundVal.dataType}`, '42804');
                 }
-                return boundVal;
-            });
+            }
             return {
                 type: 'BoundInListExpression',
                 left,
@@ -146,29 +184,53 @@ export class ExpressionBinder {
         }
 
         if (expr.type === 'COALESCE_EXPRESSION') {
-            return this.bindCoalesceExpression(expr, context, aliases);
+            return this.bindCoalesceExpression(expr, context, aliases, expectedType);
         }
 
         if (expr.type === 'NULLIF_EXPRESSION') {
-            return this.bindNullIfExpression(expr, context, aliases);
+            return this.bindNullIfExpression(expr, context, aliases, expectedType);
         }
 
         return expr;
     }
 
-    bindBinaryExpression(expr, context, aliases) {
-        const left = this.bindExpression(expr.left, context, aliases);
-        const right = this.bindExpression(expr.right, context, aliases);
-
-        const booleanOps = [
+    bindBinaryExpression(expr, context, aliases, expectedType = null) {
+        const comparisonOps = [
             '=', '<>', '<', '>', '<=', '>=',
-            'EQUAL', 'NOT_EQUAL', 'LESS_THAN', 'MORE_THAN', 'LESS_THAN_OR_EQUAL', 'GREATER_THAN_OR_EQUAL',
+            'EQUAL', 'NOT_EQUAL', 'LESS_THAN', 'MORE_THAN', 'LESS_THAN_OR_EQUAL', 'GREATER_THAN_OR_EQUAL'
+        ];
+        const patternOps = [
             'LIKE', 'ILIKE',
             '~', '!~', '~*', '!~*',
             'REGEX_MATCH', 'REGEX_NOT_MATCH', 'REGEX_IMATCH', 'REGEX_NOT_IMATCH'
         ];
-        const numericOps = ['+', '-', '*', '/', 'PLUS', 'MINUS', 'MULTIPLY', 'DIVIDE'];
+        const booleanOps = [...comparisonOps, ...patternOps];
+        const numericOps = ['+', '-', '*', '/', 'PLUS', 'MINUS', 'MULTIPLY', 'DIVIDE', 'ASTERISK', 'SLASH'];
         const logicalOps = ['AND', 'OR'];
+
+        const operandHint = logicalOps.includes(expr.operator)
+            ? 'BOOLEAN'
+            : (patternOps.includes(expr.operator) ? 'TEXT' : null);
+
+        const left = this.bindExpression(expr.left, context, aliases, operandHint);
+        const right = this.bindExpression(expr.right, context, aliases, operandHint);
+
+        // Propagate concrete operand types to unconstrained sibling parameters
+        if (comparisonOps.includes(expr.operator)) {
+            if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(right.dataType)) {
+                this.binder.inferParameterType(left.index, right.dataType);
+            } else if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType) && this._isConcreteType(left.dataType)) {
+                this.binder.inferParameterType(right.index, left.dataType);
+            }
+        } else if (numericOps.includes(expr.operator)) {
+            const numericFallback = TypeSystem.isNumeric(expectedType) ? expectedType : 'NUMERIC';
+            if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
+                this.binder.inferParameterType(left.index, TypeSystem.isNumeric(right.dataType) ? right.dataType : numericFallback);
+            }
+            if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType)) {
+                this.binder.inferParameterType(right.index, TypeSystem.isNumeric(left.dataType) ? left.dataType : numericFallback);
+            }
+        }
 
         let dataType = 'UNKNOWN';
 
@@ -218,8 +280,15 @@ export class ExpressionBinder {
         };
     }
 
-    bindUnaryExpression(expr, context, aliases) {
-        const right = this.bindExpression(expr.right, context, aliases);
+    bindUnaryExpression(expr, context, aliases, expectedType = null) {
+        let operandHint = null;
+        if (expr.operator === 'NOT') {
+            operandHint = 'BOOLEAN';
+        } else if (['-', '+', 'MINUS', 'PLUS'].includes(expr.operator)) {
+            operandHint = TypeSystem.isNumeric(expectedType) ? expectedType : 'NUMERIC';
+        }
+
+        const right = this.bindExpression(expr.right, context, aliases, operandHint);
         let dataType = right.dataType;
 
         if (expr.operator === 'NOT') {
@@ -241,9 +310,30 @@ export class ExpressionBinder {
         };
     }
 
-    bindFunctionCall(expr, context, aliases) {
-        const args = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
+    bindFunctionCall(expr, context, aliases, expectedType = null) {
         const funcName = expr.functionName.toUpperCase();
+        const args = expr.arguments.map((arg, idx) => {
+            let argHint = null;
+            if (['ABS', 'SUM', 'AVG'].includes(funcName)) {
+                argHint = TypeSystem.isNumeric(expectedType) ? expectedType : 'NUMERIC';
+            } else if (['LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH', 'UPPER', 'LOWER'].includes(funcName)) {
+                argHint = 'TEXT';
+            } else if (funcName === 'CURRENT_SETTING') {
+                argHint = idx === 0 ? 'TEXT' : 'BOOLEAN';
+            } else if (funcName === 'PG_GET_USERBYID') {
+                argHint = 'INTEGER';
+            }
+            return this.bindExpression(arg, context, aliases, argHint);
+        });
+        if (funcName === 'MOD' && args.length === 2) {
+            const [a, b] = args;
+            if (a.type === 'BoundParameter' && !this._isConcreteType(a.dataType)) {
+                this.binder.inferParameterType(a.index, TypeSystem.isNumeric(b.dataType) ? b.dataType : 'NUMERIC');
+            }
+            if (b.type === 'BoundParameter' && !this._isConcreteType(b.dataType)) {
+                this.binder.inferParameterType(b.index, TypeSystem.isNumeric(a.dataType) ? a.dataType : 'NUMERIC');
+            }
+        }
         const argTypes = args.map(a => a.dataType);
 
         const dataType = TypeSystem.inferFunctionReturnType(funcName, argTypes);
@@ -306,10 +396,20 @@ export class ExpressionBinder {
 
     bindBetweenExpression(expr, context, aliases) {
         const left = this.bindExpression(expr.left, context, aliases);
-        const lowerBound = this.bindExpression(expr.lowerBound, context, aliases);
-        const upperBound = this.bindExpression(expr.upperBound, context, aliases);
+        const leftHint = this._isConcreteType(left.dataType) ? left.dataType : null;
+        const lowerBound = this.bindExpression(expr.lowerBound, context, aliases, leftHint);
+        const upperBound = this.bindExpression(expr.upperBound, context, aliases, leftHint);
 
         const operands = [left, lowerBound, upperBound];
+        const firstConcrete = operands.find(o => this._isConcreteType(o.dataType));
+        if (firstConcrete) {
+            for (const o of operands) {
+                if (o.type === 'BoundParameter' && !this._isConcreteType(o.dataType)) {
+                    this.binder.inferParameterType(o.index, firstConcrete.dataType);
+                }
+            }
+        }
+
         const concreteTypes = operands
             .map(o => o.dataType)
             .filter(t => t !== 'NULL' && t !== 'UNKNOWN');
@@ -347,23 +447,27 @@ export class ExpressionBinder {
         };
     }
 
-    bindCaseExpression(expr, context, aliases) {
+    bindCaseExpression(expr, context, aliases, expectedType = null) {
         const baseExpression = expr.baseExpression ? this.bindExpression(expr.baseExpression, context, aliases) : null;
+        const baseHint = baseExpression && this._isConcreteType(baseExpression.dataType) ? baseExpression.dataType : null;
 
         const cases = expr.cases.map(c => {
-            const condition = this.bindExpression(c.condition, context, aliases);
+            const condHint = baseExpression ? baseHint : 'BOOLEAN';
+            const condition = this.bindExpression(c.condition, context, aliases, condHint);
             if (!baseExpression) {
                 if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
                     throw new ValidationError(`CASE WHEN condition must be BOOLEAN, got ${condition.dataType}`, '42804');
                 }
+            } else if (baseExpression.type === 'BoundParameter' && !this._isConcreteType(baseExpression.dataType) && this._isConcreteType(condition.dataType)) {
+                this.binder.inferParameterType(baseExpression.index, condition.dataType);
             }
             return {
                 condition,
-                result: this.bindExpression(c.result, context, aliases)
+                result: this.bindExpression(c.result, context, aliases, expectedType)
             };
         });
 
-        const elseResult = expr.elseResult ? this.bindExpression(expr.elseResult, context, aliases) : null;
+        const elseResult = expr.elseResult ? this.bindExpression(expr.elseResult, context, aliases, expectedType) : null;
 
         // Deduce overall data type from the first non-null THEN/ELSE result
         let dataType = 'UNKNOWN';
@@ -375,6 +479,19 @@ export class ExpressionBinder {
         }
         if (dataType === 'UNKNOWN' && elseResult && elseResult.dataType !== 'NULL' && elseResult.dataType !== 'UNKNOWN') {
             dataType = elseResult.dataType;
+        }
+        if (dataType === 'UNKNOWN' && this._isConcreteType(expectedType)) {
+            dataType = expectedType.toUpperCase();
+        }
+        if (this._isConcreteType(dataType)) {
+            for (const c of cases) {
+                if (c.result.type === 'BoundParameter' && !this._isConcreteType(c.result.dataType)) {
+                    this.binder.inferParameterType(c.result.index, dataType);
+                }
+            }
+            if (elseResult && elseResult.type === 'BoundParameter' && !this._isConcreteType(elseResult.dataType)) {
+                this.binder.inferParameterType(elseResult.index, dataType);
+            }
         }
 
         return {
@@ -438,6 +555,11 @@ export class ExpressionBinder {
             throw new ValidationError(`Subquery in IN must return only one column, but returns ${boundSubquery.selectList.length}`, '42601');
         }
 
+        const innerType = boundSubquery.selectList[0].boundExpression?.dataType;
+        if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(innerType)) {
+            this.binder.inferParameterType(left.index, innerType);
+        }
+
         return {
             type: 'BoundSubqueryIn',
             left,
@@ -460,6 +582,11 @@ export class ExpressionBinder {
 
         if (boundSubquery.selectList.length !== 1) {
             throw new ValidationError(`Subquery in ANY must return only one column, but returns ${boundSubquery.selectList.length}`, '42601');
+        }
+
+        const innerType = boundSubquery.selectList[0].boundExpression?.dataType;
+        if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(innerType)) {
+            this.binder.inferParameterType(left.index, innerType);
         }
 
         return {
@@ -486,6 +613,11 @@ export class ExpressionBinder {
             throw new ValidationError(`Subquery in ALL must return only one column, but returns ${boundSubquery.selectList.length}`, '42601');
         }
 
+        const innerType = boundSubquery.selectList[0].boundExpression?.dataType;
+        if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(innerType)) {
+            this.binder.inferParameterType(left.index, innerType);
+        }
+
         return {
             type: 'BoundSubqueryAll',
             left,
@@ -504,8 +636,8 @@ export class ExpressionBinder {
      * @returns {Object} BoundCastExpression node.
      */
     bindCastExpression(expr, context, aliases) {
-        const boundExpr = this.bindExpression(expr.expression, context, aliases);
         const targetType = expr.targetType.dataType;
+        const boundExpr = this.bindExpression(expr.expression, context, aliases, targetType);
         const sourceType = boundExpr.dataType;
 
         // Validate that the cast is structurally possible (bind-time rejection)
@@ -524,15 +656,25 @@ export class ExpressionBinder {
         };
     }
 
-    bindCoalesceExpression(expr, context, aliases) {
+    bindCoalesceExpression(expr, context, aliases, expectedType = null) {
         if (!expr.arguments || expr.arguments.length < 1) {
             throw new ValidationError("COALESCE must have at least one argument", '42883');
         }
 
-        const boundArgs = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
+        const boundArgs = expr.arguments.map(arg => this.bindExpression(arg, context, aliases, expectedType));
         const argTypes = boundArgs.map(arg => arg.dataType);
-        const dataType = this.inferCommonType(argTypes);
-        
+        let dataType = this.inferCommonType(argTypes);
+        if (dataType === 'UNKNOWN' && this._isConcreteType(expectedType)) {
+            dataType = expectedType.toUpperCase();
+        }
+        if (this._isConcreteType(dataType)) {
+            for (const arg of boundArgs) {
+                if (arg.type === 'BoundParameter' && !this._isConcreteType(arg.dataType)) {
+                    this.binder.inferParameterType(arg.index, dataType);
+                }
+            }
+        }
+
         return {
             type: 'BoundCoalesceExpression',
             arguments: boundArgs,
@@ -540,10 +682,14 @@ export class ExpressionBinder {
         };
     }
 
-    bindNullIfExpression(expr, context, aliases) {
-        const left = this.bindExpression(expr.left, context, aliases);
-        const right = this.bindExpression(expr.right, context, aliases);
-        
+    bindNullIfExpression(expr, context, aliases, expectedType = null) {
+        const left = this.bindExpression(expr.left, context, aliases, expectedType);
+        const rightHint = this._isConcreteType(left.dataType) ? left.dataType : expectedType;
+        const right = this.bindExpression(expr.right, context, aliases, rightHint);
+        if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(right.dataType)) {
+            this.binder.inferParameterType(left.index, right.dataType);
+        }
+
         return {
             type: 'BoundNullIfExpression',
             left,
@@ -681,6 +827,9 @@ export class ExpressionBinder {
         }
         if (a.type === 'BoundLiteral') {
             return a.value === b.value && a.dataType === b.dataType;
+        }
+        if (a.type === 'BoundParameter') {
+            return a.index === b.index;
         }
         if (a.type === 'BoundBinaryExpression') {
             return a.operator === b.operator &&

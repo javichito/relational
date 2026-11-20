@@ -1,4 +1,6 @@
 import evaluateExpression from './evaluateExpression.js';
+import getExpressionDataType from './getExpressionDataType.js';
+import { isParameterDescriptor } from './ParameterUtils.js';
 import { GucRegistry } from './GucRegistry.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
@@ -170,12 +172,276 @@ async function withStatementSnapshot(txManager, session, fn) {
 }
 
 /**
+ * Collects column metadata synchronously from a bound FROM tree (`BoundTable` / `BoundJoin`)
+ * without touching storage, used by `describeSql` to compute output field descriptors.
+ * @param {Object|null} fromNode - Bound FROM AST node
+ * @returns {Array<Object>} Column metadata objects matching `processFromClause` shape
+ */
+function collectBoundFromColumns(fromNode) {
+    if (!fromNode) return [];
+    if (fromNode.type === 'BoundTable') {
+        const schemaName = fromNode.schema || fromNode.tableDescriptor?.schema || 'public';
+        const tableName = fromNode.table;
+        const tableAlias = fromNode.alias || tableName;
+        return (fromNode.tableDescriptor?.columns || []).map(col => ({
+            ...col,
+            schemaName,
+            tableName,
+            tableAlias
+        }));
+    }
+    if (fromNode.type === 'BoundJoin') {
+        return [
+            ...collectBoundFromColumns(fromNode.left),
+            ...collectBoundFromColumns(fromNode.right)
+        ];
+    }
+    return [];
+}
+
+/**
+ * Builds column metadata descriptors for a bound SELECT or RETURNING projection list.
+ * @param {Array<Object>} selectList - Bound projection entries
+ * @param {Array<Object>} fromColumns - Column descriptors in scope
+ * @param {Object|null} fromClause - Bound FROM node (null for FROM-less SELECT)
+ * @param {import('../catalog/Catalog.js').Catalog} catalog - Database catalog
+ * @param {Map} tables - Table metadata map
+ * @returns {Array<{ name: string, dataType: string, tableOid: number, columnAttrNum: number }>}
+ */
+function describeProjectionList(selectList, fromColumns, fromClause, catalog, tables) {
+    return selectList.map(se => {
+        const inner = se.boundExpression || se.expression;
+        let name;
+        if (se.alias) {
+            name = typeof se.alias === 'object' ? se.alias.value : se.alias;
+        } else if (!fromClause) {
+            name = 'column';
+        } else {
+            name = inner?.attribute || inner?.name || inner?.column || inner?.value || 'column';
+        }
+
+        let dataType = 'TEXT';
+        try {
+            const resolvedType = getExpressionDataType(inner, fromColumns, fromClause, selectList, tables);
+            if (resolvedType && resolvedType !== 'UNKNOWN' && resolvedType !== 'unknown' && resolvedType !== 'NULL' && resolvedType !== 'ANY') {
+                dataType = resolvedType;
+            }
+        } catch {
+            dataType = 'TEXT';
+        }
+
+        let tableOid = 0;
+        let columnAttrNum = 0;
+        if (inner && inner.type === 'BoundColumn' && fromColumns.length > 0) {
+            const colMeta = fromColumns.find(c =>
+                c.name.toLowerCase() === inner.column.toLowerCase() &&
+                (!inner.table || c.tableAlias === inner.table || c.tableName === inner.table) &&
+                (!inner.schema || c.schemaName === inner.schema)
+            );
+            if (colMeta && colMeta.tableName) {
+                const schemaName = colMeta.schemaName || 'public';
+                const tableDesc = catalog.resolveTable(schemaName, colMeta.tableName);
+                tableOid = tableDesc?.oid ?? 0;
+                const attrIdx = tableDesc ? tableDesc.columns.findIndex(tc => tc.name === colMeta.name) : -1;
+                columnAttrNum = attrIdx >= 0 ? attrIdx + 1 : 0;
+            }
+        }
+
+        return { name: String(name), dataType, tableOid, columnAttrNum };
+    });
+}
+
+/**
+ * Analyzes and binds a parsed SQL AST without executing it, returning inferred `$1..$N`
+ * parameter types and output column descriptors for PgWire Parse / Describe messages.
+ * @param {Object} ast - Parsed SQL AST node
+ * @param {Object|null} [session=null] - Session state (transaction, searchPath, gucs, currentDatabase)
+ * @param {(string|null|undefined)[]} [paramTypes=[]] - Client-supplied SQL type names for $1..$N
+ * @returns {{ inferredParamTypes: (string|null)[], resultColumns: Array<{ name: string, dataType: string, tableOid: number, columnAttrNum: number }>|null }}
+ */
+export function describeSql(ast, session = null, paramTypes = []) {
+    const gucs = GucRegistry.ensureSession(session);
+    const searchPath = session?.searchPath ?? gucs.getSearchPathArray();
+    if (session && !session.currentDatabase) {
+        session.currentDatabase = DEFAULT_DATABASE;
+    }
+
+    if (session?.transaction?.failed) {
+        if (ast.type !== 'ROLLBACK_TRANSACTION' && ast.type !== 'COMMIT_TRANSACTION') {
+            throw new ValidationError(
+                'current transaction is aborted, commands ignored until end of transaction block',
+                '25P02'
+            );
+        }
+    }
+
+    if (ast.type === 'SHOW_STATEMENT' && ast.target === 'DATABASES') {
+        return {
+            inferredParamTypes: [],
+            resultColumns: [{ name: 'database_name', dataType: 'TEXT', tableOid: 0, columnAttrNum: 0 }]
+        };
+    }
+
+    if (['CREATE_DATABASE_STATEMENT', 'DROP_DATABASE_STATEMENT', 'USE_DATABASE_STATEMENT'].includes(ast.type)) {
+        return { inferredParamTypes: [], resultColumns: null };
+    }
+
+    const currentDbName = session?.currentDatabase || DEFAULT_DATABASE;
+    const db = databaseManager.getDatabase(currentDbName);
+    if (!db) {
+        throw new ValidationError(`Database ${currentDbName} doesn't exist`, '3D000');
+    }
+
+    const { catalog, tables } = db;
+    const binder = new Binder(catalog, searchPath, paramTypes);
+    const boundNode = binder.bind(ast);
+    const inferredParamTypes = binder.getInferredParamTypes();
+
+    const makeTextCols = (names) => names.map(name => ({ name, dataType: 'TEXT', tableOid: 0, columnAttrNum: 0 }));
+
+    if (boundNode?.type === 'BoundSelect') {
+        const fromColumns = collectBoundFromColumns(boundNode.from);
+        const resultColumns = describeProjectionList(boundNode.selectList, fromColumns, boundNode.from, catalog, tables);
+        return { inferredParamTypes, resultColumns };
+    }
+
+    if (boundNode?.type === 'BoundSetOperation') {
+        let leftmost = boundNode;
+        while (leftmost && leftmost.type === 'BoundSetOperation') {
+            leftmost = leftmost.left;
+        }
+        const fromColumns = leftmost ? collectBoundFromColumns(leftmost.from) : [];
+        const selectList = leftmost ? leftmost.selectList : [];
+        const resultColumns = describeProjectionList(selectList, fromColumns, leftmost?.from || null, catalog, tables);
+        return { inferredParamTypes, resultColumns };
+    }
+
+    if (boundNode?.type === 'BoundUpdate') {
+        if (!boundNode.returning) {
+            return { inferredParamTypes, resultColumns: null };
+        }
+        const schemaName = boundNode.schema ?? 'public';
+        const table = boundNode.tableDescriptor || tables.get(`${schemaName}.${boundNode.table}`);
+        const baseCols = (table?.columns || []).map(c => ({
+            ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table
+        }));
+        const fromCols = boundNode.from ? [...baseCols, ...collectBoundFromColumns(boundNode.from)] : baseCols;
+        const fromClause = boundNode.from || { type: 'BoundTable', schema: schemaName, table: boundNode.table, alias: boundNode.alias || boundNode.table };
+        const resultColumns = describeProjectionList(boundNode.returning, fromCols, fromClause, catalog, tables);
+        return { inferredParamTypes, resultColumns };
+    }
+
+    if (boundNode?.type === 'BoundDelete') {
+        if (!boundNode.returning) {
+            return { inferredParamTypes, resultColumns: null };
+        }
+        const schemaName = boundNode.schema ?? 'public';
+        const table = boundNode.tableDescriptor || tables.get(`${schemaName}.${boundNode.table}`);
+        const baseCols = (table?.columns || []).map(c => ({
+            ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table
+        }));
+        const usingCols = boundNode.using ? [...baseCols, ...collectBoundFromColumns(boundNode.using)] : baseCols;
+        const fromClause = boundNode.using || { type: 'BoundTable', schema: schemaName, table: boundNode.table, alias: boundNode.alias || boundNode.table };
+        const resultColumns = describeProjectionList(boundNode.returning, usingCols, fromClause, catalog, tables);
+        return { inferredParamTypes, resultColumns };
+    }
+
+    if (boundNode?.type === 'EXPLAIN_STATEMENT' || ast.type === 'EXPLAIN_STATEMENT') {
+        const innerBound = boundNode?.statement;
+        if (!innerBound || !['BoundSelect', 'BoundUpdate', 'BoundDelete'].includes(innerBound.type)) {
+            throw new ValidationError('EXPLAIN currently only supports SELECT, UPDATE and DELETE statements', '0A000');
+        }
+        return { inferredParamTypes, resultColumns: makeTextCols(['QUERY PLAN']) };
+    }
+
+    if (ast.type === 'SHOW_STATEMENT') {
+        switch (ast.target) {
+            case 'SEARCH_PATH':
+                return { inferredParamTypes, resultColumns: makeTextCols(['search_path']) };
+            case 'SCHEMAS':
+                return { inferredParamTypes, resultColumns: makeTextCols(['schema_name']) };
+            case 'TABLES':
+                return { inferredParamTypes, resultColumns: makeTextCols(['schema_name', 'table_name']) };
+            case 'ALL':
+                return { inferredParamTypes, resultColumns: makeTextCols(['name', 'setting', 'description']) };
+            case 'GUC': {
+                const def = gucs.getDefinition(ast.variable);
+                return { inferredParamTypes, resultColumns: makeTextCols([def.name]) };
+            }
+            case 'COLUMNS': {
+                const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+                if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+                return {
+                    inferredParamTypes,
+                    resultColumns: [
+                        { name: 'ordinal_position', dataType: 'INTEGER', tableOid: 0, columnAttrNum: 0 },
+                        ...makeTextCols(['column_name', 'data_type', 'is_not_null', 'is_primary_key'])
+                    ]
+                };
+            }
+            case 'INDEXES': {
+                if (ast.tableName) {
+                    const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+                }
+                return { inferredParamTypes, resultColumns: makeTextCols(['index_name', 'table_name', 'columns', 'is_unique']) };
+            }
+            case 'CONSTRAINTS': {
+                if (ast.tableName) {
+                    const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+                    if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+                }
+                return { inferredParamTypes, resultColumns: makeTextCols(['constraint_name', 'table_name', 'constraint_type', 'columns']) };
+            }
+            default:
+                throw new ValidationError(`Unknown SHOW target: ${ast.target}`, '42601');
+        }
+    }
+
+    if (ast.type === 'SHOW_TABLE_STATS_STATEMENT') {
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+        return {
+            inferredParamTypes,
+            resultColumns: [{ name: 'row_count', dataType: 'INTEGER', tableOid: 0, columnAttrNum: 0 }]
+        };
+    }
+
+    if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+        return {
+            inferredParamTypes,
+            resultColumns: [
+                { name: 'column_name', dataType: 'VARCHAR', tableOid: 0, columnAttrNum: 0 },
+                { name: 'null_frac', dataType: 'NUMERIC', tableOid: 0, columnAttrNum: 0 },
+                { name: 'n_distinct', dataType: 'INTEGER', tableOid: 0, columnAttrNum: 0 },
+                { name: 'histogram_bounds', dataType: 'VARCHAR', tableOid: 0, columnAttrNum: 0 }
+            ]
+        };
+    }
+
+    if (ast.type === 'DESCRIBE_STATEMENT') {
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+        if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+        return {
+            inferredParamTypes,
+            resultColumns: makeTextCols(['column_name', 'data_type', 'is_not_null', 'constraints', 'indexes'])
+        };
+    }
+
+    return { inferredParamTypes, resultColumns: null };
+}
+
+/**
  * Parses and executes a bound SQL AST against the storage engine and catalog.
  * @param {Object} ast - Parsed SQL AST node
  * @param {Object|null} [session=null] - Session state (transaction, searchPath, gucs)
+ * @param {Array<*>|null} [params=null] - Optional bound query parameters for $1..$N placeholders
+ * @param {(string|null|undefined)[]} [paramTypes=[]] - Optional client-supplied SQL type names for $1..$N
  * @returns {Promise<string>} Null-terminated JSON response string
  */
-export default async (ast, session = null) => {
+export default async (ast, session = null, params = null, paramTypes = []) => {
     const gucs = GucRegistry.ensureSession(session);
     const searchPath = session?.searchPath ?? gucs.getSearchPathArray();
     if (session && !session.currentDatabase) {
@@ -201,7 +467,7 @@ export default async (ast, session = null) => {
     }
 
     try {
-        return await executeStatement(ast, session, gucs, searchPath);
+        return await executeStatement(ast, session, gucs, searchPath, params, paramTypes);
     } catch (err) {
         if (session?.transaction && ast.type !== 'COMMIT_TRANSACTION' && ast.type !== 'ROLLBACK_TRANSACTION') {
             if (session.trackFailedTransaction) {
@@ -217,7 +483,7 @@ export default async (ast, session = null) => {
     }
 };
 
-async function executeStatement(ast, session, gucs, searchPath) {
+async function executeStatement(ast, session, gucs, searchPath, params = null, paramTypes = []) {
     if (session && session.transaction && [
         'CREATE_DATABASE_STATEMENT',
         'DROP_DATABASE_STATEMENT',
@@ -272,7 +538,12 @@ async function executeStatement(ast, session, gucs, searchPath) {
     const { catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager, planExecutor, deleteLsmKeysByRange } = db;
 
     // Phase 1: Semantic Analysis (Binding)
-    const binder = new Binder(catalog, searchPath);
+    const effectiveParamTypes = paramTypes.length > 0
+        ? paramTypes
+        : (Array.isArray(params)
+            ? params.map(p => (isParameterDescriptor(p) && p.dataType ? p.dataType : null))
+            : []);
+    const binder = new Binder(catalog, searchPath, effectiveParamTypes);
     const boundNode = binder.bind(ast);
 
     if (ast.type === 'BEGIN_TRANSACTION') {
@@ -600,12 +871,12 @@ async function executeStatement(ast, session, gucs, searchPath) {
         let rows;
         if (boundNode && boundNode.type === 'BoundInsert') {
             rows = boundNode.values.map(row =>
-                row.map(expr => evaluateExpression(tables, expr, [], [], [], null, false, session))
+                row.map(expr => evaluateExpression(tables, expr, [], [], [], null, false, session, params))
             );
         } else {
             rows = ast.expressions
                 .filter(exp => exp.type === 'ROW_DEFINITION')
-                .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [], null, false, session)));
+                .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [], null, false, session, params)));
         }
 
         rows.forEach(row => {
@@ -814,7 +1085,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         if (isBoundUpdate) {
             assertWritableSchema(boundNode.schema);
             return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeUpdate(boundNode, session, readTs)
+                planExecutor.executeUpdate(boundNode, session, readTs, params)
             );
         }
         throw new ValidationError('UPDATE statement was not bound');
@@ -823,7 +1094,7 @@ async function executeStatement(ast, session, gucs, searchPath) {
         if (isBoundDelete) {
             assertWritableSchema(boundNode.schema);
             return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeDelete(boundNode, session, readTs)
+                planExecutor.executeDelete(boundNode, session, readTs, params)
             );
         }
         throw new ValidationError('DELETE statement was not bound');
@@ -1162,16 +1433,16 @@ async function executeStatement(ast, session, gucs, searchPath) {
 
         if (target.analyze) {
             return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.explainAnalyzeStatement(innerBound, session, readTs)
+                planExecutor.explainAnalyzeStatement(innerBound, session, readTs, params)
             );
         }
-        return planExecutor.explainStatement(innerBound);
+        return planExecutor.explainStatement(innerBound, params);
 
     } else if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION' || (boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation'))) {
         const isBound = boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation');
         if (isBound) {
             return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeSelect(boundNode, session, readTs)
+                planExecutor.executeSelect(boundNode, session, readTs, params)
             );
         }
         // Fallback for unbound SELECT (shouldn't happen since Binder handles SELECT_STATEMENT)

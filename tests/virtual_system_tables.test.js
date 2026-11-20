@@ -253,10 +253,21 @@ describe('Virtual System Tables (pg_catalog & information_schema)', () => {
         });
 
         test('supports Extended Query $1/$2 parameters on virtual tables', async () => {
-            const { ProtocolHandler } = await import('../networking/pgwire/ProtocolHandler.js');
+            const { QueryProxy } = await import('../networking/pgwire/QueryProxy.js');
             const sql = 'SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position;';
-            const boundSql = ProtocolHandler.prototype.substituteParameters(sql, ['public', 'users']);
-            const res = await query(boundSql);
+            const desc = QueryProxy.describeStatement(sql, session, []);
+            expect(desc.paramOids).toEqual([25, 25]);
+            expect(desc.resultFields.map(f => f.name)).toEqual(['table_name', 'column_name']);
+
+            const res = await new Promise((resolve, reject) => {
+                QueryProxy.execute(sql, session, (err, result) => (err ? reject(err) : resolve(result)), {
+                    params: [
+                        { value: 'public', oid: 0, format: 0, dataType: null },
+                        { value: 'users', oid: 0, format: 0, dataType: null }
+                    ],
+                    paramOids: []
+                });
+            });
             expect(res.rows).toEqual([
                 ['users', 'id'],
                 ['users', 'email'],

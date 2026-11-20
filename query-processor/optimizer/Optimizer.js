@@ -14,6 +14,8 @@ import {
 
 import { enumerateFilterScanPlans } from './PlanEnumerator.js';
 import { annotateCosts } from './CostModel.js';
+import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
+import * as TypeSystem from '../binder/TypeSystem.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
 const RANGE_OPS = new Map([
@@ -37,12 +39,13 @@ export class Optimizer {
      * Transform a logical plan tree into an optimized physical plan tree.
      *
      * @param {import('../planner/LogicalPlan.js').LogicalNode} logicalNode
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters for index bound extraction
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    optimize(logicalNode) {
+    optimize(logicalNode, params = null) {
         if (!logicalNode) return null;
 
-        const optimizedChildren = (logicalNode.children || []).map(child => this.optimize(child));
+        const optimizedChildren = (logicalNode.children || []).map(child => this.optimize(child, params));
 
         switch (logicalNode.type) {
             case 'LogicalUpdate':
@@ -69,10 +72,10 @@ export class Optimizer {
             case 'LogicalFilter': {
                 const child = logicalNode.children[0];
                 if (child.type === 'LogicalScan') {
-                    return this._costBasedFilterScan(logicalNode.condition, child);
+                    return this._costBasedFilterScan(logicalNode.condition, child, params);
                 }
                 if (child.type === 'LogicalVirtualScan') {
-                    return this._optimizeVirtualFilterScan(logicalNode.condition, child);
+                    return this._optimizeVirtualFilterScan(logicalNode.condition, child, params);
                 }
                 return new PhysicalFilter(optimizedChildren[0], logicalNode.condition);
             }
@@ -156,14 +159,15 @@ export class Optimizer {
      *
      * @param {Object} condition - Filter condition
      * @param {Object} scanNode - LogicalVirtualScan node
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters
      * @returns {PhysicalFilter}
      */
-    _optimizeVirtualFilterScan(condition, scanNode) {
+    _optimizeVirtualFilterScan(condition, scanNode, params = null) {
         const hints = {};
         if (!this.hasTopLevelOr(condition)) {
-            const predicates = this.extractPredicates(condition);
+            const predicates = this.extractPredicates(condition, params);
             for (const pred of predicates) {
-                if (pred.operator === 'EQ' && pred.column && pred.value !== undefined) {
+                if (pred.operator === 'EQ' && pred.column && !pred.isParameter && pred.value !== undefined) {
                     hints[pred.column.toLowerCase()] = pred.value;
                 }
             }
@@ -178,16 +182,17 @@ export class Optimizer {
      *
      * @param {Object} condition - Filter condition
      * @param {Object} scanNode - LogicalScan node
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    _costBasedFilterScan(condition, scanNode) {
+    _costBasedFilterScan(condition, scanNode, params = null) {
         const candidates = enumerateFilterScanPlans(
             condition, scanNode, this.catalog,
             this.matchIndexToPredicates.bind(this),
-            this.extractPredicates.bind(this),
+            (cond) => this.extractPredicates(cond, params),
             this.buildResidualCondition.bind(this),
             this.hasTopLevelOr.bind(this),
-            this.classifyPredicate.bind(this)
+            (expr) => this.classifyPredicate(expr, params)
         );
 
         // First candidate is the lowest cost (array is pre-sorted)
@@ -284,26 +289,27 @@ export class Optimizer {
      * Each predicate: { column, operator, value, normalizedOp, original }
      *
      * @param {Object} condition
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters
      * @returns {Array}
      */
-    extractPredicates(condition) {
+    extractPredicates(condition, params = null) {
         const results = [];
-        this._extractPredicatesRecursive(condition, results);
+        this._extractPredicatesRecursive(condition, results, params);
         return results;
     }
 
-    _extractPredicatesRecursive(expr, results) {
+    _extractPredicatesRecursive(expr, results, params = null) {
         if (!expr) return;
 
         if (expr.type === 'BoundBinaryExpression' &&
             (expr.operator === 'AND')) {
-            this._extractPredicatesRecursive(expr.left, results);
-            this._extractPredicatesRecursive(expr.right, results);
+            this._extractPredicatesRecursive(expr.left, results, params);
+            this._extractPredicatesRecursive(expr.right, results, params);
             return;
         }
 
         if (expr.type === 'BoundBinaryExpression') {
-            const pred = this.classifyPredicate(expr);
+            const pred = this.classifyPredicate(expr, params);
             if (pred) {
                 results.push(pred);
             }
@@ -315,30 +321,50 @@ export class Optimizer {
      * Normalizes col-op-val ordering so the column is always on the left.
      *
      * @param {Object} expr
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters
      * @returns {Object|null}
      */
-    classifyPredicate(expr) {
+    classifyPredicate(expr, params = null) {
         const { left, right, operator } = expr;
 
         let column = null;
-        let value = null;
+        let valueNode = null;
         let normalizedOp = operator;
         let flipped = false;
 
-        if (left.type === 'BoundColumn' && right.type === 'BoundLiteral') {
+        const isConstNode = (n) => n && (n.type === 'BoundLiteral' || n.type === 'BoundParameter');
+
+        if (left.type === 'BoundColumn' && isConstNode(right)) {
             column = left;
-            value = right;
-        } else if (left.type === 'BoundLiteral' && right.type === 'BoundColumn') {
+            valueNode = right;
+        } else if (isConstNode(left) && right.type === 'BoundColumn') {
             column = right;
-            value = left;
+            valueNode = left;
             flipped = true;
         } else {
             return null;
         }
 
-        // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
-        if (value.value === null || value.value === undefined) {
-            return null;
+        let resolvedValue;
+        let isParameter = false;
+        if (valueNode.type === 'BoundParameter') {
+            if (Array.isArray(params)) {
+                resolvedValue = resolveParameterValue(valueNode, params);
+                // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
+                if (resolvedValue === null || resolvedValue === undefined) {
+                    return null;
+                }
+            } else {
+                // Parameter value not supplied (e.g., standalone EXPLAIN); preserve node for late binding.
+                resolvedValue = valueNode;
+                isParameter = true;
+            }
+        } else {
+            // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
+            if (valueNode.value === null || valueNode.value === undefined) {
+                return null;
+            }
+            resolvedValue = valueNode.value;
         }
 
         if (EQUALITY_OPS.has(operator)) {
@@ -359,8 +385,9 @@ export class Optimizer {
             column: column.column,
             table: column.table,
             operator: normalizedOp,
-            value: value.value,
-            valueNode: value,
+            value: resolvedValue,
+            valueNode,
+            isParameter,
             original: expr
         };
     }
@@ -387,6 +414,11 @@ export class Optimizer {
      */
     _isValueIndexableForColumn(value, colDef) {
         if (value === null || value === undefined) return false;
+
+        if (typeof value === 'object' && value.type === 'BoundParameter') {
+            if (!value.dataType || value.dataType === 'UNKNOWN') return true;
+            return TypeSystem.isCompatible(colDef?.dataType || 'TEXT', value.dataType);
+        }
 
         const dataType = (colDef?.dataType || 'TEXT').toUpperCase();
         switch (dataType) {

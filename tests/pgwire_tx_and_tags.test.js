@@ -131,6 +131,7 @@ function buildExtendedQuery(sql, paramOids = [], formatCodes = [], params = []) 
     return Buffer.concat([
         buildFrame('P', parsePayload),
         buildFrame('B', bindPayload),
+        buildFrame('D', Buffer.from('P\0', 'utf8')),
         buildFrame('E', execHeader),
         buildFrame('S', Buffer.alloc(0))
     ]);
@@ -205,7 +206,7 @@ describe('PgWire Failed Transaction State (#142) and DML Command Tags (#130) [In
         const session = { transaction: null };
         const handler = new ProtocolHandler(
             socket,
-            (query, cb) => QueryProxy.execute(query, session, cb),
+            (query, cb, options) => QueryProxy.execute(query, session, cb, options),
             session
         );
         socket.emit('data', buildStartupMessage());

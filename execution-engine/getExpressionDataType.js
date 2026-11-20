@@ -10,6 +10,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         return expression.dataType;
     }
 
+    if (expression.type === 'PARAMETER') {
+        return expression.dataType || 'TEXT';
+    }
+
     if (expression.type === 'LITERAL') {
         const val = expression.value;
         if (typeof val === 'bigint') return 'BIGINT';

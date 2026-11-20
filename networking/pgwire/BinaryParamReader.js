@@ -1,13 +1,20 @@
 /**
  * Binary parameter deserialization for the pgwire Bind message.
  *
- * PostgreSQL clients can send parameter values in binary format (format code 1)
- * instead of text (format code 0). This module converts binary-encoded parameter
- * buffers into their text representation so the existing SQL text-substitution
- * pipeline can consume them without changes to the query execution engine.
+ * Converts PostgreSQL binary-encoded parameter buffers (format code 1) directly
+ * into native execution-engine runtime values so Extended Query execution avoids
+ * intermediate SQL string formatting.
  *
  * Reference: https://www.postgresql.org/docs/current/protocol-overview.html#PROTOCOL-FORMAT-CODES
  */
+
+import {
+    Decimal,
+    parseDate,
+    parseTime,
+    parseTimestamp,
+    parseTimestampTZ
+} from '../../execution-engine/ValueUtils.js';
 
 // PostgreSQL epoch: 2000-01-01T00:00:00Z (days/microseconds are relative to this)
 const PG_EPOCH_MS = Date.UTC(2000, 0, 1);
@@ -16,7 +23,7 @@ const UNIX_EPOCH_DAYS = PG_EPOCH_DAYS_OFFSET;
 
 /**
  * Pads a number to a fixed width with leading zeros.
- * @param {number} n
+ * @param {number|bigint} n
  * @param {number} width
  * @returns {string}
  */
@@ -25,46 +32,139 @@ function pad(n, width) {
 }
 
 /**
- * Converts a PostgreSQL binary DATE (int32 days since 2000-01-01) to ISO date string.
+ * Converts a PostgreSQL binary DATE (int32 days since 2000-01-01) to a DateValue.
  * @param {Buffer} buf - 4-byte buffer
- * @returns {string} "YYYY-MM-DD"
+ * @returns {import('../../execution-engine/ValueUtils.js').DateValue}
  */
 function readDate(buf) {
     const pgDays = buf.readInt32BE(0);
     const ms = (UNIX_EPOCH_DAYS + pgDays) * 86_400_000;
     const d = new Date(ms);
-    return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`;
+    return parseDate(
+        `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`
+    );
 }
 
 /**
- * Converts a PostgreSQL binary TIMESTAMP (int64 microseconds since 2000-01-01) to ISO string.
+ * Converts a PostgreSQL binary TIME (int64 microseconds since midnight) to a TimeValue.
  * @param {Buffer} buf - 8-byte buffer
- * @returns {string} "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD HH:MM:SS.ssssss"
+ * @returns {import('../../execution-engine/ValueUtils.js').TimeValue}
  */
-function readTimestamp(buf) {
+function readTime(buf) {
+    const micros = buf.readBigInt64BE(0);
+    if (micros < 0n || micros >= 86_400_000_000n) {
+        const err = new Error(`Invalid TIME binary parameter: microseconds out of range (${micros})`);
+        err.code = '22P03';
+        throw err;
+    }
+    const totalSeconds = micros / 1_000_000n;
+    const remMicros = micros % 1_000_000n;
+    const hours = Number(totalSeconds / 3600n);
+    const minutes = Number((totalSeconds % 3600n) / 60n);
+    const seconds = Number(totalSeconds % 60n);
+    const base = `${pad(hours, 2)}:${pad(minutes, 2)}:${pad(seconds, 2)}`;
+    return parseTime(remMicros === 0n ? base : `${base}.${pad(remMicros, 6)}`);
+}
+
+/**
+ * Formats a PostgreSQL binary int64 microsecond offset (relative to 2000-01-01) as
+ * an ISO timestamp string. Uses Euclidean floor division so pre-2000 negative
+ * offsets keep fractional microseconds non-negative.
+ * @param {Buffer} buf - 8-byte buffer
+ * @returns {string}
+ */
+function readTimestampIso(buf) {
     const microseconds = buf.readBigInt64BE(0);
-    const totalMs = PG_EPOCH_MS + Number(microseconds / 1000n);
-    const remainderMicros = Number(microseconds % 1000n);
+    let msOffset = microseconds / 1000n;
+    let remMicros = microseconds % 1000n;
+    if (remMicros < 0n) {
+        remMicros += 1000n;
+        msOffset -= 1n;
+    }
+
+    const totalMs = PG_EPOCH_MS + Number(msOffset);
     const d = new Date(totalMs);
 
     const datePart = `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`;
     const timePart = `${pad(d.getUTCHours(), 2)}:${pad(d.getUTCMinutes(), 2)}:${pad(d.getUTCSeconds(), 2)}`;
 
-    const fracMs = d.getUTCMilliseconds();
-    const totalMicros = fracMs * 1000 + remainderMicros;
-
-    if (totalMicros === 0) return `${datePart} ${timePart}`;
-    return `${datePart} ${timePart}.${pad(totalMicros, 6)}`;
+    const totalMicros = d.getUTCMilliseconds() * 1000 + Number(remMicros);
+    if (totalMicros === 0) return `${datePart}T${timePart}`;
+    return `${datePart}T${timePart}.${pad(totalMicros, 6)}`;
 }
 
 /**
- * Converts a PostgreSQL binary TIMESTAMPTZ to ISO string with +00:00 suffix.
- * PG stores timestamptz as UTC microseconds — identical wire format to timestamp.
- * @param {Buffer} buf - 8-byte buffer
- * @returns {string} "YYYY-MM-DD HH:MM:SS[.ssssss]+00:00"
+ * Converts a PostgreSQL binary NUMERIC buffer into a Decimal instance.
+ * Wire layout: int16 ndigits, int16 weight, uint16 sign, int16 dscale, uint16 digits[ndigits] (base 10000).
+ * @param {Buffer} buf
+ * @returns {Decimal}
  */
-function readTimestampTz(buf) {
-    return readTimestamp(buf) + '+00:00';
+function readNumeric(buf) {
+    if (buf.length < 8) {
+        const err = new Error(`Invalid NUMERIC binary parameter: expected at least 8 bytes, got ${buf.length}`);
+        err.code = '22P03';
+        throw err;
+    }
+    const ndigits = buf.readInt16BE(0);
+    const weight = buf.readInt16BE(2);
+    const sign = buf.readUInt16BE(4);
+    const dscale = buf.readInt16BE(6);
+
+    if (ndigits < 0 || buf.length !== 8 + ndigits * 2) {
+        const err = new Error(`Invalid NUMERIC binary parameter: length mismatch (${buf.length} bytes for ${ndigits} digits)`);
+        err.code = '22P03';
+        throw err;
+    }
+    if (sign !== 0x0000 && sign !== 0x4000) {
+        const err = new Error(`Unsupported NUMERIC binary sign flag: 0x${sign.toString(16)}`);
+        err.code = '22P03';
+        throw err;
+    }
+    if (ndigits === 0) {
+        return new Decimal(0);
+    }
+
+    const digits = [];
+    for (let i = 0; i < ndigits; i++) {
+        const d = buf.readUInt16BE(8 + i * 2);
+        if (d > 9999) {
+            const err = new Error(`Invalid NUMERIC base-10000 digit: ${d}`);
+            err.code = '22P03';
+            throw err;
+        }
+        digits.push(d);
+    }
+
+    let intPart = '';
+    if (weight < 0) {
+        intPart = '0';
+    } else {
+        for (let i = 0; i <= weight; i++) {
+            const d = i < ndigits ? digits[i] : 0;
+            intPart += i === 0 ? String(d) : pad(d, 4);
+        }
+    }
+
+    let fracPart = '';
+    const fracStart = Math.max(0, weight + 1);
+    if (weight < -1) {
+        fracPart += '0'.repeat((-weight - 1) * 4);
+    }
+    for (let i = fracStart; i < ndigits; i++) {
+        fracPart += pad(digits[i], 4);
+    }
+
+    if (dscale > 0) {
+        fracPart = fracPart.length >= dscale
+            ? fracPart.slice(0, dscale)
+            : fracPart.padEnd(dscale, '0');
+    } else if (fracPart.length > 0) {
+        fracPart = fracPart.replace(/0+$/, '');
+    }
+
+    const prefix = sign === 0x4000 ? '-' : '';
+    const str = fracPart.length > 0 ? `${prefix}${intPart}.${fracPart}` : `${prefix}${intPart}`;
+    return new Decimal(str);
 }
 
 /**
@@ -72,89 +172,75 @@ function readTimestampTz(buf) {
  * @param {Buffer} buf - The parameter buffer
  * @param {number} expected - Expected byte count
  * @param {string} typeName - Human-readable type name for error messages
- * @throws {Error} If buffer length doesn't match
+ * @throws {Error} If buffer length doesn't match (SQLSTATE 22P03)
  */
 function assertLen(buf, expected, typeName) {
     if (buf.length !== expected) {
-        throw new Error(
+        const err = new Error(
             `Invalid ${typeName} binary parameter: expected ${expected} bytes, got ${buf.length}`
         );
+        err.code = '22P03';
+        throw err;
     }
 }
 
 /**
- * OID-keyed dispatch table mapping PostgreSQL type OIDs to their binary decoders.
- * Each decoder takes a Buffer and returns a string suitable for SQL text substitution.
- * @type {Map<number, (buf: Buffer) => string>}
+ * OID-keyed dispatch table mapping PostgreSQL type OIDs to their native binary decoders.
+ * @type {Map<number, (buf: Buffer) => *>}
  */
 const BINARY_DECODERS = new Map([
-    // BOOL — 1 byte: 0 = false, 1 = true
-    [16,   (buf) => {
+    [16, (buf) => {
         assertLen(buf, 1, 'BOOL');
-        return buf[0] === 0 ? 'f' : 't';
+        return buf[0] !== 0;
     }],
-
-    // INT2 — 2 bytes big-endian signed
-    [21,   (buf) => {
+    [21, (buf) => {
         assertLen(buf, 2, 'INT2');
-        return String(buf.readInt16BE(0));
+        return buf.readInt16BE(0);
     }],
-
-    // INT4 — 4 bytes big-endian signed
-    [23,   (buf) => {
+    [23, (buf) => {
         assertLen(buf, 4, 'INT4');
-        return String(buf.readInt32BE(0));
+        return buf.readInt32BE(0);
     }],
-
-    // INT8 — 8 bytes big-endian signed
-    [20,   (buf) => {
+    [20, (buf) => {
         assertLen(buf, 8, 'INT8');
-        return String(buf.readBigInt64BE(0));
+        return buf.readBigInt64BE(0);
     }],
-
-    // FLOAT4 — 4 bytes IEEE-754 big-endian
-    [700,  (buf) => {
+    [700, (buf) => {
         assertLen(buf, 4, 'FLOAT4');
-        return String(buf.readFloatBE(0));
+        return buf.readFloatBE(0);
     }],
-
-    // FLOAT8 — 8 bytes IEEE-754 big-endian
-    [701,  (buf) => {
+    [701, (buf) => {
         assertLen(buf, 8, 'FLOAT8');
-        return String(buf.readDoubleBE(0));
+        return buf.readDoubleBE(0);
     }],
-
-    // TEXT / CHAR / VARCHAR — raw UTF-8 (variable length, no size check)
+    [1700, (buf) => readNumeric(buf)],
     [25,   (buf) => buf.toString('utf8')],
     [1042, (buf) => buf.toString('utf8')],
     [1043, (buf) => buf.toString('utf8')],
-
-    // DATE — 4 bytes int32 (days since 2000-01-01)
     [1082, (buf) => {
         assertLen(buf, 4, 'DATE');
         return readDate(buf);
     }],
-
-    // TIMESTAMP — 8 bytes int64 (microseconds since 2000-01-01)
+    [1083, (buf) => {
+        assertLen(buf, 8, 'TIME');
+        return readTime(buf);
+    }],
     [1114, (buf) => {
         assertLen(buf, 8, 'TIMESTAMP');
-        return readTimestamp(buf);
+        return parseTimestamp(readTimestampIso(buf));
     }],
-
-    // TIMESTAMPTZ — same wire format, output with +00:00 suffix
     [1184, (buf) => {
         assertLen(buf, 8, 'TIMESTAMPTZ');
-        return readTimestampTz(buf);
+        return parseTimestampTZ(readTimestampIso(buf) + 'Z');
     }],
 ]);
 
 /**
- * Deserializes a binary-format parameter value into its text representation.
- * Falls back to UTF-8 text decode for unrecognized OIDs, preserving backward
- * compatibility with the existing text-substitution pipeline.
- * @param {Buffer} buf - The raw parameter bytes from the Bind message
- * @param {number} oid - The PostgreSQL type OID from the Parse message
- * @returns {string} Text representation of the value
+ * Deserializes a binary-format parameter value into its native execution-engine value.
+ * Falls back to UTF-8 decoding for unrecognized OIDs.
+ * @param {Buffer} buf - Raw parameter bytes from the Bind message
+ * @param {number} oid - PostgreSQL type OID (from Parse or Binder inference)
+ * @returns {*} Native runtime value
  */
 export function readBinaryParam(buf, oid) {
     const decoder = BINARY_DECODERS.get(oid);

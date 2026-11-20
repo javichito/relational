@@ -26,11 +26,11 @@ export class PhysicalAggregate extends PhysicalNode {
                     if (ctx.subqueryExecutor) {
                         // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                         keyValues.push(await evaluateExpressionAsync(
-                            ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                            ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
                         ));
                     } else {
                         keyValues.push(evaluateExpression(
-                            ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                            ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session, ctx.params
                         ));
                     }
                 }
@@ -57,11 +57,11 @@ export class PhysicalAggregate extends PhysicalNode {
                 if (ctx.subqueryExecutor) {
                     // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                     havingValue = await evaluateExpressionAsync(
-                        ctx.tables, this.havingExpr, evalGroup, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                        ctx.tables, this.havingExpr, evalGroup, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
                     );
                 } else {
                     havingValue = evaluateExpression(
-                        ctx.tables, this.havingExpr, evalGroup, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                        ctx.tables, this.havingExpr, evalGroup, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session, ctx.params
                     );
                 }
                 if (!havingValue) continue;

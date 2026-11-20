@@ -939,6 +939,14 @@ export default class Parser {
         } else if (token.type === TOKEN_TYPES.NULL) {
             this.eat(TOKEN_TYPES.NULL);
             return { type: 'LITERAL', value: null, dataType: 'NULL' };
+        } else if (token.type === TOKEN_TYPES.PARAMETER) {
+            if (!Number.isInteger(token.value) || token.value < 1) {
+                const err = new Error(`Parser error: there is no parameter $${token.value}`);
+                err.sqlState = '42P02';
+                throw err;
+            }
+            this.eat(TOKEN_TYPES.PARAMETER);
+            return { type: 'PARAMETER', index: token.value };
         } else if (token.type === TOKEN_TYPES.IDENTIFIER || token.type === TOKEN_TYPES.KEYWORD) { // Handle IDENTIFIERs and other KEYWORDs
             const identifierOrFunctionName = token.value;
             this.eat(token.type); // Consume the IDENTIFIER or KEYWORD

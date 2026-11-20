@@ -47,6 +47,24 @@ const PG_TYPE_MAP = new Map([
 
 const DEFAULT_DESCRIPTOR = Object.freeze({ typeOid: 25, typeLen: -1, typeMod: -1 });
 
+const OID_TO_INTERNAL_TYPE = new Map([
+    [16,   'BOOLEAN'],
+    [20,   'BIGINT'],
+    [21,   'SMALLINT'],
+    [23,   'INTEGER'],
+    [25,   'TEXT'],
+    [700,  'REAL'],
+    [701,  'DOUBLE PRECISION'],
+    [1042, 'CHAR'],
+    [1043, 'VARCHAR'],
+    [1082, 'DATE'],
+    [1083, 'TIME'],
+    [1114, 'TIMESTAMP'],
+    [1184, 'TIMESTAMPTZ'],
+    [1186, 'INTERVAL'],
+    [1700, 'NUMERIC'],
+]);
+
 /**
  * Resolves a pgwire field descriptor from an internal SQL type name.
  * Returns `{ typeOid, typeLen, typeMod }` suitable for RowDescription messages.
@@ -57,4 +75,16 @@ const DEFAULT_DESCRIPTOR = Object.freeze({ typeOid: 25, typeLen: -1, typeMod: -1
 export function resolveFieldDescriptor(internalType) {
     if (!internalType) return DEFAULT_DESCRIPTOR;
     return PG_TYPE_MAP.get(internalType.toUpperCase()) ?? DEFAULT_DESCRIPTOR;
+}
+
+/**
+ * Maps a PostgreSQL type OID to the corresponding internal SQL type name.
+ * Returns null for unspecified (OID 0), unknown (OID 705), or unrecognized OIDs
+ * so the Binder can infer parameter types from query context.
+ * @param {number|undefined|null} oid - PostgreSQL type OID from a Parse message
+ * @returns {string|null} Internal SQL type name or null
+ */
+export function oidToInternalType(oid) {
+    if (!oid || oid === 705) return null;
+    return OID_TO_INTERNAL_TYPE.get(oid) ?? null;
 }

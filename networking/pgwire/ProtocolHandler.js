@@ -1,10 +1,13 @@
 import { createRequire } from 'node:module';
 import crypto from 'node:crypto';
 import { MessageBuilder } from './MessageBuilder.js';
-import { resolveFieldDescriptor } from './PgTypeOids.js';
+import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
+import { QueryProxy, classifySqlState, isPgWireDebugEnabled } from './QueryProxy.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { getDatabaseManager, cleanupSession, releaseTransactionSnapshot } from '../../execution-engine/index.js';
+
+export { isPgWireDebugEnabled };
 
 const require = createRequire(import.meta.url);
 const { version: RELATIONAL_VERSION } = require('../../package.json');
@@ -15,25 +18,35 @@ const STATE_AUTHENTICATED = 2;
 const STATE_READY = 3;
 
 /**
- * Resolves the format code for a specific parameter index according to
- * the PostgreSQL Bind message semantics:
+ * Resolves the format code for a specific parameter or result column index
+ * according to PostgreSQL Bind message semantics:
  *   0 codes → all text (format 0)
- *   1 code  → that code applies to every parameter
- *   N codes → one code per parameter
+ *   1 code  → that code applies to every item
+ *   N codes → one code per item
  * @param {number[]} formatCodes - Format codes from the Bind message
- * @param {number} paramIndex - Zero-based parameter index
+ * @param {number} index - Zero-based parameter or column index
  * @returns {number} 0 for text, 1 for binary
  */
-function resolveParamFormatCode(formatCodes, paramIndex) {
-    if (formatCodes.length === 0) return 0;
+function resolveFormatCode(formatCodes, index) {
+    if (!formatCodes || formatCodes.length === 0) return 0;
     if (formatCodes.length === 1) return formatCodes[0];
-    return formatCodes[paramIndex] ?? 0;
+    return formatCodes[index] ?? 0;
+}
+
+/**
+ * Emits a PgWire diagnostic log only when PG_WIRE_DEBUG=true is configured.
+ * @param {string} message
+ */
+function debugLog(message) {
+    if (isPgWireDebugEnabled()) {
+        console.log(message);
+    }
 }
 
 export class ProtocolHandler {
     /**
-     * @param {import('net').Socket} socket 
-     * @param {(query: string, proxyCallback: (err, result) => void) => void} onQueryHandler 
+     * @param {import('net').Socket} socket
+     * @param {(query: string, proxyCallback: (err, result) => void, options?: { params?: Array<*>, paramOids?: number[] }) => void} onQueryHandler
      * @param {{ transaction: object|null, searchPath?: string[] }} session - Shared session state for this connection
      * @param {import('./Authenticator.js').Authenticator|null} authenticator - Null for trust mode
      */
@@ -55,12 +68,14 @@ export class ProtocolHandler {
         this.startupParams = {};
         this.authSalt = null;
 
-        /** @type {Map<string, { sql: string, paramCount: number, paramOids: number[] }>} */
+        /** @type {Map<string, { sql: string, clientParamOids: number[], paramOids: number[], inferredParamTypes: (string|null)[], resultFields: Array<Object>|null, isEmpty: boolean }>} */
         this.preparedStatements = new Map();
-        /** @type {Map<string, { sql: string, params: string[] }>} */
+        /** @type {Map<string, { sql: string, stmtName: string, params: Array<Object>, clientParamOids: number[], resultFormatCodes: number[], resultFields: Array<Object>|null, isEmpty: boolean, pendingRows: Array<Array>|null, pendingTag: string|null, pendingFields: Array<Object>|null }>} */
         this.portals = new Map();
         this.discardUntilSync = false;
         this.pendingExecute = false;
+        // Prevents recursive re-entry when a query callback fires synchronously inside handleData
+        this._draining = false;
 
         this.socket.on('data', this.handleData.bind(this));
         this.socket.on('error', (err) => {
@@ -116,121 +131,130 @@ export class ProtocolHandler {
     }
 
     handleData(data) {
-        this.buffer = Buffer.concat([this.buffer, data]);
+        if (data && data.length > 0) {
+            this.buffer = Buffer.concat([this.buffer, data]);
+        }
 
-        while (true) {
-            try {
-                if (this.state === STATE_STARTUP) {
-                    if (this.buffer.length < 4) return;
+        if (this._draining) return;
+        this._draining = true;
 
-                    const length = this.buffer.readUInt32BE(0);
-                    // Deny bounds attacks: Length cannot be smaller than 8 (4 for length + 4 for protocol version)
-                    if (length < 8) {
-                        console.error('PGWire: Client specified an invalid startup length.');
-                        this.socket.end();
-                        return;
-                    }
-                    if (length > 16 * 1024 * 1024) { // Max 16MB frame
-                        console.error('PGWire: Payload exceeds max bounds.');
-                        this.socket.end();
-                        return;
-                    }
+        try {
+            while (true) {
+                try {
+                    if (this.state === STATE_STARTUP) {
+                        if (this.buffer.length < 4) return;
 
-                    if (this.buffer.length < length) return; // Wait for more data
-
-                    const payload = this.buffer.subarray(0, length);
-                    this.buffer = this.buffer.subarray(length);
-
-                    const protocolVersion = payload.readUInt32BE(4);
-                    
-                    // SSL Request (1234 in high 16 bits, 5679 in low 16 bits -> 80877103)
-                    if (protocolVersion === 80877103) {
-                        console.log('PGWire: SSL connection requested, denying.');
-                        this.socket.write(Buffer.from('N')); // Deny SSL
-                        // Stay in startup state to handle subsequent actual startup message
-                        continue;
-                    }
-
-                    this.startupParams = this.parseStartupParams(payload);
-                    console.log(`PGWire: StartupMessage received (Protocol version: ${protocolVersion})`);
-
-                    if (this.authenticator) {
-                        this.authSalt = this.authenticator.generateSalt();
-                        this.socket.write(this.authenticator.buildMD5Challenge(this.authSalt));
-                        this.state = STATE_AWAITING_AUTH;
-                    } else {
-                        // Trust mode — no authentication required
-                        if (!this.completeStartup()) {
+                        const length = this.buffer.readUInt32BE(0);
+                        // Deny bounds attacks: Length cannot be smaller than 8 (4 for length + 4 for protocol version)
+                        if (length < 8) {
+                            console.error('PGWire: Client specified an invalid startup length.');
+                            this.socket.end();
                             return;
                         }
-                    }
-                } else if (this.state === STATE_AWAITING_AUTH) {
-                    // Expecting a PasswordMessage: type(1) + length(4) + payload
-                    if (this.buffer.length < 5) return;
+                        if (length > 16 * 1024 * 1024) { // Max 16MB frame
+                            console.error('PGWire: Payload exceeds max bounds.');
+                            this.socket.end();
+                            return;
+                        }
 
-                    const type = String.fromCharCode(this.buffer[0]);
-                    const length = this.buffer.readUInt32BE(1);
+                        if (this.buffer.length < length) return; // Wait for more data
 
-                    if (type !== 'p') {
-                        console.error(`PGWire: Expected PasswordMessage ('p'), got '${type}' during auth.`);
-                        this.socket.write(MessageBuilder.errorResponse('FATAL', '08P01', 'Expected password response'));
-                        this.socket.end();
-                        return;
-                    }
+                        const payload = this.buffer.subarray(0, length);
+                        this.buffer = this.buffer.subarray(length);
 
-                    if (length < 4 || length > 16 * 1024 * 1024) {
-                        console.error('PGWire: Invalid PasswordMessage length.');
-                        this.socket.end();
-                        return;
-                    }
+                        const protocolVersion = payload.readUInt32BE(4);
 
-                    if (this.buffer.length < 1 + length) return; // Wait for more data
+                        // SSL Request (1234 in high 16 bits, 5679 in low 16 bits -> 80877103)
+                        if (protocolVersion === 80877103) {
+                            debugLog('PGWire: SSL connection requested, denying.');
+                            this.socket.write(Buffer.from('N')); // Deny SSL
+                            // Stay in startup state to handle subsequent actual startup message
+                            continue;
+                        }
 
-                    const payload = this.buffer.subarray(5, 1 + length);
-                    this.buffer = this.buffer.subarray(1 + length);
+                        this.startupParams = this.parseStartupParams(payload);
+                        debugLog(`PGWire: StartupMessage received (Protocol version: ${protocolVersion})`);
 
-                    // Password payload is a null-terminated string
-                    const clientHash = payload.toString('utf8', 0, payload.length - 1);
-                    const username = this.startupParams.user || '';
+                        if (this.authenticator) {
+                            this.authSalt = this.authenticator.generateSalt();
+                            this.socket.write(this.authenticator.buildMD5Challenge(this.authSalt));
+                            this.state = STATE_AWAITING_AUTH;
+                        } else {
+                            // Trust mode — no authentication required
+                            if (!this.completeStartup()) {
+                                return;
+                            }
+                        }
+                    } else if (this.state === STATE_AWAITING_AUTH) {
+                        // Expecting a PasswordMessage: type(1) + length(4) + payload
+                        if (this.buffer.length < 5) return;
 
-                    if (this.authenticator.verifyMD5Response(this.authSalt, username, clientHash)) {
-                        console.log('PGWire: MD5 authentication successful.');
-                        if (!this.completeStartup()) {
+                        const type = String.fromCharCode(this.buffer[0]);
+                        const length = this.buffer.readUInt32BE(1);
+
+                        if (type !== 'p') {
+                            console.error(`PGWire: Expected PasswordMessage ('p'), got '${type}' during auth.`);
+                            this.socket.write(MessageBuilder.errorResponse('FATAL', '08P01', 'Expected password response'));
+                            this.socket.end();
+                            return;
+                        }
+
+                        if (length < 4 || length > 16 * 1024 * 1024) {
+                            console.error('PGWire: Invalid PasswordMessage length.');
+                            this.socket.end();
+                            return;
+                        }
+
+                        if (this.buffer.length < 1 + length) return; // Wait for more data
+
+                        const payload = this.buffer.subarray(5, 1 + length);
+                        this.buffer = this.buffer.subarray(1 + length);
+
+                        // Password payload is a null-terminated string
+                        const clientHash = payload.toString('utf8', 0, payload.length - 1);
+                        const username = this.startupParams.user || '';
+
+                        if (this.authenticator.verifyMD5Response(this.authSalt, username, clientHash)) {
+                            debugLog('PGWire: MD5 authentication successful.');
+                            if (!this.completeStartup()) {
+                                return;
+                            }
+                        } else {
+                            console.error('PGWire: MD5 authentication failed.');
+                            this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
+                            this.socket.end();
                             return;
                         }
                     } else {
-                        console.error('PGWire: MD5 authentication failed.');
-                        this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
-                        this.socket.end();
-                        return;
+                        // Serialize in-flight Simple Query ('Q') and Execute ('E') operations strictly in wire order
+                        if (this.pendingExecute) return;
+
+                        // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
+                        if (this.buffer.length < 5) return;
+
+                        const type = String.fromCharCode(this.buffer[0]);
+                        const length = this.buffer.readUInt32BE(1);
+                        if (length < 4 || length > 16 * 1024 * 1024) {
+                            console.error('PGWire: Client specified invalid message length.');
+                            this.socket.end();
+                            return;
+                        }
+
+                        if (this.buffer.length < 1 + length) return;
+
+                        const payload = this.buffer.subarray(5, 1 + length);
+                        this.buffer = this.buffer.subarray(1 + length);
+
+                        this.handleMessage(type, payload);
                     }
-                } else {
-                    // Defer message processing while an Execute callback is in flight
-                    if (this.pendingExecute) return;
-
-                    // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
-                    if (this.buffer.length < 5) return;
-
-                    const type = String.fromCharCode(this.buffer[0]);
-                    const length = this.buffer.readUInt32BE(1);
-                    if (length < 4 || length > 16 * 1024 * 1024) {
-                        console.error('PGWire: Client specified invalid message length.');
-                        this.socket.end();
-                        return;
-                    }
-                    
-                    if (this.buffer.length < 1 + length) return;
-
-                    const payload = this.buffer.subarray(5, 1 + length);
-                    this.buffer = this.buffer.subarray(1 + length);
-
-                    this.handleMessage(type, payload);
+                } catch (err) {
+                    console.error(`PGWire: Frame evaluation fault: ${err.message}`);
+                    this.socket.end();
+                    return;
                 }
-            } catch (err) {
-                console.error(`PGWire: Frame evaluation fault: ${err.message}`);
-                this.socket.end();
-                return;
             }
+        } finally {
+            this._draining = false;
         }
     }
 
@@ -352,20 +376,24 @@ export class ProtocolHandler {
                     break;
                 }
                 const query = payload.toString('utf8', 0, payload.length - 1);
-                console.log(`PGWire Query: ${query}`);
-                
+                debugLog(`PGWire Query: ${query}`);
+
+                // Pause draining buffered messages so pipelined Simple Queries execute strictly in FIFO order
+                this.pendingExecute = true;
                 try {
                     this.onQueryHandler(query, (error, result) => {
+                        this.pendingExecute = false;
                         if (error) {
-                            const errCode = error.code || 'XX000';
+                            const errCode = error.code || classifySqlState(error);
                             this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
                             this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                         } else {
-                            // Process result
                             this.sendResult(result);
                         }
+                        this.handleData(Buffer.alloc(0));
                     });
                 } catch (e) {
+                    this.pendingExecute = false;
                     console.error('Unhandled query error:', e);
                     this.markTransactionFailed();
                     this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
@@ -402,9 +430,8 @@ export class ProtocolHandler {
                 break;
             }
             case 'X': {
-                // Terminate
                 cleanupSession(this.session);
-                console.log('PGWire: Terminate requested');
+                debugLog('PGWire: Terminate requested');
                 this.socket.end();
                 break;
             }
@@ -431,7 +458,8 @@ export class ProtocolHandler {
     }
 
     /**
-     * Handles Parse message: stores a prepared statement (SQL + param count).
+     * Handles Parse message: parses and binds the statement, infers parameter OIDs and
+     * output column descriptors, and stores the prepared statement without executing it.
      * Format: (string stmtName\0) (string sql\0) (int16 numParamTypes) (int32 paramOid)...
      * @param {Buffer} payload
      */
@@ -446,54 +474,47 @@ export class ProtocolHandler {
             offset = sql.nextOffset;
 
             let paramCount = 0;
-            const paramOids = [];
+            const clientParamOids = [];
             if (offset + 2 <= payload.length) {
                 paramCount = payload.readInt16BE(offset);
                 offset += 2;
+                if (paramCount < 0 || offset + paramCount * 4 > payload.length) {
+                    const err = new Error('Parse message truncated while reading parameter type OIDs');
+                    err.code = '08P01';
+                    throw err;
+                }
                 for (let i = 0; i < paramCount; i++) {
-                    paramOids.push(payload.readUInt32BE(offset));
+                    clientParamOids.push(payload.readUInt32BE(offset));
                     offset += 4;
                 }
             }
 
-            // Count $N placeholders in the SQL to determine actual param count
-            // when the client didn't specify types explicitly
-            const placeholderCount = this.countParameters(sql.value);
-            const effectiveParamCount = Math.max(paramCount, placeholderCount);
+            const metadata = QueryProxy.describeStatement(sql.value, this.session, clientParamOids);
 
             this.preparedStatements.set(stmtName.value, {
                 sql: sql.value,
-                paramCount: effectiveParamCount,
-                paramOids
+                clientParamOids,
+                paramOids: metadata.paramOids,
+                inferredParamTypes: metadata.inferredParamTypes,
+                resultFields: metadata.resultFields,
+                isEmpty: metadata.isEmpty
             });
 
             this.socket.write(MessageBuilder.parseComplete());
         } catch (err) {
-            console.error('PGWire Parse error:', err.message);
+            const errCode = err.code || classifySqlState(err);
+            if (isPgWireDebugEnabled() || errCode === 'XX000') {
+                console.error('PGWire Parse error:', err.message);
+            }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
         }
     }
 
     /**
-     * Counts the highest $N parameter index referenced in a SQL string.
-     * @param {string} sql
-     * @returns {number}
-     */
-    countParameters(sql) {
-        let max = 0;
-        const regex = /\$(\d+)/g;
-        let match;
-        while ((match = regex.exec(sql)) !== null) {
-            const idx = parseInt(match[1], 10);
-            if (idx > max) max = idx;
-        }
-        return max;
-    }
-
-    /**
-     * Handles Bind message: substitutes parameters into SQL and creates a portal.
+     * Handles Bind message: decodes text/binary parameters natively (with zero SQL string
+     * interpolation), parses result format codes, and creates an executable portal.
      * Format: (string portalName\0) (string stmtName\0)
      *         (int16 numFormatCodes) (int16 formatCode)...
      *         (int16 numParams) (int32 paramLen, bytes paramData)...
@@ -512,43 +533,90 @@ export class ProtocolHandler {
 
             const stmt = this.preparedStatements.get(stmtName.value);
             if (!stmt) {
-                throw new Error(`Prepared statement "${stmtName.value}" does not exist`);
+                const err = new Error(`Prepared statement "${stmtName.value}" does not exist`);
+                err.code = '26000';
+                throw err;
             }
 
-            // Read parameter format codes per PG spec:
-            // 0 codes → all text, 1 code → applies to all, N codes → per-parameter
             let numFormatCodes = 0;
             if (offset + 2 <= payload.length) {
                 numFormatCodes = payload.readInt16BE(offset);
                 offset += 2;
             }
+            if (numFormatCodes < 0 || offset + numFormatCodes * 2 > payload.length) {
+                const err = new Error('Bind message truncated while reading parameter format codes');
+                err.code = '08P01';
+                throw err;
+            }
             const formatCodes = [];
             for (let i = 0; i < numFormatCodes; i++) {
-                formatCodes.push(payload.readInt16BE(offset));
+                const fc = payload.readInt16BE(offset);
+                if (fc !== 0 && fc !== 1) {
+                    const err = new Error(`Unsupported parameter format code: ${fc}`);
+                    err.code = '08P01';
+                    throw err;
+                }
+                formatCodes.push(fc);
                 offset += 2;
             }
 
-            // Read parameter values
-            const params = [];
             let numParams = 0;
             if (offset + 2 <= payload.length) {
                 numParams = payload.readInt16BE(offset);
                 offset += 2;
             }
+            if (numParams < 0) {
+                const err = new Error(`Invalid parameter count in Bind message: ${numParams}`);
+                err.code = '08P01';
+                throw err;
+            }
+            if (numFormatCodes > 1 && numFormatCodes !== numParams) {
+                const err = new Error(`Bind message has ${numFormatCodes} format codes for ${numParams} parameters`);
+                err.code = '08P01';
+                throw err;
+            }
+            const expectedParams = stmt.paramOids.length;
+            if (numParams !== expectedParams) {
+                const err = new Error(
+                    `Bind message supplies ${numParams} parameters, but prepared statement "${stmtName.value}" requires ${expectedParams}`
+                );
+                err.code = '08P01';
+                throw err;
+            }
 
+            const params = [];
             for (let i = 0; i < numParams; i++) {
-                if (offset + 4 > payload.length) break;
+                if (offset + 4 > payload.length) {
+                    const err = new Error('Bind message truncated while reading parameter length');
+                    err.code = '08P01';
+                    throw err;
+                }
                 const paramLen = payload.readInt32BE(offset);
                 offset += 4;
 
+                const clientOid = stmt.clientParamOids?.[i] ?? 0;
+                const inferredType = stmt.inferredParamTypes?.[i] ?? null;
+                const effectiveBinaryOid = clientOid || (inferredType ? resolveFieldDescriptor(inferredType).typeOid : 0);
+                const fc = resolveFormatCode(formatCodes, i);
+
                 if (paramLen === -1) {
-                    params.push(null);
+                    params.push({
+                        value: null,
+                        oid: effectiveBinaryOid,
+                        format: fc,
+                        dataType: clientOid ? oidToInternalType(clientOid) : inferredType
+                    });
                 } else {
-                    const fc = resolveParamFormatCode(formatCodes, i);
-                    let paramValue;
+                    if (paramLen < 0 || offset + paramLen > payload.length) {
+                        const err = new Error(`Invalid parameter length ${paramLen} for parameter $${i + 1}`);
+                        err.code = '08P01';
+                        throw err;
+                    }
+                    const slice = payload.subarray(offset, offset + paramLen);
+                    offset += paramLen;
+
                     if (fc === 1) {
-                        const oid = stmt.paramOids?.[i] ?? 0;
-                        if (oid === 0) {
+                        if (effectiveBinaryOid === 0) {
                             const err = new Error(
                                 `Parameter $${i + 1} uses binary format but has no type OID; ` +
                                 'specify parameter types in the Parse message'
@@ -556,69 +624,91 @@ export class ProtocolHandler {
                             err.code = '08P01';
                             throw err;
                         }
-                        paramValue = readBinaryParam(
-                            payload.subarray(offset, offset + paramLen), oid
-                        );
+                        const decoded = readBinaryParam(slice, effectiveBinaryOid);
+                        params.push({
+                            value: decoded,
+                            oid: effectiveBinaryOid,
+                            format: 1,
+                            dataType: oidToInternalType(effectiveBinaryOid) || inferredType
+                        });
                     } else {
-                        paramValue = payload.toString('utf8', offset, offset + paramLen);
+                        params.push({
+                            value: slice.toString('utf8'),
+                            oid: clientOid,
+                            format: 0,
+                            dataType: clientOid ? oidToInternalType(clientOid) : null
+                        });
                     }
-                    offset += paramLen;
-                    params.push(paramValue);
                 }
             }
 
-            // Substitute $N placeholders with actual parameter values
-            const boundSql = this.substituteParameters(stmt.sql, params);
+            // Read trailing result column format codes (0 = all text, 1 = applies to all, N = per column)
+            const resultFormatCodes = [];
+            if (offset + 2 <= payload.length) {
+                const numResultFormatCodes = payload.readInt16BE(offset);
+                offset += 2;
+                if (numResultFormatCodes < 0 || offset + numResultFormatCodes * 2 > payload.length) {
+                    const err = new Error('Bind message truncated while reading result format codes');
+                    err.code = '08P01';
+                    throw err;
+                }
+                for (let i = 0; i < numResultFormatCodes; i++) {
+                    const rfc = payload.readInt16BE(offset);
+                    if (rfc !== 0 && rfc !== 1) {
+                        const err = new Error(`Unsupported result format code: ${rfc}`);
+                        err.code = '08P01';
+                        throw err;
+                    }
+                    resultFormatCodes.push(rfc);
+                    offset += 2;
+                }
+            }
+
+            let portalResultFields = null;
+            if (stmt.resultFields !== null) {
+                if (resultFormatCodes.length > 1 && resultFormatCodes.length !== stmt.resultFields.length) {
+                    const err = new Error(
+                        `Bind message has ${resultFormatCodes.length} result format codes for ${stmt.resultFields.length} columns`
+                    );
+                    err.code = '08P01';
+                    throw err;
+                }
+                portalResultFields = stmt.resultFields.map((field, idx) => ({
+                    ...field,
+                    formatCode: resolveFormatCode(resultFormatCodes, idx)
+                }));
+            }
 
             this.portals.set(portalName.value, {
-                sql: boundSql,
-                params
+                sql: stmt.sql,
+                stmtName: stmtName.value,
+                params,
+                clientParamOids: stmt.clientParamOids,
+                resultFormatCodes,
+                resultFields: portalResultFields,
+                isEmpty: stmt.isEmpty,
+                completed: false,
+                pendingRows: null,
+                pendingTag: null,
+                pendingFields: null
             });
 
             this.socket.write(MessageBuilder.bindComplete());
         } catch (err) {
-            console.error('PGWire Bind error:', err.message);
+            const errCode = err.code || classifySqlState(err);
+            if (isPgWireDebugEnabled() || errCode === 'XX000') {
+                console.error('PGWire Bind error:', err.message);
+            }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            const errCode = err.code || 'XX000';
             this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
         }
     }
 
     /**
-     * Replaces $N placeholders with parameter values using proper SQL quoting.
-     * Replaces in reverse order ($10 before $1) to avoid partial matches.
-     * @param {string} sql - SQL string with $1, $2, ... placeholders
-     * @param {(string|null)[]} params - Parameter values (null for SQL NULL)
-     * @returns {string} SQL with parameters substituted
-     */
-    substituteParameters(sql, params) {
-        if (params.length === 0) return sql;
-
-        let result = sql;
-        // Replace in reverse order so $10 is replaced before $1
-        for (let i = params.length; i >= 1; i--) {
-            const placeholder = '$' + i;
-            const value = params[i - 1];
-
-            if (value === null) {
-                result = result.split(placeholder).join('NULL');
-            } else if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value)) {
-                // Numeric literals are inlined without quotes so the engine
-                // sees them as numbers, not strings — critical for type matching
-                result = result.split(placeholder).join(value);
-            } else {
-                // Escape single quotes in the value to prevent SQL injection
-                const escaped = value.replace(/'/g, "''");
-                result = result.split(placeholder).join(`'${escaped}'`);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Handles Describe message: returns metadata about a statement or portal.
-     * Format: (byte type) (string name\0)  where type is 'S' (statement) or 'P' (portal)
+     * Handles Describe message: returns ParameterDescription + RowDescription/NoData for
+     * statements ('S'), or RowDescription (with Bind result format codes) / NoData for portals ('P').
+     * Format: (byte type) (string name\0) where type is 'S' (statement) or 'P' (portal)
      * @param {Buffer} payload
      */
     handleDescribe(payload) {
@@ -629,72 +719,160 @@ export class ProtocolHandler {
             if (descType === 'S') {
                 const stmt = this.preparedStatements.get(name.value);
                 if (!stmt) {
-                    throw new Error(`Prepared statement "${name.value}" does not exist`);
+                    const err = new Error(`Prepared statement "${name.value}" does not exist`);
+                    err.code = '26000';
+                    throw err;
                 }
 
-                // Send ParameterDescription with unspecified OIDs (Phase 1)
-                const oids = new Array(stmt.paramCount).fill(0);
-                this.socket.write(MessageBuilder.parameterDescription(oids));
+                // Re-describe against live catalog so schema/search_path changes since Parse are reflected
+                const metadata = QueryProxy.describeStatement(stmt.sql, this.session, stmt.clientParamOids);
+                stmt.paramOids = metadata.paramOids;
+                stmt.inferredParamTypes = metadata.inferredParamTypes;
+                stmt.resultFields = metadata.resultFields;
+                stmt.isEmpty = metadata.isEmpty;
 
-                // Phase 1: we don't know column types until execution, send NoData
-                this.socket.write(MessageBuilder.noData());
+                this.socket.write(MessageBuilder.parameterDescription(stmt.paramOids));
+
+                if (stmt.resultFields !== null) {
+                    // Statement Describe always reports format code 0 (text) before Bind selects result formats
+                    const textFields = stmt.resultFields.map(f => ({ ...f, formatCode: 0 }));
+                    this.socket.write(MessageBuilder.rowDescription(textFields));
+                } else {
+                    this.socket.write(MessageBuilder.noData());
+                }
             } else if (descType === 'P') {
                 const portal = this.portals.get(name.value);
                 if (!portal) {
-                    throw new Error(`Portal "${name.value}" does not exist`);
+                    const err = new Error(`Portal "${name.value}" does not exist`);
+                    err.code = '34000';
+                    throw err;
                 }
-                // Phase 1: send NoData since we don't pre-analyze result columns
-                this.socket.write(MessageBuilder.noData());
+
+                const metadata = QueryProxy.describeStatement(portal.sql, this.session, portal.clientParamOids);
+                if (metadata.resultFields !== null) {
+                    const fields = metadata.resultFields.map((f, idx) => ({
+                        ...f,
+                        formatCode: resolveFormatCode(portal.resultFormatCodes, idx)
+                    }));
+                    portal.resultFields = fields;
+                    this.socket.write(MessageBuilder.rowDescription(fields));
+                } else {
+                    portal.resultFields = null;
+                    this.socket.write(MessageBuilder.noData());
+                }
             } else {
-                throw new Error(`Invalid Describe target type: ${descType}`);
+                const err = new Error(`Invalid Describe target type: ${descType}`);
+                err.code = '08P01';
+                throw err;
             }
         } catch (err) {
-            console.error('PGWire Describe error:', err.message);
+            const errCode = err.code || classifySqlState(err);
+            if (isPgWireDebugEnabled() || errCode === 'XX000') {
+                console.error('PGWire Describe error:', err.message);
+            }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
         }
     }
 
     /**
-     * Handles Execute message: runs a portal's SQL and sends results.
+     * Handles Execute message: runs a bound portal (or resumes a suspended portal)
+     * and emits DataRow(s) + CommandComplete / PortalSuspended without emitting RowDescription.
      * Format: (string portalName\0) (int32 maxRows)
      * @param {Buffer} payload
      */
     handleExecute(payload) {
         try {
             const portalName = this.readCString(payload, 0);
-            // maxRows is at portalName.nextOffset (int32), 0 = no limit
-            // Phase 1: we ignore maxRows entirely (no portal suspension)
+            const maxRows = (portalName.nextOffset + 4 <= payload.length)
+                ? payload.readInt32BE(portalName.nextOffset)
+                : 0;
 
             const portal = this.portals.get(portalName.value);
             if (!portal) {
-                throw new Error(`Portal "${portalName.value}" does not exist`);
+                const err = new Error(`Portal "${portalName.value}" does not exist`);
+                err.code = '34000';
+                throw err;
             }
 
-            const sql = portal.sql;
-            console.log(`PGWire Execute: ${sql}`);
+            if (portal.completed) {
+                if (portal.isEmpty) {
+                    this.socket.write(MessageBuilder.emptyQueryResponse());
+                } else {
+                    this.socket.write(MessageBuilder.commandComplete('SELECT 0'));
+                }
+                return;
+            }
 
-            // Pause the message loop so Sync doesn't fire before results are sent
-            this.pendingExecute = true;
-            this.onQueryHandler(sql, (error, result) => {
+            if (portal.pendingRows !== null) {
+                this._emitPortalBatch(portal, maxRows);
+                return;
+            }
+
+            debugLog(`PGWire Execute: ${portal.sql}`);
+
+            const execOptions = {
+                params: portal.params,
+                paramOids: portal.clientParamOids
+            };
+
+            const onComplete = (error, result) => {
                 this.pendingExecute = false;
                 if (error) {
-                    const errCode = error.code || 'XX000';
+                    const errCode = error.code || classifySqlState(error);
                     this.discardUntilSync = true;
                     this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
                 } else {
-                    this.sendExecuteResult(result);
+                    this.sendExecuteResult(result, portal, maxRows);
                 }
                 // Resume processing buffered messages (e.g. the pending Sync)
                 this.handleData(Buffer.alloc(0));
-            });
+            };
+
+            // Pause the message loop so Sync doesn't fire before results are sent
+            this.pendingExecute = true;
+            if (portal.params.length > 0 && this.onQueryHandler.length < 3) {
+                // Legacy 2-argument handlers ignore the options parameter; route directly so native params are preserved
+                QueryProxy.execute(portal.sql, this.session, onComplete, execOptions);
+            } else {
+                this.onQueryHandler(portal.sql, onComplete, execOptions);
+            }
         } catch (e) {
             this.pendingExecute = false;
-            console.error('PGWire Execute error:', e.message);
+            const errCode = e.code || classifySqlState(e);
+            if (isPgWireDebugEnabled() || errCode === 'XX000') {
+                console.error('PGWire Execute error:', e.message);
+            }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, e.message || 'Internal server error'));
+        }
+    }
+
+    /**
+     * Emits the next batch of rows from a suspended portal and completes or re-suspends it.
+     * @param {Object} portal
+     * @param {number} maxRows - 0 for unlimited remaining rows
+     */
+    _emitPortalBatch(portal, maxRows) {
+        const batch = (maxRows > 0)
+            ? portal.pendingRows.splice(0, maxRows)
+            : portal.pendingRows.splice(0);
+
+        for (const row of batch) {
+            this.socket.write(MessageBuilder.dataRow(row, portal.pendingFields));
+        }
+
+        if (portal.pendingRows.length > 0) {
+            this.socket.write(MessageBuilder.portalSuspended());
+        } else {
+            const tag = portal.pendingTag;
+            portal.pendingRows = null;
+            portal.pendingTag = null;
+            portal.pendingFields = null;
+            portal.completed = true;
+            this.socket.write(MessageBuilder.commandComplete(tag));
         }
     }
 
@@ -709,7 +887,7 @@ export class ProtocolHandler {
 
     /**
      * Handles Close message: removes a prepared statement or portal.
-     * Format: (byte type) (string name\0)  where type is 'S' or 'P'
+     * Format: (byte type) (string name\0) where type is 'S' or 'P'
      * @param {Buffer} payload
      */
     handleClose(payload) {
@@ -722,15 +900,20 @@ export class ProtocolHandler {
             } else if (closeType === 'P') {
                 this.portals.delete(name.value);
             } else {
-                throw new Error(`Invalid Close target type: ${closeType}`);
+                const err = new Error(`Invalid Close target type: ${closeType}`);
+                err.code = '08P01';
+                throw err;
             }
 
             this.socket.write(MessageBuilder.closeComplete());
         } catch (err) {
-            console.error('PGWire Close error:', err.message);
+            const errCode = err.code || classifySqlState(err);
+            if (isPgWireDebugEnabled() || errCode === 'XX000') {
+                console.error('PGWire Close error:', err.message);
+            }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', err.message));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
         }
     }
 
@@ -752,28 +935,55 @@ export class ProtocolHandler {
     }
 
     /**
-     * Sends result for an Execute command (no ReadyForQuery — that comes from Sync).
+     * Sends result for an Extended Query Execute command.
+     * Per PostgreSQL v3 protocol, Execute NEVER emits RowDescription (clients obtain it
+     * via Describe('S') or Describe('P')) and NEVER emits ReadyForQuery (sent on Sync).
      * @param {*} result
+     * @param {Object|null} [portal=null]
+     * @param {number} [maxRows=0]
      */
-    sendExecuteResult(result) {
-        let tag = 'SELECT 0';
-        if (result && Array.isArray(result.rows) && result.column_names) {
-            const fields = this.buildFields(result);
-            this.socket.write(MessageBuilder.rowDescription(fields));
-
-            for (const row of result.rows) {
-                this.socket.write(MessageBuilder.dataRow(row));
-            }
-
-            tag = (result.command && !['SELECT_STATEMENT', 'SET_OPERATION'].includes(result.command)) ? result.command : `SELECT ${result.rows.length}`;
-        } else if (result && result.status === 'ok') {
-            tag = result.command || `SUCCESS`;
-        } else if (Array.isArray(result) && result.length === 0) {
-            // Empty query result
+    sendExecuteResult(result, portal = null, maxRows = 0) {
+        if (Array.isArray(result) && result.length === 0) {
+            if (portal) portal.completed = true;
             this.socket.write(MessageBuilder.emptyQueryResponse());
             return;
         }
 
+        let tag = 'SELECT 0';
+        if (result && Array.isArray(result.rows) && result.column_names) {
+            const baseFields = (portal?.resultFields && portal.resultFields.length === result.column_names.length)
+                ? portal.resultFields
+                : this.buildFields(result);
+            const formatCodes = portal?.resultFormatCodes || [];
+            const fields = baseFields.map((field, i) => ({
+                ...field,
+                formatCode: resolveFormatCode(formatCodes, i)
+            }));
+
+            tag = (result.command && !['SELECT_STATEMENT', 'SET_OPERATION'].includes(result.command))
+                ? result.command
+                : `SELECT ${result.rows.length}`;
+
+            if (portal && maxRows > 0 && result.rows.length > maxRows) {
+                const firstBatch = result.rows.slice(0, maxRows);
+                for (const row of firstBatch) {
+                    this.socket.write(MessageBuilder.dataRow(row, fields));
+                }
+                portal.pendingRows = result.rows.slice(maxRows);
+                portal.pendingTag = tag;
+                portal.pendingFields = fields;
+                this.socket.write(MessageBuilder.portalSuspended());
+                return;
+            }
+
+            for (const row of result.rows) {
+                this.socket.write(MessageBuilder.dataRow(row, fields));
+            }
+        } else if (result && result.status === 'ok') {
+            tag = result.command || 'SUCCESS';
+        }
+
+        if (portal) portal.completed = true;
         this.socket.write(MessageBuilder.commandComplete(tag));
     }
 
@@ -782,9 +992,6 @@ export class ProtocolHandler {
      * @param {*} result
      */
     sendResult(result) {
-        // Result is expected to be an array of objects for SELECTs,
-        // or an object with rowCount for INSERT/UPDATE/DELETE.
-        
         let tag = 'SELECT 0';
         if (result && Array.isArray(result.rows) && result.column_names) {
             const fields = this.buildFields(result);
@@ -792,16 +999,14 @@ export class ProtocolHandler {
             this.socket.write(fieldsBuf);
 
             for (const row of result.rows) {
-                // row is already an array of values in the correct order
                 this.socket.write(MessageBuilder.dataRow(row));
             }
-            
-            tag = (result.command && !['SELECT_STATEMENT', 'SET_OPERATION'].includes(result.command)) ? result.command : `SELECT ${result.rows.length}`;
+
+            tag = (result.command && !['SELECT_STATEMENT', 'SET_OPERATION'].includes(result.command))
+                ? result.command
+                : `SELECT ${result.rows.length}`;
         } else if (result && result.status === 'ok') {
-            // Probably INSERT, CREATE TABLE, UPDATE, or DELETE which just returns {"status":"ok"}
-            // We can determine the tag based on context or just use a generic 'DO' if not tracked.
-            // Ideally, the engine would return the command executed and affected rows.
-            tag = result.command || `SUCCESS`; // A generic tag if we don't track the command exactly
+            tag = result.command || 'SUCCESS';
         }
 
         this.socket.write(MessageBuilder.commandComplete(tag));

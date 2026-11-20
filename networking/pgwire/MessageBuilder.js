@@ -3,6 +3,8 @@
  * All integers in the protocol are big-endian.
  */
 
+import { writeBinaryValue } from './BinaryResultWriter.js';
+
 export class MessageBuilder {
     /**
      * Builds an AuthenticationOk message.
@@ -51,7 +53,7 @@ export class MessageBuilder {
     /**
      * Builds a RowDescription message.
      * Format: 'T' (int32 length) (int16 numFields) then for each field: (string name \0) (int32 tableOid) (int16 columnAttrNum) (int32 typeOid) (int16 typeSize) (int32 typeModifier) (int16 formatCode)
-     * @param {Array<{name: string, tableOid?: number, columnAttrNum?: number, typeOid?: number, typeLen?: number, typeMod?: number}>} fields 
+     * @param {Array<{name: string, tableOid?: number, columnAttrNum?: number, typeOid?: number, typeLen?: number, typeMod?: number, formatCode?: number}>} fields
      * @returns {Buffer}
      */
     static rowDescription(fields) {
@@ -64,8 +66,8 @@ export class MessageBuilder {
             infoBuf.writeUInt32BE(field.typeOid ?? 25, 6);
             infoBuf.writeInt16BE(field.typeLen ?? -1, 10);
             infoBuf.writeInt32BE(field.typeMod ?? -1, 12);
-            infoBuf.writeInt16BE(0, 16); // format code (0 = text)
-            
+            infoBuf.writeInt16BE(field.formatCode ?? 0, 16);
+
             length += nameBuf.length + infoBuf.length;
             return Buffer.concat([nameBuf, infoBuf]);
         });
@@ -79,27 +81,30 @@ export class MessageBuilder {
     }
 
     /**
-     * Builds a DataRow message.
+     * Builds a DataRow message supporting both text (format 0) and binary (format 1) columns.
      * Format: 'D' (int32 length) (int16 numColumns) then for each column: (int32 colLength) (bytes data)
-     * @param {Array<any>} values 
+     * @param {Array<any>} values
+     * @param {Array<{ typeOid?: number, formatCode?: number }>|null} [fields=null]
      * @returns {Buffer}
      */
-    static dataRow(values) {
+    static dataRow(values, fields = null) {
         let length = 4 + 2; // length field + numColumns field
-        const valBuffers = values.map(val => {
+        const valBuffers = values.map((val, i) => {
             if (val === null || val === undefined) {
                 const nullBuf = Buffer.alloc(4);
                 nullBuf.writeInt32BE(-1, 0); // -1 length means NULL
                 length += 4;
                 return nullBuf;
-            } else {
-                const strVal = String(val); // In text mode, everything is a string
-                const dataBuf = Buffer.from(strVal, 'utf8');
-                const lenBuf = Buffer.alloc(4);
-                lenBuf.writeUInt32BE(dataBuf.length, 0);
-                length += 4 + dataBuf.length;
-                return Buffer.concat([lenBuf, dataBuf]);
             }
+            const field = fields?.[i];
+            const formatCode = field?.formatCode ?? 0;
+            const dataBuf = formatCode === 1
+                ? writeBinaryValue(val, field?.typeOid ?? 25)
+                : Buffer.from(String(val), 'utf8');
+            const lenBuf = Buffer.alloc(4);
+            lenBuf.writeUInt32BE(dataBuf.length, 0);
+            length += 4 + dataBuf.length;
+            return Buffer.concat([lenBuf, dataBuf]);
         });
 
         const headerBuf = Buffer.alloc(7);
@@ -224,6 +229,19 @@ export class MessageBuilder {
     static emptyQueryResponse() {
         const buffer = Buffer.alloc(5);
         buffer.write('I', 0);
+        buffer.writeUInt32BE(4, 1);
+        return buffer;
+    }
+
+    /**
+     * Builds a PortalSuspended message when Execute reaches a non-zero maxRows limit
+     * with additional rows still pending on the portal.
+     * Format: 's' (int32 length = 4)
+     * @returns {Buffer}
+     */
+    static portalSuspended() {
+        const buffer = Buffer.alloc(5);
+        buffer.write('s', 0);
         buffer.writeUInt32BE(4, 1);
         return buffer;
     }

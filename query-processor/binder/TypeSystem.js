@@ -32,7 +32,7 @@ export function isCompatible(targetType, sourceType) {
     const source = sourceType.toUpperCase();
 
     if (target === source) return true;
-    if (target === 'ANY' || source === 'NULL' || source === 'UNKNOWN') return true;
+    if (target === 'ANY' || target === 'NULL' || target === 'UNKNOWN' || source === 'NULL' || source === 'UNKNOWN') return true;
 
     // Numeric vs Numeric
     if (isNumeric(target) && isNumeric(source)) return true;
