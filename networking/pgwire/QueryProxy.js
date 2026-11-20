@@ -1,5 +1,6 @@
 import parseSql from '../../parser/index.js';
 import executeSql, {
+    describeSql,
     ValidationError,
     DivisionByZeroError,
     getCatalogReader,
@@ -7,6 +8,7 @@ import executeSql, {
 } from '../../execution-engine/index.js';
 import { RELATIONAL_VERSION } from '../../utils/version.js';
 import { IntrospectionHandler } from './IntrospectionHandler.js';
+import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 
 const SQLSTATE_PATTERNS = [
     { pattern: /Serialization Error:/i, code: '40001' },
@@ -22,6 +24,8 @@ const SQLSTATE_PATTERNS = [
     { pattern: /Column reference .+ is ambiguous|ORDER BY .+ is ambiguous/i, code: '42702' },
     { pattern: /Database .+ (?:doesn't|does not) exist/i, code: '3D000' },
     { pattern: /Database .+ already exists/i, code: '42P04' },
+    { pattern: /there is no parameter \$\d+/i, code: '42P02' },
+    { pattern: /Invalid input syntax for type/i, code: '22P02' },
     { pattern: /invalid value for parameter/i, code: '22023' },
     { pattern: /unrecognized configuration parameter/i, code: '42704' },
     { pattern: /division by zero/i, code: '22012' },
@@ -29,6 +33,14 @@ const SQLSTATE_PATTERNS = [
     { pattern: /inside a transaction|Transaction already in progress/i, code: '25001' },
     { pattern: /^(?:Parse(?:r)?|Lexer) error:|Unterminated string literal|Unknown keyword:/i, code: '42601' }
 ];
+
+/**
+ * Returns true when verbose PgWire query/protocol logging is explicitly enabled.
+ * @returns {boolean}
+ */
+export function isPgWireDebugEnabled() {
+    return process.env.PG_WIRE_DEBUG === 'true';
+}
 
 /**
  * Maps a thrown engine, binder, catalog, storage, or parser error to a standard
@@ -41,6 +53,7 @@ const SQLSTATE_PATTERNS = [
 export function classifySqlState(err) {
     if (!err) return 'XX000';
     if (err.sqlState) return err.sqlState;
+    if (err.code && typeof err.code === 'string' && err.code.length === 5) return err.code;
     if (err instanceof DivisionByZeroError) return '22012';
 
     const message = typeof err.message === 'string' ? err.message : '';
@@ -57,26 +70,165 @@ export function classifySqlState(err) {
     return 'XX000';
 }
 
+/**
+ * Ensures default session properties are initialized before describing or executing a query.
+ * @param {Object|null} session
+ */
+function ensureSessionDefaults(session) {
+    if (!session) return;
+    if (!Array.isArray(session.searchPath)) {
+        session.searchPath = ['public'];
+    }
+    if (!session.currentDatabase) {
+        session.currentDatabase = 'relational';
+    }
+    if (session.trackFailedTransaction === undefined) {
+        session.trackFailedTransaction = true;
+    }
+}
+
+/**
+ * Builds RowDescription field descriptors for psql backslash commands without executing side effects.
+ * @param {string} query - Trimmed backslash command
+ * @returns {Array<Object>|null}
+ */
+function describeBackslashCommand(query) {
+    const trimmed = query.replace(/;+\s*$/, '').trim();
+    const makeTextFields = (names) => names.map(name => ({
+        name,
+        tableOid: 0,
+        columnAttrNum: 0,
+        ...resolveFieldDescriptor('TEXT')
+    }));
+
+    if (/^\\c(?:onnect)?(?:\s+\S+)?\s*$/i.test(trimmed)) {
+        return makeTextFields(['current_database']);
+    }
+    if (/^\\dn\+?\s*$/i.test(trimmed)) {
+        return makeTextFields(['schema_name']);
+    }
+    if (/^\\dt\+?(?:\s+\S+)?\s*$/i.test(trimmed)) {
+        return makeTextFields(['schema_name', 'table_name']);
+    }
+    if (/^\\d\+?\s+\S+\s*$/i.test(trimmed)) {
+        return makeTextFields([
+            'schema_name', 'table_name', 'column_name', 'data_type', 'is_not_null', 'constraints', 'indexes'
+        ]);
+    }
+    return null;
+}
+
 export class QueryProxy {
     /**
-     * Executes a raw SQL query string through the relational database engine.
-     * @param {string} query 
-     * @param {object} session 
-     * @param {function} callback - callback(error, result)
+     * Parses and analyzes a SQL statement for PgWire Parse and Describe ('S'/'P') messages,
+     * returning inferred `$1..$N` parameter OIDs and output column descriptors without executing it.
+     * @param {string} rawQuery - Raw SQL query string
+     * @param {Object|null} session - Connection session state
+     * @param {number[]} [clientParamOids=[]] - Client-supplied parameter OIDs from Parse
+     * @returns {{ isEmpty: boolean, paramOids: number[], inferredParamTypes: (string|null)[], resultFields: Array<Object>|null }}
      */
-    static async execute(query, session, callback) {
-        try {
-            if (session) {
-                if (!Array.isArray(session.searchPath)) {
-                    session.searchPath = ['public'];
-                }
-                if (!session.currentDatabase) {
-                    session.currentDatabase = 'relational';
-                }
-                if (session.trackFailedTransaction === undefined) {
-                    session.trackFailedTransaction = true;
-                }
+    static describeStatement(rawQuery, session, clientParamOids = []) {
+        ensureSessionDefaults(session);
+
+        const query = rawQuery.replace(/\0$/, '').trim();
+        if (!query) {
+            return {
+                isEmpty: true,
+                paramOids: [],
+                inferredParamTypes: [],
+                resultFields: null
+            };
+        }
+
+        if (session?.transaction?.failed) {
+            if (query.startsWith('\\') || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
+                throw new ValidationError(
+                    'current transaction is aborted, commands ignored until end of transaction block',
+                    '25P02'
+                );
             }
+        }
+
+        if (query.startsWith('\\')) {
+            const fields = describeBackslashCommand(query);
+            if (fields) {
+                return {
+                    isEmpty: false,
+                    paramOids: [],
+                    inferredParamTypes: [],
+                    resultFields: fields
+                };
+            }
+        }
+
+        if (/^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
+            return {
+                isEmpty: false,
+                paramOids: [],
+                inferredParamTypes: [],
+                resultFields: [{
+                    name: 'version',
+                    tableOid: 0,
+                    columnAttrNum: 0,
+                    ...resolveFieldDescriptor('TEXT')
+                }]
+            };
+        }
+
+        let ast;
+        try {
+            ast = parseSql(query);
+        } catch (parseErr) {
+            if (parseErr && typeof parseErr === 'object' && !parseErr.sqlState) {
+                parseErr.sqlState = '42601';
+            }
+            throw parseErr;
+        }
+
+        const clientParamTypes = clientParamOids.map(oid => oidToInternalType(oid));
+        const { inferredParamTypes, resultColumns } = describeSql(ast, session, clientParamTypes);
+
+        const effectiveParamCount = Math.max(clientParamOids.length, inferredParamTypes.length);
+        const paramOids = [];
+        for (let i = 0; i < effectiveParamCount; i++) {
+            const clientOid = clientParamOids[i] ?? 0;
+            if (clientOid !== 0) {
+                paramOids.push(clientOid);
+            } else {
+                const inferred = inferredParamTypes[i] ?? null;
+                // Unconstrained standalone parameters default to TEXT (OID 25) in ParameterDescription
+                paramOids.push(inferred ? resolveFieldDescriptor(inferred).typeOid : 25);
+            }
+        }
+
+        const resultFields = resultColumns === null
+            ? null
+            : resultColumns.map(col => ({
+                name: col.name,
+                tableOid: col.tableOid ?? 0,
+                columnAttrNum: col.columnAttrNum ?? 0,
+                ...resolveFieldDescriptor(col.dataType)
+            }));
+
+        return {
+            isEmpty: false,
+            paramOids,
+            inferredParamTypes,
+            resultFields
+        };
+    }
+
+    /**
+     * Executes a raw SQL query string through the relational database engine.
+     * Supports optional native Extended Query parameters via `options.params`.
+     * @param {string} query
+     * @param {object} session
+     * @param {function} callback - callback(error, result)
+     * @param {{ params?: Array<*>|null, paramOids?: number[] }} [options={}]
+     */
+    static async execute(query, session, callback, options = {}) {
+        try {
+            ensureSessionDefaults(session);
 
             // Trim any trailing null bytes or whitespace just in case
             query = query.replace(/\0$/, '').trim();
@@ -129,8 +281,12 @@ export class QueryProxy {
                 throw parseErr;
             }
 
-            let result = await executeSql(ast, session);
-            
+            const params = options?.params ?? null;
+            const paramOids = Array.isArray(options?.paramOids) ? options.paramOids : [];
+            const paramTypes = paramOids.map(oid => oidToInternalType(oid));
+
+            let result = await executeSql(ast, session, params, paramTypes);
+
             // executeSql returns a null-terminated JSON string (e.g. `{"status":"ok"}\0`)
             if (typeof result === 'string' && result.endsWith('\0')) {
                 result = result.slice(0, -1);
@@ -180,13 +336,15 @@ export class QueryProxy {
 
             callback(null, result);
         } catch (e) {
-            console.error('Error executing query via pgwire:', e);
+            e.code = classifySqlState(e);
+            if (isPgWireDebugEnabled() || e.code === 'XX000') {
+                console.error('Error executing query via pgwire:', e);
+            }
             // Parse/introspection errors before executeSql must still abort an active transaction
             if (session && session.transaction) {
                 releaseTransactionSnapshot(session.transaction);
                 session.transaction.failed = true;
             }
-            e.code = classifySqlState(e);
             callback(e, null);
         }
     }

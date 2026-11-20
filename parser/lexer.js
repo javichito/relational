@@ -385,7 +385,13 @@ export default class Lexer {
                 if (paramIndex.length === 0) {
                     throw new Error(`Lexer error: Expected digit after '$' at position ${this.position}`);
                 }
-                return new Token(TOKEN_TYPES.PARAMETER, parseInt(paramIndex, 10));
+                const idx = parseInt(paramIndex, 10);
+                if (!Number.isSafeInteger(idx) || idx < 1) {
+                    const err = new Error(`Parser error: there is no parameter $${paramIndex}`);
+                    err.sqlState = '42P02';
+                    throw err;
+                }
+                return new Token(TOKEN_TYPES.PARAMETER, idx);
             }
 
             if (this.currentChar === '.') {

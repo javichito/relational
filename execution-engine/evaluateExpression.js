@@ -9,6 +9,7 @@ import {
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
 } from "./ValueUtils.js";
+import { resolveParameterValue } from "./ParameterUtils.js";
 
 const MAX_REGEX_PATTERN_LENGTH = 1024;
 const MAX_REGEX_CACHE = 256;
@@ -184,9 +185,13 @@ const resolveRowKey = (entry) => (
     entry.tableAlias || entry.alias || getTableLookupKey(entry.schemaName || entry.schema, entry.tableName || entry.table)
 );
 
-const evaluateExpression = (tables, expression, row, tableColumns = [], selectExpressions = [], fromClause = null, isOrderBy = false, session = null) => {
+const evaluateExpression = (tables, expression, row, tableColumns = [], selectExpressions = [], fromClause = null, isOrderBy = false, session = null, params = null) => {
     const evalChild = (child, nextSelectExprs = selectExpressions, nextOrderBy = isOrderBy) =>
-        evaluateExpression(tables, child, row, tableColumns, nextSelectExprs, fromClause, nextOrderBy, session);
+        evaluateExpression(tables, child, row, tableColumns, nextSelectExprs, fromClause, nextOrderBy, session, params);
+    if (expression.type === 'PARAMETER' || expression.type === 'BoundParameter') {
+        return resolveParameterValue(expression, params);
+    }
+
     if (expression.type === 'LITERAL' || expression.type === 'BoundLiteral') {
         if (isOrderBy && typeof expression.value === 'number') {
             const index = expression.value - 1;
@@ -197,16 +202,20 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`ORDER BY position ${expression.value} is not in select list`);
         }
 
+        if (expression.value === null || expression.value === undefined) {
+            return null;
+        }
+
         // For NUMERIC literals (parsed as string to preserve precision), convert to Decimal
         if ((expression.dataType === 'NUMERIC' || expression.dataType === 'DECIMAL') && typeof expression.value === 'string') {
             return new Decimal(expression.value);
         }
-        // Handle temporal types in literals
-        if (expression.dataType === 'DATE') return parseDate(expression.value);
-        if (expression.dataType === 'TIME') return parseTime(expression.value);
-        if (expression.dataType === 'TIMESTAMP') return parseTimestamp(expression.value);
-        if (expression.dataType === 'TIMESTAMPTZ') return parseTimestampTZ(expression.value);
-        if (expression.dataType === 'INTERVAL') return parseInterval(expression.value);
+        // Handle temporal types in literals (preserving already-parsed wrappers from async sub-evaluations)
+        if (expression.dataType === 'DATE') return isDate(expression.value) ? expression.value : parseDate(expression.value);
+        if (expression.dataType === 'TIME') return isTime(expression.value) ? expression.value : parseTime(expression.value);
+        if (expression.dataType === 'TIMESTAMP') return isTimestamp(expression.value) ? expression.value : parseTimestamp(expression.value);
+        if (expression.dataType === 'TIMESTAMPTZ') return isTimestampTZ(expression.value) ? expression.value : parseTimestampTZ(expression.value);
+        if (expression.dataType === 'INTERVAL') return isInterval(expression.value) ? expression.value : parseInterval(expression.value);
 
         return expression.value;
     }
@@ -641,13 +650,13 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     return rows.length;
                 }
                 // COUNT(expression) - count non-null values
-                const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session));
+                const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params));
                 return values.filter(v => v !== null).length;
             }
 
             if (rows.length === 0) return null;
 
-            const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session));
+            const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params));
             const validValues = values.filter(v => v !== null);
 
             if (functionName === 'SUM') {
@@ -803,17 +812,22 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
  * @param {Function} subqueryExecutor - async (boundSelect) => Array<Array> — runs a BoundSelect and returns raw value rows.
  * @param {boolean} [isOrderBy=false] - Whether evaluating an ORDER BY expression.
  * @param {object|null} [session=null] - Session state for per-session GUCs.
+ * @param {Array<*>|null} [params=null] - Optional bound query parameters for $N placeholders.
  * @returns {Promise<*>} Evaluated value.
  */
-export async function evaluateExpressionAsync(tables, expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy = false, session = null) {
+export async function evaluateExpressionAsync(tables, expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy = false, session = null, params = null) {
     if (!expression) return null;
+
+    if (expression.type === 'PARAMETER' || expression.type === 'BoundParameter') {
+        return resolveParameterValue(expression, params);
+    }
 
     if (expression.type === 'LITERAL' || expression.type === 'BoundLiteral') {
         if (isOrderBy && typeof expression.value === 'number') {
             const index = expression.value - 1;
             if (index >= 0 && index < selectExpressions.length) {
                 const targetExpression = selectExpressions[index].boundExpression || selectExpressions[index].expression;
-                return await evaluateExpressionAsync(tables, targetExpression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, false, session);
+                return await evaluateExpressionAsync(tables, targetExpression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, false, session, params);
             }
             throw new ValidationError(`ORDER BY position ${expression.value} is not in select list`);
         }
@@ -868,7 +882,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     if (expression.type === 'BoundSubqueryIn') {
-        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         const outerRow = buildKeyedOuterRow(row, tableColumns);
         const subRows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
         const subValues = subRows.map(r => r[0]);
@@ -890,7 +904,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     if (expression.type === 'BoundSubqueryAny') {
-        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         const outerRow = buildKeyedOuterRow(row, tableColumns);
         const subRows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
         const subValues = subRows.map(r => r[0]);
@@ -910,7 +924,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     if (expression.type === 'BoundSubqueryAll') {
-        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const leftValue = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         const outerRow = buildKeyedOuterRow(row, tableColumns);
         const subRows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
         const subValues = subRows.map(r => r[0]);
@@ -934,11 +948,11 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     if (expression.type === 'CASE_EXPRESSION' || expression.type === 'BoundCaseExpression') {
         let baseValue = undefined;
         if (expression.baseExpression) {
-            baseValue = await evaluateExpressionAsync(tables, expression.baseExpression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            baseValue = await evaluateExpressionAsync(tables, expression.baseExpression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         }
 
         for (const c of expression.cases) {
-            const condValue = await evaluateExpressionAsync(tables, c.condition, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            const condValue = await evaluateExpressionAsync(tables, c.condition, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
 
             let matched = false;
             if (expression.baseExpression) {
@@ -949,115 +963,115 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
             }
 
             if (matched) {
-                return await evaluateExpressionAsync(tables, c.result, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+                return await evaluateExpressionAsync(tables, c.result, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
             }
         }
 
         if (expression.elseResult) {
-            return await evaluateExpressionAsync(tables, expression.elseResult, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            return await evaluateExpressionAsync(tables, expression.elseResult, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         }
 
         return null;
     }
 
     if (expression.type === 'IS_NULL_EXPRESSION' || expression.type === 'BoundIsNullExpression') {
-        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         return expression.isNot ? left !== null : left === null;
     }
 
     if (expression.type === 'BETWEEN_EXPRESSION' || expression.type === 'BoundBetweenExpression') {
-        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
-        const lowerBound = await evaluateExpressionAsync(tables, expression.lowerBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
-        const upperBound = await evaluateExpressionAsync(tables, expression.upperBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const lowerBound = await evaluateExpressionAsync(tables, expression.lowerBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const upperBound = await evaluateExpressionAsync(tables, expression.upperBound, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         return evaluateExpression(tables, {
             ...expression,
             left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
             lowerBound: { type: 'BoundLiteral', value: lowerBound, dataType: expression.lowerBound?.dataType || 'UNKNOWN' },
             upperBound: { type: 'BoundLiteral', value: upperBound, dataType: expression.upperBound?.dataType || 'UNKNOWN' }
-        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session);
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
     }
 
     if (expression.type === 'IN_EXPRESSION' || expression.type === 'BoundInExpression') {
-        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         const right = [];
         for (const arg of expression.right) {
-            const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
             right.push({ type: 'BoundLiteral', value: val, dataType: arg.dataType || 'UNKNOWN' });
         }
         return evaluateExpression(tables, {
             ...expression,
             left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
             right
-        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session);
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
     }
 
     if (expression.type === 'FUNCTION_CALL' || expression.type === 'BoundFunctionCall' || expression.type === 'BoundFunction') {
         const functionName = (expression.functionName || expression.name || '').toUpperCase();
         if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
-            return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy, session);
+            return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
         }
 
         const resolvedArgs = [];
         const args = expression.arguments || expression.args || [];
         for (const arg of args) {
-            const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
             resolvedArgs.push({ type: 'BoundLiteral', value: val, dataType: arg.dataType || 'UNKNOWN' });
         }
         return evaluateExpression(tables, {
             ...expression,
             arguments: resolvedArgs,
             args: resolvedArgs // cover both property names
-        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session);
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
     }
 
     if (expression.type === 'BoundBinaryExpression' || expression.type === 'BINARY_EXPRESSION') {
-        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
-        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         // Reconstruct a temporary node with literal values so the sync evaluator can compute the result
         return evaluateExpression(tables, {
             ...expression,
             left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
             right: { type: 'BoundLiteral', value: right, dataType: expression.right?.dataType || 'UNKNOWN' },
-        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session);
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
     }
 
     if (expression.type === 'BoundUnaryExpression' || expression.type === 'UNARY_EXPRESSION') {
-        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         return evaluateExpression(tables, {
             ...expression,
             right: { type: 'BoundLiteral', value: right, dataType: expression.right?.dataType || 'UNKNOWN' },
-        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session);
+        }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
     }
 
     if (expression.type === 'COALESCE_EXPRESSION' || expression.type === 'BoundCoalesceExpression') {
         for (const arg of expression.arguments) {
-            const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
             if (val !== null) return val;
         }
         return null;
     }
 
     if (expression.type === 'NULLIF_EXPRESSION' || expression.type === 'BoundNullIfExpression') {
-        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
-        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         if (compareValues(left, right) === 0) return null;
         return left;
     }
 
     if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
-        const inner = await evaluateExpressionAsync(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const inner = await evaluateExpressionAsync(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         return applyCast(inner, expression.targetType);
     }
 
     if (expression.type === 'IN_LIST_EXPRESSION' || expression.type === 'BoundInListExpression') {
-        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         const values = expression.values || [];
         if (values.length === 0) return Boolean(expression.negated);
         if (left === null) return null;
         let hasNull = false;
         for (const valExpr of values) {
             // eslint-disable-next-line no-await-in-loop
-            const val = await evaluateExpressionAsync(tables, valExpr, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session);
+            const val = await evaluateExpressionAsync(tables, valExpr, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
             if (val === null) {
                 hasNull = true;
             } else if (compareValues(left, val) === 0) {
@@ -1068,7 +1082,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     // No subquery nodes in this expression tree — delegate to the fast sync path
-    return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy, session);
+    return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
 }
 
 /**

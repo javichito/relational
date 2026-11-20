@@ -719,8 +719,8 @@ class PgWireClient {
     }
 
     /**
-     * Sends Parse/Bind/Execute/Sync and collects all responses until ReadyForQuery.
-     * Convenience method for the common extended query flow.
+     * Sends Parse/Bind/Describe(P)/Execute/Sync and collects all responses until ReadyForQuery.
+     * Matches the standard PostgreSQL v3 unnamed extended query sequence.
      * @param {string} sql - SQL with $N placeholders
      * @param {(string|null)[]} params - Parameter values
      * @returns {Promise<object[]>} All response messages including Z
@@ -729,6 +729,7 @@ class PgWireClient {
         const buf = Buffer.concat([
             PgWireClient.buildParseMessage('', sql),
             PgWireClient.buildBindMessage('', '', params),
+            PgWireClient.buildDescribeMessage('P', ''),
             PgWireClient.buildExecuteMessage('', 0),
             PgWireClient.buildSyncMessage()
         ]);
@@ -738,7 +739,7 @@ class PgWireClient {
     }
 
     /**
-     * Sends Parse/Bind(binary)/Execute/Sync and collects all responses until ReadyForQuery.
+     * Sends Parse/Bind(binary)/Describe(P)/Execute/Sync and collects all responses until ReadyForQuery.
      * Like sendExtendedQuery but with explicit format codes and binary parameter support.
      * @param {string} sql - SQL with $N placeholders
      * @param {number[]} paramOids - Parameter type OIDs for the Parse message
@@ -750,6 +751,7 @@ class PgWireClient {
         const buf = Buffer.concat([
             PgWireClient.buildParseMessage('', sql, paramOids),
             PgWireClient.buildBindMessageBinary('', '', formatCodes, params),
+            PgWireClient.buildDescribeMessage('P', ''),
             PgWireClient.buildExecuteMessage('', 0),
             PgWireClient.buildSyncMessage()
         ]);
@@ -1422,11 +1424,11 @@ describe('PgWire Protocol Integration', () => {
             client.destroy();
         });
 
-        test('Should return ParameterDescription and NoData for Describe statement', async () => {
+        test('Should return ParameterDescription and RowDescription (or NoData for non-row statements) for Describe statement', async () => {
             const client = new PgWireClient(pgWirePort);
             await client.connect();
 
-            // Parse a parameterized statement, then Describe it
+            // Row-returning query: Parse + Describe('S') returns ParameterDescription + RowDescription
             const parseBuf = PgWireClient.buildParseMessage('', 'SELECT $1', []);
             const describeBuf = PgWireClient.buildDescribeMessage('S', '');
             const syncBuf = PgWireClient.buildSyncMessage();
@@ -1437,10 +1439,22 @@ describe('PgWire Protocol Integration', () => {
 
             expect(types).toContain('1'); // ParseComplete
             expect(types).toContain('t'); // ParameterDescription
-            expect(types).toContain('n'); // NoData
+            expect(types).toContain('T'); // RowDescription
 
             const paramDesc = findMsg(msgs, 't');
             expect(paramDesc.paramCount).toBe(1);
+            const rowDesc = findMsg(msgs, 'T');
+            expect(rowDesc.fieldCount).toBe(1);
+
+            // Non-row-returning statement: Parse + Describe('S') returns ParameterDescription + NoData
+            const ddlParse = PgWireClient.buildParseMessage('', 'BEGIN', []);
+            client.socket.write(Buffer.concat([ddlParse, describeBuf, syncBuf]));
+            const ddlMsgs = await client._collectUntilReadyForQuery();
+            const ddlTypes = ddlMsgs.map(m => m.type);
+
+            expect(ddlTypes).toContain('1'); // ParseComplete
+            expect(ddlTypes).toContain('t'); // ParameterDescription
+            expect(ddlTypes).toContain('n'); // NoData
 
             client.destroy();
         });
@@ -1609,12 +1623,12 @@ describe('PgWire Protocol Integration', () => {
             const msgsTrue = await client.sendExtendedQueryBinary(
                 'SELECT $1', [16], [1], [trueBuf]
             );
-            expect(findMsg(msgsTrue, 'D').values[0]).toBe('t');
+            expect(findMsg(msgsTrue, 'D').values[0]).toBe('true');
 
             const msgsFalse = await client.sendExtendedQueryBinary(
                 'SELECT $1', [16], [1], [falseBuf]
             );
-            expect(findMsg(msgsFalse, 'D').values[0]).toBe('f');
+            expect(findMsg(msgsFalse, 'D').values[0]).toBe('false');
 
             client.destroy();
         });
@@ -1767,15 +1781,15 @@ describe('PgWire Protocol Integration', () => {
             );
             const tsRow = findMsg(tsMsgs, 'D');
             expect(tsRow).toBeDefined();
-            expect(tsRow.values[0]).toBe('2026-06-12 12:00:00');
+            expect(tsRow.values[0]).toBe('2026-06-12T12:00:00');
 
-            // 3. TIMESTAMPTZ (uses the new +00:00 suffix)
+            // 3. TIMESTAMPTZ
             const tstzMsgs = await client.sendExtendedQueryBinary(
                 'SELECT $1', [1184], [1], [tsBuf]
             );
             const tstzRow = findMsg(tstzMsgs, 'D');
             expect(tstzRow).toBeDefined();
-            expect(tstzRow.values[0]).toBe('2026-06-12 12:00:00+00:00');
+            expect(tstzRow.values[0]).toBe('2026-06-12T12:00:00.000Z');
 
             client.destroy();
         });

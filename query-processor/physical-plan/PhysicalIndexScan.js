@@ -1,4 +1,5 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import { coerceLimitOffsetValue, resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
 import { fromStorageRow } from '../../execution-engine/ValueUtils.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
@@ -37,16 +38,39 @@ export class PhysicalIndexScan extends PhysicalNode {
             excludeNulls = false
         } = this.scanBounds;
 
+        const resolveBoundValues = (values) => {
+            const resolved = [];
+            for (const v of values) {
+                if (v && typeof v === 'object' && (v.type === 'BoundParameter' || v.type === 'PARAMETER')) {
+                    const paramVal = resolveParameterValue(v, ctx.params);
+                    if (paramVal === null || paramVal === undefined) {
+                        return null;
+                    }
+                    resolved.push(paramVal);
+                } else {
+                    resolved.push(v);
+                }
+            }
+            return resolved;
+        };
+
+        const resolvedStartValues = resolveBoundValues(startValues);
+        const resolvedEndValues = resolveBoundValues(endValues);
+        if (resolvedStartValues === null || resolvedEndValues === null) {
+            return;
+        }
+
         let maxYields = null;
         if (this.limitExpr || this.offsetExpr) {
             let offsetVal = 0;
             if (this.offsetExpr) {
-                offsetVal = evaluateExpression(ctx.tables, this.offsetExpr, {}, [], [], ctx.fromClause);
-                if (offsetVal === null) offsetVal = 0;
+                const rawOffset = evaluateExpression(ctx.tables, this.offsetExpr, {}, [], [], ctx.fromClause, false, ctx.session, ctx.params);
+                offsetVal = coerceLimitOffsetValue(rawOffset, 'OFFSET');
             }
             let limitVal = null;
             if (this.limitExpr) {
-                limitVal = evaluateExpression(ctx.tables, this.limitExpr, {}, [], [], ctx.fromClause);
+                const rawLimit = evaluateExpression(ctx.tables, this.limitExpr, {}, [], [], ctx.fromClause, false, ctx.session, ctx.params);
+                limitVal = coerceLimitOffsetValue(rawLimit, 'LIMIT');
             }
             if (limitVal !== null) {
                 maxYields = offsetVal + limitVal;
@@ -86,7 +110,7 @@ export class PhysicalIndexScan extends PhysicalNode {
         // Fast path: active transaction has no pending overlay writes for this table
         if (tableOverlayKeys.size === 0) {
             let yielded = 0;
-            for await (const entry of secondaryIndex.scanVersioned(startValues, endValues, columnDefs, scanOptions)) {
+            for await (const entry of secondaryIndex.scanVersioned(resolvedStartValues, resolvedEndValues, columnDefs, scanOptions)) {
                 if (maxYields !== null && yielded >= maxYields) break;
 
                 const encodedPK = secondaryIndex.extractPKFromKey(entry.key);
@@ -105,7 +129,7 @@ export class PhysicalIndexScan extends PhysicalNode {
         // Overlay path: compute matching index keys for live overlay rows and two-way merge
         // with committed index entries while suppressing any committed row present in writeOverlay.
         const { startKey: idxStartKey, endKey: idxEndKey } = secondaryIndex.computeScanRange(
-            startValues, endValues, columnDefs, scanOptions
+            resolvedStartValues, resolvedEndValues, columnDefs, scanOptions
         );
         if (idxStartKey >= idxEndKey) {
             return;
@@ -120,7 +144,7 @@ export class PhysicalIndexScan extends PhysicalNode {
         }
         overlayIndexEntries.sort((a, b) => (a.idxKey < b.idxKey ? -1 : (a.idxKey > b.idxKey ? 1 : 0)));
 
-        const committedIter = secondaryIndex.scanVersioned(startValues, endValues, columnDefs, scanOptions);
+        const committedIter = secondaryIndex.scanVersioned(resolvedStartValues, resolvedEndValues, columnDefs, scanOptions);
         let yielded = 0;
 
         const nextCommitted = async () => {

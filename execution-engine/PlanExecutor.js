@@ -27,17 +27,17 @@ export class PlanExecutor {
         this.predicatePushdown = new PredicatePushdown();
     }
 
-    async executeSelect(boundNode, session = null, readTs = Infinity) {
+    async executeSelect(boundNode, session = null, readTs = Infinity, params = null) {
         // Set operations are handled by a dedicated path
         if (boundNode.type === 'BoundSetOperation') {
-            return this.executeSetOperation(boundNode, session, readTs);
+            return this.executeSetOperation(boundNode, session, readTs, params);
         }
 
         const fromClause = boundNode.from;
 
         // No FROM clause (e.g. SELECT 1, SELECT 1+2)
         if (!fromClause) {
-            return this.executeSelectNoFrom(boundNode, session, readTs);
+            return this.executeSelectNoFrom(boundNode, session, readTs, params);
         }
 
         // Build column metadata via processFromClause (reuses existing column resolution)
@@ -47,7 +47,7 @@ export class PlanExecutor {
         // Plan and optimize
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
 
         // Build execution context shared by all nodes
         const ctx = {
@@ -61,8 +61,9 @@ export class PlanExecutor {
             selectExpressions,
             fromClause: boundNode,
             session,
+            params,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
         };
 
         // For JOINs, set up left/right column counts for NULL padding
@@ -76,7 +77,7 @@ export class PlanExecutor {
             resultRows.push(row);
         }
 
-        return this.formatResult(resultRows, selectExpressions, columns, fromClause, session);
+        return this.formatResult(resultRows, selectExpressions, columns, fromClause, session, null, null, params);
     }
 
     /**
@@ -87,10 +88,11 @@ export class PlanExecutor {
      * @param {Object} boundNode - A BoundSetOperation node from the binder.
      * @param {Object|null} [session] - Session context.
      * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
      * @returns {Promise<string>} Wire-protocol JSON result string.
      */
-    async executeSetOperation(boundNode, session = null, readTs = Infinity) {
-        const resultRows = await this._collectSetOperationRows(boundNode, session, null, [], readTs);
+    async executeSetOperation(boundNode, session = null, readTs = Infinity, params = null) {
+        const resultRows = await this._collectSetOperationRows(boundNode, session, null, [], readTs, params);
         const leftSelectList = this._getLeftmostSelectList(boundNode);
         return this.formatSetOperationResult(resultRows, leftSelectList);
     }
@@ -103,18 +105,19 @@ export class PlanExecutor {
      * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
      * @param {Array} [outerColumns] - Optional outer columns for correlated subqueries.
      * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _collectSetOperationRows(node, session = null, outerRow = null, outerColumns = [], readTs = Infinity) {
+    async _collectSetOperationRows(node, session = null, outerRow = null, outerColumns = [], readTs = Infinity, params = null) {
         if (node.type === 'BoundSetOperation') {
-            const leftRows = await this._collectSetOperationRows(node.left, session, outerRow, outerColumns, readTs);
-            const rightRows = await this._collectSetOperationRows(node.right, session, outerRow, outerColumns, readTs);
+            const leftRows = await this._collectSetOperationRows(node.left, session, outerRow, outerColumns, readTs, params);
+            const rightRows = await this._collectSetOperationRows(node.right, session, outerRow, outerColumns, readTs, params);
             const combined = this._applySetOperation(node.operator, node.all, leftRows, rightRows);
-            return this._applySetOperationModifiers(combined, node, session);
+            return this._applySetOperationModifiers(combined, node, session, params);
         }
 
         // BoundSelect — execute as a standalone query and collect projected values
-        return this._executeSelectAsProjectedRows(node, session, outerRow, outerColumns, readTs);
+        return this._executeSelectAsProjectedRows(node, session, outerRow, outerColumns, readTs, params);
     }
 
     /**
@@ -124,9 +127,10 @@ export class PlanExecutor {
      * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
      * @param {Array} [outerColumns] - Optional outer columns for correlated subqueries.
      * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
-    async _executeSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = [], readTs = Infinity) {
+    async _executeSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = [], readTs = Infinity, params = null) {
         if (!boundSelect.from) {
             const values = [];
             for (const se of boundSelect.selectList) {
@@ -135,15 +139,16 @@ export class PlanExecutor {
                 const val = await evaluateExpressionAsync(
                     this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
                     (innerBoundSelect, innerRow, innerColumns) =>
-                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs),
+                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params),
                     false,
-                    session
+                    session,
+                    params
                 );
                 values.push(val);
             }
             let rows = [values];
-            rows = this._applySetOperationLimitOffset(rows, boundSelect.limit, boundSelect.offset, session);
-            return this._applyModifierList(rows, boundSelect.outerModifiers, session);
+            rows = this._applySetOperationLimitOffset(rows, boundSelect.limit, boundSelect.offset, session, params);
+            return this._applyModifierList(rows, boundSelect.outerModifiers, session, params);
         }
 
         const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm, null, readTs);
@@ -152,7 +157,7 @@ export class PlanExecutor {
 
         const logicalPlan = this.logicalPlanner.plan(boundSelect);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
 
         const ctx = {
             catalog: this.catalog,
@@ -166,8 +171,9 @@ export class PlanExecutor {
             fromClause: boundSelect,
             outerRow,
             session,
+            params,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
-                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs)
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -180,7 +186,7 @@ export class PlanExecutor {
                 rows.push(row._projected);
             } else {
                 const projected = selectExpressions.map(exp =>
-                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session)
+                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session, params)
                 );
                 rows.push(projected);
             }
@@ -193,12 +199,13 @@ export class PlanExecutor {
      * @param {Array<Array>} rows - Projected value arrays.
      * @param {Object} node - BoundSetOperation node.
      * @param {Object|null} [session] - Session context.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
      * @returns {Array<Array>}
      */
-    _applySetOperationModifiers(rows, node, session = null) {
+    _applySetOperationModifiers(rows, node, session = null, params = null) {
         let result = this._sortSetOperationRows(rows, node.orderBy);
-        result = this._applySetOperationLimitOffset(result, node.limit, node.offset, session);
-        return this._applyModifierList(result, node.outerModifiers, session);
+        result = this._applySetOperationLimitOffset(result, node.limit, node.offset, session, params);
+        return this._applyModifierList(result, node.outerModifiers, session, params);
     }
 
     /**
@@ -206,16 +213,17 @@ export class PlanExecutor {
      * @param {Array<Array>} rows - Projected value arrays.
      * @param {Array<Object>|undefined} modifiers - Optional list of outer modifiers.
      * @param {Object|null} [session] - Session context.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
      * @returns {Array<Array>}
      */
-    _applyModifierList(rows, modifiers, session = null) {
+    _applyModifierList(rows, modifiers, session = null, params = null) {
         if (!modifiers || modifiers.length === 0) {
             return rows;
         }
         let result = rows;
         for (const mod of modifiers) {
             result = this._sortSetOperationRows(result, mod.orderBy);
-            result = this._applySetOperationLimitOffset(result, mod.limit, mod.offset, session);
+            result = this._applySetOperationLimitOffset(result, mod.limit, mod.offset, session, params);
         }
         return result;
     }
@@ -250,14 +258,14 @@ export class PlanExecutor {
      * @param {Object|null} [session] - Session context.
      * @returns {Array<Array>} Sliced row arrays.
      */
-    _applySetOperationLimitOffset(rows, limitExpr, offsetExpr, session = null) {
+    _applySetOperationLimitOffset(rows, limitExpr, offsetExpr, session = null, params = null) {
         if (!limitExpr && !offsetExpr) {
             return rows;
         }
 
         let offsetVal = 0;
         if (offsetExpr) {
-            const rawOffset = evaluateExpression(this.tables, offsetExpr, {}, [], [], null, false, session);
+            const rawOffset = evaluateExpression(this.tables, offsetExpr, {}, [], [], null, false, session, params);
             if (rawOffset !== null && rawOffset !== undefined) {
                 offsetVal = this._coerceLimitOffsetInt(rawOffset, 'OFFSET');
             }
@@ -265,7 +273,7 @@ export class PlanExecutor {
 
         let limitVal = null;
         if (limitExpr) {
-            const rawLimit = evaluateExpression(this.tables, limitExpr, {}, [], [], null, false, session);
+            const rawLimit = evaluateExpression(this.tables, limitExpr, {}, [], [], null, false, session, params);
             if (rawLimit !== null && rawLimit !== undefined) {
                 limitVal = this._coerceLimitOffsetInt(rawLimit, 'LIMIT');
             }
@@ -453,11 +461,12 @@ export class PlanExecutor {
      * @param {Array} [outerColumns] - Column descriptors from the outer scope.
      * @param {Object|null} [session=null] - Session context.
      * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp inherited from outer statement.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
      * @returns {Promise<Array<Array>>} Array of value tuples, one per result row.
      */
-    async executeSubquery(boundSelect, outerRow = null, outerColumns = [], session = null, readTs = Infinity) {
+    async executeSubquery(boundSelect, outerRow = null, outerColumns = [], session = null, readTs = Infinity, params = null) {
         if (boundSelect.type === 'BoundSetOperation') {
-            return this._collectSetOperationRows(boundSelect, session, outerRow, outerColumns, readTs);
+            return this._collectSetOperationRows(boundSelect, session, outerRow, outerColumns, readTs, params);
         }
 
         if (!boundSelect.from) {
@@ -470,9 +479,10 @@ export class PlanExecutor {
                 const val = await evaluateExpressionAsync(
                     this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
                     (innerBoundSelect, innerRow, innerColumns) =>
-                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs),
+                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params),
                     false,
-                    session
+                    session,
+                    params
                 );
                 values.push(val);
             }
@@ -487,7 +497,7 @@ export class PlanExecutor {
 
         const logicalPlan = this.logicalPlanner.plan(boundSelect);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
 
         const ctx = {
             catalog: this.catalog,
@@ -501,8 +511,9 @@ export class PlanExecutor {
             fromClause: boundSelect,
             outerRow,
             session,
+            params,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
-                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs)
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -516,7 +527,7 @@ export class PlanExecutor {
             } else {
                 // Evaluate the select list against the row
                 const projected = selectExpressions.map(exp =>
-                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session)
+                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session, params)
                 );
                 resultRows.push(projected);
             }
@@ -525,21 +536,21 @@ export class PlanExecutor {
         return resultRows;
     }
 
-    explainStatement(boundNode) {
+    explainStatement(boundNode, params = null) {
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
         this.optimizer.annotatePlanCosts(physicalPlan);
         const planText = physicalPlan.explain().trimEnd();
         return this.formatExplainResult(planText);
     }
 
-    async explainAnalyzeStatement(boundNode, session = null, readTs = Infinity) {
+    async explainAnalyzeStatement(boundNode, session = null, readTs = Infinity, params = null) {
         const fromClause = boundNode.from;
 
         if (!fromClause) {
             // No FROM: nothing meaningful to analyze, just show the plan
-            return this.explainStatement(boundNode);
+            return this.explainStatement(boundNode, params);
         }
 
         const { columns } = await processFromClause(fromClause, this.tables, this.lsm, null, readTs);
@@ -547,7 +558,7 @@ export class PlanExecutor {
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
 
         const ctx = {
             catalog: this.catalog,
@@ -557,11 +568,12 @@ export class PlanExecutor {
             txManager: this.txManager,
             readTs,
             session,
+            params,
             columns,
             selectExpressions,
             fromClause: boundNode,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
         };
 
         if (fromClause.type === 'BoundJoin') {
@@ -652,7 +664,7 @@ export class PlanExecutor {
         ctx.rightColumns = getColumns(fromClause.right);
     }
 
-    formatResult(resultRows, selectExpressions, columns, fromClause, session = null, command = null, rowCount = null) {
+    formatResult(resultRows, selectExpressions, columns, fromClause, session = null, command = null, rowCount = null, params = null) {
         const formattedRows = resultRows.map(row => {
             // Projected rows already have their values in _projected
             if (row._projected) {
@@ -662,7 +674,7 @@ export class PlanExecutor {
             }
             // Fallback: project here (shouldn't normally happen with proper plan)
             const projectedRow = selectExpressions.map(exp =>
-                evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session)
+                evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session, params)
             );
             return '[' + projectedRow.map(value =>
                 (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
@@ -722,7 +734,7 @@ export class PlanExecutor {
         return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${tableOids.join(', ')}],"column_attr_nums":[${columnAttrNums.join(', ')}]${extraStr}}\0`;
     }
 
-    async executeSelectNoFrom(boundNode, session = null, readTs = Infinity) {
+    async executeSelectNoFrom(boundNode, session = null, readTs = Infinity, params = null) {
         const selectExpressions = boundNode.selectList;
         const values = [];
         for (const se of selectExpressions) {
@@ -731,9 +743,10 @@ export class PlanExecutor {
             const val = await evaluateExpressionAsync(
                 this.tables, expr, {}, [], [], null,
                 (boundSelect, outerRow, outerColumns) =>
-                    this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs),
+                    this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params),
                 false,
-                session
+                session,
+                params
             );
             values.push(val);
         }
@@ -761,7 +774,7 @@ export class PlanExecutor {
         return `{"status":"ok","rows":[[${result}]],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
     }
 
-    async executeUpdate(boundNode, session, readTs = Infinity) {
+    async executeUpdate(boundNode, session, readTs = Infinity, params = null) {
         const fromClause = boundNode.from;
         const schemaName = boundNode.schema ?? 'public';
 
@@ -774,7 +787,7 @@ export class PlanExecutor {
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
 
         const ctx = {
             catalog: this.catalog,
@@ -786,11 +799,12 @@ export class PlanExecutor {
             txManager: this.txManager,
             readTs,
             session,
+            params,
             columns,
             selectExpressions: [],
             fromClause: null,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
         };
 
         if (fromClause) {
@@ -810,13 +824,13 @@ export class PlanExecutor {
 
         const rowCount = resultRows.length;
         if (boundNode.returning) {
-            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `UPDATE ${rowCount}`, rowCount);
+            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `UPDATE ${rowCount}`, rowCount, params);
         }
 
         return `{"status":"ok","command":"UPDATE ${rowCount}","rowCount":${rowCount}}\0`;
     }
 
-    async executeDelete(boundNode, session, readTs = Infinity) {
+    async executeDelete(boundNode, session, readTs = Infinity, params = null) {
         const usingClause = boundNode.using;
         const schemaName = boundNode.schema ?? 'public';
 
@@ -829,7 +843,7 @@ export class PlanExecutor {
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan);
+        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
 
         const ctx = {
             catalog: this.catalog,
@@ -841,11 +855,12 @@ export class PlanExecutor {
             txManager: this.txManager,
             readTs,
             session,
+            params,
             columns,
             selectExpressions: [],
             fromClause: null,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
         };
 
         if (usingClause) {
@@ -865,7 +880,7 @@ export class PlanExecutor {
 
         const rowCount = resultRows.length;
         if (boundNode.returning) {
-            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `DELETE ${rowCount}`, rowCount);
+            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `DELETE ${rowCount}`, rowCount, params);
         }
 
         return `{"status":"ok","command":"DELETE ${rowCount}","rowCount":${rowCount}}\0`;

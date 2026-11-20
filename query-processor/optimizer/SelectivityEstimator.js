@@ -33,11 +33,15 @@ export function estimatePredicateSelectivity(predicate, colStatsMap) {
             break;
         case 'LT':
         case 'LTE':
-            baseSel = estimateRangeSelectivity(predicate.value, stats, predicate.operator);
+            baseSel = predicate.isParameter
+                ? DEFAULT_RANGE_SELECTIVITY
+                : estimateRangeSelectivity(predicate.value, stats, predicate.operator);
             break;
         case 'GT':
         case 'GTE':
-            baseSel = 1.0 - estimateRangeSelectivity(predicate.value, stats, predicate.operator === 'GT' ? 'LTE' : 'LT');
+            baseSel = predicate.isParameter
+                ? DEFAULT_RANGE_SELECTIVITY
+                : 1.0 - estimateRangeSelectivity(predicate.value, stats, predicate.operator === 'GT' ? 'LTE' : 'LT');
             break;
         default:
             return DEFAULT_RANGE_SELECTIVITY;

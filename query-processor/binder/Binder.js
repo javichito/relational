@@ -13,11 +13,85 @@ export class Binder {
      * Create a new Binder.
      * @param {import('../../catalog/Catalog.js').Catalog} catalog - The database catalog.
      * @param {string[]} [searchPath=['public']] - Schema search path for unqualified table resolution.
+     * @param {(string|null|undefined)[]} [paramTypes=[]] - Optional 0-indexed client-specified SQL type names for $1..$N.
      */
-    constructor(catalog, searchPath = ['public']) {
+    constructor(catalog, searchPath = ['public'], paramTypes = []) {
         this.catalog = catalog;
         this.searchPath = Array.isArray(searchPath) ? searchPath : ['public'];
+        this.inferredParamTypes = new Map();
+        this.paramNodes = new Map();
+        this.maxParamIndex = Array.isArray(paramTypes) ? paramTypes.length : 0;
+        if (Array.isArray(paramTypes)) {
+            for (let i = 0; i < paramTypes.length; i++) {
+                const t = paramTypes[i];
+                if (t && t !== 'UNKNOWN' && t !== 'NULL' && t !== 'ANY') {
+                    this.inferredParamTypes.set(i + 1, t.toUpperCase());
+                }
+            }
+        }
         this.expressionBinder = new ExpressionBinder(this);
+    }
+
+    /**
+     * Registers a BoundParameter AST node for `$index` and returns its currently known SQL type.
+     * Tracking every node lets later clauses (e.g. WHERE) back-patch earlier references (e.g. SELECT $1).
+     * @param {number} index - 1-based parameter index
+     * @param {Object} node - BoundParameter node
+     * @returns {string} Resolved SQL type name or 'UNKNOWN'
+     */
+    registerParameter(index, node) {
+        if (index > this.maxParamIndex) {
+            this.maxParamIndex = index;
+        }
+        if (!this.paramNodes.has(index)) {
+            this.paramNodes.set(index, []);
+        }
+        this.paramNodes.get(index).push(node);
+        const existing = this.inferredParamTypes.get(index);
+        if (existing) {
+            node.dataType = existing;
+            return existing;
+        }
+        return 'UNKNOWN';
+    }
+
+    /**
+     * Propagates an inferred SQL type to parameter `$index` and all BoundParameter nodes
+     * referencing it, without overriding an already-resolved concrete type (such as a client OID).
+     * @param {number} index - 1-based parameter index
+     * @param {string|null|undefined} dataType - Inferred SQL type name
+     */
+    inferParameterType(index, dataType) {
+        if (!dataType || dataType === 'UNKNOWN' || dataType === 'NULL' || dataType === 'ANY') {
+            return;
+        }
+        if (index > this.maxParamIndex) {
+            this.maxParamIndex = index;
+        }
+        if (this.inferredParamTypes.has(index)) {
+            return;
+        }
+        const normalized = dataType.toUpperCase();
+        this.inferredParamTypes.set(index, normalized);
+        const nodes = this.paramNodes.get(index);
+        if (nodes) {
+            for (const n of nodes) {
+                n.dataType = normalized;
+            }
+        }
+    }
+
+    /**
+     * Returns the 0-indexed array of inferred SQL type names for `$1..$maxParamIndex`,
+     * using `null` for parameters whose type could not be inferred from query context.
+     * @returns {(string|null)[]}
+     */
+    getInferredParamTypes() {
+        const result = new Array(this.maxParamIndex).fill(null);
+        for (let i = 1; i <= this.maxParamIndex; i++) {
+            result[i - 1] = this.inferredParamTypes.get(i) ?? null;
+        }
+        return result;
     }
 
     /**
@@ -180,7 +254,7 @@ export class Binder {
         let boundWhere = null;
         if (ast.where) {
             const whereExpr = ast.where.type === 'WHERE_CLAUSE' ? ast.where.expression : ast.where;
-            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context, null, 'BOOLEAN');
             if (!TypeSystem.isBoolean(boundWhere.dataType) && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`, '42804');
             }
@@ -199,7 +273,7 @@ export class Binder {
         let boundHaving = null;
         if (ast.having) {
             const havingExpr = ast.having.type === 'HAVING_CLAUSE' ? ast.having.expression : ast.having;
-            boundHaving = this.expressionBinder.bindExpression(havingExpr, context);
+            boundHaving = this.expressionBinder.bindExpression(havingExpr, context, null, 'BOOLEAN');
             if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`, '42804');
             }
@@ -302,7 +376,7 @@ export class Binder {
         let boundWhere = null;
         if (node.where) {
             const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
-            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context, null, 'BOOLEAN');
             if (!TypeSystem.isBoolean(boundWhere.dataType) && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`, '42804');
             }
@@ -323,7 +397,7 @@ export class Binder {
         let boundHaving = null;
         if (node.having) {
             const havingExpr = node.having.type === 'HAVING_CLAUSE' ? node.having.expression : node.having;
-            boundHaving = this.expressionBinder.bindExpression(havingExpr, context);
+            boundHaving = this.expressionBinder.bindExpression(havingExpr, context, null, 'BOOLEAN');
             if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`, '42804');
             }
@@ -397,7 +471,9 @@ export class Binder {
             row.forEach((val, i) => {
                 const targetColIndex = columnMap[i].index;
                 const targetColDef = columnMap[i].def;
-                const boundVal = this.expressionBinder.bindExpression(val, new BindingContext(this.catalog));
+                const boundVal = this.expressionBinder.bindExpression(
+                    val, new BindingContext(this.catalog), null, targetColDef.dataType
+                );
 
                 if (!TypeSystem.isCompatible(targetColDef.dataType, boundVal.dataType)) {
                     throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`, '42804');
@@ -437,7 +513,7 @@ export class Binder {
 
         const updates = node.updates.map(u => {
             const { column } = context.resolveColumn(typeof u.column === 'string' ? u.column : u.column.name);
-            const value = this.expressionBinder.bindExpression(u.value, context);
+            const value = this.expressionBinder.bindExpression(u.value, context, null, column.dataType);
 
             if (!TypeSystem.isCompatible(column.dataType, value.dataType)) {
                 throw new ValidationError(`Column ${column.name} expects ${column.dataType}, but got ${value.dataType}`, '42804');
@@ -449,7 +525,7 @@ export class Binder {
         let boundWhere = null;
         if (node.where) {
             const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
-            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context, null, 'BOOLEAN');
         }
 
         let boundReturning = null;
@@ -498,7 +574,7 @@ export class Binder {
         let boundWhere = null;
         if (node.where) {
             const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
-            boundWhere = this.expressionBinder.bindExpression(whereExpr, context);
+            boundWhere = this.expressionBinder.bindExpression(whereExpr, context, null, 'BOOLEAN');
         }
 
         let boundReturning = null;
@@ -551,7 +627,7 @@ export class Binder {
             let condition = null;
             if (node.condition) {
                 if (node.condition.type === 'ON_CONDITION') {
-                    condition = this.expressionBinder.bindExpression(node.condition.expression, context);
+                    condition = this.expressionBinder.bindExpression(node.condition.expression, context, null, 'BOOLEAN');
                     if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
                         throw new ValidationError(`JOIN condition must be a boolean expression, but got ${condition.dataType}`, '42804');
                     }
@@ -606,7 +682,7 @@ export class Binder {
         }
 
         if (expr.type === 'BoundFunction' && expr.isAggregate && outerDepth === 0) return true;
-        if (expr.type === 'BoundLiteral' || expr.type === 'BoundStar') return true;
+        if (expr.type === 'BoundLiteral' || expr.type === 'BoundStar' || expr.type === 'BoundParameter') return true;
 
         if (expr.type === 'BoundBinaryExpression') {
             return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
@@ -748,6 +824,17 @@ export class Binder {
         }
 
         for (let i = 0; i < leftColumns.length; i++) {
+            const leftExpr = leftColumns[i].boundExpression;
+            const rightExpr = rightColumns[i].boundExpression;
+            if (leftExpr?.type === 'BoundParameter' && leftExpr.dataType === 'UNKNOWN' &&
+                rightColumns[i].dataType && !['UNKNOWN', 'NULL', 'ANY'].includes(rightColumns[i].dataType)) {
+                this.inferParameterType(leftExpr.index, rightColumns[i].dataType);
+                leftColumns[i].dataType = leftExpr.dataType;
+            } else if (rightExpr?.type === 'BoundParameter' && rightExpr.dataType === 'UNKNOWN' &&
+                leftColumns[i].dataType && !['UNKNOWN', 'NULL', 'ANY'].includes(leftColumns[i].dataType)) {
+                this.inferParameterType(rightExpr.index, leftColumns[i].dataType);
+                rightColumns[i].dataType = rightExpr.dataType;
+            }
             const leftType = leftColumns[i].dataType;
             const rightType = rightColumns[i].dataType;
             if (!TypeSystem.isCompatible(leftType, rightType)) {
@@ -809,7 +896,7 @@ export class Binder {
     _bindLimitOffset(limitNode, offsetNode, context) {
         let boundLimit = null;
         if (limitNode) {
-            boundLimit = this.expressionBinder.bindExpression(limitNode, context);
+            boundLimit = this.expressionBinder.bindExpression(limitNode, context, null, 'INTEGER');
             if (!TypeSystem.isNumeric(boundLimit.dataType) && boundLimit.dataType !== 'NULL') {
                 throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`, '42804');
             }
@@ -820,7 +907,7 @@ export class Binder {
 
         let boundOffset = null;
         if (offsetNode) {
-            boundOffset = this.expressionBinder.bindExpression(offsetNode, context);
+            boundOffset = this.expressionBinder.bindExpression(offsetNode, context, null, 'INTEGER');
             if (!TypeSystem.isNumeric(boundOffset.dataType) && boundOffset.dataType !== 'NULL') {
                 throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`, '42804');
             }

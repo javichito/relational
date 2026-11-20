@@ -63,11 +63,11 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
                         if (ctx.subqueryExecutor) {
                             // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                             conditionResult = await evaluateExpressionAsync(
-                                ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                                ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
                             );
                         } else {
                             conditionResult = evaluateExpression(
-                                ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                                ctx.tables, this.condition, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session, ctx.params
                             );
                         }
                     }

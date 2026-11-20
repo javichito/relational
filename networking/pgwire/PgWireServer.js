@@ -1,6 +1,6 @@
 import net from 'net';
 import { ProtocolHandler } from './ProtocolHandler.js';
-import { QueryProxy } from './QueryProxy.js';
+import { QueryProxy, isPgWireDebugEnabled } from './QueryProxy.js';
 import { Authenticator } from './Authenticator.js';
 import { parseSocketTimeoutMs } from '../../utils/config.js';
 import { cleanupSession } from '../../execution-engine/index.js';
@@ -36,7 +36,9 @@ export class PgWireServer {
     start() {
         this.server = net.createServer((socket) => {
             const client = `${socket.remoteAddress}:${socket.remotePort}`;
-            console.log(`[PgWire] Client connected: ${client}`);
+            if (isPgWireDebugEnabled()) {
+                console.log(`[PgWire] Client connected: ${client}`);
+            }
 
             // Only arm idle timeouts when explicitly configured so pooled connections stay alive by default
             if (this.socketTimeoutMs > 0) {
@@ -49,13 +51,15 @@ export class PgWireServer {
 
             const session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
 
-            new ProtocolHandler(socket, (query, callback) => {
-                QueryProxy.execute(query, session, callback);
+            new ProtocolHandler(socket, (query, callback, options) => {
+                QueryProxy.execute(query, session, callback, options);
             }, session, this.authenticator);
 
             socket.on('end', () => {
                 cleanupSession(session);
-                console.log(`[PgWire] Client disconnected: ${client}`);
+                if (isPgWireDebugEnabled()) {
+                    console.log(`[PgWire] Client disconnected: ${client}`);
+                }
             });
 
             socket.on('close', () => {

@@ -164,6 +164,7 @@ export class PredicatePushdown {
         switch (expr.type) {
             case 'BoundLiteral':
             case 'BoundStar':
+            case 'BoundParameter':
                 return;
 
             case 'BoundColumn': {

@@ -1,4 +1,5 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
+import { coerceLimitOffsetValue } from '../../execution-engine/ParameterUtils.js';
 import { streamVirtualTableRows } from '../../catalog/index.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
@@ -42,12 +43,13 @@ export class PhysicalVirtualScan extends PhysicalNode {
         if (this.limitExpr || this.offsetExpr) {
             let offsetVal = 0;
             if (this.offsetExpr) {
-                offsetVal = evaluateExpression(ctx.tables, this.offsetExpr, {}, [], [], ctx.fromClause);
-                if (offsetVal === null) offsetVal = 0;
+                const rawOffset = evaluateExpression(ctx.tables, this.offsetExpr, {}, [], [], ctx.fromClause, false, ctx.session, ctx.params);
+                offsetVal = coerceLimitOffsetValue(rawOffset, 'OFFSET');
             }
             let limitVal = null;
             if (this.limitExpr) {
-                limitVal = evaluateExpression(ctx.tables, this.limitExpr, {}, [], [], ctx.fromClause);
+                const rawLimit = evaluateExpression(ctx.tables, this.limitExpr, {}, [], [], ctx.fromClause, false, ctx.session, ctx.params);
+                limitVal = coerceLimitOffsetValue(rawLimit, 'LIMIT');
             }
             if (limitVal !== null) {
                 maxYields = offsetVal + limitVal;

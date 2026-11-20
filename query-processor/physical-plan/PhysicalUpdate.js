@@ -80,11 +80,11 @@ export class PhysicalUpdate extends PhysicalNode {
                         if (ctx.subqueryExecutor) {
                             // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                             newValue = await evaluateExpressionAsync(
-                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session
+                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
                             );
                         } else {
                             newValue = evaluateExpression(
-                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session
+                                ctx.tables, update.value, rowData, ctx.columns, ctx.selectExpressions, ctx.fromClause, false, ctx.session, ctx.params
                             );
                         }
                     } catch (err) {

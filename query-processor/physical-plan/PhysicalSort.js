@@ -44,7 +44,7 @@ export class PhysicalSort extends PhysicalNode {
                 if (typeof order.columnIndex === 'number' && Array.isArray(row._projected)) {
                     sortKeys.push(row._projected[order.columnIndex]);
                 } else {
-                    const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session);
+                    const key = await evaluateExpressionAsync(ctx.tables, order.expression, evalRow, ctx.columns, ctx.selectExpressions, ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params);
                     sortKeys.push(key);
                 }
             }
