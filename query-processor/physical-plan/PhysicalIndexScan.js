@@ -25,6 +25,7 @@ export class PhysicalIndexScan extends PhysicalNode {
         const tableSchema = this.tableDescriptor?.schema ?? 'public';
         const indexSchema = this.indexDescriptor?.schema ?? tableSchema;
         const secondaryIndex = ctx.indexManager.getIndex(this.indexDescriptor.name, indexSchema);
+        const table = this.tableDescriptor || ctx.tables.get(`${tableSchema}.${this.tableName}`);
         const {
             startValues,
             endValues,
@@ -52,29 +53,125 @@ export class PhysicalIndexScan extends PhysicalNode {
             }
         }
 
-        // SecondaryIndex.scan() uses per-side columnDefs when start and end prefix lengths differ.
+        // SecondaryIndex.scanVersioned() uses per-side columnDefs when start and end prefix lengths differ.
         const columnDefs = startColumnDefs.length >= endColumnDefs.length
             ? startColumnDefs : endColumnDefs;
 
-        let yielded = 0;
-        for await (const entry of secondaryIndex.scan(startValues, endValues, columnDefs, {
+        const readTs = ctx.readTs ?? Infinity;
+        const scanOptions = {
             exactMatch,
             startInclusive,
             endInclusive,
             excludeNulls,
             startColumnDefs,
-            endColumnDefs
-        })) {
-            if (maxYields !== null && yielded >= maxYields) break;
+            endColumnDefs,
+            readTs
+        };
 
-            const encodedPK = secondaryIndex.extractPKFromKey(entry.key);
-            const rowKey = buildRowKey(this.tableName, encodedPK, tableSchema);
-            const rowData = await ctx.lsm.get(rowKey);
-            if (rowData !== null) {
-                const row = fromStorageRow(rowData);
-                row._meta = { key: rowKey };
-                yield row;
-                yielded++;
+        const writeOverlay = ctx.session?.transaction?.writeOverlay;
+        const tableOverlayKeys = new Set();
+        const overlayPuts = [];
+
+        if (writeOverlay && writeOverlay.size > 0) {
+            for (const [rowKey, entry] of writeOverlay.entries()) {
+                if (entry.schemaName === tableSchema && entry.tableName === this.tableName) {
+                    tableOverlayKeys.add(rowKey);
+                    if (entry.type === 'put') {
+                        overlayPuts.push({ rowKey, entry });
+                    }
+                }
+            }
+        }
+
+        // Fast path: active transaction has no pending overlay writes for this table
+        if (tableOverlayKeys.size === 0) {
+            let yielded = 0;
+            for await (const entry of secondaryIndex.scanVersioned(startValues, endValues, columnDefs, scanOptions)) {
+                if (maxYields !== null && yielded >= maxYields) break;
+
+                const encodedPK = secondaryIndex.extractPKFromKey(entry.key);
+                const rowKey = buildRowKey(this.tableName, encodedPK, tableSchema);
+                const rowMeta = await ctx.lsm.getVersionedWithMeta(rowKey, readTs);
+                if (rowMeta !== null) {
+                    const row = fromStorageRow(rowMeta.value);
+                    row._meta = { key: rowKey, txId: rowMeta.txId };
+                    yield row;
+                    yielded++;
+                }
+            }
+            return;
+        }
+
+        // Overlay path: compute matching index keys for live overlay rows and two-way merge
+        // with committed index entries while suppressing any committed row present in writeOverlay.
+        const { startKey: idxStartKey, endKey: idxEndKey } = secondaryIndex.computeScanRange(
+            startValues, endValues, columnDefs, scanOptions
+        );
+        if (idxStartKey >= idxEndKey) {
+            return;
+        }
+
+        const overlayIndexEntries = [];
+        for (const { rowKey, entry } of overlayPuts) {
+            const idxKey = secondaryIndex.buildIndexKey(entry.row, entry.encodedPk, table);
+            if (idxKey >= idxStartKey && idxKey < idxEndKey) {
+                overlayIndexEntries.push({ idxKey, rowKey, entry });
+            }
+        }
+        overlayIndexEntries.sort((a, b) => (a.idxKey < b.idxKey ? -1 : (a.idxKey > b.idxKey ? 1 : 0)));
+
+        const committedIter = secondaryIndex.scanVersioned(startValues, endValues, columnDefs, scanOptions);
+        let yielded = 0;
+
+        const nextCommitted = async () => {
+            while (true) {
+                // eslint-disable-next-line no-await-in-loop
+                const res = await committedIter.next();
+                if (res.done) {
+                    return null;
+                }
+                const encodedPK = secondaryIndex.extractPKFromKey(res.value.key);
+                const rowKey = buildRowKey(this.tableName, encodedPK, tableSchema);
+                // Any row touched in writeOverlay is either deleted or represented under its updated
+                // index key in overlayIndexEntries, so skip its old committed index entry.
+                if (tableOverlayKeys.has(rowKey)) {
+                    continue;
+                }
+                return { idxKey: res.value.key, rowKey };
+            }
+        };
+
+        try {
+            let comm = await nextCommitted();
+            let ovIdx = 0;
+
+            while (comm !== null || ovIdx < overlayIndexEntries.length) {
+                if (maxYields !== null && yielded >= maxYields) break;
+
+                const hasOv = ovIdx < overlayIndexEntries.length;
+                if (!hasOv || (comm !== null && comm.idxKey < overlayIndexEntries[ovIdx].idxKey)) {
+                    const currentComm = comm;
+                    // eslint-disable-next-line no-await-in-loop
+                    const rowMeta = await ctx.lsm.getVersionedWithMeta(currentComm.rowKey, readTs);
+                    // eslint-disable-next-line no-await-in-loop
+                    comm = await nextCommitted();
+                    if (rowMeta !== null) {
+                        const row = fromStorageRow(rowMeta.value);
+                        row._meta = { key: currentComm.rowKey, txId: rowMeta.txId };
+                        yield row;
+                        yielded++;
+                    }
+                } else {
+                    const ov = overlayIndexEntries[ovIdx++];
+                    const row = [...ov.entry.row];
+                    row._meta = { key: ov.rowKey, txId: ov.entry.baseTxId, fromOverlay: true };
+                    yield row;
+                    yielded++;
+                }
+            }
+        } finally {
+            if (typeof committedIter.return === 'function') {
+                await committedIter.return();
             }
         }
     }

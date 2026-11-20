@@ -28,9 +28,18 @@ describe('Transactions', () => {
         await client.query("UPDATE users SET age = 31 WHERE id = 1;");
 
         let res = await client.query("SELECT * FROM users;");
-        // Isolation check: In READ COMMITTED (or this implementation), own writes might not be visible in SELECT if simple query engine.
-        // Original test expected 2 rows.
-        expect(res.rows.length).toBe(2);
+        // Read-your-own-writes: active transaction sees its own buffered insert and update
+        expect(res.rows.length).toBe(3);
+        expect(res.rows.find(r => r[0] === 1)[2]).toBe(31);
+        expect(res.rows.find(r => r[0] === 3)[1]).toBe('Charlie');
+
+        // Isolation check: another session must not see uncommitted writes
+        const otherClient = new Client();
+        await otherClient.connect();
+        const otherRes = await otherClient.query("SELECT * FROM users;");
+        expect(otherRes.rows.length).toBe(2);
+        expect(otherRes.rows.find(r => r[0] === 1)[2]).toBe(30);
+        otherClient.close();
 
         await client.query("ROLLBACK TRANSACTION;");
         res = await client.query("SELECT * FROM users;");
@@ -74,7 +83,7 @@ describe('Transactions', () => {
         // Client 1 tries to commit
         const res = await client1.query("COMMIT;");
         expect(res.status).toBe('error');
-        expect(res.message).toMatch(/Concurrent update/);
+        expect(res.message).toMatch(/concurrent update/i);
 
         // Verify state is 50
         const verify = await client1.query("SELECT age FROM users WHERE id = 1;");

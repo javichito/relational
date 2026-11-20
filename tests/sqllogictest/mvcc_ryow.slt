@@ -1,0 +1,418 @@
+# MVCC Read-Your-Own-Writes (RYOW), intra-transaction write overlay chains,
+# rollback, DROP/CREATE ghost-version cleanup, ANALYZE, and CREATE INDEX on MVCC rows.
+
+statement ok
+DROP TABLE IF EXISTS mvcc_accounts
+
+statement ok
+CREATE TABLE mvcc_accounts (id INTEGER PRIMARY KEY, owner TEXT, bal INTEGER, tag TEXT)
+
+statement ok
+CREATE INDEX idx_mvcc_tag ON mvcc_accounts (tag)
+
+statement ok
+CREATE UNIQUE INDEX idx_mvcc_owner ON mvcc_accounts (owner)
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (1, 'Alice', 100, 'gold')
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (2, 'Bob', 200, 'silver')
+
+# 1. Read-your-own-writes: INSERT / UPDATE / DELETE visible via BOTH SeqScan and IndexScan
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (3, 'Charlie', 300, 'gold')
+
+statement ok
+UPDATE mvcc_accounts SET bal = 150, tag = 'platinum' WHERE id = 1
+
+statement ok
+DELETE FROM mvcc_accounts WHERE id = 2
+
+# SeqScan sees uncommitted insert, update, and suppression of deleted row
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Alice	150	platinum
+3	Charlie	300	gold
+
+# IndexScan on updated indexed column: new value finds Alice, old value sees only Charlie
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'platinum' ORDER BY id ASC
+----
+1	Alice
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'gold' ORDER BY id ASC
+----
+3	Charlie
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'silver'
+----
+
+# IndexScan on unique index sees newly inserted row and suppresses deleted row
+query II
+SELECT id, bal FROM mvcc_accounts WHERE owner = 'Charlie'
+----
+3	300
+
+query II
+SELECT id, bal FROM mvcc_accounts WHERE owner = 'Bob'
+----
+
+# Subquery inside transaction also observes uncommitted writes
+query I
+SELECT COUNT(*) FROM mvcc_accounts WHERE id IN (SELECT id FROM mvcc_accounts WHERE bal >= 150)
+----
+2
+
+# 2. ROLLBACK discards all overlay changes completely
+statement ok
+ROLLBACK
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Alice	100	gold
+2	Bob	200	silver
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'gold' ORDER BY id ASC
+----
+1	Alice
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'platinum'
+----
+
+# 3. Intra-transaction double UPDATE (bal = bal + 10; bal = bal + 20; COMMIT)
+statement ok
+BEGIN
+
+statement ok
+UPDATE mvcc_accounts SET bal = bal + 10 WHERE id = 1
+
+query I
+SELECT bal FROM mvcc_accounts WHERE id = 1
+----
+110
+
+statement ok
+UPDATE mvcc_accounts SET bal = bal + 20 WHERE id = 1
+
+query I
+SELECT bal FROM mvcc_accounts WHERE id = 1
+----
+130
+
+statement ok
+COMMIT
+
+query I
+SELECT bal FROM mvcc_accounts WHERE id = 1
+----
+130
+
+# 4. INSERT -> UPDATE -> SELECT -> COMMIT
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (10, 'Diana', 50, 'bronze')
+
+statement ok
+UPDATE mvcc_accounts SET bal = 75, tag = 'gold' WHERE id = 10
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts WHERE tag = 'gold' ORDER BY id ASC
+----
+1	Alice	130	gold
+10	Diana	75	gold
+
+statement ok
+COMMIT
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts WHERE id = 10
+----
+10	Diana	75	gold
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'bronze'
+----
+
+# 5. INSERT -> DELETE -> SELECT -> COMMIT (net no-op)
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (11, 'Eve', 999, 'temp')
+
+query I
+SELECT id FROM mvcc_accounts WHERE id = 11
+----
+11
+
+statement ok
+DELETE FROM mvcc_accounts WHERE id = 11
+
+query I
+SELECT id FROM mvcc_accounts WHERE id = 11
+----
+
+query I
+SELECT id FROM mvcc_accounts WHERE tag = 'temp'
+----
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM mvcc_accounts WHERE id = 11
+----
+
+# 6. UPDATE -> DELETE -> SELECT -> COMMIT
+statement ok
+BEGIN
+
+statement ok
+UPDATE mvcc_accounts SET bal = 999, tag = 'vip' WHERE id = 10
+
+statement ok
+DELETE FROM mvcc_accounts WHERE id = 10
+
+query I
+SELECT id FROM mvcc_accounts WHERE id = 10
+----
+
+query I
+SELECT id FROM mvcc_accounts WHERE tag = 'vip'
+----
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'gold' ORDER BY id ASC
+----
+1	Alice
+
+statement ok
+COMMIT
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Alice	130	gold
+2	Bob	200	silver
+
+# 7. DELETE -> INSERT same PK & reuse unique value in same transaction
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM mvcc_accounts WHERE id = 2
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (2, 'Bob', 250, 'platinum')
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts WHERE id = 2
+----
+2	Bob	250	platinum
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'platinum'
+----
+2	Bob
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'silver'
+----
+
+statement ok
+COMMIT
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Alice	130	gold
+2	Bob	250	platinum
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'silver'
+----
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'platinum'
+----
+2	Bob
+
+# 8. Primary key update inside a transaction
+statement ok
+BEGIN
+
+statement ok
+UPDATE mvcc_accounts SET id = 20, tag = 'diamond' WHERE id = 2
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Alice	130	gold
+20	Bob	250	diamond
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'diamond'
+----
+20	Bob
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE tag = 'platinum'
+----
+
+statement ok
+COMMIT
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Alice	130	gold
+20	Bob	250	diamond
+
+query IT
+SELECT id, owner FROM mvcc_accounts WHERE owner = 'Bob'
+----
+20	Bob
+
+# 9. Immediate duplicate unique constraint check within transaction
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (30, 'Frank', 300, 'gold')
+
+statement error
+INSERT INTO mvcc_accounts VALUES (31, 'Frank', 400, 'gold')
+
+statement ok
+ROLLBACK
+
+# 10. DROP TABLE + CREATE TABLE with same name leaves zero ghost versions
+statement ok
+DROP TABLE mvcc_accounts
+
+statement ok
+CREATE TABLE mvcc_accounts (id INTEGER PRIMARY KEY, owner TEXT, bal INTEGER, tag TEXT)
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (1, 'Fresh', 10, 'new')
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Fresh	10	new
+
+# 11. ANALYZE and CREATE INDEX on tables with updated and deleted MVCC rows
+statement ok
+INSERT INTO mvcc_accounts VALUES (2, 'Row2', 20, 'a')
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (3, 'Row3', 30, 'b')
+
+statement ok
+INSERT INTO mvcc_accounts VALUES (4, 'Row4', 40, 'c')
+
+statement ok
+UPDATE mvcc_accounts SET bal = 200, tag = 'updated' WHERE id = 2
+
+statement ok
+UPDATE mvcc_accounts SET bal = 250, tag = 'final' WHERE id = 2
+
+statement ok
+DELETE FROM mvcc_accounts WHERE id = 3
+
+statement ok
+CREATE INDEX idx_mvcc_final_tag ON mvcc_accounts (tag)
+
+statement ok
+ANALYZE mvcc_accounts
+
+query I
+SHOW TABLE STATS mvcc_accounts
+----
+3
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts WHERE tag = 'final'
+----
+2	Row2	250	final
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts WHERE tag = 'updated'
+----
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts WHERE tag = 'b'
+----
+
+query ITIT
+SELECT id, owner, bal, tag FROM mvcc_accounts ORDER BY id ASC
+----
+1	Fresh	10	new
+2	Row2	250	final
+4	Row4	40	c
+
+# 12. IndexScan range + ORDER BY + LIMIT merging committed rows with transaction writeOverlay
+statement ok
+DROP TABLE IF EXISTS mvcc_scores
+
+statement ok
+CREATE TABLE mvcc_scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)
+
+statement ok
+CREATE INDEX idx_mvcc_score ON mvcc_scores (score)
+
+statement ok
+INSERT INTO mvcc_scores VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO mvcc_scores VALUES (5, 15)
+
+statement ok
+DELETE FROM mvcc_scores WHERE id = 2
+
+statement ok
+UPDATE mvcc_scores SET score = 25 WHERE id = 1
+
+query II
+SELECT id, score FROM mvcc_scores WHERE score > 5 ORDER BY score ASC LIMIT 3
+----
+5	15
+1	25
+3	30
+
+statement ok
+COMMIT
+
+query II
+SELECT id, score FROM mvcc_scores WHERE score > 5 ORDER BY score ASC
+----
+5	15
+1	25
+3	30
+4	40
+
+# Cleanup
+statement ok
+DROP TABLE mvcc_scores
+
+statement ok
+DROP TABLE mvcc_accounts

@@ -27,10 +27,11 @@ function isMainModule() {
  * @param {function} deps.executeSql - SQL executor function
  * @param {function} deps.ValidationError - ValidationError constructor
  * @param {function} deps.DivisionByZeroError - DivisionByZeroError constructor
+ * @param {function} deps.cleanupSession - Session disconnect cleanup function
  * @param {number} deps.socketTimeout - Idle timeout in ms (0 = disabled)
  * @returns {import('net').Server}
  */
-function createLegacyTcpServer({ parseSql, executeSql, ValidationError, DivisionByZeroError, socketTimeout }) {
+function createLegacyTcpServer({ parseSql, executeSql, ValidationError, DivisionByZeroError, cleanupSession, socketTimeout }) {
     return net.createServer((socket) => {
         const client = `${socket.remoteAddress}:${socket.remotePort}`;
         console.log(`Client connected: ${client}`);
@@ -80,10 +81,16 @@ function createLegacyTcpServer({ parseSql, executeSql, ValidationError, Division
         });
 
         socket.on('end', () => {
+            cleanupSession(socket.session);
             console.log(`Client disconnected: ${client}`);
         });
 
+        socket.on('close', () => {
+            cleanupSession(socket.session);
+        });
+
         socket.on('error', (error) => {
+            cleanupSession(socket.session);
             console.error(`Socket error for client ${client}: ${error.message}`);
             message = '';
         });
@@ -102,7 +109,7 @@ async function startServerProcess() {
 
     const [
         { default: parseSql },
-        { default: executeSql, ValidationError, DivisionByZeroError, shutdown },
+        { default: executeSql, ValidationError, DivisionByZeroError, cleanupSession, shutdown },
         { PgWireServer }
     ] = await Promise.all([
         import('./parser/index.js'),
@@ -117,6 +124,7 @@ async function startServerProcess() {
             executeSql,
             ValidationError,
             DivisionByZeroError,
+            cleanupSession,
             socketTimeout
         });
 

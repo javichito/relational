@@ -7,6 +7,7 @@ import { SSTableBuilder } from './SSTableBuilder.js';
 import { SSTable } from './SSTable.js';
 import { Merger } from './Merger.js';
 import { VersionSet, formatSstFilename, parseSstId } from './VersionSet.js';
+import { decodeVersionedKey, isMvccTombstone, buildVersionScanRange } from './mvccUtils.js';
 
 const MEMTABLE_THRESHOLD = 4 * 1024 * 1024; // 4MB flush threshold
 export const MAX_IMMUTABLE_MEMTABLES = 4;
@@ -21,12 +22,15 @@ export class LSMTree {
      * @param {Object} [options]
      * @param {boolean} [options.externalWal=false] - True when managed by UnifiedWal instead of standalone memtable.log
      * @param {number} [options.manifestCompactThreshold] - Optional edit threshold for compacting LSM_MANIFEST
+     * @param {(() => number|null)|null} [options.getSafeGcTs=null] - Optional MVCC safe garbage-collection watermark provider
      */
     constructor(directory, options = {}) {
         this.directory = directory;
         this.useExternalWal = Boolean(options.externalWal);
         /** @type {import('./UnifiedWal.js').UnifiedWal|null} */
         this.externalWal = null;
+        /** @type {(() => number|null)|null} */
+        this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
         this._standaloneWal = this.useExternalWal ? null : new Wal(directory);
         this.activeMemtable = this._createActiveMemtable();
         /** @type {MemTable[]} Ordered oldest (index 0) to newest (last) */
@@ -77,6 +81,14 @@ export class LSMTree {
             return new MemTable(this.directory, { disableWal: true });
         }
         return new MemTable(this.directory, { wal: this._standaloneWal });
+    }
+
+    /**
+     * Configure or clear the MVCC safe GC watermark provider used during compaction.
+     * @param {(() => number|null)|null} provider
+     */
+    setSafeGcTsProvider(provider) {
+        this.getSafeGcTs = typeof provider === 'function' ? provider : null;
     }
 
     /**
@@ -497,6 +509,8 @@ export class LSMTree {
     /**
      * Run a major compaction merging all current SSTables into a single SSTable.
      * If compaction is already running, awaits it and propagates any error cleanly.
+     * When an MVCC GC watermark provider is configured, allows compacting even a single SSTable
+     * so released snapshots can reclaim superseded versions and MVCC tombstones.
      */
     async compact() {
         if (this.closed) {
@@ -508,10 +522,11 @@ export class LSMTree {
                 return;
             }
         }
-        if (this.sstables.length < 2) {
+        const minTables = this.getSafeGcTs ? 1 : 2;
+        if (this.sstables.length < minTables) {
             return;
         }
-        await this._startCompaction(2, false);
+        await this._startCompaction(minTables, false);
     }
 
     _startCompaction(minTables, allowRetrigger) {
@@ -537,8 +552,9 @@ export class LSMTree {
                 const id = this.versionSet.allocateId();
                 const filename = formatSstFilename(id);
                 const output = path.join(this.directory, filename);
+                const safeGcTs = this.getSafeGcTs ? this.getSafeGcTs() : null;
 
-                await this._runCompactionWorker(files, output);
+                await this._runCompactionWorker(files, output, safeGcTs);
 
                 if (this.closed) {
                     await fs.unlink(output).catch(() => {});
@@ -600,7 +616,7 @@ export class LSMTree {
         return this._compactionPromise;
     }
 
-    async _runCompactionWorker(files, output) {
+    async _runCompactionWorker(files, output, safeGcTs = null) {
         let Worker;
         try {
             ({ Worker } = await import('worker_threads'));
@@ -658,18 +674,19 @@ export class LSMTree {
                 }
             });
 
-            worker.postMessage({ files, output });
+            worker.postMessage({ files, output, safeGcTs });
         });
     }
 
     /**
-     * Merge-scan `[startKey, endKey)` across activeMemtable, immutableMemtables (newest to oldest),
-     * and ref-counted SSTables (newest to oldest).
+     * Merge-scan raw entries in `[startKey, endKey)` across activeMemtable, immutableMemtables
+     * (newest to oldest), and ref-counted SSTables (newest to oldest) without MVCC decoding.
+     * Used by DROP TABLE/SCHEMA cleanup and as the substrate for MVCC versioned scans.
      * @param {string|null} [startKey]
      * @param {string|null} [endKey]
      * @yields {{ key: string, value: any }}
      */
-    async *scan(startKey, endKey) {
+    async *scanRaw(startKey, endKey) {
         // Snapshot all storage layers and acquire SSTable refs synchronously before any await
         // so concurrent flushes or compactions cannot cause visibility gaps or EBADF.
         const activeSnapshot = this.activeMemtable;
@@ -717,6 +734,118 @@ export class LSMTree {
             for (const sst of sstableSnapshot) {
                 sst.release();
             }
+        }
+    }
+
+    /**
+     * Merge-scan `[startKey, endKey)` across activeMemtable, immutableMemtables (newest to oldest),
+     * and ref-counted SSTables (newest to oldest).
+     * @param {string|null} [startKey]
+     * @param {string|null} [endKey]
+     * @yields {{ key: string, value: any }}
+     */
+    async *scan(startKey, endKey) {
+        yield* this.scanRaw(startKey, endKey);
+    }
+
+    /**
+     * MVCC point-lookup for `logicalKey` visible at `readTs`.
+     * Scans only the tight range `[logicalKey, logicalKey + "\x01")` so lookup stays O(log N) per level.
+     * Returns `{ value, txId }` for the newest version with `txId <= readTs`, or `null` if absent
+     * or if the newest visible version is an MVCC tombstone.
+     * @param {string} logicalKey - Unversioned logical key
+     * @param {number} [readTs=Infinity] - Snapshot read timestamp
+     * @returns {Promise<{ value: any, txId: number }|null>}
+     */
+    async getVersionedWithMeta(logicalKey, readTs = Infinity) {
+        const { startKey, endKey } = buildVersionScanRange(logicalKey);
+        let legacyEntry = null;
+
+        for await (const entry of this.scanRaw(startKey, endKey)) {
+            const { logicalKey: entryLogicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
+            if (entryLogicalKey !== logicalKey) {
+                continue;
+            }
+
+            if (!isVersioned) {
+                // Legacy unversioned entries carry txId = 0 and sort ahead of versioned entries;
+                // retain as fallback until we verify no newer visible version shadows it.
+                if (0 <= readTs) {
+                    legacyEntry = { value: entry.value, txId: 0 };
+                }
+            } else if (txId <= readTs) {
+                // Versioned keys sort strictly newest-first, so the first visible match is authoritative
+                if (isMvccTombstone(entry.value)) {
+                    return null;
+                }
+                return { value: entry.value, txId };
+            }
+        }
+
+        if (legacyEntry && !isMvccTombstone(legacyEntry.value)) {
+            return legacyEntry;
+        }
+        return null;
+    }
+
+    /**
+     * MVCC point-lookup returning only the visible value at `readTs`, or `null` if absent/deleted.
+     * @param {string} logicalKey - Unversioned logical key
+     * @param {number} [readTs=Infinity] - Snapshot read timestamp
+     * @returns {Promise<any>}
+     */
+    async getVersioned(logicalKey, readTs = Infinity) {
+        const result = await this.getVersionedWithMeta(logicalKey, readTs);
+        return result ? result.value : null;
+    }
+
+    /**
+     * Single-pass MVCC merge-scan over `[startKey, endKey)` visible at `readTs`.
+     * Yields `{ key: logicalKey, value, txId }` in strictly ascending `logicalKey` order
+     * for each key whose newest visible version (`txId <= readTs`) is not an MVCC tombstone.
+     * @param {string|null} [startKey]
+     * @param {string|null} [endKey]
+     * @param {number} [readTs=Infinity] - Snapshot read timestamp
+     * @yields {{ key: string, value: any, txId: number }}
+     */
+    async *scanVersioned(startKey, endKey, readTs = Infinity) {
+        let currentLogicalKey = null;
+        let legacyEntry = null;
+        let selectedEntry = null;
+
+        const resolveCurrent = () => {
+            const winner = selectedEntry ?? legacyEntry;
+            if (winner && !isMvccTombstone(winner.value)) {
+                return { key: currentLogicalKey, value: winner.value, txId: winner.txId };
+            }
+            return null;
+        };
+
+        for await (const entry of this.scanRaw(startKey, endKey)) {
+            const { logicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
+
+            if (logicalKey !== currentLogicalKey) {
+                if (currentLogicalKey !== null) {
+                    const resolved = resolveCurrent();
+                    if (resolved) yield resolved;
+                }
+                currentLogicalKey = logicalKey;
+                legacyEntry = null;
+                selectedEntry = null;
+            }
+
+            if (!isVersioned) {
+                if (0 <= readTs) {
+                    legacyEntry = { value: entry.value, txId: 0 };
+                }
+            } else if (selectedEntry === null && txId <= readTs) {
+                selectedEntry = { value: entry.value, txId };
+            }
+        }
+
+        if (currentLogicalKey !== null) {
+            const resolved = resolveCurrent();
+            if (resolved) yield resolved;
         }
     }
 

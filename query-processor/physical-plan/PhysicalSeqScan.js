@@ -37,15 +37,83 @@ export class PhysicalSeqScan extends PhysicalNode {
 
         const schemaName = this.tableDescriptor?.schema ?? 'public';
         const { startKey, endKey } = buildRowScanRange(this.tableName, schemaName);
+        const readTs = ctx.readTs ?? Infinity;
+        const writeOverlay = ctx.session?.transaction?.writeOverlay;
 
+        // Collect transaction-local overlay entries for this table so RYOW merges in PK order
+        const overlayEntries = [];
+        if (writeOverlay && writeOverlay.size > 0) {
+            for (const [key, entry] of writeOverlay.entries()) {
+                if (key >= startKey && key < endKey) {
+                    overlayEntries.push({ key, entry });
+                }
+            }
+        }
+
+        if (overlayEntries.length === 0) {
+            let yielded = 0;
+            for await (const entry of ctx.lsm.scanVersioned(startKey, endKey, readTs)) {
+                if (maxYields !== null && yielded >= maxYields) break;
+
+                const row = fromStorageRow(entry.value);
+                row._meta = { key: entry.key, txId: entry.txId };
+                yield row;
+                yielded++;
+            }
+            return;
+        }
+
+        overlayEntries.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+
+        const lsmIter = ctx.lsm.scanVersioned(startKey, endKey, readTs);
         let yielded = 0;
-        for await (const entry of ctx.lsm.scan(startKey, endKey)) {
-            if (maxYields !== null && yielded >= maxYields) break;
 
-            const row = fromStorageRow(entry.value);
-            row._meta = { key: entry.key };
-            yield row;
-            yielded++;
+        try {
+            let lsmNext = await lsmIter.next();
+            let lsmCurr = lsmNext.done ? null : lsmNext.value;
+            let ovIdx = 0;
+
+            while (lsmCurr !== null || ovIdx < overlayEntries.length) {
+                if (maxYields !== null && yielded >= maxYields) break;
+
+                const hasOv = ovIdx < overlayEntries.length;
+                if (!hasOv || (lsmCurr !== null && lsmCurr.key < overlayEntries[ovIdx].key)) {
+                    const row = fromStorageRow(lsmCurr.value);
+                    row._meta = { key: lsmCurr.key, txId: lsmCurr.txId };
+                    yield row;
+                    yielded++;
+
+                    // eslint-disable-next-line no-await-in-loop
+                    lsmNext = await lsmIter.next();
+                    lsmCurr = lsmNext.done ? null : lsmNext.value;
+                } else if (lsmCurr === null || overlayEntries[ovIdx].key < lsmCurr.key) {
+                    const ov = overlayEntries[ovIdx++];
+                    if (ov.entry.type === 'put') {
+                        const row = [...ov.entry.row];
+                        row._meta = { key: ov.key, txId: ov.entry.baseTxId, fromOverlay: true };
+                        yield row;
+                        yielded++;
+                    }
+                } else {
+                    // Overlay entry shadows the committed version of the exact same key
+                    const ov = overlayEntries[ovIdx++];
+                    // eslint-disable-next-line no-await-in-loop
+                    lsmNext = await lsmIter.next();
+                    lsmCurr = lsmNext.done ? null : lsmNext.value;
+
+                    if (ov.entry.type === 'put') {
+                        const row = [...ov.entry.row];
+                        row._meta = { key: ov.key, txId: ov.entry.baseTxId, fromOverlay: true };
+                        yield row;
+                        yielded++;
+                    }
+                }
+            }
+        } finally {
+            // Ensure SSTable reader references are released promptly on early LIMIT break
+            if (typeof lsmIter.return === 'function') {
+                await lsmIter.return();
+            }
         }
     }
 }

@@ -4,7 +4,7 @@ import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
-import { getDatabaseManager } from '../../execution-engine/index.js';
+import { getDatabaseManager, cleanupSession, releaseTransactionSnapshot } from '../../execution-engine/index.js';
 
 const require = createRequire(import.meta.url);
 const { version: RELATIONAL_VERSION } = require('../../package.json');
@@ -85,6 +85,7 @@ export class ProtocolHandler {
      */
     markTransactionFailed() {
         if (this.session?.transaction) {
+            releaseTransactionSnapshot(this.session.transaction);
             this.session.transaction.failed = true;
         }
     }
@@ -402,6 +403,7 @@ export class ProtocolHandler {
             }
             case 'X': {
                 // Terminate
+                cleanupSession(this.session);
                 console.log('PGWire: Terminate requested');
                 this.socket.end();
                 break;

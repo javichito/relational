@@ -3,6 +3,7 @@ import { ProtocolHandler } from './ProtocolHandler.js';
 import { QueryProxy } from './QueryProxy.js';
 import { Authenticator } from './Authenticator.js';
 import { parseSocketTimeoutMs } from '../../utils/config.js';
+import { cleanupSession } from '../../execution-engine/index.js';
 
 export { parseSocketTimeoutMs };
 
@@ -53,10 +54,16 @@ export class PgWireServer {
             }, session, this.authenticator);
 
             socket.on('end', () => {
+                cleanupSession(session);
                 console.log(`[PgWire] Client disconnected: ${client}`);
             });
 
+            socket.on('close', () => {
+                cleanupSession(session);
+            });
+
             socket.on('error', (error) => {
+                cleanupSession(session);
                 console.error(`[PgWire] Socket error for client ${client}: ${error.message}`);
             });
         });
