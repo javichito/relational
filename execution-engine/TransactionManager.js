@@ -117,8 +117,22 @@ export class TransactionManager {
             preTxGucs: null,
             localGucs: new Map(),
             failed: false,
-            txManager: this
+            committed: false,
+            ssiRegistered: false,
+            txManager: this,
+            lockManager: null,
+            ssiManager: null
         };
+    }
+
+    /**
+     * Allocate a unique transaction identifier for an autocommit DML or locking SELECT
+     * statement so it participates cleanly in `LockManager` without creating an explicit
+     * transaction block.
+     * @returns {number}
+     */
+    allocateEphemeralTxId() {
+        return this._nextTxId++;
     }
 
     /**

@@ -292,6 +292,10 @@ export class Binder {
 
         const { boundLimit, boundOffset } = this._bindLimitOffset(ast.limit, ast.offset, context);
         const boundOuterModifiers = this._bindOuterModifiers(ast.outerModifiers, boundSelectList);
+        const hasAggregates = boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
+            Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving));
+
+        this._validateForLock(ast.forLock, boundGroupBy, boundHaving, hasAggregates, Boolean(ast.distinct));
 
         return {
             type: 'BoundSelect',
@@ -303,9 +307,9 @@ export class Binder {
             orderBy: boundOrderBy,
             limit: boundLimit,
             offset: boundOffset,
+            forLock: ast.forLock || null,
             ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {}),
-            hasAggregates: boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
-                (boundHaving && this.expressionBinder.hasAggregates(boundHaving))
+            hasAggregates
         };
     }
 
@@ -419,6 +423,11 @@ export class Binder {
         // 9. Bind Limit / Offset
         const { boundLimit, boundOffset } = this._bindLimitOffset(node.limit, node.offset, context);
         const boundOuterModifiers = this._bindOuterModifiers(node.outerModifiers, boundSelectList);
+        const hasAggregates = boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
+            Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving));
+
+        // 10. Validate row-level locking clause against disallowed query features
+        this._validateForLock(node.forLock, boundGroupBy, boundHaving, hasAggregates, Boolean(node.distinct));
 
         return {
             type: 'BoundSelect',
@@ -430,10 +439,38 @@ export class Binder {
             orderBy: boundOrderBy,
             limit: boundLimit,
             offset: boundOffset,
+            forLock: node.forLock || null,
             ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {}),
-            hasAggregates: boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
-                (boundHaving && this.expressionBinder.hasAggregates(boundHaving))
+            hasAggregates
         };
+    }
+
+    /**
+     * Validates that row-level locking clauses (`FOR UPDATE`, `FOR SHARE`, etc.) are not combined
+     * with query constructs whose output rows do not map 1-to-1 to base table tuples.
+     * @param {{ lockMode: string, option: string|null }|null|undefined} forLock
+     * @param {Array|null} groupBy
+     * @param {Object|null} having
+     * @param {boolean} hasAggregates
+     * @param {boolean} isDistinct
+     */
+    _validateForLock(forLock, groupBy, having, hasAggregates, isDistinct) {
+        if (!forLock) {
+            return;
+        }
+        const clause = `FOR ${forLock.lockMode}`;
+        if (isDistinct) {
+            throw new ValidationError(`${clause} is not allowed with DISTINCT clause`, '0A000');
+        }
+        if (groupBy && groupBy.length > 0) {
+            throw new ValidationError(`${clause} is not allowed with GROUP BY clause`, '0A000');
+        }
+        if (having) {
+            throw new ValidationError(`${clause} is not allowed with HAVING clause`, '0A000');
+        }
+        if (hasAggregates) {
+            throw new ValidationError(`${clause} is not allowed with aggregate functions`, '0A000');
+        }
     }
 
     bindInsert(node) {
@@ -810,8 +847,23 @@ export class Binder {
      * @returns {Object} BoundSetOperation node.
      */
     bindSetOperation(node, parentContext = null) {
+        if (node.forLock) {
+            throw new ValidationError(
+                `FOR ${node.forLock.lockMode} is not allowed with UNION/INTERSECT/EXCEPT`,
+                '0A000'
+            );
+        }
+
         const boundLeft = parentContext ? this.bindSubquerySelect(node.left, parentContext) : this.bind(node.left);
         const boundRight = parentContext ? this.bindSubquerySelect(node.right, parentContext) : this.bind(node.right);
+
+        const branchForLock = boundLeft?.forLock || boundRight?.forLock;
+        if (branchForLock) {
+            throw new ValidationError(
+                `FOR ${branchForLock.lockMode} is not allowed with UNION/INTERSECT/EXCEPT`,
+                '0A000'
+            );
+        }
 
         const leftColumns = this._getSetOperationColumns(boundLeft);
         const rightColumns = this._getSetOperationColumns(boundRight);

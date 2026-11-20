@@ -64,7 +64,7 @@ describe('Transactions', () => {
         client.close();
     });
 
-    test('OCC Conflict should be detected', async () => {
+    test('Concurrent update conflict under REPEATABLE READ should be detected', async () => {
         const client1 = new Client();
         await client1.connect();
 
@@ -72,16 +72,17 @@ describe('Transactions', () => {
         await client1.query("UPDATE users SET age = 30 WHERE id = 1;");
 
         await client1.query("BEGIN;");
-        await client1.query("UPDATE users SET age = 40 WHERE id = 1;");
+        await client1.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;");
+        await client1.query("SELECT age FROM users WHERE id = 1;");
 
-        // Client 2 interferes
+        // Client 2 commits a concurrent update after client 1 pinned its snapshot
         const client2 = new Client();
         await client2.connect();
         await client2.query("UPDATE users SET age = 50 WHERE id = 1;");
         client2.close();
 
-        // Client 1 tries to commit
-        const res = await client1.query("COMMIT;");
+        // Client 1 attempts to update the stale row -> first-updater-wins 40001 error
+        const res = await client1.query("UPDATE users SET age = 40 WHERE id = 1;");
         expect(res.status).toBe('error');
         expect(res.message).toMatch(/concurrent update/i);
 

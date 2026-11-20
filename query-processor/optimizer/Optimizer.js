@@ -7,6 +7,7 @@ import {
     PhysicalSort,
     PhysicalLimit,
     PhysicalAggregate,
+    PhysicalLockRows,
     PhysicalUpdate,
     PhysicalDelete,
     PhysicalSetOperation
@@ -54,14 +55,23 @@ export class Optimizer {
                     logicalNode.table,
                     logicalNode.updates,
                     logicalNode.returning,
-                    logicalNode.schema
+                    logicalNode.schema,
+                    logicalNode.filterPredicate
                 );
             case 'LogicalDelete':
                 return new PhysicalDelete(
                     optimizedChildren[0],
                     logicalNode.table,
                     logicalNode.returning,
-                    logicalNode.schema
+                    logicalNode.schema,
+                    logicalNode.filterPredicate
+                );
+            case 'LogicalLockRows':
+                return new PhysicalLockRows(
+                    optimizedChildren[0],
+                    logicalNode.lockMode,
+                    logicalNode.option,
+                    logicalNode.filterPredicate
                 );
             case 'LogicalScan':
                 return this.optimizeScan(logicalNode);
@@ -278,7 +288,13 @@ export class Optimizer {
             currentNode = currentNode.children[0];
         }
 
-        if (currentNode && (currentNode.type === 'PhysicalSeqScan' || currentNode.type === 'PhysicalIndexScan' || currentNode.type === 'PhysicalVirtualScan')) {
+        // Never push LIMIT/OFFSET past LockRows so SKIP LOCKED and EvalPlanQual
+        // can continue scanning past skipped rows to satisfy the requested limit.
+        if (!currentNode || currentNode.type === 'PhysicalLockRows') {
+            return;
+        }
+
+        if (currentNode.type === 'PhysicalSeqScan' || currentNode.type === 'PhysicalIndexScan' || currentNode.type === 'PhysicalVirtualScan') {
             currentNode.limitExpr = limitExpr;
             currentNode.offsetExpr = offsetExpr;
         }

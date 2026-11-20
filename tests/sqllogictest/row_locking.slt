@@ -1,0 +1,217 @@
+# Row-level locking clauses (FOR UPDATE / FOR SHARE / NOWAIT / SKIP LOCKED),
+# EXPLAIN plan placement, lock_timeout GUC, disallowed combinations, and RYOW.
+
+# ───────────────────────────────────────────
+# 1. Setup test table
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE IF EXISTS rl_jobs
+
+statement ok
+CREATE TABLE rl_jobs (id INTEGER PRIMARY KEY, status TEXT, priority INTEGER)
+
+statement ok
+INSERT INTO rl_jobs VALUES (1, 'open', 10), (2, 'open', 20), (3, 'closed', 30), (4, 'open', 40)
+
+# ───────────────────────────────────────────
+# 2. All SQL row-locking clause variants
+# ───────────────────────────────────────────
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 1 FOR UPDATE
+----
+1	open	10
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 1 FOR SHARE
+----
+1	open	10
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 1 FOR NO KEY UPDATE
+----
+1	open	10
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 1 FOR KEY SHARE
+----
+1	open	10
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 2 FOR UPDATE NOWAIT
+----
+2	open	20
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 2 FOR SHARE NOWAIT
+----
+2	open	20
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 2 FOR UPDATE SKIP LOCKED
+----
+2	open	20
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 2 FOR SHARE SKIP LOCKED
+----
+2	open	20
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 2 FOR NO KEY UPDATE SKIP LOCKED
+----
+2	open	20
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE id = 2 FOR KEY SHARE NOWAIT
+----
+2	open	20
+
+# ───────────────────────────────────────────
+# 3. WHERE + ORDER BY + LIMIT + OFFSET with locking
+# ───────────────────────────────────────────
+
+query II
+SELECT id, priority FROM rl_jobs WHERE status = 'open' ORDER BY priority DESC LIMIT 2 FOR UPDATE
+----
+4	40
+2	20
+
+query II
+SELECT id, priority FROM rl_jobs WHERE status = 'open' ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED
+----
+1	10
+
+query II
+SELECT id, priority FROM rl_jobs WHERE status = 'open' ORDER BY id ASC LIMIT 1 OFFSET 1 FOR UPDATE SKIP LOCKED
+----
+2	20
+
+query I
+SELECT id FROM rl_jobs ORDER BY id ASC LIMIT 0 FOR UPDATE
+----
+
+# ───────────────────────────────────────────
+# 4. EXPLAIN plan placement (LockRows above Filter/Sort, below Limit/Project)
+# ───────────────────────────────────────────
+
+query T
+EXPLAIN SELECT id FROM rl_jobs WHERE status = 'open' FOR UPDATE
+----
+Project (cost=4.06)
+  LockRows [FOR UPDATE] (cost=4.05)
+    Filter (cost=4.05)
+      SeqScan [rl_jobs] (cost=4.04)
+
+query T
+EXPLAIN SELECT id FROM rl_jobs WHERE status = 'open' FOR SHARE NOWAIT
+----
+Project (cost=4.06)
+  LockRows [FOR SHARE NOWAIT] (cost=4.05)
+    Filter (cost=4.05)
+      SeqScan [rl_jobs] (cost=4.04)
+
+query T
+EXPLAIN SELECT id FROM rl_jobs WHERE status = 'open' ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED
+----
+Project (cost=4.07)
+  Limit (cost=4.07)
+    LockRows [FOR UPDATE SKIP LOCKED] (cost=4.07)
+      Sort (cost=4.06)
+        Filter (cost=4.05)
+          SeqScan [rl_jobs] (cost=4.04)
+
+# ───────────────────────────────────────────
+# 5. Disallowed FOR UPDATE / FOR SHARE clauses (SQLSTATE 0A000)
+# ───────────────────────────────────────────
+
+statement error
+SELECT status, COUNT(*) FROM rl_jobs GROUP BY status FOR UPDATE
+
+statement error
+SELECT status FROM rl_jobs GROUP BY status HAVING COUNT(*) > 1 FOR SHARE
+
+statement error
+SELECT COUNT(*) FROM rl_jobs FOR UPDATE
+
+statement error
+SELECT SUM(priority) FROM rl_jobs FOR SHARE
+
+statement error
+SELECT id FROM rl_jobs UNION SELECT id FROM rl_jobs FOR UPDATE
+
+statement error
+SELECT id FROM rl_jobs INTERSECT SELECT id FROM rl_jobs FOR SHARE
+
+statement error
+SELECT id FROM rl_jobs EXCEPT SELECT id FROM rl_jobs FOR UPDATE
+
+# ───────────────────────────────────────────
+# 6. lock_timeout GUC setting and SHOW
+# ───────────────────────────────────────────
+
+statement ok
+SET lock_timeout = '100ms'
+
+query T
+SHOW lock_timeout
+----
+100
+
+statement ok
+SET lock_timeout = '2s'
+
+query T
+SHOW lock_timeout
+----
+2000
+
+statement ok
+SET lock_timeout = '0'
+
+query T
+SHOW lock_timeout
+----
+0
+
+# ───────────────────────────────────────────
+# 7. SELECT ... FOR UPDATE inside BEGIN ... COMMIT with RYOW overlay
+# ───────────────────────────────────────────
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO rl_jobs VALUES (5, 'open', 50)
+
+statement ok
+UPDATE rl_jobs SET priority = 99 WHERE id = 1
+
+statement ok
+DELETE FROM rl_jobs WHERE id = 4
+
+query ITI
+SELECT id, status, priority FROM rl_jobs WHERE status = 'open' ORDER BY id ASC FOR UPDATE
+----
+1	open	99
+2	open	20
+5	open	50
+
+statement ok
+COMMIT
+
+query ITI
+SELECT id, status, priority FROM rl_jobs ORDER BY id ASC
+----
+1	open	99
+2	open	20
+3	closed	30
+5	open	50
+
+# ───────────────────────────────────────────
+# 8. Cleanup
+# ───────────────────────────────────────────
+
+statement ok
+DROP TABLE rl_jobs

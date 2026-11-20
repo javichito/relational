@@ -40,7 +40,13 @@ export class PhysicalSeqScan extends PhysicalNode {
         const schemaName = this.tableDescriptor?.schema ?? 'public';
         const { startKey, endKey } = buildRowScanRange(this.tableName, schemaName);
         const readTs = ctx.readTs ?? Infinity;
-        const writeOverlay = ctx.session?.transaction?.writeOverlay;
+        const tx = ctx.session?.transaction || null;
+        const writeOverlay = tx?.writeOverlay;
+        const ssiTxId = (tx && tx.isolationLevel === 'serializable' && ctx.ssiManager) ? tx.txId : null;
+
+        if (ssiTxId !== null) {
+            ctx.ssiManager.recordTableScan(ssiTxId, `${schemaName}.${this.tableName}`);
+        }
 
         // Collect transaction-local overlay entries for this table so RYOW merges in PK order
         const overlayEntries = [];
@@ -57,6 +63,9 @@ export class PhysicalSeqScan extends PhysicalNode {
             for await (const entry of ctx.lsm.scanVersioned(startKey, endKey, readTs)) {
                 if (maxYields !== null && yielded >= maxYields) break;
 
+                if (ssiTxId !== null) {
+                    ctx.ssiManager.recordReadKey(ssiTxId, entry.key);
+                }
                 const row = fromStorageRow(entry.value);
                 row._meta = { key: entry.key, txId: entry.txId };
                 yield row;
@@ -80,6 +89,9 @@ export class PhysicalSeqScan extends PhysicalNode {
 
                 const hasOv = ovIdx < overlayEntries.length;
                 if (!hasOv || (lsmCurr !== null && lsmCurr.key < overlayEntries[ovIdx].key)) {
+                    if (ssiTxId !== null) {
+                        ctx.ssiManager.recordReadKey(ssiTxId, lsmCurr.key);
+                    }
                     const row = fromStorageRow(lsmCurr.value);
                     row._meta = { key: lsmCurr.key, txId: lsmCurr.txId };
                     yield row;
@@ -91,6 +103,9 @@ export class PhysicalSeqScan extends PhysicalNode {
                 } else if (lsmCurr === null || overlayEntries[ovIdx].key < lsmCurr.key) {
                     const ov = overlayEntries[ovIdx++];
                     if (ov.entry.type === 'put') {
+                        if (ssiTxId !== null) {
+                            ctx.ssiManager.recordReadKey(ssiTxId, ov.key);
+                        }
                         const row = [...ov.entry.row];
                         row._meta = { key: ov.key, txId: ov.entry.baseTxId, fromOverlay: true };
                         yield row;
@@ -104,6 +119,9 @@ export class PhysicalSeqScan extends PhysicalNode {
                     lsmCurr = lsmNext.done ? null : lsmNext.value;
 
                     if (ov.entry.type === 'put') {
+                        if (ssiTxId !== null) {
+                            ctx.ssiManager.recordReadKey(ssiTxId, ov.key);
+                        }
                         const row = [...ov.entry.row];
                         row._meta = { key: ov.key, txId: ov.entry.baseTxId, fromOverlay: true };
                         yield row;

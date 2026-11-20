@@ -9,6 +9,7 @@ export { PhysicalHashJoin } from './PhysicalHashJoin.js';
 export { PhysicalSort } from './PhysicalSort.js';
 export { PhysicalLimit } from './PhysicalLimit.js';
 export { PhysicalAggregate } from './PhysicalAggregate.js';
+export { PhysicalLockRows } from './PhysicalLockRows.js';
 export { PhysicalUpdate } from './PhysicalUpdate.js';
 export { PhysicalDelete } from './PhysicalDelete.js';
 export { PhysicalSetOperation } from './PhysicalSetOperation.js';

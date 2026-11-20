@@ -124,6 +124,20 @@ export class LogicalAggregate extends LogicalNode {
     }
 }
 
+export class LogicalLockRows extends LogicalNode {
+    constructor(input, lockMode, option = null, filterPredicate = null) {
+        super('LogicalLockRows', [input]);
+        this.lockMode = lockMode;
+        this.option = option;
+        this.filterPredicate = filterPredicate;
+    }
+
+    toString() {
+        const opt = this.option ? ` ${this.option}` : '';
+        return `LogicalLockRows [FOR ${this.lockMode}${opt}]`;
+    }
+}
+
 export class LogicalInsert extends LogicalNode {
     constructor(table, values) {
         super('LogicalInsert', []);
@@ -133,12 +147,13 @@ export class LogicalInsert extends LogicalNode {
 }
 
 export class LogicalUpdate extends LogicalNode {
-    constructor(input, table, updates, returning, schema = 'public') {
+    constructor(input, table, updates, returning, schema = 'public', filterPredicate = null) {
         super('LogicalUpdate', [input]);
         this.table = table;
         this.updates = updates;
         this.returning = returning;
         this.schema = schema ?? 'public';
+        this.filterPredicate = filterPredicate;
     }
 
     toString() {
@@ -147,11 +162,12 @@ export class LogicalUpdate extends LogicalNode {
 }
 
 export class LogicalDelete extends LogicalNode {
-    constructor(input, table, returning, schema = 'public') {
+    constructor(input, table, returning, schema = 'public', filterPredicate = null) {
         super('LogicalDelete', [input]);
         this.table = table;
         this.returning = returning;
         this.schema = schema ?? 'public';
+        this.filterPredicate = filterPredicate;
     }
 
     toString() {

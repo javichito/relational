@@ -11,7 +11,9 @@ import { IntrospectionHandler } from './IntrospectionHandler.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 
 const SQLSTATE_PATTERNS = [
-    { pattern: /Serialization Error:/i, code: '40001' },
+    { pattern: /deadlock detected/i, code: '40P01' },
+    { pattern: /could not obtain lock|canceling statement due to lock timeout/i, code: '55P03' },
+    { pattern: /Serialization Error:|could not serialize access/i, code: '40001' },
     { pattern: /Duplicate key value violates unique constraint|Cannot create unique index:\s*duplicate values/i, code: '23505' },
     { pattern: /NULL value not allowed|Missing value for NOT NULL/i, code: '23502' },
     { pattern: /Table .+ (?:doesn't|does not) exist|Unknown table:/i, code: '42P01' },

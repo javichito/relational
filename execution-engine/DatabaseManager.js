@@ -8,6 +8,8 @@ import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
 import { decodeVersionedKey } from '../storage/lsm/mvccUtils.js';
 import { PlanExecutor } from './PlanExecutor.js';
 import { TransactionManager } from './TransactionManager.js';
+import { LockManager } from './LockManager.js';
+import { SsiManager } from './SsiManager.js';
 import ValidationError from './errors/ValidationError.js';
 
 export const DEFAULT_DATABASE = 'relational';
@@ -173,6 +175,8 @@ export class DatabaseManager {
         let unifiedWal = null;
         let indexManager = null;
         let txManager = null;
+        let lockManager = null;
+        let ssiManager = null;
 
         try {
             txManager = new TransactionManager(dbDir);
@@ -298,7 +302,11 @@ export class DatabaseManager {
             }
 
             const commitMutex = new Mutex();
-            const planExecutor = new PlanExecutor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager);
+            lockManager = new LockManager();
+            ssiManager = new SsiManager();
+            const planExecutor = new PlanExecutor(
+                catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager, lockManager, ssiManager
+            );
 
             return {
                 name,
@@ -310,11 +318,19 @@ export class DatabaseManager {
                 indexManager,
                 commitMutex,
                 txManager,
+                lockManager,
+                ssiManager,
                 planExecutor,
                 deleteLsmKeysByRange
             };
         } catch (err) {
             // Release any partially opened handles so failed database creation can delete dbDir cleanly
+            if (lockManager) {
+                lockManager.close();
+            }
+            if (ssiManager) {
+                ssiManager.close();
+            }
             if (txManager) {
                 txManager.close();
             }
@@ -410,6 +426,8 @@ export class DatabaseManager {
                 this.persistedDatabases.delete(name);
 
                 // Close unifiedWal while LSMs are still open so its flush/truncate succeeds cleanly
+                ctx.lockManager?.close();
+                ctx.ssiManager?.close();
                 ctx.txManager?.close();
                 await ctx.unifiedWal.close();
                 await ctx.indexManager.close();
@@ -455,6 +473,8 @@ export class DatabaseManager {
      */
     async closeAll() {
         for (const ctx of this.databases.values()) {
+            ctx.lockManager?.close();
+            ctx.ssiManager?.close();
             ctx.txManager?.close();
             // eslint-disable-next-line no-await-in-loop
             await ctx.catalog.flushStats();

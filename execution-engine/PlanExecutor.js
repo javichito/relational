@@ -1,5 +1,6 @@
 import evaluateExpression, { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
+import { GucRegistry } from './GucRegistry.js';
 import { compareValues, isDecimal, serializeKeyValue, toOutputValue } from './ValueUtils.js';
 import ValidationError from './errors/ValidationError.js';
 import processFromClause from './processFromClause.js';
@@ -14,7 +15,10 @@ import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdow
  * SELECT pipeline: BoundSelect → LogicalPlanner → Optimizer → execute() → format
  */
 export class PlanExecutor {
-    constructor(catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager = null) {
+    constructor(
+        catalog, tables, lsm, indexManager, unifiedWal, commitMutex,
+        txManager = null, lockManager = null, ssiManager = null
+    ) {
         this.catalog = catalog;
         this.tables = tables;
         this.lsm = lsm;
@@ -22,6 +26,8 @@ export class PlanExecutor {
         this.unifiedWal = unifiedWal;
         this.commitMutex = commitMutex;
         this.txManager = txManager;
+        this.lockManager = lockManager;
+        this.ssiManager = ssiManager;
         this.logicalPlanner = new LogicalPlanner();
         this.optimizer = new Optimizer(catalog);
         this.predicatePushdown = new PredicatePushdown();
@@ -56,6 +62,9 @@ export class PlanExecutor {
             tables: this.tables,
             indexManager: this.indexManager,
             txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
             readTs,
             columns,
             selectExpressions,
@@ -165,6 +174,9 @@ export class PlanExecutor {
             tables: this.tables,
             indexManager: this.indexManager,
             txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
             readTs,
             columns: mergedColumns,
             selectExpressions,
@@ -505,6 +517,9 @@ export class PlanExecutor {
             tables: this.tables,
             indexManager: this.indexManager,
             txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
             readTs,
             columns: mergedColumns,
             selectExpressions,
@@ -566,6 +581,9 @@ export class PlanExecutor {
             tables: this.tables,
             indexManager: this.indexManager,
             txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
             readTs,
             session,
             params,
@@ -797,6 +815,9 @@ export class PlanExecutor {
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
             txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
             readTs,
             session,
             params,
@@ -853,6 +874,9 @@ export class PlanExecutor {
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
             txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
             readTs,
             session,
             params,
