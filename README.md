@@ -27,9 +27,14 @@ The server can be configured via the following environment variables:
 
 | Variable | Default | Description |
 | - | - | - |
-| HOST | 127.0.0.1 | Server hostname |
-| PORT | 3003 | Server port |
-| SOCKET_TIMEOUT_MS | 30000 | Time in milliseconds that the socket can be inactive before getting closed |
+| HOST | 127.0.0.1 | Server bind address |
+| PG_WIRE_PORT | 5432 | PostgreSQL wire protocol (PgWire) server port |
+| PG_USER | *(unset)* | Username for PgWire MD5 authentication (leave unset with `PG_PASSWORD` for trust mode) |
+| PG_PASSWORD | *(unset)* | Password for PgWire MD5 authentication (leave unset with `PG_USER` for trust mode) |
+| SOCKET_TIMEOUT_MS | 0 | Idle socket timeout in milliseconds (`0` disables idle disconnects) |
+| ENABLE_LEGACY_TCP | false | Set to `true` (or `NODE_ENV=development`) to enable the unauthenticated legacy TCP JSON server |
+| PORT | 3003 | Legacy TCP JSON server port (only active when `ENABLE_LEGACY_TCP=true` or `NODE_ENV=development`) |
+| DATA_DIR | ./data | Directory where database files, WALs, and catalog manifests are persisted |
 
 ## Testing
 

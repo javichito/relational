@@ -1986,6 +1986,7 @@ export default class Parser {
      * Parses SET session variable statement.
      * Syntax:
      *   SET [SESSION | LOCAL] variable_name (TO | =) (DEFAULT | value1, value2, ...);
+     *   SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL <level>;
      *   SET TRANSACTION ISOLATION LEVEL <level>;
      *   SET TIME ZONE (<value> | DEFAULT | LOCAL);
      * @returns {Object} AST node for SET_STATEMENT
@@ -2050,6 +2051,41 @@ export default class Parser {
         ) {
             scope = this.currentToken.value.toUpperCase();
             this.eat(TOKEN_TYPES.IDENTIFIER);
+        }
+
+        if (
+            scope === 'SESSION' &&
+            this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+            this.currentToken.value === 'characteristics'
+        ) {
+            this.eat(TOKEN_TYPES.IDENTIFIER); // characteristics
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'AS') {
+                throw new Error(`Parse error: Expected AS after SET SESSION CHARACTERISTICS, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // AS
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'TRANSACTION') {
+                throw new Error(`Parse error: Expected TRANSACTION after SET SESSION CHARACTERISTICS AS, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // TRANSACTION
+            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER || this.currentToken.value !== 'isolation') {
+                throw new Error(`Parse error: Expected ISOLATION after SET SESSION CHARACTERISTICS AS TRANSACTION, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.IDENTIFIER); // isolation
+            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER || this.currentToken.value !== 'level') {
+                throw new Error(`Parse error: Expected LEVEL after SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION, but got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.IDENTIFIER); // level
+            const value = this._parseSetValueItem();
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'SET_STATEMENT',
+                variable: 'default_transaction_isolation',
+                value,
+                isDefault: false,
+                scope: 'SESSION'
+            };
         }
 
         if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER) {

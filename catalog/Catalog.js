@@ -10,6 +10,18 @@ import { registerVirtualSystemTables, isVirtualSchemaName } from './VirtualSyste
 import Mutex from '../utils/Mutex.js';
 
 /**
+ * Creates a catalog error carrying a standard PostgreSQL SQLSTATE code.
+ * @param {string} message - Human-readable error message
+ * @param {string} sqlState - 5-character PostgreSQL SQLSTATE code
+ * @returns {Error}
+ */
+function catalogError(message, sqlState) {
+    const err = new Error(message);
+    err.sqlState = sqlState;
+    return err;
+}
+
+/**
  * Catalog - Central registry for all database metadata.
  * 
  * Uses manifest-based persistence (like RocksDB/LevelDB) for O(1) startup:
@@ -477,10 +489,10 @@ export class Catalog {
      */
     async createSchema(name) {
         if (name.startsWith('rel_') || isVirtualSchemaName(name)) {
-            throw new Error(`Cannot create reserved system schema '${name}'`);
+            throw catalogError(`Cannot create reserved system schema '${name}'`, '42939');
         }
         if (this.schemas.has(name)) {
-            throw new Error(`Schema ${name} already exists`);
+            throw catalogError(`Schema ${name} already exists`, '42P06');
         }
 
         const oid = getWellKnownSchemaOid(name) ?? this._allocateOid();
@@ -504,14 +516,14 @@ export class Catalog {
     async dropSchema(name, cascade = false) {
         const schema = this.schemas.get(name);
         if (isVirtualSchemaName(name) || schema?.isVirtual) {
-            throw new Error(`Cannot drop system schema ${name}`);
+            throw catalogError(`Cannot drop system schema ${name}`, '42501');
         }
         if (!schema) {
-            throw new Error(`Schema ${name} doesn't exist`);
+            throw catalogError(`Schema ${name} doesn't exist`, '3F000');
         }
 
         if (schema.tables.size > 0 && !cascade) {
-            throw new Error(`Schema ${name} is not empty and cascade is false`);
+            throw catalogError(`Schema ${name} is not empty and cascade is false`, '2BP01');
         }
 
         if (cascade) {
@@ -617,14 +629,14 @@ export class Catalog {
         }
 
         if (isVirtualSchemaName(schemaName)) {
-            throw new Error(`Cannot create table in system schema ${schemaName}`);
+            throw catalogError(`Cannot create table in system schema ${schemaName}`, '42501');
         }
         const schema = this.schemas.get(schemaName);
         if (!schema) {
-            throw new Error(`Schema ${schemaName} doesn't exist`);
+            throw catalogError(`Schema ${schemaName} doesn't exist`, '3F000');
         }
         if (schema.tables.has(name)) {
-            throw new Error(`Table ${name} already exists in schema ${schemaName}`);
+            throw catalogError(`Table ${name} already exists in schema ${schemaName}`, '42P07');
         }
 
         const columns = cols.map(c => new ColumnDescriptor(c));
@@ -655,12 +667,12 @@ export class Catalog {
      */
     async dropTable(name, ifExists = false, schema = 'public') {
         if (isVirtualSchemaName(schema)) {
-            throw new Error(`Cannot drop table in system schema ${schema}`);
+            throw catalogError(`Cannot drop table in system schema ${schema}`, '42501');
         }
         const s = this.schemas.get(schema);
         if (!s || !s.tables.has(name)) {
             if (ifExists) return;
-            throw new Error(`Table ${name} doesn't exist in schema ${schema}`);
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
         }
 
         const edit = { type: 'DROP_TABLE', schema, name };
@@ -760,15 +772,15 @@ export class Catalog {
     async createIndex(indexDef) {
         const schemaName = indexDef.schema ?? 'public';
         if (isVirtualSchemaName(schemaName)) {
-            throw new Error(`Cannot create index in system schema ${schemaName}`);
+            throw catalogError(`Cannot create index in system schema ${schemaName}`, '42501');
         }
         const key = this._indexKey(indexDef.name, schemaName);
         if (this.indexes.has(key)) {
-            throw new Error(`Index ${indexDef.name} already exists in schema ${schemaName}`);
+            throw catalogError(`Index ${indexDef.name} already exists in schema ${schemaName}`, '42P07');
         }
         const table = this.resolveTable(schemaName, indexDef.tableName);
         if (!table) {
-            throw new Error(`Table ${indexDef.tableName} doesn't exist in schema ${schemaName}`);
+            throw catalogError(`Table ${indexDef.tableName} doesn't exist in schema ${schemaName}`, '42P01');
         }
 
         const oid = this._allocateOid();
@@ -798,12 +810,12 @@ export class Catalog {
             [schemaName, bareName] = name.split('.');
         }
         if (isVirtualSchemaName(schemaName)) {
-            throw new Error(`Cannot drop index in system schema ${schemaName}`);
+            throw catalogError(`Cannot drop index in system schema ${schemaName}`, '42501');
         }
         const key = `${schemaName}.${bareName}`;
         if (!this.indexes.has(key) && !this.pendingOps.has(key)) {
             if (ifExists) return;
-            throw new Error(`Index ${bareName} doesn't exist in schema ${schemaName}`);
+            throw catalogError(`Index ${bareName} doesn't exist in schema ${schemaName}`, '42704');
         }
 
         const edit = { type: 'DROP_INDEX', schema: schemaName, name: bareName };

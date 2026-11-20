@@ -90,7 +90,12 @@ export async function startServer(clean = false) {
     }
 
     const server = spawn(NODE_PATH, [SERVER_PATH], {
-        env: { ...process.env, PORT: PORT.toString(), PG_WIRE_PORT: process.env.PG_WIRE_PORT || '0' },
+        env: {
+            ...process.env,
+            ENABLE_LEGACY_TCP: 'true',
+            PORT: PORT.toString(),
+            PG_WIRE_PORT: process.env.PG_WIRE_PORT || '0'
+        },
         stdio: ['ignore', 'pipe']
     });
 

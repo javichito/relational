@@ -28,7 +28,7 @@ export class BindingContext {
             entry => entry.alias === normalizedAlias && entry.schema === normalizedSchema
         );
         if (duplicate) {
-            throw new ValidationError(`Table name '${alias}' specified more than once`);
+            throw new ValidationError(`Table name '${alias}' specified more than once`, '42712');
         }
         this.tables.push({ alias: normalizedAlias, schema: normalizedSchema, table });
     }
@@ -56,7 +56,7 @@ export class BindingContext {
     resolveTable(name, schemaName = null) {
         const matches = this._findMatchingTables(name, schemaName);
         if (matches.length > 1) {
-            throw new ValidationError(`Table reference '${name}' is ambiguous`);
+            throw new ValidationError(`Table reference '${name}' is ambiguous`, '42P09');
         }
         if (matches.length === 1) {
             return matches[0].table;
@@ -81,14 +81,14 @@ export class BindingContext {
         if (tableName) {
             const matches = this._findMatchingTables(tableName, schemaName);
             if (matches.length > 1) {
-                throw new ValidationError(`Table reference '${tableName}' is ambiguous`);
+                throw new ValidationError(`Table reference '${tableName}' is ambiguous`, '42P09');
             }
             if (matches.length === 1) {
                 const { table, alias, schema } = matches[0];
                 const column = table.columns.find(c => c.name.toLowerCase() === normalizedColName);
                 if (!column) {
                     const qualifiedTable = schemaName ? `${schemaName}.${tableName}` : tableName;
-                    throw new ValidationError(`Unknown column: ${columnName} in table ${qualifiedTable}`);
+                    throw new ValidationError(`Unknown column: ${columnName} in table ${qualifiedTable}`, '42703');
                 }
                 return { table, column, alias, schema, outerLevel: 0 };
             }
@@ -97,7 +97,7 @@ export class BindingContext {
                 return { ...resolved, outerLevel: resolved.outerLevel + 1 };
             }
             const qualifiedTable = schemaName ? `${schemaName}.${tableName}` : tableName;
-            throw new ValidationError(`Unknown table: ${qualifiedTable}`);
+            throw new ValidationError(`Unknown table: ${qualifiedTable}`, '42P01');
         }
 
         // Unqualified lookup: search all tables in scope
@@ -107,7 +107,7 @@ export class BindingContext {
             const column = table.columns.find(c => c.name.toLowerCase() === normalizedColName);
             if (column) {
                 if (match) {
-                    throw new ValidationError(`Column reference '${columnName}' is ambiguous`);
+                    throw new ValidationError(`Column reference '${columnName}' is ambiguous`, '42702');
                 }
                 match = { table, column, alias, schema, outerLevel: 0 };
             }
@@ -120,7 +120,7 @@ export class BindingContext {
             return { ...resolved, outerLevel: resolved.outerLevel + 1 };
         }
 
-        throw new ValidationError(`Unknown column: ${columnName}`);
+        throw new ValidationError(`Unknown column: ${columnName}`, '42703');
     }
 
     /**
@@ -136,14 +136,14 @@ export class BindingContext {
         if (targetTableAlias) {
             const matches = this._findMatchingTables(targetTableAlias, targetSchemaName);
             if (matches.length > 1) {
-                throw new ValidationError(`Table reference '${targetTableAlias}' is ambiguous`);
+                throw new ValidationError(`Table reference '${targetTableAlias}' is ambiguous`, '42P09');
             }
             if (matches.length === 0) {
                 if (this.parent instanceof BindingContext) {
                     return this.parent.getAllColumns(targetTableAlias, targetSchemaName);
                 }
                 const qualifiedTable = targetSchemaName ? `${targetSchemaName}.${targetTableAlias}` : targetTableAlias;
-                throw new ValidationError(`Unknown table: ${qualifiedTable}`);
+                throw new ValidationError(`Unknown table: ${qualifiedTable}`, '42P01');
             }
 
             const { alias, schema, table } = matches[0];

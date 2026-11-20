@@ -78,7 +78,7 @@ if [ "$#" -gt 0 ]; then
   SERVER_PIDS+=("$!")
 
   wait_for_port "$PG_WIRE_PORT"
-  sqllogictest -p "$PG_WIRE_PORT" -d postgres -u postgres -w postgres "$@"
+  sqllogictest -p "$PG_WIRE_PORT" -d relational -u postgres -w postgres "$@"
   exit $?
 fi
 
@@ -122,13 +122,13 @@ for i in 0 1 2 3; do
 done
 
 SLT_PIDS=()
-sqllogictest -p "${PG_PORTS[0]}" -d postgres -u postgres -w postgres "${worker1_files[@]}" >"${LOG_DIR}/w0.log" 2>&1 &
+sqllogictest -p "${PG_PORTS[0]}" -d relational -u postgres -w postgres "${worker1_files[@]}" >"${LOG_DIR}/w0.log" 2>&1 &
 SLT_PIDS+=("$!")
-sqllogictest -p "${PG_PORTS[1]}" -d postgres -u postgres -w postgres "${worker2_files[@]}" >"${LOG_DIR}/w1.log" 2>&1 &
+sqllogictest -p "${PG_PORTS[1]}" -d relational -u postgres -w postgres "${worker2_files[@]}" >"${LOG_DIR}/w1.log" 2>&1 &
 SLT_PIDS+=("$!")
-sqllogictest -p "${PG_PORTS[2]}" -d postgres -u postgres -w postgres "${worker3_files[@]}" >"${LOG_DIR}/w2.log" 2>&1 &
+sqllogictest -p "${PG_PORTS[2]}" -d relational -u postgres -w postgres "${worker3_files[@]}" >"${LOG_DIR}/w2.log" 2>&1 &
 SLT_PIDS+=("$!")
-sqllogictest -p "${PG_PORTS[3]}" -d postgres -u postgres -w postgres "${worker4_files[@]}" >"${LOG_DIR}/w3.log" 2>&1 &
+sqllogictest -p "${PG_PORTS[3]}" -d relational -u postgres -w postgres "${worker4_files[@]}" >"${LOG_DIR}/w3.log" 2>&1 &
 SLT_PIDS+=("$!")
 
 EXIT_CODE=0

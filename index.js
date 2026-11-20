@@ -1,119 +1,182 @@
+import fs from 'node:fs';
 import net from 'net';
-import parseSql from './parser/index.js';
-import executeSql, { ValidationError, DivisionByZeroError, shutdown } from './execution-engine/index.js';
-import { PgWireServer } from './networking/pgwire/PgWireServer.js';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseSocketTimeoutMs, isLegacyTcpEnabled } from './utils/config.js';
 
-const port = process.env.PORT || 3003;
-const pgwirePort = process.env.PG_WIRE_PORT || 5432;
-const host = process.env.HOST || "127.0.0.1";
-const socketTimeout = process.env.SOCKET_TIMEOUT_MS || 30000;
-
-const server = net.createServer((socket) => {
-    const client = `${socket.remoteAddress}:${socket.remotePort}`;
-    console.log(`Client connected: ${client}`);
-    let message = '';
-
-    socket.setTimeout(socketTimeout);
-
-    socket.on('data', async (data) => {
-        message += data.toString().trim();
-        console.log(`Received from client ${client}: ${message}`);
-
-        if (message.endsWith("\0")) {
-            let response = null;
-
-            try {
-                const ast = parseSql(message.slice(0, message.length - 1));
-
-                if (!socket.session) {
-                    socket.session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
-                }
-
-                response = await executeSql(ast, socket.session);
-            } catch (e) {
-                console.error(e);
-                let errorType = 'parsing_error';
-                if (e instanceof DivisionByZeroError) {
-                    errorType = 'division_by_zero_error';
-                } else if (e instanceof ValidationError) {
-                    errorType = 'validation_error';
-                }
-
-                response = `${JSON.stringify({ status: 'error', error_type: errorType, message: e.message })}\0`;
-            }
-
-            const flushed = socket.write(response, 'utf8', () => {
-                console.log(`Response <${response}> sent through socket`);
-            });
-            console.log(`Written data is flushed: ${flushed}`);
-            message = '';
-        }
-    });
-
-    socket.on('end', () => {
-        console.log(`Client disconnected: ${client}`);
-    });
-
-    socket.on('error', (error) => {
-        console.error(`Socket error for client ${client}: ${error.message}`);
-        message = '';
-    });
-
-    socket.on('timeout', () => {
-        console.error(`Client ${client} timed out after ${socketTimeout} ms`);
-        socket.end();
-    });
-});
-
-server.listen(port, host, () => {
-    console.log(`TPC server listening on ${host}:${port}`);
-});
-
-const pgAuthConfig = {
-    user: process.env.PG_USER || undefined,
-    password: process.env.PG_PASSWORD || undefined,
-};
-const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig);
-pgWireServer.start();
-
-server.on('error', (error) => {
-    if (error.code === 'EADDRINUSE') {
-        console.error(`Port ${port} is already in use. Please choose a different port or stop the other process.`);
-    } else {
-        console.error(`Server error: ${error.message}`);
-    }
-
-    process.exit(1);
-});
-
-server.on('close', () => {
-    console.log('TCP server closed');
-});
-
-let shutdownInProgress = false;
+export { parseSocketTimeoutMs, isLegacyTcpEnabled };
 
 /**
- * Graceful shutdown handler for SIGTERM/SIGINT.
- * Closes the TCP server, flushes all data to SSTables, truncates the WAL,
- * and exits cleanly.
- * @param {string} signal - The signal that triggered shutdown
+ * Checks whether this module was executed directly as the Node.js entrypoint.
+ * Prevents importing helpers in unit tests from opening storage or binding ports.
+ * @returns {boolean}
  */
-async function handleShutdown(signal) {
-    if (shutdownInProgress) return;
-    shutdownInProgress = true;
-
-    console.log(`Received ${signal}, shutting down gracefully...`);
-    server.close();
-    pgWireServer.close();
-
+function isMainModule() {
+    if (!process.argv[1]) return false;
     try {
-        await shutdown();
-    } catch (err) {
-        console.error('Error during shutdown:', err);
+        return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    } catch {
+        return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
     }
-
-    process.exit(0);
 }
 
-process.on('SIGTERM', () => handleShutdown('SIGTERM'));
-process.on('SIGINT', () => handleShutdown('SIGINT'));
+/**
+ * Creates the unauthenticated legacy TCP JSON server (used in dev mode and legacy tests).
+ * @param {object} deps - Execution dependencies and socket configuration
+ * @param {function} deps.parseSql - SQL parser function
+ * @param {function} deps.executeSql - SQL executor function
+ * @param {function} deps.ValidationError - ValidationError constructor
+ * @param {function} deps.DivisionByZeroError - DivisionByZeroError constructor
+ * @param {number} deps.socketTimeout - Idle timeout in ms (0 = disabled)
+ * @returns {import('net').Server}
+ */
+function createLegacyTcpServer({ parseSql, executeSql, ValidationError, DivisionByZeroError, socketTimeout }) {
+    return net.createServer((socket) => {
+        const client = `${socket.remoteAddress}:${socket.remotePort}`;
+        console.log(`Client connected: ${client}`);
+        let message = '';
+
+        if (socketTimeout > 0) {
+            socket.setTimeout(socketTimeout);
+            socket.on('timeout', () => {
+                console.error(`Client ${client} timed out after ${socketTimeout} ms`);
+                socket.end();
+            });
+        }
+
+        socket.on('data', async (data) => {
+            message += data.toString().trim();
+            console.log(`Received from client ${client}: ${message}`);
+
+            if (message.endsWith("\0")) {
+                let response = null;
+
+                try {
+                    const ast = parseSql(message.slice(0, message.length - 1));
+
+                    if (!socket.session) {
+                        socket.session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
+                    }
+
+                    response = await executeSql(ast, socket.session);
+                } catch (e) {
+                    console.error(e);
+                    let errorType = 'parsing_error';
+                    if (e instanceof DivisionByZeroError) {
+                        errorType = 'division_by_zero_error';
+                    } else if (e instanceof ValidationError) {
+                        errorType = 'validation_error';
+                    }
+
+                    response = `${JSON.stringify({ status: 'error', error_type: errorType, message: e.message })}\0`;
+                }
+
+                const flushed = socket.write(response, 'utf8', () => {
+                    console.log(`Response <${response}> sent through socket`);
+                });
+                console.log(`Written data is flushed: ${flushed}`);
+                message = '';
+            }
+        });
+
+        socket.on('end', () => {
+            console.log(`Client disconnected: ${client}`);
+        });
+
+        socket.on('error', (error) => {
+            console.error(`Socket error for client ${client}: ${error.message}`);
+            message = '';
+        });
+    });
+}
+
+/**
+ * Starts the PgWire server and, when enabled, the legacy TCP JSON server,
+ * registering graceful SIGTERM/SIGINT shutdown handlers.
+ */
+async function startServerProcess() {
+    const port = process.env.PORT || 3003;
+    const pgwirePort = process.env.PG_WIRE_PORT || 5432;
+    const host = process.env.HOST || "127.0.0.1";
+    const socketTimeout = parseSocketTimeoutMs(process.env.SOCKET_TIMEOUT_MS, 0);
+
+    const [
+        { default: parseSql },
+        { default: executeSql, ValidationError, DivisionByZeroError, shutdown },
+        { PgWireServer }
+    ] = await Promise.all([
+        import('./parser/index.js'),
+        import('./execution-engine/index.js'),
+        import('./networking/pgwire/PgWireServer.js')
+    ]);
+
+    let legacyServer = null;
+    if (isLegacyTcpEnabled(process.env)) {
+        legacyServer = createLegacyTcpServer({
+            parseSql,
+            executeSql,
+            ValidationError,
+            DivisionByZeroError,
+            socketTimeout
+        });
+
+        legacyServer.listen(port, host, () => {
+            console.log(`TCP server listening on ${host}:${port}`);
+        });
+
+        legacyServer.on('error', (error) => {
+            if (error.code === 'EADDRINUSE') {
+                console.error(`Port ${port} is already in use. Please choose a different port or stop the other process.`);
+            } else {
+                console.error(`Server error: ${error.message}`);
+            }
+
+            process.exit(1);
+        });
+
+        legacyServer.on('close', () => {
+            console.log('TCP server closed');
+        });
+    }
+
+    const pgAuthConfig = {
+        user: process.env.PG_USER || undefined,
+        password: process.env.PG_PASSWORD || undefined,
+    };
+    const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig);
+    pgWireServer.start();
+
+    let shutdownInProgress = false;
+
+    /**
+     * Graceful shutdown handler for SIGTERM/SIGINT.
+     * Closes active listeners, flushes all data to SSTables, truncates the WAL,
+     * and exits cleanly.
+     * @param {string} signal - The signal that triggered shutdown
+     */
+    async function handleShutdown(signal) {
+        if (shutdownInProgress) return;
+        shutdownInProgress = true;
+
+        console.log(`Received ${signal}, shutting down gracefully...`);
+        if (legacyServer) {
+            legacyServer.close();
+        }
+        pgWireServer.close();
+
+        try {
+            await shutdown();
+        } catch (err) {
+            console.error('Error during shutdown:', err);
+        }
+
+        process.exit(0);
+    }
+
+    process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+    process.on('SIGINT', () => handleShutdown('SIGINT'));
+}
+
+if (isMainModule()) {
+    await startServerProcess();
+}

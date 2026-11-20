@@ -3,6 +3,55 @@ import executeSql, { ValidationError, DivisionByZeroError, getCatalogReader } fr
 import { RELATIONAL_VERSION } from '../../utils/version.js';
 import { IntrospectionHandler } from './IntrospectionHandler.js';
 
+const SQLSTATE_PATTERNS = [
+    { pattern: /Serialization Error:/i, code: '40001' },
+    { pattern: /Duplicate key value violates unique constraint|Cannot create unique index:\s*duplicate values/i, code: '23505' },
+    { pattern: /NULL value not allowed|Missing value for NOT NULL/i, code: '23502' },
+    { pattern: /Table .+ (?:doesn't|does not) exist|Unknown table:/i, code: '42P01' },
+    { pattern: /Table .+ already exists/i, code: '42P07' },
+    { pattern: /Schema .+ (?:doesn't|does not) exist|No schema has been selected/i, code: '3F000' },
+    { pattern: /Schema .+ already exists/i, code: '42P06' },
+    { pattern: /Index .+ already exists/i, code: '42P07' },
+    { pattern: /Index .+ (?:doesn't|does not) exist/i, code: '42704' },
+    { pattern: /Column .+ (?:does not|doesn't) exist|Unknown column:|Column .+ not found/i, code: '42703' },
+    { pattern: /Column reference .+ is ambiguous|ORDER BY .+ is ambiguous/i, code: '42702' },
+    { pattern: /Database .+ (?:doesn't|does not) exist/i, code: '3D000' },
+    { pattern: /Database .+ already exists/i, code: '42P04' },
+    { pattern: /invalid value for parameter/i, code: '22023' },
+    { pattern: /unrecognized configuration parameter/i, code: '42704' },
+    { pattern: /division by zero/i, code: '22012' },
+    { pattern: /current transaction is aborted/i, code: '25P02' },
+    { pattern: /inside a transaction|Transaction already in progress/i, code: '25001' },
+    { pattern: /^(?:Parse(?:r)?|Lexer) error:|Unterminated string literal|Unknown keyword:/i, code: '42601' }
+];
+
+/**
+ * Maps a thrown engine, binder, catalog, storage, or parser error to a standard
+ * 5-character PostgreSQL SQLSTATE code. Prefers an explicit `err.sqlState` attached
+ * at the throw site and falls back to message classification for errors originating
+ * in lower-level storage or utility modules.
+ * @param {Error} err - Error caught during query parsing or execution
+ * @returns {string} 5-character PostgreSQL SQLSTATE code
+ */
+export function classifySqlState(err) {
+    if (!err) return 'XX000';
+    if (err.sqlState) return err.sqlState;
+    if (err instanceof DivisionByZeroError) return '22012';
+
+    const message = typeof err.message === 'string' ? err.message : '';
+    for (const { pattern, code } of SQLSTATE_PATTERNS) {
+        if (pattern.test(message)) {
+            return code;
+        }
+    }
+
+    if (err instanceof ValidationError) {
+        // Generic semantic/access class rather than misreporting as a syntax error (42601)
+        return '42000';
+    }
+    return 'XX000';
+}
+
 export class QueryProxy {
     /**
      * Executes a raw SQL query string through the relational database engine.
@@ -36,9 +85,9 @@ export class QueryProxy {
             if (session?.transaction?.failed) {
                 if (query.startsWith('\\') || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
                     const abortedErr = new ValidationError(
-                        'current transaction is aborted, commands ignored until end of transaction block'
+                        'current transaction is aborted, commands ignored until end of transaction block',
+                        '25P02'
                     );
-                    abortedErr.sqlState = '25P02';
                     throw abortedErr;
                 }
             }
@@ -64,7 +113,16 @@ export class QueryProxy {
                 });
             }
 
-            const ast = parseSql(query);
+            let ast;
+            try {
+                ast = parseSql(query);
+            } catch (parseErr) {
+                // Lexer and parser failures are always SQLSTATE 42601 (syntax_error)
+                if (parseErr && typeof parseErr === 'object' && !parseErr.sqlState) {
+                    parseErr.sqlState = '42601';
+                }
+                throw parseErr;
+            }
 
             let result = await executeSql(ast, session);
             
@@ -122,16 +180,7 @@ export class QueryProxy {
             if (session && session.transaction) {
                 session.transaction.failed = true;
             }
-            let errorCode = 'XX000'; // internal_error
-            if (e.sqlState) {
-                errorCode = e.sqlState;
-            } else if (e instanceof DivisionByZeroError) {
-                errorCode = '22012'; // division_by_zero
-            } else if (e instanceof ValidationError) {
-                errorCode = '42601'; // syntax_error
-            }
-
-            e.code = errorCode; // Hack to pass error code back
+            e.code = classifySqlState(e);
             callback(e, null);
         }
     }

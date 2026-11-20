@@ -120,7 +120,7 @@ export class ExpressionBinder {
             const values = expr.values.map(v => {
                 const boundVal = this.bindExpression(v, context, aliases);
                 if (!TypeSystem.isCompatible(left.dataType, boundVal.dataType)) {
-                    throw new ValidationError(`IN list type mismatch: ${left.dataType} and ${boundVal.dataType}`);
+                    throw new ValidationError(`IN list type mismatch: ${left.dataType} and ${boundVal.dataType}`, '42804');
                 }
                 return boundVal;
             });
@@ -174,17 +174,17 @@ export class ExpressionBinder {
 
         if (logicalOps.includes(expr.operator)) {
             if (!TypeSystem.isBoolean(left.dataType) && left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`Invalid operand type for ${expr.operator}: ${left.dataType}. Must be BOOLEAN.`);
+                throw new ValidationError(`Invalid operand type for ${expr.operator}: ${left.dataType}. Must be BOOLEAN.`, '42804');
             }
             if (!TypeSystem.isBoolean(right.dataType) && right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`Invalid operand type for ${expr.operator}: ${right.dataType}. Must be BOOLEAN.`);
+                throw new ValidationError(`Invalid operand type for ${expr.operator}: ${right.dataType}. Must be BOOLEAN.`, '42804');
             }
             dataType = 'BOOLEAN';
         } else if (numericOps.includes(expr.operator)) {
             if (!TypeSystem.isNumeric(left.dataType) || !TypeSystem.isNumeric(right.dataType)) {
                 if ((left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') &&
                     (right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN')) {
-                    throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}. Both must be numeric.`);
+                    throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}. Both must be numeric.`, '42804');
                 }
             }
             dataType = this.promoteNumericTypes(left.dataType, right.dataType);
@@ -199,13 +199,13 @@ export class ExpressionBinder {
                 dataType = 'BOOLEAN';
             } else if (TypeSystem.isTemporal(left.dataType) && TypeSystem.isTemporal(right.dataType)) {
                 if (left.dataType !== right.dataType) {
-                    throw new ValidationError(`Cannot compare ${left.dataType} with ${right.dataType}`);
+                    throw new ValidationError(`Cannot compare ${left.dataType} with ${right.dataType}`, '42804');
                 }
                 dataType = 'BOOLEAN';
             } else if (left.dataType === right.dataType) {
                 dataType = 'BOOLEAN';
             } else {
-                throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}`);
+                throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}`, '42804');
             }
         }
 
@@ -224,12 +224,12 @@ export class ExpressionBinder {
 
         if (expr.operator === 'NOT') {
             if (!TypeSystem.isBoolean(right.dataType) && right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`Invalid operand type for NOT: ${right.dataType}. Must be BOOLEAN.`);
+                throw new ValidationError(`Invalid operand type for NOT: ${right.dataType}. Must be BOOLEAN.`, '42804');
             }
             dataType = 'BOOLEAN';
         } else if (['-', '+', 'MINUS', 'PLUS'].includes(expr.operator)) {
             if (!TypeSystem.isNumeric(right.dataType) && right.dataType !== 'NULL' && right.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`Invalid operand type for unary ${expr.operator}: ${right.dataType}. Must be numeric.`);
+                throw new ValidationError(`Invalid operand type for unary ${expr.operator}: ${right.dataType}. Must be numeric.`, '42804');
             }
         }
 
@@ -251,35 +251,35 @@ export class ExpressionBinder {
 
         if (isAgg) {
             if (args.some(arg => this.hasAggregates(arg))) {
-                throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain aggregate function calls`);
+                throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain aggregate function calls`, '42803');
             }
 
             if (args.length !== 1) {
-                throw new ValidationError(`${funcName} takes exactly one argument`);
+                throw new ValidationError(`${funcName} takes exactly one argument`, '42883');
             }
 
             if (funcName !== 'COUNT' && args[0].type === 'BoundStar') {
-                throw new ValidationError(`${funcName} does not accept * as an argument`);
+                throw new ValidationError(`${funcName} does not accept * as an argument`, '42883');
             }
 
             // SUM and AVG require numeric arguments per PostgreSQL spec
             if (['SUM', 'AVG'].includes(funcName) && args[0].type !== 'BoundStar') {
                 const argType = argTypes[0];
                 if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && !TypeSystem.isNumeric(argType)) {
-                    throw new ValidationError(`Function ${funcName} requires numeric argument, got ${argType}`);
+                    throw new ValidationError(`Function ${funcName} requires numeric argument, got ${argType}`, '42883');
                 }
             }
         }
 
         if (funcName === 'CURRENT_DATABASE') {
             if (args.length > 0) {
-                throw new ValidationError('CURRENT_DATABASE takes no arguments');
+                throw new ValidationError('CURRENT_DATABASE takes no arguments', '42883');
             }
         }
 
         if (funcName === 'CURRENT_SETTING') {
             if (args.length < 1 || args.length > 2) {
-                throw new ValidationError(`CURRENT_SETTING takes 1 or 2 arguments, got ${args.length}`);
+                throw new ValidationError(`CURRENT_SETTING takes 1 or 2 arguments, got ${args.length}`, '42883');
             }
             if (args.length === 2) {
                 const missingOkType = argTypes[1];
@@ -290,7 +290,7 @@ export class ExpressionBinder {
                     missingOkType !== 'ANY' &&
                     !TypeSystem.isBoolean(missingOkType)
                 ) {
-                    throw new ValidationError(`CURRENT_SETTING second argument must be BOOLEAN, got ${missingOkType}`);
+                    throw new ValidationError(`CURRENT_SETTING second argument must be BOOLEAN, got ${missingOkType}`, '42804');
                 }
             }
         }
@@ -323,7 +323,7 @@ export class ExpressionBinder {
                 const bothTemporal = TypeSystem.isTemporal(first) && TypeSystem.isTemporal(other) && first === other;
                 const sameType = first === other;
                 if (!bothNumeric && !bothText && !bothTemporal && !sameType) {
-                    throw new ValidationError(`Invalid operand types for BETWEEN: ${first} and ${other}`);
+                    throw new ValidationError(`Invalid operand types for BETWEEN: ${first} and ${other}`, '42804');
                 }
             }
         }
@@ -354,7 +354,7 @@ export class ExpressionBinder {
             const condition = this.bindExpression(c.condition, context, aliases);
             if (!baseExpression) {
                 if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
-                    throw new ValidationError(`CASE WHEN condition must be BOOLEAN, got ${condition.dataType}`);
+                    throw new ValidationError(`CASE WHEN condition must be BOOLEAN, got ${condition.dataType}`, '42804');
                 }
             }
             return {
@@ -411,7 +411,7 @@ export class ExpressionBinder {
         const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
 
         if (boundSubquery.selectList.length !== 1) {
-            throw new ValidationError(`Subquery must return only one column, but returns ${boundSubquery.selectList.length}`);
+            throw new ValidationError(`Subquery must return only one column, but returns ${boundSubquery.selectList.length}`, '42601');
         }
 
         const innerType = boundSubquery.selectList[0].boundExpression?.dataType || 'UNKNOWN';
@@ -435,7 +435,7 @@ export class ExpressionBinder {
         const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
 
         if (boundSubquery.selectList.length !== 1) {
-            throw new ValidationError(`Subquery in IN must return only one column, but returns ${boundSubquery.selectList.length}`);
+            throw new ValidationError(`Subquery in IN must return only one column, but returns ${boundSubquery.selectList.length}`, '42601');
         }
 
         return {
@@ -459,7 +459,7 @@ export class ExpressionBinder {
         const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
 
         if (boundSubquery.selectList.length !== 1) {
-            throw new ValidationError(`Subquery in ANY must return only one column, but returns ${boundSubquery.selectList.length}`);
+            throw new ValidationError(`Subquery in ANY must return only one column, but returns ${boundSubquery.selectList.length}`, '42601');
         }
 
         return {
@@ -483,7 +483,7 @@ export class ExpressionBinder {
         const boundSubquery = this.binder.bindSubquerySelect(expr.subquery, context);
 
         if (boundSubquery.selectList.length !== 1) {
-            throw new ValidationError(`Subquery in ALL must return only one column, but returns ${boundSubquery.selectList.length}`);
+            throw new ValidationError(`Subquery in ALL must return only one column, but returns ${boundSubquery.selectList.length}`, '42601');
         }
 
         return {
@@ -512,7 +512,7 @@ export class ExpressionBinder {
         if (sourceType && sourceType !== 'NULL' && sourceType !== 'UNKNOWN' && sourceType !== 'ANY') {
             const castable = this._isCastable(sourceType, targetType);
             if (!castable) {
-                throw new ValidationError(`Cannot cast type ${sourceType} to ${targetType}`);
+                throw new ValidationError(`Cannot cast type ${sourceType} to ${targetType}`, '42846');
             }
         }
 
@@ -526,7 +526,7 @@ export class ExpressionBinder {
 
     bindCoalesceExpression(expr, context, aliases) {
         if (!expr.arguments || expr.arguments.length < 1) {
-            throw new ValidationError("COALESCE must have at least one argument");
+            throw new ValidationError("COALESCE must have at least one argument", '42883');
         }
 
         const boundArgs = expr.arguments.map(arg => this.bindExpression(arg, context, aliases));
@@ -604,7 +604,7 @@ export class ExpressionBinder {
         }
 
         const uniqueTypes = [...new Set(validTypes)];
-        throw new ValidationError(`COALESCE types ${uniqueTypes.join(' and ')} cannot be matched`);
+        throw new ValidationError(`COALESCE types ${uniqueTypes.join(' and ')} cannot be matched`, '42804');
     }
 
     hasAggregates(expr) {

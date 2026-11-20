@@ -30,7 +30,7 @@ class PgWireClient {
      * @param {Object<string, string>} extraParams - Additional startup parameters
      * @returns {Promise<object[]>} The messages received during handshake (R, S..., K, Z)
      */
-    async connect(user = 'postgres', database = 'test', extraParams = {}) {
+    async connect(user = 'postgres', database = 'relational', extraParams = {}) {
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Connect timeout')), 5000);
 
@@ -57,6 +57,42 @@ class PgWireClient {
     }
 
     /**
+     * Connects and sends StartupMessage expecting a FATAL ErrorResponse followed by socket close.
+     * @param {string} user - Username for the startup message
+     * @param {string} database - Database name for the startup message
+     * @param {Object<string, string>} extraParams - Additional startup parameters
+     * @returns {Promise<{ messages: object[], closed: boolean }>}
+     */
+    async connectExpectFatal(user = 'postgres', database = 'nonexistent_db', extraParams = {}) {
+        return new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('Connect fatal timeout')), 5000);
+            const received = [];
+
+            this.socket.connect(this.port, '127.0.0.1', () => {
+                this.socket.write(PgWireClient.buildStartupMessage(user, database, extraParams));
+            });
+
+            this.socket.on('error', (err) => {
+                clearTimeout(timeout);
+                reject(err);
+            });
+
+            this.socket.on('data', (data) => {
+                this.buffer = Buffer.concat([this.buffer, data]);
+                this._drainBuffer();
+                while (this.messageQueue.length > 0) {
+                    received.push(this.messageQueue.shift());
+                }
+            });
+
+            this.socket.on('close', () => {
+                clearTimeout(timeout);
+                resolve({ messages: received, closed: true });
+            });
+        });
+    }
+
+    /**
      * Connects with MD5 authentication: sends StartupMessage, receives MD5 challenge,
      * computes the hash, sends PasswordMessage, and waits for AuthOk + ReadyForQuery.
      * @param {string} user - Username
@@ -68,7 +104,7 @@ class PgWireClient {
             const timeout = setTimeout(() => reject(new Error('MD5 connect timeout')), 5000);
 
             this.socket.connect(this.port, '127.0.0.1', () => {
-                this.socket.write(PgWireClient.buildStartupMessage(user, 'test'));
+                this.socket.write(PgWireClient.buildStartupMessage(user, 'relational'));
             });
 
             this.socket.on('error', (err) => {
@@ -114,7 +150,7 @@ class PgWireClient {
             const timeout = setTimeout(() => reject(new Error('MD5 wrong-password connect timeout')), 5000);
 
             this.socket.connect(this.port, '127.0.0.1', () => {
-                this.socket.write(PgWireClient.buildStartupMessage(user, 'test'));
+                this.socket.write(PgWireClient.buildStartupMessage(user, 'relational'));
             });
 
             this.socket.on('error', (err) => {
@@ -405,7 +441,7 @@ class PgWireClient {
 
     // --- Message builders ---
 
-    static buildStartupMessage(user = 'postgres', database = 'test', extraParams = {}) {
+    static buildStartupMessage(user = 'postgres', database = 'relational', extraParams = {}) {
         let paramStr = `user\0${user}\0database\0${database}\0`;
         for (const [key, value] of Object.entries(extraParams)) {
             paramStr += `${key}\0${value}\0`;
@@ -810,7 +846,7 @@ describe('PgWire Protocol Integration', () => {
 
         test('Should send session_authorization matching the connected user', async () => {
             const client = new PgWireClient(pgWirePort);
-            const handshake = await client.connect('myuser', 'mydb');
+            const handshake = await client.connect('myuser', 'relational');
 
             const paramMsgs = handshake.filter(m => m.type === 'S');
             const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
@@ -824,7 +860,7 @@ describe('PgWire Protocol Integration', () => {
 
         test('Should echo application_name from startup params', async () => {
             const client = new PgWireClient(pgWirePort);
-            const handshake = await client.connect('postgres', 'test', { application_name: 'my_app' });
+            const handshake = await client.connect('postgres', 'relational', { application_name: 'my_app' });
 
             const paramMsgs = handshake.filter(m => m.type === 'S');
             const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
@@ -832,6 +868,19 @@ describe('PgWire Protocol Integration', () => {
             expect(params.application_name).toBe('my_app');
 
             client.destroy();
+        });
+
+        test('Should reject non-existent database on startup with FATAL 3D000 and close socket', async () => {
+            const client = new PgWireClient(pgWirePort);
+            const { messages, closed } = await client.connectExpectFatal('postgres', 'nonexistent_db');
+
+            expect(closed).toBe(true);
+            const errorMsg = findMsg(messages, 'E');
+            expect(errorMsg).toBeDefined();
+            expect(errorMsg.errorFields.S).toBe('FATAL');
+            expect(errorMsg.errorFields.C).toBe('3D000');
+            expect(errorMsg.errorFields.M).toBe('database "nonexistent_db" does not exist');
+            expect(findMsg(messages, 'Z')).toBeUndefined();
         });
 
         test('Should handle Terminate message and close socket cleanly', async () => {
@@ -1226,31 +1275,43 @@ describe('PgWire Protocol Integration', () => {
     });
 
     describe('P1: Error code mapping', () => {
-        test('Should map validation errors to SQLSTATE 42601', async () => {
+        test('Should map undefined column errors to SQLSTATE 42703 and constraint errors to 23505/23502', async () => {
             const client = new PgWireClient(pgWirePort);
             await client.connect();
 
-            // Setup a table so the binder can validate column references
-            await client.query('CREATE TABLE pgwire_errcode (id INTEGER)');
+            await client.query('CREATE TABLE pgwire_errcode (id INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+            await client.query("INSERT INTO pgwire_errcode VALUES (1, 'Alice')");
 
-            // Reference a column that doesn't exist — triggers a ValidationError in the binder
-            const msgs = await client.query('SELECT nonexistent_col FROM pgwire_errcode');
-            const errorMsg = findMsg(msgs, 'E');
-            expect(errorMsg).toBeDefined();
-            expect(errorMsg.errorFields.C).toBe('42601');
+            // Undefined column -> 42703
+            const badColMsgs = await client.query('SELECT nonexistent_col FROM pgwire_errcode');
+            const badColErr = findMsg(badColMsgs, 'E');
+            expect(badColErr).toBeDefined();
+            expect(badColErr.errorFields.C).toBe('42703');
+
+            // Duplicate primary key -> 23505
+            const dupMsgs = await client.query("INSERT INTO pgwire_errcode VALUES (1, 'Bob')");
+            expect(findMsg(dupMsgs, 'E').errorFields.C).toBe('23505');
+
+            // NOT NULL violation -> 23502
+            const nullMsgs = await client.query('INSERT INTO pgwire_errcode VALUES (2, NULL)');
+            expect(findMsg(nullMsgs, 'E').errorFields.C).toBe('23502');
+
+            // Undefined table -> 42P01
+            const badTableMsgs = await client.query('SELECT * FROM pgwire_missing_table');
+            expect(findMsg(badTableMsgs, 'E').errorFields.C).toBe('42P01');
 
             await client.query('DROP TABLE pgwire_errcode');
             client.destroy();
         });
 
-        test('Should map parser errors to SQLSTATE XX000', async () => {
+        test('Should map parser errors to SQLSTATE 42601', async () => {
             const client = new PgWireClient(pgWirePort);
             await client.connect();
 
             const msgs = await client.query('THIS IS NOT SQL AT ALL');
             const errorMsg = findMsg(msgs, 'E');
             expect(errorMsg).toBeDefined();
-            expect(errorMsg.errorFields.C).toBe('XX000');
+            expect(errorMsg.errorFields.C).toBe('42601');
 
             client.destroy();
         });

@@ -385,7 +385,7 @@ describe('Database Creation, Dropping, Switching, and Introspection', () => {
             expect(dropMsgs.find(m => m.type === 'C').tag).toBe('DROP DATABASE');
         });
 
-        test('selects existing StartupMessage database and falls back to relational for unknown startup database', async () => {
+        test('selects existing StartupMessage database, defaults omitted database, and rejects unknown database with FATAL 3D000', async () => {
             const admin = createConnection();
             await sendAndCollect(admin.socket, buildSimpleQuery('CREATE DATABASE tenant_pg;'));
 
@@ -394,11 +394,36 @@ describe('Database Creation, Dropping, Switching, and Introspection', () => {
             const curKnown = await sendAndCollect(connKnown.socket, buildSimpleQuery('SELECT current_database();'));
             expect(curKnown.find(m => m.type === 'D').values).toEqual(['tenant_pg']);
 
-            // Unknown startup database falls back to relational for compatibility
-            const connUnknown = createConnection('nonexistent_legacy_db');
-            expect(connUnknown.session.currentDatabase).toBe('relational');
-            const curUnknown = await sendAndCollect(connUnknown.socket, buildSimpleQuery('SELECT current_database();'));
-            expect(curUnknown.find(m => m.type === 'D').values).toEqual(['relational']);
+            // Omitted database defaults to 'relational' when user does not match an existing DB
+            const omittedSocket = new MockSocket();
+            const omittedSession = { transaction: null };
+            new ProtocolHandler(
+                omittedSocket,
+                (query, cb) => QueryProxy.execute(query, omittedSession, cb),
+                omittedSession
+            );
+            omittedSocket.emit('data', buildStartupMessage({ user: 'postgres' }));
+            const omittedMsgs = parseBackendMessages(omittedSocket.consumeOutput());
+            expect(omittedMsgs.some(m => m.type === 'Z')).toBe(true);
+            expect(omittedSession.currentDatabase).toBe('relational');
+
+            // Unknown startup database is rejected with FATAL 3D000 and closes the connection
+            const unknownSocket = new MockSocket();
+            const unknownSession = { transaction: null };
+            new ProtocolHandler(
+                unknownSocket,
+                (query, cb) => QueryProxy.execute(query, unknownSession, cb),
+                unknownSession
+            );
+            unknownSocket.emit('data', buildStartupMessage({ user: 'postgres', database: 'nonexistent_legacy_db' }));
+            const unknownMsgs = parseBackendMessages(unknownSocket.consumeOutput());
+            const errMsg = unknownMsgs.find(m => m.type === 'E');
+            expect(errMsg).toBeDefined();
+            expect(errMsg.errorFields.S).toBe('FATAL');
+            expect(errMsg.errorFields.C).toBe('3D000');
+            expect(errMsg.errorFields.M).toBe('database "nonexistent_legacy_db" does not exist');
+            expect(unknownMsgs.some(m => m.type === 'Z')).toBe(false);
+            expect(unknownSocket.ended).toBe(true);
 
             await sendAndCollect(admin.socket, buildSimpleQuery('DROP DATABASE tenant_pg;'));
         });

@@ -49,7 +49,7 @@ function validateBoolean(raw, paramName) {
     if (str === 'off' || str === 'false' || str === 'no' || str === '0') {
         return 'off';
     }
-    throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+    throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
 }
 
 /**
@@ -63,7 +63,7 @@ function validateTimeoutMs(raw, paramName) {
     const str = String(raw).trim().toLowerCase();
     const match = str.match(/^(\d+)\s*(ms|s|min|h|d)?$/);
     if (!match) {
-        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
     }
     const num = Number(match[1]);
     const unit = match[2] || 'ms';
@@ -76,7 +76,7 @@ function validateTimeoutMs(raw, paramName) {
     };
     const ms = num * multipliers[unit];
     if (!Number.isSafeInteger(ms) || ms < 0 || ms > 2147483647) {
-        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
     }
     return String(ms);
 }
@@ -91,7 +91,7 @@ function validateTimeoutMs(raw, paramName) {
 function validateEnum(raw, allowed, paramName) {
     const normalized = String(raw).trim().toLowerCase().replace(/\s+/g, ' ');
     if (!allowed.has(normalized)) {
-        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
     }
     return normalized;
 }
@@ -114,22 +114,22 @@ function validateSearchPath(raw, context = {}) {
         }
     }
     if (schemas.length === 0) {
-        throw new ValidationError('search_path cannot be empty');
+        throw new ValidationError('search_path cannot be empty', '22023');
     }
     if (schemas.length > 64) {
-        throw new ValidationError('search_path cannot exceed 64 schemas');
+        throw new ValidationError('search_path cannot exceed 64 schemas', '22023');
     }
     for (const s of schemas) {
         if (s.startsWith('rel_')) {
-            throw new ValidationError(`Cannot set search_path to system schema ${s}`);
+            throw new ValidationError(`Cannot set search_path to system schema ${s}`, '22023');
         }
         if (context.catalog && !context.catalog.getSchema(s)) {
-            throw new ValidationError(`Schema ${s} doesn't exist`);
+            throw new ValidationError(`Schema ${s} doesn't exist`, '3F000');
         }
     }
     const joined = schemas.join(', ');
     if (joined.length > 2048) {
-        throw new ValidationError('search_path exceeds maximum length (2048)');
+        throw new ValidationError('search_path exceeds maximum length (2048)', '22023');
     }
     return joined;
 }
@@ -147,11 +147,11 @@ function validateBoundedString(raw, paramName, maxLength = 63) {
     for (let i = 0; i < str.length; i++) {
         const code = str.charCodeAt(i);
         if (code < 0x20 || code === 0x7f) {
-            throw new ValidationError(`invalid value for parameter "${paramName}": control characters are not allowed`);
+            throw new ValidationError(`invalid value for parameter "${paramName}": control characters are not allowed`, '22023');
         }
     }
     if (str.length > maxLength) {
-        throw new ValidationError(`invalid value for parameter "${paramName}": exceeds maximum length (${maxLength})`);
+        throw new ValidationError(`invalid value for parameter "${paramName}": exceeds maximum length (${maxLength})`, '22023');
     }
     return str;
 }
@@ -167,7 +167,7 @@ function validateClientEncoding(raw) {
         normalized = 'UTF8';
     }
     if (!VALID_CLIENT_ENCODINGS.has(normalized)) {
-        throw new ValidationError(`invalid value for parameter "client_encoding": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "client_encoding": "${raw}"`, '22023');
     }
     return normalized;
 }
@@ -180,11 +180,11 @@ function validateClientEncoding(raw) {
 function validateExtraFloatDigits(raw) {
     const str = String(raw).trim();
     if (!/^[+-]?\d+$/.test(str)) {
-        throw new ValidationError(`invalid value for parameter "extra_float_digits": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "extra_float_digits": "${raw}"`, '22023');
     }
     const num = Number(str);
     if (!Number.isInteger(num) || num < -15 || num > 3) {
-        throw new ValidationError(`invalid value for parameter "extra_float_digits": "${raw}" (must be between -15 and 3)`);
+        throw new ValidationError(`invalid value for parameter "extra_float_digits": "${raw}" (must be between -15 and 3)`, '22023');
     }
     return String(num);
 }
@@ -197,7 +197,7 @@ function validateExtraFloatDigits(raw) {
 function validateTimeZone(raw) {
     const str = String(raw).trim();
     if (!str) {
-        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`, '22023');
     }
     const upper = str.toUpperCase();
     if (upper === 'UTC' || upper === 'GMT') {
@@ -214,13 +214,13 @@ function validateTimeZone(raw) {
         if (hours <= 15 && mins <= 59) {
             return str;
         }
-        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`, '22023');
     }
     try {
         Intl.DateTimeFormat(undefined, { timeZone: str });
         return str;
     } catch {
-        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "TimeZone": "${raw}"`, '22023');
     }
 }
 
@@ -236,7 +236,7 @@ function validateDateStyle(raw) {
         .filter(Boolean);
 
     if (tokens.length === 0 || tokens.length > 2) {
-        throw new ValidationError(`invalid value for parameter "DateStyle": "${raw}"`);
+        throw new ValidationError(`invalid value for parameter "DateStyle": "${raw}"`, '22023');
     }
 
     let format = null;
@@ -249,7 +249,7 @@ function validateDateStyle(raw) {
         } else if (DATESTYLE_ORDERS.has(upper) && !order) {
             order = upper;
         } else {
-            throw new ValidationError(`invalid value for parameter "DateStyle": "${raw}"`);
+            throw new ValidationError(`invalid value for parameter "DateStyle": "${raw}"`, '22023');
         }
     }
 
@@ -482,7 +482,7 @@ export class GucRegistry {
     get(name) {
         const key = String(name).toLowerCase();
         if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
-            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`, '42704');
         }
         return this.values.get(key);
     }
@@ -511,11 +511,11 @@ export class GucRegistry {
     set(name, value, context = {}) {
         const key = String(name).toLowerCase();
         if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
-            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`, '42704');
         }
         const def = GUC_DEFINITIONS[key];
         if (def.readOnly) {
-            throw new ValidationError(`parameter "${def.name}" cannot be changed`);
+            throw new ValidationError(`parameter "${def.name}" cannot be changed`, '55P02');
         }
         const normalized = def.validate ? def.validate(value, context) : String(value);
         this.values.set(key, normalized);
@@ -531,11 +531,11 @@ export class GucRegistry {
     reset(name) {
         const key = String(name).toLowerCase();
         if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
-            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`, '42704');
         }
         const def = GUC_DEFINITIONS[key];
         if (def.readOnly) {
-            throw new ValidationError(`parameter "${def.name}" cannot be changed`);
+            throw new ValidationError(`parameter "${def.name}" cannot be changed`, '55P02');
         }
         this.values.set(key, def.defaultValue);
         return def.defaultValue;
@@ -551,7 +551,7 @@ export class GucRegistry {
     setInternal(name, value) {
         const key = String(name).toLowerCase();
         if (!Object.hasOwn(GUC_DEFINITIONS, key)) {
-            throw new ValidationError(`unrecognized configuration parameter "${name}"`);
+            throw new ValidationError(`unrecognized configuration parameter "${name}"`, '42704');
         }
         const normalized = validateBoundedString(value, name);
         this.values.set(key, normalized);

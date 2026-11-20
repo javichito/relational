@@ -269,13 +269,13 @@ describe('Execution Engine GUC Integration Tests (SET, SHOW, current_setting, Qu
         expect(curRes.rows).toEqual([['-3']]);
 
         await expect(execProxy('SET unknown_guc_param = 1;', session)).rejects.toMatchObject({
-            code: '42601'
+            code: '42704'
         });
         await expect(execProxy('SHOW unknown_guc_param;', session)).rejects.toMatchObject({
-            code: '42601'
+            code: '42704'
         });
         await expect(execProxy('SET extra_float_digits = 999;', session)).rejects.toMatchObject({
-            code: '42601'
+            code: '22023'
         });
     });
 
