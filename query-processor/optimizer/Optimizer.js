@@ -228,7 +228,29 @@ export class Optimizer {
             currentNode = currentNode.children[0];
         }
 
-        if (!currentNode || currentNode.type !== 'PhysicalIndexScan') {
+        if (!currentNode) {
+            return false;
+        }
+
+        if (currentNode.type === 'PhysicalPkScan') {
+            if (sortExpressions.length !== 1) {
+                return false;
+            }
+            const sortExpr = sortExpressions[0];
+            if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
+                return false;
+            }
+            if (!sortExpr.expression || sortExpr.expression.type !== 'BoundColumn' || !sortExpr.expression.column) {
+                return false;
+            }
+            if (sortExpr.expression.column.toLowerCase() !== currentNode.pkColDef.name.toLowerCase()) {
+                return false;
+            }
+            const pkType = (currentNode.pkColDef.dataType || 'TEXT').toUpperCase();
+            return ['SMALLINT', 'INTEGER', 'INT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'].includes(pkType);
+        }
+
+        if (currentNode.type !== 'PhysicalIndexScan') {
             return false;
         }
 
@@ -294,7 +316,12 @@ export class Optimizer {
             return;
         }
 
-        if (currentNode.type === 'PhysicalSeqScan' || currentNode.type === 'PhysicalIndexScan' || currentNode.type === 'PhysicalVirtualScan') {
+        if (
+            currentNode.type === 'PhysicalSeqScan' ||
+            currentNode.type === 'PhysicalIndexScan' ||
+            currentNode.type === 'PhysicalPkScan' ||
+            currentNode.type === 'PhysicalVirtualScan'
+        ) {
             currentNode.limitExpr = limitExpr;
             currentNode.offsetExpr = offsetExpr;
         }
@@ -348,7 +375,19 @@ export class Optimizer {
         let normalizedOp = operator;
         let flipped = false;
 
-        const isConstNode = (n) => n && (n.type === 'BoundLiteral' || n.type === 'BoundParameter');
+        const isConstNode = (n) => {
+            if (!n) return false;
+            if (n.type === 'BoundLiteral' || n.type === 'BoundParameter') return true;
+            if (
+                n.type === 'BoundUnaryExpression' &&
+                ['-', '+', 'MINUS', 'PLUS'].includes(n.operator) &&
+                n.right?.type === 'BoundLiteral' &&
+                (typeof n.right.value === 'number' || typeof n.right.value === 'bigint')
+            ) {
+                return true;
+            }
+            return false;
+        };
 
         if (left.type === 'BoundColumn' && isConstNode(right)) {
             column = left;
@@ -375,6 +414,11 @@ export class Optimizer {
                 resolvedValue = valueNode;
                 isParameter = true;
             }
+        } else if (valueNode.type === 'BoundUnaryExpression') {
+            const innerVal = valueNode.right.value;
+            resolvedValue = (valueNode.operator === '-' || valueNode.operator === 'MINUS')
+                ? -innerVal
+                : innerVal;
         } else {
             // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
             if (valueNode.value === null || valueNode.value === undefined) {

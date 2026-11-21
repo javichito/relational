@@ -2,6 +2,7 @@ export { PhysicalNode } from './PhysicalNode.js';
 export { PhysicalSeqScan } from './PhysicalSeqScan.js';
 export { PhysicalVirtualScan } from './PhysicalVirtualScan.js';
 export { PhysicalIndexScan } from './PhysicalIndexScan.js';
+export { PhysicalPkScan } from './PhysicalPkScan.js';
 export { PhysicalFilter } from './PhysicalFilter.js';
 export { PhysicalProject } from './PhysicalProject.js';
 export { PhysicalNestedLoopJoin } from './PhysicalNestedLoopJoin.js';

@@ -43,6 +43,23 @@ export function estimateIndexScanCost(rowCount, selectivity) {
 }
 
 /**
+ * Estimate the total cost of a primary key point lookup or ordered primary key range scan.
+ * Primary key scans read directly from the primary LSM-tree without an extra secondary-index
+ * lookup hop, so they are strictly cheaper than both sequential scans and secondary index scans.
+ *
+ * @param {number} rowCount - Total rows in the table
+ * @param {number} selectivity - Fraction of rows matched by the predicate
+ * @param {boolean} [exactMatch=false] - Whether the scan is an O(1) point lookup
+ * @returns {number}
+ */
+export function estimatePkScanCost(rowCount, selectivity, exactMatch = false) {
+    if (exactMatch) {
+        return 0.25;
+    }
+    return estimateIndexScanCost(rowCount, selectivity) * 0.8;
+}
+
+/**
  * Estimate cost of applying a filter on top of an input.
  *
  * @param {number} inputRows - Rows entering the filter
@@ -115,6 +132,14 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             ownCost = estimateIndexScanCost(rowCount, selectivity);
             break;
         }
+        case 'PhysicalPkScan': {
+            const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
+            const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
+            const exactMatch = Boolean(physicalNode.scanBounds?.exactMatch);
+            const selectivity = physicalNode.estimatedSelectivity ?? (exactMatch ? 0.1 : 0.33);
+            ownCost = estimatePkScanCost(rowCount, selectivity, exactMatch);
+            break;
+        }
         case 'PhysicalFilter': {
             const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
             ownCost = estimateFilterCost(inputRows);
@@ -160,6 +185,14 @@ function _estimateInputRows(node, catalog) {
     if (node.type === 'PhysicalSeqScan' || node.type === 'PhysicalIndexScan') {
         const schemaName = node.tableDescriptor?.schema ?? 'public';
         return catalog.getRowCount(`${schemaName}.${node.tableName}`);
+    }
+    if (node.type === 'PhysicalPkScan') {
+        if (node.scanBounds?.exactMatch) {
+            return 1;
+        }
+        const schemaName = node.tableDescriptor?.schema ?? 'public';
+        const rowCount = catalog.getRowCount(`${schemaName}.${node.tableName}`);
+        return rowCount * (node.estimatedSelectivity ?? 0.33);
     }
     if (node.type === 'PhysicalVirtualScan') {
         return _estimateVirtualRows(node, catalog);
