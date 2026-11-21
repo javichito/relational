@@ -1,15 +1,100 @@
 import ValidationError from './errors/ValidationError.js';
 import {
+    COMPOSITE_PK_SEP,
+    COMPOSITE_PK_SEP_NEXT,
     compareValues,
-    encodePrimaryKey,
+    encodeCompositePrimaryKey,
+    encodeCompositePrimaryKeyPrefix,
     fromStorageRow,
+    isDecimal,
+    toStorageRow,
     validateAndCastValue
 } from './ValueUtils.js';
 import * as TypeSystem from '../query-processor/binder/TypeSystem.js';
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
-import { toStorageRow } from './ValueUtils.js';
 import { evaluateColumnDefault } from './DefaultUtils.js';
+
+/**
+ * Check whether two column-name lists contain the exact same set of distinct columns
+ * (allowing column permutations, e.g. `FOREIGN KEY (a, b) REFERENCES p (p2, p1)` matching `PK(p1, p2)`).
+ * @param {string[]} colsA
+ * @param {string[]} colsB
+ * @returns {boolean}
+ */
+function columnsMatchAsSet(colsA, colsB) {
+    if (!Array.isArray(colsA) || !Array.isArray(colsB) || colsA.length === 0 || colsA.length !== colsB.length) {
+        return false;
+    }
+    const setA = new Set(colsA);
+    if (setA.size !== colsA.length) {
+        return false;
+    }
+    return colsB.every(c => setA.has(c));
+}
+
+/**
+ * Retrieve a table descriptor's ordered primary key column names with legacy fallback.
+ * @param {Object|null|undefined} table
+ * @returns {string[]}
+ */
+function getTablePkColumns(table) {
+    if (!table) return [];
+    if (typeof table.getPrimaryKeyColumns === 'function') {
+        return table.getPrimaryKeyColumns();
+    }
+    return table.primaryKey ? [table.primaryKey] : [];
+}
+
+/**
+ * Coerce a runtime key value into the exact storage representation of `targetColDef`
+ * so encoded PK and secondary-index lookups match cross-width numeric FKs (e.g. BIGINT <-> INTEGER).
+ * Signals `impossible: true` when no value in `targetColDef` can equal `val` (out-of-range / fractional).
+ * @param {*} val - Source key value
+ * @param {Object} targetColDef - Target column descriptor
+ * @returns {{ impossible: boolean, value?: * }}
+ */
+function coerceTargetKeyValue(val, targetColDef) {
+    const colType = (targetColDef?.dataType || 'TEXT').toUpperCase();
+    if (colType === 'SMALLINT' || colType === 'INTEGER' || colType === 'INT') {
+        const min = colType === 'SMALLINT' ? -32768n : -2147483648n;
+        const max = colType === 'SMALLINT' ? 32767n : 2147483647n;
+        let bigVal = null;
+        if (typeof val === 'bigint') {
+            bigVal = val;
+        } else if (typeof val === 'number') {
+            if (!Number.isInteger(val)) return { impossible: true };
+            bigVal = BigInt(val);
+        } else if (isDecimal(val)) {
+            if (!val.isInteger()) return { impossible: true };
+            bigVal = BigInt(val.toFixed(0));
+        }
+        if (bigVal !== null) {
+            if (bigVal < min || bigVal > max) return { impossible: true };
+            return { impossible: false, value: Number(bigVal) };
+        }
+    } else if (colType === 'BIGINT') {
+        if (typeof val === 'bigint') {
+            return { impossible: false, value: val };
+        }
+        if (typeof val === 'number') {
+            if (!Number.isInteger(val)) return { impossible: true };
+            return { impossible: false, value: BigInt(val) };
+        }
+        if (isDecimal(val)) {
+            if (!val.isInteger()) return { impossible: true };
+            const bigVal = BigInt(val.toFixed(0));
+            if (bigVal < -9223372036854775808n || bigVal > 9223372036854775807n) return { impossible: true };
+            return { impossible: false, value: bigVal };
+        }
+    }
+
+    try {
+        return { impossible: false, value: validateAndCastValue(val, { ...targetColDef, notNull: false }) };
+    } catch {
+        return { impossible: true };
+    }
+}
 
 /**
  * Checks whether two SQL data types are compatible as child and parent columns in a FOREIGN KEY.
@@ -40,6 +125,7 @@ export function areForeignKeyTypesCompatible(childType, parentType) {
  * @param {string} params.targetSchema
  * @param {string} params.tableName
  * @param {Array<Object>} params.columns - Child column definitions from CREATE TABLE
+ * @param {string[]|null} [params.primaryKeyColumns=null] - Ordered child PRIMARY KEY column names
  * @param {Array<{name: string, columns: string[]}>} [params.uniqueConstraints=[]] - Child table UNIQUE constraints
  * @param {Array<Object>} [params.foreignKeys=[]] - Raw FK AST nodes
  * @param {string[]} [params.searchPath=['public']] - Active session search path
@@ -50,6 +136,7 @@ export function validateAndResolveForeignKeys({
     targetSchema,
     tableName,
     columns,
+    primaryKeyColumns = null,
     uniqueConstraints = [],
     foreignKeys = [],
     searchPath = ['public']
@@ -58,7 +145,9 @@ export function validateAndResolveForeignKeys({
         return [];
     }
 
-    const childPkCol = columns.find(c => c.primaryKey)?.name ?? null;
+    const childPkCols = Array.isArray(primaryKeyColumns) && primaryKeyColumns.length > 0
+        ? [...primaryKeyColumns]
+        : columns.filter(c => c.primaryKey).map(c => c.name);
     const resolvedFks = [];
 
     for (const fk of foreignKeys) {
@@ -75,13 +164,13 @@ export function validateAndResolveForeignKeys({
         const isSelfRef = fk.refTable === tableName && (!fk.refSchema || fk.refSchema === targetSchema);
         let refSchema;
         let parentColumns;
-        let parentPk;
+        let parentPkCols;
         let parentUniqueColSets;
 
         if (isSelfRef) {
             refSchema = targetSchema;
             parentColumns = columns;
-            parentPk = childPkCol;
+            parentPkCols = childPkCols;
             parentUniqueColSets = uniqueConstraints.map(u => u.columns);
         } else {
             let parentTable = null;
@@ -107,7 +196,7 @@ export function validateAndResolveForeignKeys({
             }
 
             parentColumns = parentTable.columns;
-            parentPk = parentTable.primaryKey;
+            parentPkCols = getTablePkColumns(parentTable);
             parentUniqueColSets = [...parentTable.indexes.values()]
                 .filter(idx => idx.unique)
                 .map(idx => idx.columns);
@@ -115,13 +204,13 @@ export function validateAndResolveForeignKeys({
 
         let refColumns = fk.refColumns ? [...fk.refColumns] : null;
         if (!refColumns || refColumns.length === 0) {
-            if (!parentPk) {
+            if (parentPkCols.length === 0) {
                 throw new ValidationError(
                     `there is no primary key for referenced table "${fk.refTable}"`,
                     '42830'
                 );
             }
-            refColumns = [parentPk];
+            refColumns = [...parentPkCols];
         }
 
         if (fk.columns.length !== refColumns.length) {
@@ -150,11 +239,9 @@ export function validateAndResolveForeignKeys({
             }
         }
 
-        // Verify referenced parent columns match the parent's PRIMARY KEY or a UNIQUE constraint/index
-        const matchesPk = Boolean(parentPk && refColumns.length === 1 && refColumns[0] === parentPk);
-        const matchesUnique = parentUniqueColSets.some(
-            uCols => uCols.length === refColumns.length && uCols.every((c, idx) => c === refColumns[idx])
-        );
+        // Verify referenced parent columns match the parent's PRIMARY KEY or a UNIQUE constraint/index (exact or permuted order)
+        const matchesPk = columnsMatchAsSet(refColumns, parentPkCols);
+        const matchesUnique = parentUniqueColSets.some(uCols => columnsMatchAsSet(refColumns, uCols));
         if (!matchesPk && !matchesUnique) {
             throw new ValidationError(
                 `there is no unique constraint matching given keys for referenced table "${fk.refTable}"`,
@@ -320,18 +407,26 @@ export class ForeignKeyManager {
         const parentColDefs = parentColIndices.map(idx => parentTable.columns[idx]);
 
         // Coerce target values to the parent column types so PK / index encoding matches parent storage
-        const coercedTargets = targetValues.map((val, i) => {
-            try {
-                return validateAndCastValue(val, { ...parentColDefs[i], notNull: false });
-            } catch {
-                return val;
+        const coercedTargets = [];
+        for (let i = 0; i < targetValues.length; i++) {
+            const coerced = coerceTargetKeyValue(targetValues[i], parentColDefs[i]);
+            if (coerced.impossible) {
+                return false;
             }
-        });
+            coercedTargets.push(coerced.value);
+        }
 
-        // Fast path 1: O(1) primary key point lookup when refColumns is the parent's single-column PK
-        if (refColumns.length === 1 && parentTable.primaryKey === refColumns[0]) {
-            const pkColDef = parentColDefs[0];
-            const encodedPk = encodePrimaryKey(coercedTargets[0], pkColDef.dataType);
+        // Fast path 1: O(1) primary key point lookup when refColumns matches parent's full single or composite PK
+        const parentPkCols = getTablePkColumns(parentTable);
+        if (columnsMatchAsSet(refColumns, parentPkCols)) {
+            const pkColDefs = parentPkCols.map(name => parentTable.columns.find(c => c.name === name));
+            const orderedPkValues = parentPkCols.map(pkName => coercedTargets[refColumns.indexOf(pkName)]);
+            let encodedPk;
+            try {
+                encodedPk = encodeCompositePrimaryKey(orderedPkValues, pkColDefs);
+            } catch {
+                return false;
+            }
             const parentRowKey = buildRowKey(parentTable.name, encodedPk, parentSchema);
 
             if (ssiManager && ssiTxId !== null) {
@@ -368,10 +463,13 @@ export class ForeignKeyManager {
             }
         }
 
-        // Fast path 2: Secondary index lookup when an index on parentTable covers refColumns
+        // Fast path 2: Secondary index lookup when an index on parentTable covers refColumns (exact or permuted leading columns)
         const matchingIndex = this._findMatchingIndex(indexManager, parentTable.name, parentSchema, refColumns);
         if (matchingIndex) {
-            for await (const entry of matchingIndex.scanVersioned(coercedTargets, coercedTargets, parentColDefs, { readTs })) {
+            const idxPrefixCols = matchingIndex.indexDef.columns.slice(0, refColumns.length);
+            const orderedIdxTargets = idxPrefixCols.map(c => coercedTargets[refColumns.indexOf(c)]);
+            const orderedIdxColDefs = idxPrefixCols.map(c => parentTable.columns.find(col => col.name === c));
+            for await (const entry of matchingIndex.scanVersioned(orderedIdxTargets, orderedIdxTargets, orderedIdxColDefs, { readTs })) {
                 const encodedPk = matchingIndex.extractPKFromKey(entry.key);
                 const parentRowKey = buildRowKey(parentTable.name, encodedPk, parentSchema);
                 if (touchedParentKeys.has(parentRowKey)) {
@@ -410,7 +508,8 @@ export class ForeignKeyManager {
     }
 
     /**
-     * Find a secondary index on `(schemaName, tableName)` whose leading columns match `colNames`.
+     * Find a secondary index on `(schemaName, tableName)` whose leading columns match `colNames`
+     * (either in exact order or as a column permutation).
      * @private
      */
     static _findMatchingIndex(indexManager, tableName, schemaName, colNames) {
@@ -422,14 +521,21 @@ export class ForeignKeyManager {
                 return idx;
             }
         }
+        for (const idx of indexes) {
+            const idxCols = idx.indexDef.columns;
+            if (idxCols.length >= colNames.length && columnsMatchAsSet(colNames, idxCols.slice(0, colNames.length))) {
+                return idx;
+            }
+        }
         return null;
     }
 
     /**
      * Find all live child rows in `childTable` whose `fk.columns` equal `parentKeyValues`,
      * merging `overlay` with committed storage at `readTs`.
-     * Uses O(1) primary-key lookup when `fk.columns` is the child table's `PRIMARY KEY`
-     * (e.g. `savings.custid` and `checking.custid` in `SmallBank`).
+     * Uses O(1) primary-key lookup when `fk.columns` matches the child table's full `PRIMARY KEY`,
+     * and O(K) composite PK prefix scan when `fk.columns` matches a leading prefix of the child's
+     * composite `PRIMARY KEY` (e.g. TATP `access_info(s_id, ai_type)` or TPC-C `order_line`).
      *
      * @param {Object} params
      * @param {import('../catalog/TableDescriptor.js').TableDescriptor} params.childTable
@@ -457,18 +563,27 @@ export class ForeignKeyManager {
         );
         const childColDefs = childColIndices.map(idx => childTable.columns[idx]);
 
-        const coercedTargets = parentKeyValues.map((val, i) => {
-            try {
-                return validateAndCastValue(val, { ...childColDefs[i], notNull: false });
-            } catch {
-                return val;
+        const coercedTargets = [];
+        for (let i = 0; i < parentKeyValues.length; i++) {
+            const coerced = coerceTargetKeyValue(parentKeyValues[i], childColDefs[i]);
+            if (coerced.impossible) {
+                return [];
             }
-        });
+            coercedTargets.push(coerced.value);
+        }
 
-        // Fast path 1: O(1) primary key point lookup when fk.columns is the child's single-column PK
-        if (fk.columns.length === 1 && childTable.primaryKey === fk.columns[0]) {
-            const pkColDef = childColDefs[0];
-            const encodedPk = encodePrimaryKey(coercedTargets[0], pkColDef.dataType);
+        const childPkCols = getTablePkColumns(childTable);
+
+        // Fast path 1A: O(1) primary key point lookup when fk.columns matches the child's full single or composite PK
+        if (columnsMatchAsSet(fk.columns, childPkCols)) {
+            const pkColDefs = childPkCols.map(name => childTable.columns.find(c => c.name === name));
+            const orderedPkValues = childPkCols.map(pkName => coercedTargets[fk.columns.indexOf(pkName)]);
+            let encodedPk;
+            try {
+                encodedPk = encodeCompositePrimaryKey(orderedPkValues, pkColDefs);
+            } catch {
+                return [];
+            }
             const childRowKey = buildRowKey(childTable.name, encodedPk, childSchema);
 
             if (overlay && overlay.has(childRowKey)) {
@@ -501,6 +616,65 @@ export class ForeignKeyManager {
             }];
         }
 
+        // Fast path 1B: O(K) composite PK prefix scan when fk.columns matches a leading prefix of child's composite PK
+        const prefixLen = fk.columns.length;
+        if (prefixLen > 0 && prefixLen < childPkCols.length) {
+            const pkPrefixCols = childPkCols.slice(0, prefixLen);
+            if (columnsMatchAsSet(fk.columns, pkPrefixCols)) {
+                const pkPrefixColDefs = pkPrefixCols.map(name => childTable.columns.find(c => c.name === name));
+                const orderedPrefixValues = pkPrefixCols.map(pkName => coercedTargets[fk.columns.indexOf(pkName)]);
+                let encodedPrefix;
+                try {
+                    encodedPrefix = encodeCompositePrimaryKeyPrefix(
+                        orderedPrefixValues,
+                        pkPrefixColDefs,
+                        childPkCols.length
+                    );
+                } catch {
+                    return [];
+                }
+                const startKey = buildRowKey(childTable.name, `${encodedPrefix}${COMPOSITE_PK_SEP}`, childSchema);
+                const endKey = buildRowKey(childTable.name, `${encodedPrefix}${COMPOSITE_PK_SEP_NEXT}`, childSchema);
+
+                const matched = [];
+                const touchedChildKeys = new Set();
+                if (overlay && overlay.size > 0) {
+                    for (const [key, entry] of overlay.entries()) {
+                        if (entry.schemaName === childSchema && entry.tableName === childTable.name && key >= startKey && key < endKey) {
+                            touchedChildKeys.add(key);
+                            if (entry.type === 'put') {
+                                matched.push({
+                                    key,
+                                    encodedPk: entry.encodedPk,
+                                    row: [...entry.row],
+                                    baseRow: entry.baseRow,
+                                    baseTxId: entry.baseTxId,
+                                    isNew: entry.isNew
+                                });
+                            }
+                        }
+                    }
+                }
+
+                for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+                    if (touchedChildKeys.has(entry.key)) {
+                        continue;
+                    }
+                    const row = fromStorageRow(entry.value);
+                    const encodedPk = entry.key.split(':').slice(2).join(':');
+                    matched.push({
+                        key: entry.key,
+                        encodedPk,
+                        row,
+                        baseRow: row,
+                        baseTxId: entry.txId,
+                        isNew: false
+                    });
+                }
+                return matched;
+            }
+        }
+
         const matched = [];
         const touchedChildKeys = new Set();
 
@@ -529,8 +703,11 @@ export class ForeignKeyManager {
 
         // Fast path 2: Secondary index lookup on childTable if fk.columns matches an index prefix
         const matchingIndex = this._findMatchingIndex(indexManager, childTable.name, childSchema, fk.columns);
-        if (matchingIndex && matchingIndex.indexDef.columns.length === fk.columns.length) {
-            for await (const entry of matchingIndex.scanVersioned(coercedTargets, coercedTargets, childColDefs, { readTs })) {
+        if (matchingIndex && matchingIndex.indexDef.columns.length >= fk.columns.length) {
+            const idxPrefixCols = matchingIndex.indexDef.columns.slice(0, fk.columns.length);
+            const orderedIdxTargets = idxPrefixCols.map(c => coercedTargets[fk.columns.indexOf(c)]);
+            const orderedIdxColDefs = idxPrefixCols.map(c => childTable.columns.find(col => col.name === c));
+            for await (const entry of matchingIndex.scanVersioned(orderedIdxTargets, orderedIdxTargets, orderedIdxColDefs, { readTs })) {
                 const encodedPk = matchingIndex.extractPKFromKey(entry.key);
                 const childRowKey = buildRowKey(childTable.name, encodedPk, childSchema);
                 if (touchedChildKeys.has(childRowKey)) {
@@ -893,8 +1070,12 @@ export class ForeignKeyManager {
         const childColIndices = fk.columns.map(colName =>
             childTable.columns.findIndex(c => c.name === colName)
         );
-        const pkColName = childTable.primaryKey;
-        const pkColIndex = pkColName ? childTable.columns.findIndex(c => c.name === pkColName) : -1;
+        const pkColNames = getTablePkColumns(childTable);
+        const pkColIndices = pkColNames.map(name => childTable.columns.findIndex(c => c.name === name));
+        const pkColDefs = pkColIndices.map(idx => childTable.columns[idx]);
+        const pkColIndexSet = new Set(pkColIndices.filter(idx => idx >= 0));
+        const hasPk = pkColIndices.length > 0 && pkColIndices.every(idx => idx >= 0);
+        const pkLabel = pkColNames.join(', ');
 
         const cascadedUpdates = [];
 
@@ -918,7 +1099,7 @@ export class ForeignKeyManager {
                     );
                 }
                 const casted = validateAndCastValue(rawVal, colDef);
-                if (colIdx === pkColIndex && compareValues(newRow[colIdx], casted) !== 0) {
+                if (pkColIndexSet.has(colIdx) && compareValues(newRow[colIdx], casted) !== 0) {
                     pkWasUpdated = true;
                 }
                 newRow[colIdx] = casted;
@@ -926,9 +1107,9 @@ export class ForeignKeyManager {
 
             let newEncodedPk = child.encodedPk;
             let newKey = child.key;
-            if (pkWasUpdated && pkColIndex >= 0) {
-                const pkVal = newRow[pkColIndex];
-                newEncodedPk = encodePrimaryKey(pkVal, childTable.columns[pkColIndex].dataType);
+            if (pkWasUpdated && hasPk) {
+                const pkValues = pkColIndices.map(idx => newRow[idx]);
+                newEncodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
                 newKey = buildRowKey(childTable.name, newEncodedPk, childSchema);
                 if (lockManager && lockTxId !== null && newKey !== child.key) {
                     // eslint-disable-next-line no-await-in-loop
@@ -967,7 +1148,7 @@ export class ForeignKeyManager {
                 // Place updated child row at newKey
                 const targetOv = stagedOverlay.get(newKey);
                 if (targetOv && targetOv.type === 'put') {
-                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
                 }
                 if (targetOv && targetOv.type === 'del') {
                     stagedOverlay.set(newKey, {
@@ -984,7 +1165,7 @@ export class ForeignKeyManager {
                     // eslint-disable-next-line no-await-in-loop
                     const existing = await lsm.getVersionedWithMeta(newKey, readTs);
                     if (existing !== null) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
                     }
                     stagedOverlay.set(newKey, {
                         type: 'put',

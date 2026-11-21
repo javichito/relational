@@ -34,6 +34,24 @@ const ORDER_PRESERVING_PK_TYPES = new Set([
     'CHAR'
 ]);
 
+const ORDER_PRESERVING_COMPOSITE_PK_TYPES = new Set([
+    ...ORDER_PRESERVING_PK_TYPES,
+    'NUMERIC',
+    'DECIMAL',
+    'REAL',
+    'FLOAT4',
+    'DOUBLE PRECISION',
+    'DOUBLE',
+    'FLOAT',
+    'FLOAT8',
+    'BOOLEAN',
+    'BOOL',
+    'DATE',
+    'TIME',
+    'TIMESTAMP',
+    'TIMESTAMPTZ'
+]);
+
 /**
  * Converts a predicate bound value (either a literal or a `BoundParameter` AST node)
  * into a value or `{ __isBoundParameter: true, index, dataType }` marker for `PhysicalPkScan`.
@@ -95,22 +113,33 @@ export function enumerateFilterScanPlans(
     if (!hasTopLevelOrFn(condition)) {
         const predicates = extractPredicatesFn(condition);
         if (predicates.length > 0) {
-            const pkColName = scanNode.tableDescriptor?.primaryKey;
-            const pkColDef = pkColName
-                ? scanNode.tableDescriptor?.columns?.find(c => c.name.toLowerCase() === pkColName.toLowerCase())
-                : null;
+            const pkColNames = typeof scanNode.tableDescriptor?.getPrimaryKeyColumns === 'function'
+                ? scanNode.tableDescriptor.getPrimaryKeyColumns()
+                : (scanNode.tableDescriptor?.primaryKey ? [scanNode.tableDescriptor.primaryKey] : []);
+            const pkColDefs = pkColNames
+                .map(name => scanNode.tableDescriptor?.columns?.find(c => c.name.toLowerCase() === name.toLowerCase()))
+                .filter(Boolean);
 
-            if (pkColDef) {
+            if (pkColDefs.length > 0 && pkColDefs.length === pkColNames.length) {
                 const syntheticPkDesc = {
                     name: '__pk__',
-                    columns: [pkColDef.name],
+                    columns: pkColDefs.map(c => c.name),
                     unique: true
                 };
                 const pkMatch = matchIndexFn(syntheticPkDesc, predicates, scanNode.tableDescriptor);
                 if (pkMatch) {
                     const isExact = Boolean(pkMatch.scanBounds.exactMatch);
-                    const pkTypeUpper = (pkColDef.dataType || 'TEXT').toUpperCase();
-                    const supportsRange = ORDER_PRESERVING_PK_TYPES.has(pkTypeUpper);
+                    const eqCount = pkMatch.scanBounds.eqCount ?? 0;
+                    const hasRange = !isExact && (
+                        pkMatch.scanBounds.startValues.length > eqCount ||
+                        pkMatch.scanBounds.endValues.length > eqCount
+                    );
+                    const rangeColDef = hasRange ? pkColDefs[eqCount] : null;
+                    const allowedOrderTypes = pkColDefs.length === 1
+                        ? ORDER_PRESERVING_PK_TYPES
+                        : ORDER_PRESERVING_COMPOSITE_PK_TYPES;
+                    const supportsRange = !rangeColDef ||
+                        allowedOrderTypes.has((rangeColDef.dataType || 'TEXT').toUpperCase());
 
                     if (isExact || supportsRange) {
                         let pkSelectivity = 1.0;
@@ -118,24 +147,25 @@ export function enumerateFilterScanPlans(
                             pkSelectivity *= estimatePredicateSelectivity(coveredPred, colStatsMap);
                         }
 
+                        const startValues = pkMatch.scanBounds.startValues.map(toPkScanBoundValue);
+                        const endValues = pkMatch.scanBounds.endValues.map(toPkScanBoundValue);
+
                         const pkScanBounds = isExact
                             ? {
                                 exactMatch: true,
-                                value: toPkScanBoundValue(pkMatch.scanBounds.startValues[0]),
-                                startValue: toPkScanBoundValue(pkMatch.scanBounds.startValues[0]),
-                                endValue: toPkScanBoundValue(pkMatch.scanBounds.endValues[0]),
+                                eqCount: pkColDefs.length,
+                                values: startValues,
+                                startValues,
+                                endValues,
                                 startInclusive: true,
                                 endInclusive: true
                             }
                             : {
                                 exactMatch: false,
-                                value: null,
-                                startValue: pkMatch.scanBounds.startValues.length > 0
-                                    ? toPkScanBoundValue(pkMatch.scanBounds.startValues[0])
-                                    : null,
-                                endValue: pkMatch.scanBounds.endValues.length > 0
-                                    ? toPkScanBoundValue(pkMatch.scanBounds.endValues[0])
-                                    : null,
+                                eqCount,
+                                values: null,
+                                startValues,
+                                endValues,
                                 startInclusive: pkMatch.scanBounds.startInclusive,
                                 endInclusive: pkMatch.scanBounds.endInclusive
                             };
@@ -144,12 +174,12 @@ export function enumerateFilterScanPlans(
                             scanNode.tableName,
                             scanNode.alias,
                             scanNode.tableDescriptor,
-                            pkColDef,
+                            pkColDefs,
                             pkScanBounds
                         );
                         pkScan.estimatedSelectivity = pkSelectivity;
 
-                        // Both exact equality and range predicates on a primary key are fully
+                        // Both exact equality and prefix/range predicates on a primary key are fully
                         // enforced by PhysicalPkScan's key bounds (primary keys are never NULL).
                         const residualCondition = buildResidualFn(condition, pkMatch.coveredPredicates);
                         const effectiveRowCount = rowCount > 0 ? rowCount : 1;

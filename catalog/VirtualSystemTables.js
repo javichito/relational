@@ -507,8 +507,13 @@ function _buildPgIndexRow(index, table) {
             return idx >= 0 ? idx + 1 : 0;
         }).join(' ')
         : '';
+    const pkCols = table && typeof table.getPrimaryKeyColumns === 'function'
+        ? table.getPrimaryKeyColumns()
+        : (table?.primaryKey ? [table.primaryKey] : []);
     const isPrimary = Boolean(
-        table && table.primaryKey && index.columns.length === 1 && index.columns[0] === table.primaryKey
+        pkCols.length > 0 &&
+        index.columns.length === pkCols.length &&
+        pkCols.every((c, i) => index.columns[i] === c)
     );
     return [
         index.oid,

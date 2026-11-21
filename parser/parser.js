@@ -1553,10 +1553,22 @@ export default class Parser {
         const foreignKeys = [];
         const uniqueConstraints = [];
         const deferredTablePrimaryKeys = [];
-        let primaryKeyColumn = null;
+        let primaryKeyColumns = null;
         let primaryKeyConstraintName = null;
 
         const validPKTypes = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'];
+        const validCompositePKTypes = [
+            ...validPKTypes,
+            'NUMERIC',
+            'DECIMAL',
+            'REAL',
+            'DOUBLE PRECISION',
+            'DATE',
+            'TIME',
+            'TIMESTAMP',
+            'TIMESTAMPTZ',
+            'BOOLEAN'
+        ];
 
         const parseColumnDef = () => {
             const colName = this.currentToken.value;
@@ -1621,12 +1633,12 @@ export default class Parser {
                         throw new Error(`Parser error: Data type ${typeInfo.dataType} cannot be used as a primary key`);
                     }
 
-                    if (primaryKeyColumn !== null) {
+                    if (primaryKeyColumns !== null) {
                         const err = new Error(`Multiple primary keys for table "${tableName}" are not allowed`);
                         err.sqlState = '42P16';
                         throw err;
                     }
-                    primaryKeyColumn = colName;
+                    primaryKeyColumns = [colName];
                     if (constraintName) {
                         primaryKeyConstraintName = constraintName;
                     }
@@ -1673,7 +1685,7 @@ export default class Parser {
                 dataType: typeInfo.dataType,
                 ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
                 ...(isPrimaryKey && { primaryKey: true }),
-                ...(isNotNull && { notNull: true }),
+                ...((isNotNull || isPrimaryKey) && { notNull: true }),
                 ...(isUnique && { unique: true }),
                 ...(hasDefault && { hasDefault: true, defaultExpr })
             });
@@ -1768,31 +1780,37 @@ export default class Parser {
 
         // Resolve and validate table-level PRIMARY KEY constraints against declared columns
         for (const pkDef of deferredTablePrimaryKeys) {
-            if (primaryKeyColumn !== null) {
+            if (primaryKeyColumns !== null) {
                 const err = new Error(`Multiple primary keys for table "${tableName}" are not allowed`);
                 err.sqlState = '42P16';
                 throw err;
             }
+            const allowedTypes = pkDef.columns.length === 1 ? validPKTypes : validCompositePKTypes;
+            const seenPkCols = new Set();
+            const matchedColExprs = [];
             for (const pkColName of pkDef.columns) {
                 if (!columns.has(pkColName)) {
                     const err = new Error(`Column "${pkColName}" named in key does not exist`);
                     err.sqlState = '42703';
                     throw err;
                 }
+                if (seenPkCols.has(pkColName)) {
+                    const err = new Error(`Duplicate column "${pkColName}" in primary key`);
+                    err.sqlState = '42701';
+                    throw err;
+                }
+                seenPkCols.add(pkColName);
+                const colExpr = expressions.find(e => e.type === 'COLUMN_DEFINITION' && e.name === pkColName);
+                if (!allowedTypes.includes(colExpr.dataType)) {
+                    throw new Error(`Parser error: Data type ${colExpr.dataType} cannot be used as a primary key`);
+                }
+                matchedColExprs.push(colExpr);
             }
-            if (pkDef.columns.length !== 1) {
-                const err = new Error('Composite primary keys are not supported');
-                err.sqlState = '0A000';
-                throw err;
+            for (const colExpr of matchedColExprs) {
+                colExpr.primaryKey = true;
+                colExpr.notNull = true;
             }
-            const pkColName = pkDef.columns[0];
-            const colExpr = expressions.find(e => e.type === 'COLUMN_DEFINITION' && e.name === pkColName);
-            if (!validPKTypes.includes(colExpr.dataType)) {
-                throw new Error(`Parser error: Data type ${colExpr.dataType} cannot be used as a primary key`);
-            }
-            colExpr.primaryKey = true;
-            colExpr.notNull = true;
-            primaryKeyColumn = pkColName;
+            primaryKeyColumns = [...pkDef.columns];
             if (pkDef.constraintName) {
                 primaryKeyConstraintName = pkDef.constraintName;
             }
@@ -1829,6 +1847,10 @@ export default class Parser {
             expressions,
             schemaName,
             tableName,
+            ...(primaryKeyColumns && {
+                primaryKey: primaryKeyColumns.length === 1 ? primaryKeyColumns[0] : null,
+                primaryKeyColumns
+            }),
             ...(primaryKeyConstraintName && { primaryKeyConstraintName }),
             ...(uniqueConstraints.length > 0 && { uniqueConstraints }),
             ...(foreignKeys.length > 0 && { foreignKeys })

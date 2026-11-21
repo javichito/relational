@@ -5,7 +5,7 @@ import { GucRegistry } from './GucRegistry.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 import {
-    toStorageRow, encodePrimaryKey,
+    toStorageRow, encodeCompositePrimaryKey,
     validateAndCastValue
 } from './ValueUtils.js';
 import {
@@ -153,6 +153,7 @@ function buildSsiWriteSummary(overlay, resolvedTables, catalog, indexManager) {
         const qualifiedTable = `${entry.schemaName}.${entry.tableName}`;
         summary.writtenKeys.add(key);
         summary.writtenTables.add(qualifiedTable);
+        addIdxKey(`pk:${qualifiedTable}`, key);
         if (entry.isNew) {
             summary.insertedTables.add(qualifiedTable);
         }
@@ -700,9 +701,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                         if (entry.isNew) {
                             if (latest !== null) {
-                                const pkColName = table.primaryKey || 'primary key';
+                                const pkCols = table.getPrimaryKeyColumns();
+                                const pkLabel = pkCols.length > 0 ? pkCols.join(', ') : 'primary key';
                                 throw new ValidationError(
-                                    `Duplicate key value violates unique constraint on ${pkColName}`,
+                                    `Duplicate key value violates unique constraint on ${pkLabel}`,
                                     '23505'
                                 );
                             }
@@ -960,12 +962,14 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 targetSchema,
                 tableName: ast.tableName,
                 columns,
+                primaryKeyColumns: ast.primaryKeyColumns ?? null,
                 uniqueConstraints,
                 foreignKeys: ast.foreignKeys || [],
                 searchPath
             });
 
             const createdTable = await catalog.createTable(targetSchema, ast.tableName, columns, {
+                primaryKeyColumns: ast.primaryKeyColumns ?? null,
                 primaryKeyConstraintName: ast.primaryKeyConstraintName ?? null,
                 foreignKeys: resolvedForeignKeys
             });
@@ -1111,22 +1115,25 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
             }
 
-            // Validate that all NOT NULL columns have values (PostgreSQL behavior)
+            // Validate that all NOT NULL / PRIMARY KEY columns have values (PostgreSQL behavior)
             for (let i = row.length; i < table.columns.length; i++) {
                 const colDef = table.columns[i];
-                if (colDef.notNull) {
+                if (colDef.notNull || colDef.primaryKey) {
                     throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
                 }
             }
         });
 
         const lockTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+        const pkColNames = table.getPrimaryKeyColumns();
+        const pkColIndices = pkColNames.map(name => table.columns.findIndex(c => c.name === name));
+        const pkColDefs = pkColIndices.map(idx => table.columns[idx]);
+        const hasPk = pkColIndices.length > 0 && pkColIndices.every(idx => idx >= 0);
+        const pkLabel = pkColNames.join(', ');
 
         if (session && session.transaction) {
             await withStatementSnapshot(txManager, session, async (readTs) => {
                 const tx = session.transaction;
-                const pkColName = table.primaryKey;
-                const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
                 const stagedOverlay = new Map(tx.writeOverlay);
 
                 const collectTableOverlayState = () => {
@@ -1152,13 +1159,16 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 for (const row of rows) {
                     let encodedPk;
                     let storageKey;
-                    if (pkColIndex >= 0) {
-                        const pkValue = row[pkColIndex];
-                        if (pkValue === null || pkValue === undefined) {
-                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`, '23502');
+                    if (hasPk) {
+                        const pkValues = [];
+                        for (let i = 0; i < pkColIndices.length; i++) {
+                            const pkValue = row[pkColIndices[i]];
+                            if (pkValue === null || pkValue === undefined) {
+                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                            }
+                            pkValues.push(pkValue);
                         }
-                        const pkDataType = table.columns[pkColIndex].dataType;
-                        encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                        encodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
                         storageKey = buildRowKey(tableName, encodedPk, schemaName);
                         lockKeys.add(storageKey);
                     } else {
@@ -1175,16 +1185,16 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
 
                 for (const { row, encodedPk, storageKey } of prepared) {
-                    if (pkColIndex >= 0) {
+                    if (hasPk) {
                         const existingOv = stagedOverlay.get(storageKey);
                         if (existingOv && existingOv.type === 'put') {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
                         }
                         if (!existingOv) {
                             // eslint-disable-next-line no-await-in-loop
                             const existing = await lsm.getVersionedWithMeta(storageKey, Infinity);
                             if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
                             }
                         }
                         if (tx.isolationLevel === 'serializable' && tx.ssiRegistered && ssiManager) {
@@ -1257,25 +1267,26 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         } else {
             // Auto-commit mode: acquire PK row locks OUTSIDE commitMutex so we never block
             // a lock holder's COMMIT, then validate + write durably + publish inside commitMutex.
-            const pkColName = table.primaryKey;
-            const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
-            const batchPkSet = pkColIndex >= 0 ? new Set() : null;
+            const batchPkSet = hasPk ? new Set() : null;
             const preparedRows = [];
 
             for (const row of rows) {
                 let key;
                 let encodedPk;
-                if (pkColIndex >= 0) {
-                    const pkValue = row[pkColIndex];
-                    if (pkValue === null || pkValue === undefined) {
-                        throw new ValidationError(`NULL value not allowed for primary key column ${pkColName}`, '23502');
+                if (hasPk) {
+                    const pkValues = [];
+                    for (let i = 0; i < pkColIndices.length; i++) {
+                        const pkValue = row[pkColIndices[i]];
+                        if (pkValue === null || pkValue === undefined) {
+                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                        }
+                        pkValues.push(pkValue);
                     }
-                    const pkDataType = table.columns[pkColIndex].dataType;
-                    encodedPk = encodePrimaryKey(pkValue, pkDataType);
+                    encodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
                     key = buildRowKey(tableName, encodedPk, schemaName);
 
                     if (batchPkSet.has(encodedPk)) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
                     }
                     batchPkSet.add(encodedPk);
                 } else {
@@ -1285,7 +1296,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 preparedRows.push({ key, encodedPk, row });
             }
 
-            const ephemeralTxId = pkColIndex >= 0 ? txManager.allocateEphemeralTxId() : null;
+            const ephemeralTxId = hasPk ? txManager.allocateEphemeralTxId() : null;
             try {
                 if (ephemeralTxId !== null) {
                     const sortedKeys = preparedRows.map(p => p.key).sort();
@@ -1302,11 +1313,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         : null;
 
                     for (const { key, encodedPk, row } of preparedRows) {
-                        if (pkColIndex >= 0) {
+                        if (hasPk) {
                             // eslint-disable-next-line no-await-in-loop
                             const existing = await lsm.getVersionedWithMeta(key, Infinity);
                             if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
                             }
                         }
 

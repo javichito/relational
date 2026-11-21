@@ -927,6 +927,16 @@ export function validateAndCastValue(value, colDef) {
 // Security: Maximum primary key length (255 bytes like PostgreSQL's practical limit)
 export const MAX_PK_LENGTH = 255;
 
+// ASCII ordering invariant for composite primary key components:
+// '\x00' (0) < '\x01' (1) < '-' (45) < '.' (46) < '/' (47) < '0'-'9' (48-57) < ':' (58) < 'a'-'z' (97-122) < '~' (126).
+// Separating components with '-' ensures shorter variable-length encodings (e.g. 'a' vs 'a0') sort first
+// and [prefix + '-', prefix + '.') isolates an exact composite prefix without matching longer prefixes.
+export const COMPOSITE_PK_SEP = '-';
+export const COMPOSITE_PK_SEP_NEXT = '.';
+
+const PK_DECIMAL_EXP_BIAS = 500000;
+const PK_DECIMAL_EXP_MAX = 999999;
+
 /**
  * Encodes a primary key value for safe, order-preserving storage keys.
  *
@@ -958,6 +968,97 @@ export function encodePrimaryKey(value, dataType) {
     }
 }
 
+/**
+ * Encodes a single- or multi-column primary key tuple into a safe, order-preserving key component.
+ * Delegates single-column keys directly to `encodePrimaryKey` for 100% on-disk format compatibility.
+ *
+ * @param {Array<*>} values - Primary key values in declared PK column order
+ * @param {Array<{ dataType: string }>} colDefs - Matching column descriptors in declared PK column order
+ * @returns {string} Safe, order-preserving encoded primary key
+ */
+export function encodeCompositePrimaryKey(values, colDefs) {
+    if (!Array.isArray(colDefs) || colDefs.length === 0) {
+        throw new Error('Primary key column definitions must be a non-empty array');
+    }
+    if (!Array.isArray(values) || values.length !== colDefs.length) {
+        throw new Error(`Primary key value count (${values?.length ?? 0}) does not match column count (${colDefs.length})`);
+    }
+    if (colDefs.length === 1) {
+        return encodePrimaryKey(values[0], colDefs[0].dataType);
+    }
+    const parts = new Array(colDefs.length);
+    for (let i = 0; i < colDefs.length; i++) {
+        parts[i] = encodeCompositePKComponent(values[i], colDefs[i].dataType);
+    }
+    return parts.join(COMPOSITE_PK_SEP);
+}
+
+/**
+ * Encodes a leading prefix of 1..totalPkCols primary key values for composite prefix and range scans.
+ * Delegates to `encodePrimaryKey` when `totalPkCols === 1` so single-column scan bounds match stored keys.
+ *
+ * @param {Array<*>} values - Leading primary key values (length 1..totalPkCols)
+ * @param {Array<{ dataType: string }>} colDefs - Column descriptors for the leading columns
+ * @param {number} [totalPkCols=colDefs.length] - Total number of columns in the primary key
+ * @returns {string} Encoded primary key prefix
+ */
+export function encodeCompositePrimaryKeyPrefix(values, colDefs, totalPkCols = colDefs.length) {
+    if (!Array.isArray(values) || values.length === 0 || values.length > totalPkCols) {
+        throw new Error(`Invalid primary key prefix length (${values?.length ?? 0}) for ${totalPkCols}-column key`);
+    }
+    if (totalPkCols === 1) {
+        return encodePrimaryKey(values[0], colDefs[0].dataType);
+    }
+    const parts = new Array(values.length);
+    for (let i = 0; i < values.length; i++) {
+        parts[i] = encodeCompositePKComponent(values[i], colDefs[i].dataType);
+    }
+    return parts.join(COMPOSITE_PK_SEP);
+}
+
+/**
+ * Encodes a single composite primary key component into an order-preserving string whose characters
+ * are strictly above `COMPOSITE_PK_SEP_NEXT` ('.') and below '~', free of '-' / '.' / '$'.
+ * @param {*} value - Runtime or storage component value
+ * @param {string} dataType - SQL data type of the component column
+ * @returns {string}
+ */
+function encodeCompositePKComponent(value, dataType) {
+    const val = fromStorageValue(value);
+    const normalizedType = (dataType || 'TEXT').toUpperCase();
+
+    switch (normalizedType) {
+        case 'SMALLINT':
+            return encodeSmallIntPK(val);
+        case 'INTEGER':
+        case 'INT':
+            return encodeIntPK(val);
+        case 'BIGINT':
+            return encodeBigIntPK(val);
+        case 'NUMERIC':
+        case 'DECIMAL':
+            return encodeDecimalPK(val);
+        case 'REAL':
+        case 'FLOAT4':
+            return encodeRealPK(val);
+        case 'DOUBLE PRECISION':
+        case 'DOUBLE':
+        case 'FLOAT':
+        case 'FLOAT8':
+            return encodeDoublePK(val);
+        case 'BOOLEAN':
+        case 'BOOL':
+            return 'b' + (val ? '1' : '0');
+        case 'DATE':
+        case 'TIME':
+        case 'TIMESTAMP':
+        case 'TIMESTAMPTZ':
+            return encodeTemporalPK(val, normalizedType);
+        default:
+            return encodeStringPK(val);
+    }
+}
+
 /** SMALLINT: 2-byte big-endian with sign flip. Prefix 'h' (half-word). */
 function encodeSmallIntPK(value) {
     const buf = Buffer.alloc(2);
@@ -981,6 +1082,89 @@ function encodeBigIntPK(value) {
     const unsigned = BigInt.asUintN(64, bigVal) ^ 0x8000000000000000n;
     buf.writeBigUInt64BE(unsigned);
     return 'q' + buf.toString('hex');
+}
+
+/** NUMERIC/DECIMAL: canonical order-preserving representation using only 'm', '0'-'9', '/', ':'. */
+function encodeDecimalPK(value) {
+    const raw = typeof value === 'bigint' ? value.toString() : value;
+    const dec = isDecimal(raw) ? raw : new Decimal(raw);
+    if (!dec.isFinite()) {
+        throw new Error(`Cannot encode non-finite NUMERIC primary key value: ${value}`);
+    }
+    if (dec.isZero()) {
+        return 'm1';
+    }
+
+    const exp = dec.e;
+    const biased = exp + PK_DECIMAL_EXP_BIAS;
+    if (biased < 0 || biased > PK_DECIMAL_EXP_MAX) {
+        throw new Error(`NUMERIC primary key exponent out of range: ${exp}`);
+    }
+
+    const [mantissaPart] = dec.abs().toExponential().split('e');
+    const digits = mantissaPart.replace('.', '').replace(/0+$/, '');
+
+    if (dec.isNeg()) {
+        const invExp = String(PK_DECIMAL_EXP_MAX - biased).padStart(6, '0');
+        let compDigits = '';
+        for (let i = 0; i < digits.length; i++) {
+            compDigits += String(9 - (digits.charCodeAt(i) - 48));
+        }
+        // ':' (58) > '9' (57) ensures shorter negative mantissas sort greater (-1.2 > -1.23)
+        return `m0${invExp}${compDigits}:`;
+    }
+
+    const expStr = String(biased).padStart(6, '0');
+    // '/' (47) > '.' (46) and < '0' (48) ensures shorter positive mantissas sort smaller (1.2 < 1.23)
+    return `m2${expStr}${digits}/`;
+}
+
+/** REAL: 4-byte IEEE-754 big-endian order-preserving hex with 'f' prefix. */
+function encodeRealPK(value) {
+    const buf = Buffer.alloc(4);
+    let num = Math.fround(Number(value));
+    if (Object.is(num, -0) || num === 0) num = 0;
+    buf.writeFloatBE(num);
+    let bits = buf.readUInt32BE();
+    bits = (bits & 0x80000000) ? (~bits >>> 0) : ((bits ^ 0x80000000) >>> 0);
+    buf.writeUInt32BE(bits);
+    return 'f' + buf.toString('hex');
+}
+
+/** DOUBLE PRECISION: 8-byte IEEE-754 big-endian order-preserving hex with 'd' prefix. */
+function encodeDoublePK(value) {
+    const buf = Buffer.alloc(8);
+    let num = Number(value);
+    if (Object.is(num, -0) || num === 0) num = 0;
+    buf.writeDoubleBE(num);
+    let bits = buf.readBigUInt64BE();
+    bits = (bits & 0x8000000000000000n)
+        ? (~bits & 0xFFFFFFFFFFFFFFFFn)
+        : (bits ^ 0x8000000000000000n);
+    buf.writeBigUInt64BE(bits);
+    return 'd' + buf.toString('hex');
+}
+
+/** Temporal types: canonical ISO 8601 UTF-8 hex with 't' prefix. */
+function encodeTemporalPK(value, normalizedType) {
+    let str;
+    if (typeof value === 'string') {
+        try {
+            if (normalizedType === 'DATE') str = parseDate(value).toString();
+            else if (normalizedType === 'TIME') str = parseTime(value).toString();
+            else if (normalizedType === 'TIMESTAMP') str = parseTimestamp(value).toString();
+            else str = parseTimestampTZ(value).toString();
+        } catch {
+            str = value;
+        }
+    } else {
+        str = String(value);
+    }
+    const bytes = Buffer.from(str, 'utf8');
+    if (bytes.length > MAX_PK_LENGTH) {
+        throw new Error(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
+    }
+    return 't' + bytes.toString('hex');
 }
 
 /** String: hex-encoded UTF-8 with 's' prefix. */

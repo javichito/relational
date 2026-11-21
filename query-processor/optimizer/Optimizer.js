@@ -31,6 +31,15 @@ import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js'
 import * as TypeSystem from '../binder/TypeSystem.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
+const SINGLE_PK_ORDER_TYPES = new Set([
+    'SMALLINT', 'INTEGER', 'INT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'
+]);
+const COMPOSITE_PK_ORDER_TYPES = new Set([
+    ...SINGLE_PK_ORDER_TYPES,
+    'NUMERIC', 'DECIMAL', 'REAL', 'FLOAT4',
+    'DOUBLE PRECISION', 'DOUBLE', 'FLOAT', 'FLOAT8',
+    'BOOLEAN', 'BOOL', 'DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ'
+]);
 const RANGE_OPS = new Map([
     ['>', 'GT'], ['MORE_THAN', 'GT'],
     ['>=', 'GTE'], ['GREATER_THAN_OR_EQUAL', 'GTE'],
@@ -418,21 +427,48 @@ export class Optimizer {
         }
 
         if (currentNode.type === 'PhysicalPkScan') {
-            if (sortExpressions.length !== 1) {
+            for (const sortExpr of sortExpressions) {
+                if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
+                    return false;
+                }
+                if (!sortExpr.expression || sortExpr.expression.type !== 'BoundColumn' || !sortExpr.expression.column) {
+                    return false;
+                }
+            }
+
+            const pkColDefs = Array.isArray(currentNode.pkColDefs) && currentNode.pkColDefs.length > 0
+                ? currentNode.pkColDefs
+                : (currentNode.pkColDef ? [currentNode.pkColDef] : []);
+            if (pkColDefs.length === 0) {
                 return false;
             }
-            const sortExpr = sortExpressions[0];
-            if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
-                return false;
+
+            const pkColNames = pkColDefs.map(c => c.name.toLowerCase());
+            const eqCount = currentNode.scanBounds?.eqCount ?? (currentNode.scanBounds?.exactMatch ? pkColDefs.length : 0);
+            const constCols = new Set(pkColNames.slice(0, eqCount));
+            const allowedOrderTypes = pkColDefs.length === 1 ? SINGLE_PK_ORDER_TYPES : COMPOSITE_PK_ORDER_TYPES;
+
+            // Leading PK columns pinned by equality predicates have a single value across all
+            // output rows, so remaining output rows are already ordered by pkCols[eqCount..].
+            let nextPkIdx = eqCount;
+            const seenNonConst = new Set();
+            for (const sortExpr of sortExpressions) {
+                const colName = sortExpr.expression.column.toLowerCase();
+                if (constCols.has(colName) || seenNonConst.has(colName)) {
+                    continue;
+                }
+                if (nextPkIdx >= pkColNames.length || colName !== pkColNames[nextPkIdx]) {
+                    return false;
+                }
+                const pkType = (pkColDefs[nextPkIdx].dataType || 'TEXT').toUpperCase();
+                if (!allowedOrderTypes.has(pkType)) {
+                    return false;
+                }
+                seenNonConst.add(colName);
+                nextPkIdx++;
             }
-            if (!sortExpr.expression || sortExpr.expression.type !== 'BoundColumn' || !sortExpr.expression.column) {
-                return false;
-            }
-            if (sortExpr.expression.column.toLowerCase() !== currentNode.pkColDef.name.toLowerCase()) {
-                return false;
-            }
-            const pkType = (currentNode.pkColDef.dataType || 'TEXT').toUpperCase();
-            return ['SMALLINT', 'INTEGER', 'INT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'].includes(pkType);
+
+            return true;
         }
 
         if (currentNode.type !== 'PhysicalIndexScan') {
@@ -704,6 +740,7 @@ export class Optimizer {
         const startColumnDefs = [];
         const endColumnDefs = [];
         let exactMatch = true;
+        let eqCount = 0;
         let startInclusive = true;
         let endInclusive = true;
         let excludeNulls = false;
@@ -727,6 +764,7 @@ export class Optimizer {
                 endColumnDefs.push(colDef);
                 coveredPredicates.push(eqPred);
                 exactPredicates.push(eqPred);
+                eqCount++;
                 continue;
             }
 
@@ -758,10 +796,13 @@ export class Optimizer {
 
         if (coveredPredicates.length === 0) return null;
 
+        // A match is exact/unique only when every column in the key has an equality predicate
+        const isFullExactMatch = exactMatch && eqCount === indexColumns.length;
+
         return {
             indexDescriptor: indexDesc,
             score: coveredPredicates.length,
-            isUnique: indexDesc.unique && coveredPredicates.every(p => p.operator === 'EQ'),
+            isUnique: indexDesc.unique && isFullExactMatch,
             coveredPredicates,
             exactPredicates,
             scanBounds: {
@@ -769,7 +810,8 @@ export class Optimizer {
                 endValues,
                 startColumnDefs,
                 endColumnDefs,
-                exactMatch,
+                exactMatch: isFullExactMatch,
+                eqCount,
                 startInclusive,
                 endInclusive,
                 excludeNulls

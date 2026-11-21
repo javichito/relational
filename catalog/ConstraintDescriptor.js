@@ -51,13 +51,16 @@ export class ConstraintDescriptor {
     static deriveFromTable(table) {
         const constraints = [];
 
-        // PRIMARY KEY constraint
-        if (table.primaryKey) {
+        // PRIMARY KEY constraint (single-column or composite)
+        const pkCols = typeof table.getPrimaryKeyColumns === 'function'
+            ? table.getPrimaryKeyColumns()
+            : (table.primaryKey ? [table.primaryKey] : []);
+        if (pkCols.length > 0) {
             constraints.push(new ConstraintDescriptor({
                 name: table.primaryKeyConstraintName || `${table.name}_pkey`,
                 tableName: table.name,
                 constraintType: 'PRIMARY_KEY',
-                columns: [table.primaryKey]
+                columns: pkCols
             }));
         }
 
