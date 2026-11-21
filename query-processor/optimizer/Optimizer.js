@@ -4,6 +4,7 @@ import {
     PhysicalFilter,
     PhysicalProject,
     PhysicalNestedLoopJoin,
+    PhysicalHashJoin,
     PhysicalSort,
     PhysicalLimit,
     PhysicalAggregate,
@@ -14,7 +15,18 @@ import {
 } from '../physical-plan/index.js';
 
 import { enumerateFilterScanPlans } from './PlanEnumerator.js';
-import { annotateCosts } from './CostModel.js';
+import {
+    annotateCosts,
+    estimateNLJCost,
+    estimateHashJoinCost,
+    estimateInputRows
+} from './CostModel.js';
+import {
+    analyzeBoundExpression,
+    collectSubtreeTableInfo,
+    matchesSubtreeTable,
+    combineConjuncts
+} from './PredicatePushdown.js';
 import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
 import * as TypeSystem from '../binder/TypeSystem.js';
 
@@ -25,6 +37,66 @@ const RANGE_OPS = new Map([
     ['<', 'LT'], ['LESS_THAN', 'LT'],
     ['<=', 'LTE'], ['LESS_THAN_OR_EQUAL', 'LTE']
 ]);
+
+/**
+ * Checks whether two bound expression data types share the same hash-equality
+ * domain so canonical hash keys match runtime `evaluateExpression` semantics.
+ *
+ * @param {string|undefined} leftType
+ * @param {string|undefined} rightType
+ * @returns {boolean}
+ */
+function areHashKeyTypesCompatible(leftType, rightType) {
+    if (!leftType || !rightType) return true;
+    const l = leftType.toUpperCase();
+    const r = rightType.toUpperCase();
+    if (l === r) return true;
+    if (l === 'ANY' || r === 'ANY' || l === 'UNKNOWN' || r === 'UNKNOWN' || l === 'NULL' || r === 'NULL') {
+        return true;
+    }
+    if (TypeSystem.isNumeric(l) && TypeSystem.isNumeric(r)) return true;
+    if (TypeSystem.isText(l) && TypeSystem.isText(r)) return true;
+    if (TypeSystem.isBoolean(l) && TypeSystem.isBoolean(r)) return true;
+    return false;
+}
+
+/**
+ * Normalizes either a structured subtree table-info object or a plain Set/Array
+ * of table names into the format expected by `matchesSubtreeTable`.
+ *
+ * @param {Object|Set<string>|Array<string>} tables
+ * @returns {{ qualified: Set<string>, bare: Set<string>, untypedBare: Set<string>, hasSchemas: boolean }}
+ */
+function normalizeTableInfo(tables) {
+    if (tables && tables.bare instanceof Set && tables.qualified instanceof Set) {
+        return tables;
+    }
+    const bare = new Set(Array.from(tables || [], t => String(t).toLowerCase()));
+    return {
+        qualified: new Set(),
+        bare,
+        untypedBare: bare,
+        hasSchemas: false
+    };
+}
+
+/**
+ * Flattens top-level AND conjuncts from a bound condition expression.
+ *
+ * @param {Object|null} expr
+ * @param {Array<Object>} [out=[]]
+ * @returns {Array<Object>}
+ */
+function splitAndConjuncts(expr, out = []) {
+    if (!expr) return out;
+    if (expr.type === 'BoundBinaryExpression' && expr.operator === 'AND') {
+        splitAndConjuncts(expr.left, out);
+        splitAndConjuncts(expr.right, out);
+    } else {
+        out.push(expr);
+    }
+    return out;
+}
 
 /**
  * The Optimizer transforms a LogicalPlan into a PhysicalPlan.
@@ -150,14 +222,127 @@ export class Optimizer {
     }
 
     /**
+     * Extracts equi-join key pairs (`leftExpr = rightExpr` or `rightExpr = leftExpr`)
+     * from a join condition where each side references only its respective subtree
+     * (at least one table column per side). All non-equi conjuncts are returned
+     * combined into `residualCondition`.
+     *
+     * @param {Object|null} condition - Bound join condition expression
+     * @param {Object|Set<string>|Array<string>} leftTables - Left subtree table metadata or table name set
+     * @param {Object|Set<string>|Array<string>} rightTables - Right subtree table metadata or table name set
+     * @returns {{ leftKeys: Array<Object>, rightKeys: Array<Object>, residualCondition: Object|null }}
+     */
+    extractEquiJoinKeys(condition, leftTables, rightTables) {
+        if (!condition) {
+            return { leftKeys: [], rightKeys: [], residualCondition: null };
+        }
+        if (
+            condition.type === 'BoundJoinCondition' ||
+            condition.type === 'USING_CONDITION' ||
+            condition.type === 'NATURAL_CONDITION'
+        ) {
+            return { leftKeys: [], rightKeys: [], residualCondition: condition };
+        }
+
+        const leftInfo = normalizeTableInfo(leftTables);
+        const rightInfo = normalizeTableInfo(rightTables);
+        const conjuncts = splitAndConjuncts(condition);
+        const leftKeys = [];
+        const rightKeys = [];
+        const residuals = [];
+
+        for (const conj of conjuncts) {
+            if (conj.type === 'BoundBinaryExpression' && EQUALITY_OPS.has(conj.operator)) {
+                const lhs = analyzeBoundExpression(conj.left);
+                const rhs = analyzeBoundExpression(conj.right);
+
+                const safe = !lhs.hasSubquery && !lhs.hasOuterRef && !lhs.unpushable &&
+                    !rhs.hasSubquery && !rhs.hasOuterRef && !rhs.unpushable &&
+                    lhs.tableRefs.length > 0 && rhs.tableRefs.length > 0 &&
+                    areHashKeyTypesCompatible(conj.left?.dataType, conj.right?.dataType);
+
+                if (safe) {
+                    const lhsOnlyLeft = lhs.tableRefs.every(
+                        r => matchesSubtreeTable(r, leftInfo) && !matchesSubtreeTable(r, rightInfo)
+                    );
+                    const lhsOnlyRight = lhs.tableRefs.every(
+                        r => matchesSubtreeTable(r, rightInfo) && !matchesSubtreeTable(r, leftInfo)
+                    );
+                    const rhsOnlyLeft = rhs.tableRefs.every(
+                        r => matchesSubtreeTable(r, leftInfo) && !matchesSubtreeTable(r, rightInfo)
+                    );
+                    const rhsOnlyRight = rhs.tableRefs.every(
+                        r => matchesSubtreeTable(r, rightInfo) && !matchesSubtreeTable(r, leftInfo)
+                    );
+
+                    if (lhsOnlyLeft && rhsOnlyRight) {
+                        leftKeys.push(conj.left);
+                        rightKeys.push(conj.right);
+                        continue;
+                    }
+                    if (lhsOnlyRight && rhsOnlyLeft) {
+                        leftKeys.push(conj.right);
+                        rightKeys.push(conj.left);
+                        continue;
+                    }
+                }
+            }
+            residuals.push(conj);
+        }
+
+        return {
+            leftKeys,
+            rightKeys,
+            residualCondition: combineConjuncts(residuals)
+        };
+    }
+
+    /**
+     * Chooses between PhysicalHashJoin and PhysicalNestedLoopJoin using the cost model
+     * when equi-join keys are available, falling back to NestedLoopJoin for non-equi
+     * joins or tiny inputs where hash-table startup overhead exceeds nested-loop cost.
+     *
      * @param {import('../planner/LogicalPlan.js').LogicalJoin} node
      * @param {import('../physical-plan/index.js').PhysicalNode[]} optimizedChildren
-     * @returns {PhysicalNestedLoopJoin}
+     * @returns {PhysicalHashJoin|PhysicalNestedLoopJoin}
      */
     optimizeJoin(node, optimizedChildren) {
+        const [leftChild, rightChild] = optimizedChildren;
+        const normalizedJoinType = (!node.joinType || node.joinType === 'INNER JOIN') ? 'INNER' : node.joinType;
+
+        if (node.condition && normalizedJoinType !== 'CROSS') {
+            const leftInfo = collectSubtreeTableInfo(leftChild);
+            const rightInfo = collectSubtreeTableInfo(rightChild);
+            const { leftKeys, rightKeys, residualCondition } = this.extractEquiJoinKeys(
+                node.condition,
+                leftInfo,
+                rightInfo
+            );
+
+            if (leftKeys.length > 0) {
+                const leftRows = estimateInputRows(leftChild, this.catalog);
+                const rightRows = estimateInputRows(rightChild, this.catalog);
+                const swapBuildSide = normalizedJoinType === 'INNER' && leftRows < rightRows;
+                const nlCost = estimateNLJCost(leftRows, rightRows);
+                const hashCost = estimateHashJoinCost(leftRows, rightRows, swapBuildSide);
+
+                if (hashCost < nlCost) {
+                    return new PhysicalHashJoin(
+                        leftChild,
+                        rightChild,
+                        leftKeys,
+                        rightKeys,
+                        normalizedJoinType,
+                        residualCondition,
+                        swapBuildSide
+                    );
+                }
+            }
+        }
+
         return new PhysicalNestedLoopJoin(
-            optimizedChildren[0],
-            optimizedChildren[1],
+            leftChild,
+            rightChild,
             node.condition,
             node.joinType
         );
