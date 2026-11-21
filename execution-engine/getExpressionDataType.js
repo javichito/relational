@@ -85,6 +85,9 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
     }
 
     if (expression.type === 'BINARY_EXPRESSION') {
+        if (expression.operator === '||' || expression.operator === TOKEN_TYPES.CONCAT) {
+            return 'TEXT';
+        }
         const leftType = getExpressionDataType(expression.left, tableColumns, fromClause, selectExpressions, tables);
         const rightType = getExpressionDataType(expression.right, tableColumns, fromClause, selectExpressions, tables);
 
@@ -181,12 +184,32 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         if (fnName === 'CURRENT_TIMESTAMP' || fnName === 'NOW') return 'TIMESTAMP';
         if (fnName === 'CURRENT_DATE') return 'DATE';
         if (fnName === 'CURRENT_TIME') return 'TIME';
-        if (
-            fnName === 'VERSION' ||
-            fnName === 'PG_GET_USERBYID' ||
-            fnName === 'CURRENT_DATABASE' ||
-            fnName === 'CURRENT_SETTING'
-        ) {
+        if (fnName === 'EXTRACT' || fnName === 'DATE_PART') return 'DOUBLE PRECISION';
+        if (fnName === 'DATE_TRUNC') {
+            const srcType = expression.arguments?.[1]
+                ? getExpressionDataType(expression.arguments[1], tableColumns, fromClause, selectExpressions, tables)
+                : 'TIMESTAMP';
+            return srcType === 'TIMESTAMPTZ' ? 'TIMESTAMPTZ' : 'TIMESTAMP';
+        }
+        if (fnName === 'AGE') return 'INTERVAL';
+        if (['NEXTVAL', 'CURRVAL', 'SETVAL'].includes(fnName)) return 'BIGINT';
+        if (['ROUND', 'CEIL', 'CEILING', 'FLOOR', 'TRUNC', 'TRUNCATE'].includes(fnName)) return 'NUMERIC';
+        if (['POWER', 'POW', 'SQRT', 'RANDOM', 'LN', 'LOG'].includes(fnName)) return 'DOUBLE PRECISION';
+        if (['SIGN', 'POSITION', 'STRPOS', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH'].includes(fnName)) return 'INTEGER';
+        if (fnName === 'GREATEST' || fnName === 'LEAST') {
+            return expression.arguments?.[0]
+                ? getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables)
+                : 'ANY';
+        }
+        if ([
+            'VERSION', 'PG_GET_USERBYID', 'CURRENT_DATABASE', 'CURRENT_SETTING',
+            'CURRENT_SCHEMA', 'CURRENT_SCHEMAS', 'CURRENT_USER', 'SESSION_USER',
+            'PG_GET_SERIAL_SEQUENCE', 'SLEEP', 'PG_SLEEP',
+            'CONCAT', 'CONCAT_WS', 'MD5', 'SUBSTR', 'SUBSTRING',
+            'TRIM', 'BTRIM', 'LTRIM', 'RTRIM', 'REPLACE',
+            'LEFT', 'RIGHT', 'LPAD', 'RPAD', 'REPEAT', 'REVERSE',
+            'SPLIT_PART', 'INITCAP', 'UPPER', 'LOWER'
+        ].includes(fnName)) {
             return 'TEXT';
         }
         return 'INTEGER';
