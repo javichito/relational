@@ -1,4 +1,4 @@
-import { ColumnDescriptor } from './ColumnDescriptor.js';
+import { ColumnDescriptor, formatDefaultExpr } from './ColumnDescriptor.js';
 import { TableDescriptor } from './TableDescriptor.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import {
@@ -312,7 +312,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         i + 1,
                         typmod,
                         Boolean(col.notNull || col.primaryKey),
-                        false,
+                        Boolean(col.hasDefault),
                         false
                     ];
                 }
@@ -436,7 +436,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                             t.name,
                             col.name,
                             i + 1,
-                            null,
+                            col.hasDefault ? formatDefaultExpr(col.defaultExpr) : null,
                             (col.notNull || col.primaryKey) ? 'NO' : 'YES',
                             col.dataType.toLowerCase(),
                             col.maxLength ?? null,

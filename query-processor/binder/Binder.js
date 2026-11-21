@@ -503,11 +503,24 @@ export class Binder {
                 throw new ValidationError(`Too many values (${row.length}) for table ${node.tableName} with ${table.columns.length} columns`, '42601');
             }
 
-            const fullRow = Array.from({ length: table.columns.length }, () => ({ type: 'LITERAL', value: null, dataType: 'NULL' }));
+            // Omitted columns evaluate their column DEFAULT dynamically at execution time (or NULL if no default)
+            const fullRow = table.columns.map((colDef, colIdx) => ({
+                type: 'BoundDefault',
+                columnIndex: colIdx,
+                dataType: colDef.dataType
+            }));
 
             row.forEach((val, i) => {
                 const targetColIndex = columnMap[i].index;
                 const targetColDef = columnMap[i].def;
+                if (val && val.type === 'DEFAULT') {
+                    fullRow[targetColIndex] = {
+                        type: 'BoundDefault',
+                        columnIndex: targetColIndex,
+                        dataType: targetColDef.dataType
+                    };
+                    return;
+                }
                 const boundVal = this.expressionBinder.bindExpression(
                     val, new BindingContext(this.catalog), null, targetColDef.dataType
                 );
@@ -550,6 +563,9 @@ export class Binder {
 
         const updates = node.updates.map(u => {
             const { column } = context.resolveColumn(typeof u.column === 'string' ? u.column : u.column.name);
+            if (u.value && u.value.type === 'DEFAULT') {
+                return { column: column.name, value: { type: 'DEFAULT', dataType: column.dataType } };
+            }
             const value = this.expressionBinder.bindExpression(u.value, context, null, column.dataType);
 
             if (!TypeSystem.isCompatible(column.dataType, value.dataType)) {

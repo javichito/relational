@@ -24,6 +24,7 @@ import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 import { parseLockTimeoutMs } from './LockManager.js';
 import { createEmptyWriteSummary } from './SsiManager.js';
 import { ForeignKeyManager, validateAndResolveForeignKeys } from './ForeignKeyManager.js';
+import { evaluateColumnDefault, validateColumnDefaults } from './DefaultUtils.js';
 
 export { ValidationError, DivisionByZeroError };
 
@@ -946,6 +947,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 throw new ValidationError(`Table ${ast.tableName} already exists`, '42P07');
             }
             const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
+            validateColumnDefaults(columns, catalog, tables, session);
             const uniqueConstraints = ast.uniqueConstraints || [];
             for (const uq of uniqueConstraints) {
                 if (catalog.hasIndex(uq.name, targetSchema)) {
@@ -1076,12 +1078,22 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         let rows;
         if (boundNode && boundNode.type === 'BoundInsert') {
             rows = boundNode.values.map(row =>
-                row.map(expr => evaluateExpression(tables, expr, [], [], [], null, false, session, params))
+                row.map((expr, colIdx) => {
+                    if (expr.type === 'BoundDefault' || expr.type === 'DEFAULT') {
+                        return evaluateColumnDefault(table.columns[colIdx], tables, session);
+                    }
+                    return evaluateExpression(tables, expr, [], [], [], null, false, session, params);
+                })
             );
         } else {
             rows = ast.expressions
                 .filter(exp => exp.type === 'ROW_DEFINITION')
-                .map(exp => exp.expressions.map(columnExpression => evaluateExpression(tables, columnExpression, [], [], [], null, false, session, params)));
+                .map(exp => exp.expressions.map((columnExpression, colIdx) => {
+                    if (columnExpression.type === 'DEFAULT') {
+                        return evaluateColumnDefault(table.columns[colIdx], tables, session);
+                    }
+                    return evaluateExpression(tables, columnExpression, [], [], [], null, false, session, params);
+                }));
         }
 
         rows.forEach(row => {

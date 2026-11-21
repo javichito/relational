@@ -115,17 +115,50 @@ export const getTemporalType = (val) => {
 // ISO 8601 date: YYYY-MM-DD
 const DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-// ISO 8601 time: HH:MM:SS or HH:MM:SS.fraction
-const TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$/;
+// ISO 8601 time: HH:MM:SS or HH:MM:SS.fraction (up to 9 digits from Java Timestamp/Time, normalized to 6)
+const TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
 
-// ISO 8601 timestamp: YYYY-MM-DDTHH:MM:SS or YYYY-MM-DD HH:MM:SS
-const TIMESTAMP_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$/;
+// ISO 8601 timestamp: YYYY-MM-DD[T ]HH:MM:SS[.fraction] with optional timezone suffix (discarded for TIMESTAMP WITHOUT TIME ZONE per PostgreSQL & pgjdbc compatibility)
+const TIMESTAMP_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|z|[+-]\d{2}(?::\d{2})?))?$/;
 
-// ISO 8601 timestamp with timezone: ends with Z or +/-HH:MM
-const TIMESTAMPTZ_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/;
+// ISO 8601 timestamp with timezone: ends with Z or ±HH[:MM] (pgjdbc sends 2-digit offsets like +01)
+const TIMESTAMPTZ_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|z|[+-]\d{2}(?::\d{2})?))$/;
 
 // PostgreSQL-style interval: '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'
 const INTERVAL_PARTS_REGEX = /(-?\d+)\s*(years?|months?|days?|hours?|minutes?|seconds?|mins?|secs?)/gi;
+
+/**
+ * Validates and normalizes a timezone suffix (`Z`, `+HH`, or `+HH:MM`) to ISO 8601 (`Z` or `±HH:MM`).
+ * @param {string} tzStr - Raw timezone suffix
+ * @param {string} typeName - SQL type name for error diagnostics
+ * @param {string} originalStr - Full input string for error diagnostics
+ * @returns {string} Normalized timezone offset
+ */
+function parseTimezoneOffset(tzStr, typeName, originalStr) {
+    if (tzStr === 'Z' || tzStr === 'z') {
+        return 'Z';
+    }
+    const tzMatch = /^([+-])(\d{2})(?::(\d{2}))?$/.exec(tzStr);
+    if (!tzMatch) {
+        throw valueError(`Invalid timezone offset '${tzStr}' in ${typeName} '${originalStr}'.`, '22007');
+    }
+    const tzHour = parseInt(tzMatch[2], 10);
+    const tzMin = tzMatch[3] ? parseInt(tzMatch[3], 10) : 0;
+    if (tzHour > 23 || tzMin > 59) {
+        throw valueError(`Invalid timezone offset '${tzStr}' in ${typeName} '${originalStr}'.`, '22008');
+    }
+    return `${tzMatch[1]}${tzMatch[2]}:${tzMatch[3] ?? '00'}`;
+}
+
+/**
+ * Truncates or zero-pads fractional seconds to 6 microsecond digits.
+ * @param {string} fraction - Raw fractional digits (may be empty)
+ * @returns {string} Empty string if no fraction, otherwise `.ffffff`
+ */
+function normalizeMicrosFraction(fraction) {
+    if (!fraction) return '';
+    return `.${fraction.slice(0, 6).padEnd(6, '0')}`;
+}
 
 /**
  * Creates an error carrying a PostgreSQL SQLSTATE code for value parsing and constraint failures.
@@ -201,7 +234,7 @@ export const parseTime = (str) => {
     const hh = match[1];
     const mm = match[2];
     const ss = match[3];
-    const normalizedFraction = fraction ? `.${fraction.padEnd(6, '0')}` : '';
+    const normalizedFraction = normalizeMicrosFraction(fraction);
     const normalized = `${hh}:${mm}:${ss}${normalizedFraction}`;
 
     return new TimeValue(normalized);
@@ -209,6 +242,8 @@ export const parseTime = (str) => {
 
 /**
  * Parses and validates an ISO 8601 timestamp string.
+ * Accepts optional trailing timezone offsets (e.g. `Z`, `+01`, `+01:00` as sent by pgjdbc)
+ * and discards the offset for `TIMESTAMP WITHOUT TIME ZONE` per PostgreSQL semantics.
  * @param {string} str - Timestamp string.
  * @returns {TimestampValue} Parsed timestamp value.
  * @throws {Error} If the timestamp is invalid.
@@ -225,6 +260,7 @@ export const parseTimestamp = (str) => {
     const minute = parseInt(match[5], 10);
     const second = parseInt(match[6], 10);
     const fraction = match[7] || '';
+    const tzSuffix = match[8] || null;
 
     if (month < 1 || month > 12) {
         throw valueError(`Invalid month ${month} in TIMESTAMP '${str}'.`, '22008');
@@ -243,15 +279,21 @@ export const parseTimestamp = (str) => {
         throw valueError(`Invalid second ${second} in TIMESTAMP '${str}'.`, '22008');
     }
 
+    if (tzSuffix) {
+        // Validate offset bounds even though TIMESTAMP WITHOUT TIME ZONE discards the zone
+        parseTimezoneOffset(tzSuffix, 'TIMESTAMP', str);
+    }
+
     // Normalize to T separator and 6-digit fractional seconds for consistent sorting
-    const normalizedFraction = fraction ? `.${fraction.padEnd(6, '0')}` : '';
+    const normalizedFraction = normalizeMicrosFraction(fraction);
     const normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${normalizedFraction}`;
     return new TimestampValue(normalized);
 };
 
 /**
  * Parses and validates an ISO 8601 timestamp with timezone string.
- * Converts to UTC for storage.
+ * Accepts both full `±HH:MM` and short `±HH` offsets (e.g. `+01` from pgjdbc)
+ * and converts to UTC for storage.
  * @param {string} str - Timestamp with timezone string.
  * @returns {TimestampTZValue} Parsed timestamp value in UTC.
  * @throws {Error} If the timestamp is invalid.
@@ -259,7 +301,7 @@ export const parseTimestamp = (str) => {
 export const parseTimestampTZ = (str) => {
     const match = TIMESTAMPTZ_REGEX.exec(str);
     if (!match) {
-        throw valueError(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM).`, '22007');
+        throw valueError(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH[:MM]).`, '22007');
     }
 
     // Manually validate components to prevent Date constructor silent rollover
@@ -269,6 +311,8 @@ export const parseTimestampTZ = (str) => {
     const hour = parseInt(match[4], 10);
     const minute = parseInt(match[5], 10);
     const second = parseInt(match[6], 10);
+    const fraction = match[7] || '';
+    const normalizedTz = parseTimezoneOffset(match[8], 'TIMESTAMPTZ', str);
 
     if (month < 1 || month > 12) {
         throw valueError(`Invalid month ${month} in TIMESTAMPTZ '${str}'.`, '22008');
@@ -287,14 +331,58 @@ export const parseTimestampTZ = (str) => {
         throw valueError(`Invalid second ${second} in TIMESTAMPTZ '${str}'.`, '22008');
     }
 
-    // Parse to convert to UTC (now safe after validation)
-    const date = new Date(str);
+    const msFraction = fraction ? `.${fraction.slice(0, 3).padEnd(3, '0')}` : '';
+    const isoString = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${msFraction}${normalizedTz}`;
+
+    // Parse to convert to UTC (now safe after validation and offset normalization)
+    const date = new Date(isoString);
     if (isNaN(date.getTime())) {
         throw valueError(`Invalid TIMESTAMPTZ value: '${str}'.`, '22007');
     }
     // Store as UTC in ISO 8601 format
     return new TimestampTZValue(date.toISOString());
 };
+
+/**
+ * Returns the current UTC date as a `DateValue` (`YYYY-MM-DD`).
+ * @param {Date} [now=new Date()] - Reference clock instant
+ * @returns {DateValue}
+ */
+export function getCurrentDate(now = new Date()) {
+    const y = String(now.getUTCFullYear()).padStart(4, '0');
+    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(now.getUTCDate()).padStart(2, '0');
+    return new DateValue(`${y}-${m}-${d}`);
+}
+
+/**
+ * Returns the current UTC time as a `TimeValue` (`HH:MM:SS.ssssss`).
+ * @param {Date} [now=new Date()] - Reference clock instant
+ * @returns {TimeValue}
+ */
+export function getCurrentTime(now = new Date()) {
+    const hh = String(now.getUTCHours()).padStart(2, '0');
+    const mm = String(now.getUTCMinutes()).padStart(2, '0');
+    const ss = String(now.getUTCSeconds()).padStart(2, '0');
+    const ms = String(now.getUTCMilliseconds()).padStart(3, '0');
+    return new TimeValue(`${hh}:${mm}:${ss}.${ms}000`);
+}
+
+/**
+ * Returns the current UTC timestamp as a `TimestampValue` (`YYYY-MM-DDTHH:MM:SS.ssssss`).
+ * @param {Date} [now=new Date()] - Reference clock instant
+ * @returns {TimestampValue}
+ */
+export function getCurrentTimestamp(now = new Date()) {
+    const y = String(now.getUTCFullYear()).padStart(4, '0');
+    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(now.getUTCDate()).padStart(2, '0');
+    const hh = String(now.getUTCHours()).padStart(2, '0');
+    const mm = String(now.getUTCMinutes()).padStart(2, '0');
+    const ss = String(now.getUTCSeconds()).padStart(2, '0');
+    const ms = String(now.getUTCMilliseconds()).padStart(3, '0');
+    return new TimestampValue(`${y}-${m}-${d}T${hh}:${mm}:${ss}.${ms}000`);
+}
 
 /**
  * Parses a PostgreSQL-style interval string.
@@ -567,10 +655,24 @@ export const compareValues = (a, b) => {
         if (a > b) return 1;
         return 0;
     }
-    // Handle temporal type comparisons (string-based ISO 8601 sorts correctly)
+    // Handle temporal type comparisons (normalize optional fractional precision and Z suffix)
     if (isTemporal(a) && isTemporal(b)) {
-        const strA = a.toString();
-        const strB = b.toString();
+        const normalizeTemporalForCompare = (val) => {
+            const s = val.toString();
+            if (isTimestamp(val) || isTimestampTZ(val)) {
+                const stripped = s.endsWith('Z') ? s.slice(0, -1) : s;
+                const dotIdx = stripped.indexOf('.');
+                if (dotIdx === -1) return `${stripped}.000000`;
+                const frac = stripped.slice(dotIdx + 1).slice(0, 6).padEnd(6, '0');
+                return `${stripped.slice(0, dotIdx)}.${frac}`;
+            }
+            if (isTime(val)) {
+                return s.includes('.') ? s : `${s}.000000`;
+            }
+            return s;
+        };
+        const strA = normalizeTemporalForCompare(a);
+        const strB = normalizeTemporalForCompare(b);
         if (strA < strB) return -1;
         if (strA > strB) return 1;
         return 0;
@@ -784,6 +886,8 @@ export function validateAndCastValue(value, colDef) {
             return null;
         } else if (isTimestamp(value)) {
             return value;
+        } else if (isTimestampTZ(value)) {
+            return parseTimestamp(value.value);
         } else if (valueType === 'STRING') {
             return parseTimestamp(value);
         } else {
@@ -794,6 +898,8 @@ export function validateAndCastValue(value, colDef) {
             return null;
         } else if (isTimestampTZ(value)) {
             return value;
+        } else if (isTimestamp(value)) {
+            return parseTimestampTZ(`${value.value}Z`);
         } else if (valueType === 'STRING') {
             return parseTimestampTZ(value);
         } else {

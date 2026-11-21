@@ -9,6 +9,7 @@ import * as TypeSystem from '../query-processor/binder/TypeSystem.js';
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
 import { toStorageRow } from './ValueUtils.js';
+import { evaluateColumnDefault } from './DefaultUtils.js';
 
 /**
  * Checks whether two SQL data types are compatible as child and parent columns in a FOREIGN KEY.
@@ -705,7 +706,13 @@ export class ForeignKeyManager {
                         readTs
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
-                    const newChildValues = fk.columns.map(() => null);
+                    const newChildValues = fk.columns.map(colName => {
+                        if (action === 'SET DEFAULT') {
+                            const colDef = childTable.columns.find(c => c.name === colName);
+                            return evaluateColumnDefault(colDef, catalog.tables);
+                        }
+                        return null;
+                    });
                     // eslint-disable-next-line no-await-in-loop
                     await this._updateReferencingChildRows({
                         childTable,
@@ -834,7 +841,13 @@ export class ForeignKeyManager {
                         readTs
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
-                    const nullValues = fk.columns.map(() => null);
+                    const nullValues = fk.columns.map(colName => {
+                        if (action === 'SET DEFAULT') {
+                            const colDef = childTable.columns.find(c => c.name === colName);
+                            return evaluateColumnDefault(colDef, catalog.tables);
+                        }
+                        return null;
+                    });
                     // eslint-disable-next-line no-await-in-loop
                     await this._updateReferencingChildRows({
                         childTable,

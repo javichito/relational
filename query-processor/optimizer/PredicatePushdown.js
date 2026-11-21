@@ -1,4 +1,4 @@
-import { LogicalFilter } from '../planner/LogicalPlan.js';
+import { LogicalFilter, LogicalJoin } from '../planner/LogicalPlan.js';
 
 const SCAN_NODE_TYPES = new Set([
     'LogicalScan',
@@ -296,9 +296,66 @@ export function analyzeBoundExpression(expr) {
     };
 }
 
+const EQUALITY_OPERATORS = new Set(['=', 'EQUAL']);
+const FLATTENABLE_JOIN_TYPES = new Set(['CROSS', 'INNER', 'INNER JOIN']);
+const NON_FLATTENABLE_COND_TYPES = new Set(['BoundJoinCondition', 'USING_CONDITION', 'NATURAL_CONDITION']);
+
+/**
+ * Checks whether a bound predicate is a top-level equality comparison (`=`).
+ * @param {Object} expr - Bound expression node
+ * @returns {boolean}
+ */
+function isEqualityPredicate(expr) {
+    return Boolean(
+        expr &&
+        expr.type === 'BoundBinaryExpression' &&
+        EQUALITY_OPERATORS.has(expr.operator)
+    );
+}
+
+/**
+ * Checks whether a single-table equality predicate directly constrains a leaf scan's
+ * primary key column (allowing O(1) PhysicalPkScan anchor selection).
+ * @param {Object} expr - Single-table bound predicate
+ * @param {Object} leafNode - Leaf logical node
+ * @returns {boolean}
+ */
+function isPrimaryKeyEquality(expr, leafNode) {
+    if (!isEqualityPredicate(expr)) return false;
+    const pkCol = leafNode?.tableDescriptor?.primaryKey;
+    if (!pkCol) return false;
+    const pkLower = pkCol.toLowerCase();
+    const isPkCol = (n) => n?.type === 'BoundColumn' && n.column?.toLowerCase() === pkLower;
+    const isConst = (n) => n?.type === 'BoundLiteral' || n?.type === 'BoundParameter';
+    return (isPkCol(expr.left) && isConst(expr.right)) || (isConst(expr.left) && isPkCol(expr.right));
+}
+
+/**
+ * Scores a leaf relation's selectivity as a join-ordering anchor based on its
+ * pushed single-table predicates: PK equality (3) > column equality (2) > other filter (1) > unfiltered (0).
+ * @param {Object} leafNode - Leaf logical node
+ * @param {Array<Object>} singlePreds - Single-table predicates targeting this leaf
+ * @returns {number}
+ */
+function computeLeafAnchorScore(leafNode, singlePreds) {
+    let score = leafNode?.type === 'LogicalFilter' ? 1 : 0;
+    for (const pred of singlePreds) {
+        if (isPrimaryKeyEquality(pred, leafNode)) {
+            return 3;
+        }
+        if (isEqualityPredicate(pred)) {
+            score = Math.max(score, 2);
+        } else {
+            score = Math.max(score, 1);
+        }
+    }
+    return score;
+}
+
 /**
  * Logical optimization pass that pushes filter predicates as close to base scans
- * as possible and promotes cross-join WHERE join predicates into INNER joins.
+ * as possible, promotes cross-join WHERE join predicates into INNER joins, and
+ * applies connected greedy join ordering to multi-way CROSS/INNER join chains.
  */
 export class PredicatePushdown {
     /**
@@ -368,6 +425,11 @@ export class PredicatePushdown {
         if (!node) return new LogicalFilter(node, combineConjuncts(predicates));
 
         if (node.type === 'LogicalJoin') {
+            const flattened = this._flattenInnerCrossJoinTree(node);
+            if (flattened && flattened.leaves.length >= 3) {
+                return this._reorderMultiWayJoin(flattened.leaves, [...predicates, ...flattened.joinPreds]);
+            }
+
             const leftInfo = collectSubtreeTableInfo(node.children[0]);
             const rightInfo = collectSubtreeTableInfo(node.children[1]);
 
@@ -454,6 +516,220 @@ export class PredicatePushdown {
         }
 
         return new LogicalFilter(node, combineConjuncts(predicates));
+    }
+
+    /**
+     * Checks whether a LogicalJoin node can participate in flat CROSS/INNER join reordering
+     * without altering outer-join NULL semantics or USING/NATURAL column binding.
+     * @param {Object} node - Logical node
+     * @returns {boolean}
+     */
+    _isFlattenableJoin(node) {
+        if (!node || node.type !== 'LogicalJoin') return false;
+        const joinType = node.joinType ? node.joinType.toUpperCase() : 'INNER';
+        if (!FLATTENABLE_JOIN_TYPES.has(joinType)) return false;
+        if (node.condition && NON_FLATTENABLE_COND_TYPES.has(node.condition.type)) return false;
+        return true;
+    }
+
+    /**
+     * Flattens a contiguous tree of CROSS and INNER joins into an ordered list of atomic
+     * leaf subtrees (scans, filtered scans, or outer-join subtrees) and collected AND conjuncts.
+     * @param {import('../planner/LogicalPlan.js').LogicalNode} node - Root join node
+     * @returns {{ leaves: Array<Object>, joinPreds: Array<Object> }|null}
+     */
+    _flattenInnerCrossJoinTree(node) {
+        if (!this._isFlattenableJoin(node)) return null;
+
+        const leaves = [];
+        const joinPreds = [];
+
+        const walk = (cur) => {
+            if (this._isFlattenableJoin(cur)) {
+                if (cur.condition) {
+                    joinPreds.push(...this._splitConjunctivePredicates(cur.condition));
+                }
+                walk(cur.children[0]);
+                walk(cur.children[1]);
+                return;
+            }
+            if (cur.type === 'LogicalFilter' && this._isFlattenableJoin(cur.children[0])) {
+                joinPreds.push(...this._splitConjunctivePredicates(cur.condition));
+                walk(cur.children[0]);
+                return;
+            }
+            leaves.push(cur);
+        };
+
+        walk(node);
+        return { leaves, joinPreds };
+    }
+
+    /**
+     * Reorders a multi-way (>= 3 tables) CROSS/INNER join chain using connected greedy
+     * join ordering to prevent exponential Cartesian products on disconnected FROM orderings
+     * (e.g., 4-to-64-table comma joins). Anchors on the most selectively filtered table and
+     * repeatedly attaches a remaining leaf connected via join predicates to the already-joined
+     * set, promoting CROSS joins to INNER joins whenever predicates attach.
+     *
+     * @param {Array<import('../planner/LogicalPlan.js').LogicalNode>} leaves - Atomic join leaves
+     * @param {Array<Object>} allPredicates - Combined WHERE and INNER join conjuncts
+     * @returns {import('../planner/LogicalPlan.js').LogicalNode}
+     */
+    _reorderMultiWayJoin(leaves, allPredicates) {
+        const leafCount = leaves.length;
+        const leafInfos = leaves.map(leaf => collectSubtreeTableInfo(leaf));
+        const leafSinglePreds = Array.from({ length: leafCount }, () => []);
+        const multiLeafPreds = [];
+        const leafToMultiPreds = Array.from({ length: leafCount }, () => []);
+        const abovePreds = [];
+
+        for (const condition of allPredicates) {
+            const { tableRefs, hasSubquery, hasOuterRef, unpushable } = this._analyzeCondition(condition);
+
+            if (hasSubquery || hasOuterRef || unpushable || tableRefs.length === 0) {
+                abovePreds.push(condition);
+                continue;
+            }
+
+            const matchedLeafIndices = new Set();
+            let allRefsCovered = true;
+            for (const ref of tableRefs) {
+                let refMatched = false;
+                for (let j = 0; j < leafCount; j++) {
+                    if (matchesSubtreeTable(ref, leafInfos[j])) {
+                        matchedLeafIndices.add(j);
+                        refMatched = true;
+                    }
+                }
+                if (!refMatched) {
+                    allRefsCovered = false;
+                    break;
+                }
+            }
+
+            if (!allRefsCovered || matchedLeafIndices.size === 0) {
+                abovePreds.push(condition);
+                continue;
+            }
+
+            if (matchedLeafIndices.size === 1) {
+                const [onlyLeaf] = matchedLeafIndices;
+                leafSinglePreds[onlyLeaf].push(condition);
+            } else {
+                const predIdx = multiLeafPreds.length;
+                multiLeafPreds.push({
+                    expr: condition,
+                    leafSet: matchedLeafIndices,
+                    isEquality: isEqualityPredicate(condition)
+                });
+                for (const leafIdx of matchedLeafIndices) {
+                    leafToMultiPreds[leafIdx].push(predIdx);
+                }
+            }
+        }
+
+        const anchorScores = leaves.map((leaf, idx) => computeLeafAnchorScore(leaf, leafSinglePreds[idx]));
+        const preparedLeaves = leaves.map((leaf, idx) =>
+            leafSinglePreds[idx].length > 0
+                ? this._pushPredicatesDown(leafSinglePreds[idx], leaf)
+                : leaf
+        );
+
+        // Pick starting anchor: highest filter selectivity score, breaking ties by original FROM order
+        let anchorIdx = 0;
+        for (let i = 1; i < leafCount; i++) {
+            if (anchorScores[i] > anchorScores[anchorIdx]) {
+                anchorIdx = i;
+            }
+        }
+
+        const joinedLeaves = new Set([anchorIdx]);
+        const remaining = new Set();
+        for (let i = 0; i < leafCount; i++) {
+            if (i !== anchorIdx) remaining.add(i);
+        }
+
+        const usedMultiPreds = new Set();
+        let currentPlan = preparedLeaves[anchorIdx];
+
+        while (remaining.size > 0) {
+            let bestIdx = -1;
+            let bestTier = -1;
+            let bestAnchor = -1;
+            let bestEquiCount = -1;
+            let bestBoundCount = -1;
+            let bestBoundPreds = [];
+
+            for (const candidate of remaining) {
+                const newlyBound = [];
+                let equiCount = 0;
+
+                for (const predIdx of leafToMultiPreds[candidate]) {
+                    if (usedMultiPreds.has(predIdx)) continue;
+                    const pred = multiLeafPreds[predIdx];
+                    let allBound = true;
+                    for (const neededLeaf of pred.leafSet) {
+                        if (neededLeaf !== candidate && !joinedLeaves.has(neededLeaf)) {
+                            allBound = false;
+                            break;
+                        }
+                    }
+                    if (allBound) {
+                        newlyBound.push(predIdx);
+                        if (pred.isEquality) equiCount++;
+                    }
+                }
+
+                const boundCount = newlyBound.length;
+                // Prefer equi-join connected > non-equi connected > disconnected CROSS fallback
+                const tier = equiCount > 0 ? 2 : (boundCount > 0 ? 1 : 0);
+                const candAnchor = anchorScores[candidate];
+
+                const isBetter =
+                    bestIdx === -1 ||
+                    tier > bestTier ||
+                    (tier === bestTier && candAnchor > bestAnchor) ||
+                    (tier === bestTier && candAnchor === bestAnchor && equiCount > bestEquiCount) ||
+                    (tier === bestTier && candAnchor === bestAnchor && equiCount === bestEquiCount && boundCount > bestBoundCount) ||
+                    (tier === bestTier && candAnchor === bestAnchor && equiCount === bestEquiCount && boundCount === bestBoundCount && candidate < bestIdx);
+
+                if (isBetter) {
+                    bestIdx = candidate;
+                    bestTier = tier;
+                    bestAnchor = candAnchor;
+                    bestEquiCount = equiCount;
+                    bestBoundCount = boundCount;
+                    bestBoundPreds = newlyBound;
+                }
+            }
+
+            for (const predIdx of bestBoundPreds) {
+                usedMultiPreds.add(predIdx);
+            }
+
+            if (bestBoundPreds.length > 0) {
+                const joinCond = combineConjuncts(bestBoundPreds.map(i => multiLeafPreds[i].expr));
+                currentPlan = new LogicalJoin(currentPlan, preparedLeaves[bestIdx], 'INNER', joinCond);
+            } else {
+                currentPlan = new LogicalJoin(currentPlan, preparedLeaves[bestIdx], 'CROSS', null);
+            }
+
+            joinedLeaves.add(bestIdx);
+            remaining.delete(bestIdx);
+        }
+
+        const leftoverPreds = [...abovePreds];
+        for (let i = 0; i < multiLeafPreds.length; i++) {
+            if (!usedMultiPreds.has(i)) {
+                leftoverPreds.push(multiLeafPreds[i].expr);
+            }
+        }
+
+        if (leftoverPreds.length > 0) {
+            return new LogicalFilter(currentPlan, combineConjuncts(leftoverPreds));
+        }
+        return currentPlan;
     }
 
     _mergeAdjacentFilters(node) {

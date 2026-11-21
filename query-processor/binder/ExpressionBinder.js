@@ -260,7 +260,7 @@ export class ExpressionBinder {
             } else if (TypeSystem.isText(left.dataType) && TypeSystem.isText(right.dataType)) {
                 dataType = 'BOOLEAN';
             } else if (TypeSystem.isTemporal(left.dataType) && TypeSystem.isTemporal(right.dataType)) {
-                if (left.dataType !== right.dataType) {
+                if (!TypeSystem.isComparableTemporalPair(left.dataType, right.dataType)) {
                     throw new ValidationError(`Cannot compare ${left.dataType} with ${right.dataType}`, '42804');
                 }
                 dataType = 'BOOLEAN';
@@ -338,6 +338,11 @@ export class ExpressionBinder {
 
         const dataType = TypeSystem.inferFunctionReturnType(funcName, argTypes);
         const isAgg = ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(funcName);
+        const distinct = Boolean(expr.distinct);
+
+        if (distinct && !isAgg) {
+            throw new ValidationError(`DISTINCT specified, but ${expr.functionName} is not an aggregate function`, '42809');
+        }
 
         if (isAgg) {
             if (args.some(arg => this.hasAggregates(arg))) {
@@ -346,6 +351,10 @@ export class ExpressionBinder {
 
             if (args.length !== 1) {
                 throw new ValidationError(`${funcName} takes exactly one argument`, '42883');
+            }
+
+            if (distinct && args[0].type === 'BoundStar') {
+                throw new ValidationError(`DISTINCT cannot be used with * in ${funcName}`, '42601');
             }
 
             if (funcName !== 'COUNT' && args[0].type === 'BoundStar') {
@@ -358,6 +367,12 @@ export class ExpressionBinder {
                 if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && !TypeSystem.isNumeric(argType)) {
                     throw new ValidationError(`Function ${funcName} requires numeric argument, got ${argType}`, '42883');
                 }
+            }
+        }
+
+        if (['CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME', 'NOW'].includes(funcName)) {
+            if (args.length > 0) {
+                throw new ValidationError(`${funcName} takes no arguments`, '42883');
             }
         }
 
@@ -390,7 +405,8 @@ export class ExpressionBinder {
             name: expr.functionName,
             args,
             dataType,
-            isAggregate: isAgg
+            isAggregate: isAgg,
+            ...(distinct && { distinct: true })
         };
     }
 
@@ -420,7 +436,7 @@ export class ExpressionBinder {
                 const other = concreteTypes[i];
                 const bothNumeric = TypeSystem.isNumeric(first) && TypeSystem.isNumeric(other);
                 const bothText = TypeSystem.isText(first) && TypeSystem.isText(other);
-                const bothTemporal = TypeSystem.isTemporal(first) && TypeSystem.isTemporal(other) && first === other;
+                const bothTemporal = TypeSystem.isComparableTemporalPair(first, other);
                 const sameType = first === other;
                 if (!bothNumeric && !bothText && !bothTemporal && !sameType) {
                     throw new ValidationError(`Invalid operand types for BETWEEN: ${first} and ${other}`, '42804');
@@ -842,6 +858,7 @@ export class ExpressionBinder {
         }
         if (a.type === 'BoundFunction') {
             return a.name?.toUpperCase() === b.name?.toUpperCase() &&
+                Boolean(a.distinct) === Boolean(b.distinct) &&
                 a.args.length === b.args.length &&
                 a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
         }

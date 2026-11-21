@@ -1,5 +1,6 @@
 import { TOKEN_TYPES } from "./token.js";
 import { MAX_STRING_LENGTH } from "../utils/constants.js";
+import ValidationError from "../execution-engine/errors/ValidationError.js";
 
 export default class Parser {
     constructor(lexer) {
@@ -346,13 +347,39 @@ export default class Parser {
         };
     }
 
+    /**
+     * Parses a single FROM item (table reference and any chained explicit JOINs).
+     * Explicit JOINs bind tighter than comma-separated implicit CROSS JOINs per SQL grammar.
+     * @returns {Object} TABLE_REFERENCE or JOIN_CLAUSE AST node.
+     */
+    parseFromItem() {
+        let item = this.parseFromTable();
+
+        while (
+            this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+            ['INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'JOIN'].includes(this.currentToken.value)
+        ) {
+            item = this.parseJoinClause(item);
+        }
+
+        return item;
+    }
+
     parseFromClause() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT FROM
 
-        let from = this.parseFromTable();
+        let from = this.parseFromItem();
 
-        while (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'JOIN'].includes(this.currentToken.value)) {
-            from = this.parseJoinClause(from);
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            const right = this.parseFromItem();
+            from = {
+                type: 'JOIN_CLAUSE',
+                joinType: 'CROSS',
+                left: from,
+                right,
+                condition: null
+            };
         }
 
         return {
@@ -374,6 +401,9 @@ export default class Parser {
             }
         }
 
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'JOIN') {
+            throw new Error(`Parser error: Expected JOIN after ${joinType}, got ${this.currentToken.value}`);
+        }
         this.eat(TOKEN_TYPES.KEYWORD); // EAT JOIN
 
         const right = this.parseFromTable();
@@ -808,12 +838,30 @@ export default class Parser {
     parseFactor() {
         const token = this.currentToken;
 
-        if (token.type === TOKEN_TYPES.MINUS) {
-            this.eat(TOKEN_TYPES.MINUS);
+        if (token.type === TOKEN_TYPES.MINUS || token.type === TOKEN_TYPES.PLUS) {
+            this.eat(token.type);
             return {
                 type: 'UNARY_EXPRESSION',
                 operator: token.type,
                 right: this.parseFactor()
+            };
+        }
+
+        // SQL standard niladic temporal expressions: CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_TIME (with optional empty ())
+        if (
+            token.type === TOKEN_TYPES.KEYWORD &&
+            ['CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME'].includes(token.value)
+        ) {
+            const fnName = token.value;
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            }
+            return {
+                type: 'FUNCTION_CALL',
+                functionName: fnName,
+                arguments: []
             };
         }
 
@@ -1006,13 +1054,31 @@ export default class Parser {
         }
     }
 
-    // Modify parseFunctionCall to accept the function name
     parseFunctionCall(functionName) {
         // functionName is already consumed
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
         const args = [];
+        let distinct = false;
         if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) { // Handle no arguments
-            if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DISTINCT') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                distinct = true;
+                if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
+                    const err = new Error(`Parser error: DISTINCT cannot be used with * in ${functionName}(DISTINCT *)`);
+                    err.sqlState = '42601';
+                    throw err;
+                }
+                if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                    const err = new Error(`Parser error: Expected expression after DISTINCT in ${functionName}`);
+                    err.sqlState = '42601';
+                    throw err;
+                }
+                args.push(this.parseExpression());
+                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    args.push(this.parseExpression());
+                }
+            } else if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
                 this.eat(TOKEN_TYPES.ASTERISK);
                 args.push({ type: 'ASTERISK', value: '*' });
             } else {
@@ -1028,7 +1094,8 @@ export default class Parser {
         return {
             type: 'FUNCTION_CALL',
             functionName,
-            arguments: args
+            arguments: args,
+            ...(distinct && { distinct: true })
         };
     }
 
@@ -1452,6 +1519,30 @@ export default class Parser {
         return colNames;
     }
 
+    /**
+     * Parses the scalar expression following a column `DEFAULT` clause without consuming
+     * trailing column constraints (`NOT NULL`, `NULL`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES`, `CONSTRAINT`).
+     * @returns {Object} Expression AST node
+     */
+    parseDefaultExpression() {
+        const tok = this.currentToken;
+        const disallowedKeywords = new Set([
+            'NOT', 'PRIMARY', 'UNIQUE', 'REFERENCES', 'CONSTRAINT', 'DEFAULT', 'FOREIGN'
+        ]);
+        if (
+            tok.type === TOKEN_TYPES.COMMA ||
+            tok.type === TOKEN_TYPES.PARENTHESIS_CLOSE ||
+            tok.type === TOKEN_TYPES.SEMICOLON ||
+            tok.type === TOKEN_TYPES.EOF ||
+            (tok.type === TOKEN_TYPES.KEYWORD && disallowedKeywords.has(tok.value))
+        ) {
+            const err = new Error(`Parser error: Expected default expression after DEFAULT, got ${tok.value ?? tok.type}`);
+            err.sqlState = '42601';
+            throw err;
+        }
+        return this.parseAdditive();
+    }
+
     parseCreateTableStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
         const { schemaName, tableName } = this.parseQualifiedTableName();
@@ -1474,7 +1565,10 @@ export default class Parser {
 
             let isPrimaryKey = false;
             let isNotNull = false;
+            let isExplicitNull = false;
             let isUnique = false;
+            let hasDefault = false;
+            let defaultExpr = null;
 
             while (this.currentToken.type === TOKEN_TYPES.KEYWORD || this.currentToken.type === TOKEN_TYPES.NULL) {
                 let constraintName = null;
@@ -1493,9 +1587,28 @@ export default class Parser {
                     if (isNotNull) {
                         throw new Error('Parser error: Duplicate NOT NULL constraint');
                     }
+                    if (isExplicitNull) {
+                        throw new ValidationError(`Conflicting NULL/NOT NULL declarations for column "${colName}"`, '42601');
+                    }
                     isNotNull = true;
                 } else if (this.currentToken.type === TOKEN_TYPES.NULL) {
                     this.eat(TOKEN_TYPES.NULL); // NULL (explicitly nullable)
+                    if (isNotNull) {
+                        throw new ValidationError(`Conflicting NULL/NOT NULL declarations for column "${colName}"`, '42601');
+                    }
+                    isExplicitNull = true;
+                } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+                    if (constraintName !== null) {
+                        const err = new Error(`Parser error: CONSTRAINT name "${constraintName}" cannot be used with DEFAULT`);
+                        err.sqlState = '42601';
+                        throw err;
+                    }
+                    if (hasDefault) {
+                        throw new ValidationError(`Multiple default values specified for column "${colName}"`, '42601');
+                    }
+                    this.eat(TOKEN_TYPES.KEYWORD); // DEFAULT
+                    defaultExpr = this.parseDefaultExpression();
+                    hasDefault = true;
                 } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
                     this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
                     if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
@@ -1561,7 +1674,8 @@ export default class Parser {
                 ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
                 ...(isPrimaryKey && { primaryKey: true }),
                 ...(isNotNull && { notNull: true }),
-                ...(isUnique && { unique: true })
+                ...(isUnique && { unique: true }),
+                ...(hasDefault && { hasDefault: true, defaultExpr })
             });
         };
 
@@ -1889,6 +2003,28 @@ export default class Parser {
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
         }
 
+        if (!columns && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT DEFAULT
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'VALUES') {
+                throw new Error(`Parser error: Expected 'VALUES' after 'DEFAULT', got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT VALUES
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'INSERT_INTO_EXPRESSION',
+                columns: null,
+                expressions: [{ type: 'ROW_DEFINITION', expressions: [] }],
+                defaultValues: true,
+                schemaName,
+                tableName
+            };
+        }
+
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'VALUES') {
+            throw new Error(`Parser error: Expected 'VALUES', got ${this.currentToken.value}`);
+        }
         this.eat(TOKEN_TYPES.KEYWORD);// EAT VALUES
 
         const expressions = [this.parseInsertIntoRowDefinition()];
@@ -1911,14 +2047,26 @@ export default class Parser {
         };
     }
 
-    // (1, '2', 4/2, ?)
+    /**
+     * Parses a single value item inside `INSERT ... VALUES (...)`, allowing the `DEFAULT` keyword.
+     * @returns {Object} Expression AST node or `{ type: 'DEFAULT' }`.
+     */
+    _parseInsertValue() {
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return { type: 'DEFAULT' };
+        }
+        return this.parseExpression();
+    }
+
+    // (1, '2', 4/2, DEFAULT, ?)
     parseInsertIntoRowDefinition() {
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-        const rowExpressions = [this.parseExpression()];
+        const rowExpressions = [this._parseInsertValue()];
 
         while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
-            rowExpressions.push(this.parseExpression());
+            rowExpressions.push(this._parseInsertValue());
         }
 
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);

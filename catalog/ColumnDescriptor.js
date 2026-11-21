@@ -1,4 +1,114 @@
 /**
+ * Converts an expression AST node into a JSON-safe structure, preserving BigInt literals
+ * using `{ __bigint: "..." }` tags so `MANIFEST` serialization never throws.
+ * @param {*} node - AST node, array, or primitive value
+ * @returns {*} JSON-safe representation
+ */
+export function serializeDefaultExpr(node) {
+    if (node === null || node === undefined) return node;
+    if (typeof node === 'bigint') {
+        return { __bigint: node.toString() };
+    }
+    if (Array.isArray(node)) {
+        return node.map(serializeDefaultExpr);
+    }
+    if (typeof node === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(node)) {
+            out[k] = serializeDefaultExpr(v);
+        }
+        return out;
+    }
+    return node;
+}
+
+/**
+ * Restores a JSON-serialized expression AST node back to runtime form, reviving
+ * `{ __bigint: "..." }` tags back into native `BigInt` values.
+ * @param {*} node - Serialized AST node, array, or primitive value
+ * @returns {*} Runtime AST representation
+ */
+export function deserializeDefaultExpr(node) {
+    if (node === null || node === undefined) return node;
+    if (Array.isArray(node)) {
+        return node.map(deserializeDefaultExpr);
+    }
+    if (typeof node === 'object') {
+        if (Object.keys(node).length === 1 && Object.hasOwn(node, '__bigint')) {
+            return BigInt(node.__bigint);
+        }
+        const out = {};
+        for (const [k, v] of Object.entries(node)) {
+            out[k] = deserializeDefaultExpr(v);
+        }
+        return out;
+    }
+    return node;
+}
+
+const BINARY_OP_SYMBOLS = {
+    PLUS: '+',
+    MINUS: '-',
+    ASTERISK: '*',
+    SLASH: '/',
+    EQUAL: '=',
+    NOT_EQUAL: '<>',
+    LESS_THAN: '<',
+    LESS_THAN_OR_EQUAL: '<=',
+    MORE_THAN: '>',
+    GREATER_THAN_OR_EQUAL: '>='
+};
+
+/**
+ * Formats a column `DEFAULT` AST expression as a readable SQL string for
+ * `information_schema.columns.column_default`.
+ * @param {Object|null|undefined} expr - Default expression AST node
+ * @returns {string|null} SQL representation or null if absent
+ */
+export function formatDefaultExpr(expr) {
+    if (!expr) return null;
+    switch (expr.type) {
+        case 'LITERAL':
+            if (expr.value === null || expr.value === undefined) return 'NULL';
+            if (typeof expr.value === 'string' && expr.dataType !== 'NUMERIC' && expr.dataType !== 'DECIMAL') {
+                return `'${expr.value.replace(/'/g, "''")}'`;
+            }
+            if (typeof expr.value === 'boolean') return expr.value ? 'true' : 'false';
+            return String(expr.value);
+        case 'TYPED_LITERAL':
+            return `${expr.dataType} '${String(expr.value).replace(/'/g, "''")}'`;
+        case 'FUNCTION_CALL': {
+            const upper = expr.functionName.toUpperCase();
+            const args = expr.arguments || [];
+            if (['CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME'].includes(upper) && args.length === 0) {
+                return upper;
+            }
+            return `${expr.functionName.toLowerCase()}(${args.map(formatDefaultExpr).join(', ')})`;
+        }
+        case 'UNARY_EXPRESSION': {
+            const inner = formatDefaultExpr(expr.right);
+            if (expr.operator === 'MINUS' || expr.operator === '-') return `-${inner}`;
+            if (expr.operator === 'PLUS' || expr.operator === '+') return `+${inner}`;
+            return `${expr.operator} ${inner}`;
+        }
+        case 'BINARY_EXPRESSION': {
+            const sym = BINARY_OP_SYMBOLS[expr.operator] || expr.operator;
+            return `(${formatDefaultExpr(expr.left)} ${sym} ${formatDefaultExpr(expr.right)})`;
+        }
+        case 'CAST_EXPRESSION': {
+            const target = expr.targetType?.dataType ? expr.targetType.dataType.toLowerCase() : 'text';
+            return `${formatDefaultExpr(expr.expression)}::${target}`;
+        }
+        case 'COALESCE_EXPRESSION':
+            return `COALESCE(${(expr.arguments || []).map(formatDefaultExpr).join(', ')})`;
+        case 'NULLIF_EXPRESSION':
+            return `NULLIF(${formatDefaultExpr(expr.left)}, ${formatDefaultExpr(expr.right)})`;
+        default:
+            return String(expr.value ?? '');
+    }
+}
+
+/**
  * ColumnDescriptor - Encapsulates column metadata.
  * 
  * Immutable value object representing a column's schema definition.
@@ -11,6 +121,9 @@ export class ColumnDescriptor {
      * @param {boolean} [def.notNull=false] - NOT NULL constraint
      * @param {boolean} [def.primaryKey=false] - Is primary key column
      * @param {number} [def.maxLength] - Max length for VARCHAR/CHAR
+     * @param {Object|null} [def.defaultExpr=null] - Structured AST node for column DEFAULT expression
+     * @param {boolean} [def.hasDefault] - Whether the column defines an explicit DEFAULT expression
+     * @param {*} [def.default] - Optional legacy literal default value
      */
     constructor(def) {
         this.name = def.name;
@@ -18,19 +131,54 @@ export class ColumnDescriptor {
         this.notNull = def.notNull ?? false;
         this.primaryKey = def.primaryKey ?? false;
         this.maxLength = def.maxLength ?? null;
+
+        let defaultExpr = def.defaultExpr !== undefined && def.defaultExpr !== null
+            ? deserializeDefaultExpr(def.defaultExpr)
+            : null;
+        let hasDefault = def.hasDefault ?? (defaultExpr !== null);
+
+        if (!defaultExpr && def.default !== undefined) {
+            const raw = def.default;
+            let litType = 'NUMBER';
+            if (raw === null) litType = 'NULL';
+            else if (typeof raw === 'boolean') litType = 'BOOLEAN';
+            else if (typeof raw === 'string') litType = 'STRING';
+            defaultExpr = { type: 'LITERAL', value: raw, dataType: litType };
+            hasDefault = true;
+        }
+
+        this.defaultExpr = defaultExpr;
+        this.hasDefault = Boolean(hasDefault);
+        if (defaultExpr && defaultExpr.type === 'LITERAL') {
+            this.default = defaultExpr.value;
+        }
+
         Object.freeze(this);
     }
 
+    /**
+     * Serialize this column descriptor for MANIFEST persistence.
+     * @returns {Object}
+     */
     toJSON() {
         return {
             name: this.name,
             dataType: this.dataType,
             notNull: this.notNull,
             primaryKey: this.primaryKey,
-            ...(this.maxLength !== null && { maxLength: this.maxLength })
+            ...(this.maxLength !== null && { maxLength: this.maxLength }),
+            ...(this.hasDefault && {
+                hasDefault: true,
+                defaultExpr: serializeDefaultExpr(this.defaultExpr)
+            })
         };
     }
 
+    /**
+     * Reconstruct a ColumnDescriptor from a MANIFEST JSON object.
+     * @param {Object} json
+     * @returns {ColumnDescriptor}
+     */
     static fromJSON(json) {
         return new ColumnDescriptor(json);
     }
