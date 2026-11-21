@@ -4,7 +4,7 @@ import executeSql, {
     ValidationError,
     DivisionByZeroError,
     getCatalogReader,
-    releaseTransactionSnapshot
+    markTransactionAborted
 } from '../../execution-engine/index.js';
 import { RELATIONAL_VERSION } from '../../utils/version.js';
 import { IntrospectionHandler } from './IntrospectionHandler.js';
@@ -15,6 +15,7 @@ const SQLSTATE_PATTERNS = [
     { pattern: /could not obtain lock|canceling statement due to lock timeout/i, code: '55P03' },
     { pattern: /Serialization Error:|could not serialize access/i, code: '40001' },
     { pattern: /Duplicate key value violates unique constraint|Cannot create unique index:\s*duplicate values/i, code: '23505' },
+    { pattern: /violates check constraint/i, code: '23514' },
     { pattern: /violates foreign key constraint/i, code: '23503' },
     { pattern: /NULL value not allowed|Missing value for NOT NULL|violates not-null constraint/i, code: '23502' },
     { pattern: /there is no unique constraint matching given keys|there is no primary key for referenced table|number of referencing and referenced columns for foreign key/i, code: '42830' },
@@ -36,6 +37,8 @@ const SQLSTATE_PATTERNS = [
     { pattern: /invalid value for parameter|precision for type float must be between 1 and 53/i, code: '22023' },
     { pattern: /unrecognized configuration parameter/i, code: '42704' },
     { pattern: /division by zero/i, code: '22012' },
+    { pattern: /savepoint .+ does not exist/i, code: '3B001' },
+    { pattern: /can only be used in transaction blocks|No active transaction/i, code: '25P01' },
     { pattern: /current transaction is aborted/i, code: '25P02' },
     { pattern: /inside a transaction|Transaction already in progress/i, code: '25001' },
     { pattern: /^(?:Parse(?:r)?|Lexer) error:|Unterminated string literal|Unterminated block comment|Unknown keyword:/i, code: '42601' }
@@ -286,6 +289,9 @@ export class QueryProxy {
                     'BEGIN_TRANSACTION': 'BEGIN',
                     'COMMIT_TRANSACTION': 'COMMIT',
                     'ROLLBACK_TRANSACTION': 'ROLLBACK',
+                    'SAVEPOINT_STATEMENT': 'SAVEPOINT',
+                    'RELEASE_SAVEPOINT_STATEMENT': 'RELEASE',
+                    'ROLLBACK_TO_SAVEPOINT_STATEMENT': 'ROLLBACK',
                     'CREATE_DATABASE_STATEMENT': 'CREATE DATABASE',
                     'DROP_DATABASE_STATEMENT': 'DROP DATABASE',
                     'USE_DATABASE_STATEMENT': 'USE',
@@ -294,6 +300,8 @@ export class QueryProxy {
                     'SET_STATEMENT': 'SET',
                     'CREATE_TABLE_EXPRESSION': 'CREATE TABLE',
                     'DROP_TABLE_EXPRESSION': 'DROP TABLE',
+                    'CREATE_VIEW_STATEMENT': 'CREATE VIEW',
+                    'DROP_VIEW_STATEMENT': 'DROP VIEW',
                     'CREATE_INDEX_STATEMENT': 'CREATE INDEX',
                     'DROP_INDEX_STATEMENT': 'DROP INDEX',
                     'CHECKPOINT_STATEMENT': 'CHECKPOINT',
@@ -325,8 +333,7 @@ export class QueryProxy {
             }
             // Parse/introspection errors before executeSql must still abort an active transaction
             if (session && session.transaction) {
-                releaseTransactionSnapshot(session.transaction);
-                session.transaction.failed = true;
+                markTransactionAborted(session.transaction);
             }
             callback(e, null);
         }

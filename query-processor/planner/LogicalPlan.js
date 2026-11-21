@@ -76,6 +76,21 @@ export class LogicalVirtualScan extends LogicalNode {
     }
 }
 
+export class LogicalDerivedScan extends LogicalNode {
+    constructor(subqueryPlan, alias, tableDescriptor, boundSubquery) {
+        super('LogicalDerivedScan', []);
+        this.subqueryPlan = subqueryPlan;
+        this.alias = alias;
+        this.tableName = alias;
+        this.tableDescriptor = tableDescriptor;
+        this.boundSubquery = boundSubquery;
+    }
+
+    toString() {
+        return `LogicalDerivedScan [AS ${this.alias}]`;
+    }
+}
+
 export class LogicalJoin extends LogicalNode {
     constructor(left, right, joinType, condition) {
         super('LogicalJoin', [left, right]);

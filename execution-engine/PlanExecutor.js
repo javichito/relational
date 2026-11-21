@@ -72,7 +72,9 @@ export class PlanExecutor {
             session,
             params,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params),
+            derivedExecutor: (boundSubquery) =>
+                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params)
         };
 
         // For JOINs, set up left/right column counts for NULL padding
@@ -185,7 +187,9 @@ export class PlanExecutor {
             session,
             params,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
-                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params)
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params),
+            derivedExecutor: (boundSubquery) =>
+                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -449,7 +453,7 @@ export class PlanExecutor {
             const inner = exp.boundExpression || exp.expression;
             return inner.attribute || inner.name || inner.column || inner.value || 'column';
         });
-        const colNamesStr = columnNames.map(name => `"${name}"`).join(', ');
+        const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
 
         const columnTypes = selectList.map(se => {
             try {
@@ -528,7 +532,9 @@ export class PlanExecutor {
             session,
             params,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns) =>
-                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params)
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params),
+            derivedExecutor: (boundSubquery) =>
+                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -591,7 +597,9 @@ export class PlanExecutor {
             selectExpressions,
             fromClause: boundNode,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params),
+            derivedExecutor: (boundSubquery) =>
+                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params)
         };
 
         if (fromClause.type === 'BoundJoin') {
@@ -660,7 +668,7 @@ export class PlanExecutor {
     setupJoinContext(ctx, fromClause) {
         // Count columns per side for NULL padding in outer joins
         const countColumns = (node) => {
-            if (node.type === 'BoundTable') {
+            if (node.type === 'BoundTable' || node.type === 'BoundDerivedTable') {
                 return node.tableDescriptor?.columns?.length || 0;
             }
             if (node.type === 'BoundJoin') {
@@ -673,7 +681,7 @@ export class PlanExecutor {
 
         // For USING/NATURAL join conditions that need left/right columns
         const getColumns = (node) => {
-            if (node.type === 'BoundTable') {
+            if (node.type === 'BoundTable' || node.type === 'BoundDerivedTable') {
                 return node.tableDescriptor?.columns || [];
             }
             return [];
@@ -706,7 +714,7 @@ export class PlanExecutor {
             const inner = exp.boundExpression || exp.expression;
             return inner.attribute || inner.name || inner.column || inner.value || 'column';
         });
-        const colNamesStr = columnNames.map(name => `"${name}"`).join(', ');
+        const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
 
         const columnTypes = selectExpressions.map(se => {
             try {
@@ -774,7 +782,7 @@ export class PlanExecutor {
             if (!alias) return 'column';
             return typeof alias === 'object' ? alias.value : alias;
         });
-        const colNamesStr = columnNames.map(name => `"${name}"`).join(', ');
+        const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
 
         const result = values.map(value =>
             (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
@@ -825,7 +833,9 @@ export class PlanExecutor {
             selectExpressions: [],
             fromClause: null,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params),
+            derivedExecutor: (boundSubquery) =>
+                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params)
         };
 
         if (fromClause) {
@@ -884,7 +894,9 @@ export class PlanExecutor {
             selectExpressions: [],
             fromClause: null,
             subqueryExecutor: (boundSelect, outerRow, outerColumns) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params)
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params),
+            derivedExecutor: (boundSubquery) =>
+                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params)
         };
 
         if (usingClause) {

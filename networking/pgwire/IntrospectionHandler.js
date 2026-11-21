@@ -510,10 +510,19 @@ export class IntrospectionHandler {
             const tableType = isSystem ? 'SYSTEM TABLE' : 'TABLE';
             const indexType = isSystem ? 'SYSTEM INDEX' : 'INDEX';
 
+            const viewType = isSystem ? 'SYSTEM VIEW' : 'VIEW';
+
             if (!allowedTypes || allowedTypes.has(tableType)) {
                 for (const table of schema.tables.values()) {
                     if (!sqlLikeMatch(table.name, tablePattern)) continue;
                     rows.push([null, schema.name, table.name, tableType, null, '', '', '', '', '']);
+                }
+            }
+
+            if (schema.views && (!allowedTypes || allowedTypes.has(viewType))) {
+                for (const view of schema.views.values()) {
+                    if (!sqlLikeMatch(view.name, tablePattern)) continue;
+                    rows.push([null, schema.name, view.name, viewType, null, '', '', '', '', '']);
                 }
             }
 
@@ -567,7 +576,11 @@ export class IntrospectionHandler {
         const rows = [];
         for (const schema of getAllSchemas(catalog)) {
             if (!sqlLikeMatch(schema.name, schemaPattern)) continue;
-            for (const table of schema.tables.values()) {
+            const relations = [
+                ...schema.tables.values(),
+                ...(schema.views ? schema.views.values() : [])
+            ];
+            for (const table of relations) {
                 if (!sqlLikeMatch(table.name, tablePattern)) continue;
                 for (let i = 0; i < table.columns.length; i++) {
                     const col = table.columns[i];

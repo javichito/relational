@@ -31,8 +31,12 @@ export const TOKEN_TYPES = {
 };
 
 export class Token {
-    constructor(type, value) {
+    constructor(type, value, extra = null) {
         this.type = type;
         this.value = value;
+        if (extra) {
+            if (extra.rawValue !== undefined) this.rawValue = extra.rawValue;
+            if (extra.quoted !== undefined) this.quoted = extra.quoted;
+        }
     }
 }

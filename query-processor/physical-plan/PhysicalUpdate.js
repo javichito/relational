@@ -4,6 +4,7 @@ import { compareValues, encodeCompositePrimaryKey, fromStorageRow, toStorageRow,
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
 import { evaluateColumnDefault } from '../../execution-engine/DefaultUtils.js';
+import { enforceCheckConstraints } from '../../execution-engine/CheckConstraintUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
@@ -18,6 +19,24 @@ import { PhysicalNode } from './PhysicalNode.js';
 function handleUpdateTransactionError(session) {
     if (!session?.transaction) return;
     const tx = session.transaction;
+    const hasSavepoints = Array.isArray(tx.savepoints) && tx.savepoints.length > 0;
+    if (session.trackFailedTransaction || hasSavepoints) {
+        if (!hasSavepoints) {
+            if (tx.snapshot && tx.txManager) {
+                tx.txManager.releaseSnapshot(tx.snapshot);
+                tx.snapshot = null;
+            }
+            if (tx.lockManager) {
+                tx.lockManager.releaseAll(tx.txId);
+            }
+            if (!tx.committed && tx.ssiRegistered && tx.ssiManager) {
+                tx.ssiManager.abortTransaction(tx.txId);
+                tx.ssiRegistered = false;
+            }
+        }
+        tx.failed = true;
+        return;
+    }
     if (tx.snapshot && tx.txManager) {
         tx.txManager.releaseSnapshot(tx.snapshot);
         tx.snapshot = null;
@@ -28,10 +47,6 @@ function handleUpdateTransactionError(session) {
     if (!tx.committed && tx.ssiRegistered && tx.ssiManager) {
         tx.ssiManager.abortTransaction(tx.txId);
         tx.ssiRegistered = false;
-    }
-    if (session.trackFailedTransaction) {
-        tx.failed = true;
-        return;
     }
     if (tx.preTxGucs) {
         const gucs = GucRegistry.ensureSession(session);
@@ -268,6 +283,13 @@ export class PhysicalUpdate extends PhysicalNode {
                         handleUpdateTransactionError(ctx.session);
                         throw new ValidationError(`NULL value not allowed for column ${colDef.name}`, '23502');
                     }
+                }
+
+                try {
+                    enforceCheckConstraints(table, newRow, ctx.tables, ctx.session, ctx.catalog);
+                } catch (err) {
+                    handleUpdateTransactionError(ctx.session);
+                    throw err;
                 }
 
                 const encodedPk = key.split(':').slice(2).join(':');

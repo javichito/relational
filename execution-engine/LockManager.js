@@ -257,6 +257,53 @@ export class LockManager {
     }
 
     /**
+     * Capture a snapshot of all row locks and modes currently held by `txId`.
+     * Used by `SAVEPOINT` so `ROLLBACK TO SAVEPOINT` can release locks acquired afterwards.
+     * @param {number} txId - Transaction identifier
+     * @returns {Map<string, 'SHARE'|'EXCLUSIVE'>}
+     */
+    snapshotHeldLocks(txId) {
+        const snapshot = new Map();
+        const heldKeys = this.txLocks.get(txId);
+        if (!heldKeys) {
+            return snapshot;
+        }
+        for (const key of heldKeys) {
+            const entry = this.locks.get(key);
+            const mode = entry?.holders.get(txId);
+            if (mode) {
+                snapshot.set(key, mode);
+            }
+        }
+        return snapshot;
+    }
+
+    /**
+     * Restore `txId`'s held locks to an earlier savepoint snapshot, releasing any locks
+     * acquired after the savepoint and downgrading any post-savepoint SHARE->EXCLUSIVE upgrades.
+     * @param {number} txId - Transaction identifier
+     * @param {Map<string, 'SHARE'|'EXCLUSIVE'>} savedLocks - Snapshot from `snapshotHeldLocks`
+     */
+    restoreHeldLocks(txId, savedLocks) {
+        const heldKeys = this.txLocks.get(txId);
+        if (!heldKeys || heldKeys.size === 0) {
+            return;
+        }
+        for (const key of [...heldKeys]) {
+            if (!savedLocks.has(key)) {
+                this.releaseKey(txId, key);
+            } else {
+                const savedMode = savedLocks.get(key);
+                const entry = this.locks.get(key);
+                if (entry && entry.holders.get(txId) === 'EXCLUSIVE' && savedMode === 'SHARE') {
+                    entry.holders.set(txId, 'SHARE');
+                    this._promoteWaiters(key);
+                }
+            }
+        }
+    }
+
+    /**
      * Return the number of distinct keys currently tracked in the lock table.
      * @returns {number}
      */

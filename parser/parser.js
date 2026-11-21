@@ -2,6 +2,30 @@ import { TOKEN_TYPES } from "./token.js";
 import { MAX_STRING_LENGTH } from "../utils/constants.js";
 import ValidationError from "../execution-engine/errors/ValidationError.js";
 
+const UNRESERVED_KEYWORDS = new Set([
+    'TEXT', 'INTEGER', 'INT', 'BIGINT', 'SMALLINT', 'BOOLEAN', 'REAL',
+    'FLOAT', 'FLOAT4', 'FLOAT8', 'DOUBLE', 'PRECISION', 'NUMERIC', 'DECIMAL',
+    'CHAR', 'CHARACTER', 'VARCHAR', 'VARYING', 'BPCHAR',
+    'DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'INTERVAL',
+    'KEY', 'ACTION', 'CASCADE', 'RESTRICT', 'ZONE', 'WITHOUT',
+    'SHARE', 'NOWAIT', 'SKIP', 'LOCKED', 'ONLY',
+    'TRANSACTION', 'WORK', 'SAVEPOINT', 'RELEASE',
+    'VIEW', 'REPLACE', 'IF', 'EXISTS',
+    'DATABASE', 'SCHEMA', 'TABLE', 'TABLES', 'INDEX', 'INDEXES',
+    'SHOW', 'DESCRIBE', 'ANALYZE', 'STATS',
+    'COLUMN', 'COLUMNS', 'CONSTRAINTS',
+    'OLD', 'NEW', 'NO', 'INCLUDE', 'CHECKPOINT', 'EXPLAIN', 'CHECK',
+    'ABS', 'MOD', 'COALESCE', 'NULLIF', 'CAST', 'SET', 'DEFAULT', 'USING', 'VALUES'
+]);
+
+const CLAUSE_KEYWORDS = new Set([
+    'FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR',
+    'UNION', 'INTERSECT', 'EXCEPT', 'ON', 'JOIN', 'INNER', 'LEFT', 'RIGHT',
+    'FULL', 'CROSS', 'OUTER', 'NATURAL', 'INTO', 'VALUES', 'SET', 'RETURNING',
+    'AND', 'OR', 'ASC', 'DESC', 'IS', 'IN', 'NOT', 'BETWEEN', 'LIKE', 'ILIKE',
+    'AS', 'CASCADE', 'RESTRICT', 'WHEN', 'THEN', 'ELSE', 'END', 'BY', 'USING'
+]);
+
 export default class Parser {
     constructor(lexer) {
         this.lexer = lexer;
@@ -14,6 +38,74 @@ export default class Parser {
         } else {
             throw new Error(`Parser error: Expected token type ${tokenType}, but got ${this.currentToken.type} with value ${this.currentToken.value}`);
         }
+    }
+
+    /**
+     * Checks whether a token can be used as an identifier (either a regular/quoted
+     * identifier or an unreserved SQL keyword).
+     * @param {Object} [token=this.currentToken]
+     * @returns {boolean}
+     */
+    isUnreservedIdentifierToken(token = this.currentToken) {
+        if (!token) return false;
+        if (token.type === TOKEN_TYPES.IDENTIFIER) return true;
+        return token.type === TOKEN_TYPES.KEYWORD && UNRESERVED_KEYWORDS.has(token.value);
+    }
+
+    /**
+     * Consumes an identifier or unreserved keyword and normalizes it into an identifier token.
+     * @param {string|null} [errorMessage=null]
+     * @returns {{ type: string, value: string, rawValue: string|undefined, quoted: boolean }}
+     */
+    consumeIdentifier(errorMessage = null) {
+        const token = this.currentToken;
+        if (token.type === TOKEN_TYPES.IDENTIFIER) {
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            return {
+                type: TOKEN_TYPES.IDENTIFIER,
+                value: String(token.value).toLowerCase(),
+                rawValue: token.rawValue,
+                quoted: Boolean(token.quoted)
+            };
+        }
+        if (token.type === TOKEN_TYPES.KEYWORD && UNRESERVED_KEYWORDS.has(token.value)) {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return {
+                type: TOKEN_TYPES.IDENTIFIER,
+                value: String(token.value).toLowerCase(),
+                rawValue: undefined,
+                quoted: false
+            };
+        }
+        throw new Error(errorMessage || `Parser error: Expected identifier, but got ${token.type} with value ${token.value}`);
+    }
+
+    /**
+     * Consumes any identifier or SQL keyword (used after `.` in qualified names like `table.column`).
+     * @param {string|null} [errorMessage=null]
+     * @returns {{ type: string, value: string, rawValue: string|undefined, quoted: boolean }}
+     */
+    consumeAnyIdentifierOrKeyword(errorMessage = null) {
+        const token = this.currentToken;
+        if (token.type === TOKEN_TYPES.IDENTIFIER) {
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            return {
+                type: TOKEN_TYPES.IDENTIFIER,
+                value: String(token.value).toLowerCase(),
+                rawValue: token.rawValue,
+                quoted: Boolean(token.quoted)
+            };
+        }
+        if (token.type === TOKEN_TYPES.KEYWORD) {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            return {
+                type: TOKEN_TYPES.IDENTIFIER,
+                value: String(token.value).toLowerCase(),
+                rawValue: undefined,
+                quoted: false
+            };
+        }
+        throw new Error(errorMessage || `Parser error: Expected identifier, but got ${token.type} with value ${token.value}`);
     }
 
     /**
@@ -429,12 +521,10 @@ export default class Parser {
             this.eat(TOKEN_TYPES.KEYWORD);
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
             const columns = [];
-            columns.push(this.currentToken.value);
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            columns.push(this.consumeIdentifier().value);
             while (this.currentToken.type === TOKEN_TYPES.COMMA) {
                 this.eat(TOKEN_TYPES.COMMA);
-                columns.push(this.currentToken.value);
-                this.eat(TOKEN_TYPES.IDENTIFIER);
+                columns.push(this.consumeIdentifier().value);
             }
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
             condition = {
@@ -490,19 +580,11 @@ export default class Parser {
      * @returns {{ schemaName: string | null, tableName: string }} Parsed schema and table names.
      */
     parseQualifiedTableName() {
-        const firstIdentifier = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const firstIdentifier = this.consumeIdentifier().value;
 
         if (this.currentToken.type === TOKEN_TYPES.DOT) {
             this.eat(TOKEN_TYPES.DOT);
-            let tableName;
-            if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
-                tableName = this.currentToken.value.toLowerCase();
-                this.eat(TOKEN_TYPES.KEYWORD);
-            } else {
-                tableName = this.currentToken.value;
-                this.eat(TOKEN_TYPES.IDENTIFIER);
-            }
+            const tableName = this.consumeAnyIdentifierOrKeyword().value;
             return { schemaName: firstIdentifier, tableName };
         }
 
@@ -510,16 +592,19 @@ export default class Parser {
     }
 
     parseFromTable() {
-        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
+        if (this.isUnreservedIdentifierToken()) {
             const { schemaName, tableName } = this.parseQualifiedTableName();
             let alias = null;
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
                 this.eat(TOKEN_TYPES.KEYWORD);
-                alias = this.currentToken.value;
-                this.eat(TOKEN_TYPES.IDENTIFIER);
-            } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
-                alias = this.currentToken.value;
-                this.eat(TOKEN_TYPES.IDENTIFIER);
+                alias = this.consumeAnyIdentifierOrKeyword().value;
+            } else if (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                    UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                    !CLAUSE_KEYWORDS.has(this.currentToken.value))
+            ) {
+                alias = this.consumeIdentifier().value;
             }
             return {
                 type: 'TABLE_REFERENCE',
@@ -529,7 +614,45 @@ export default class Parser {
             };
         } else if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            const from = this.parseFromClause();
+            if (
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
+                this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
+            ) {
+                const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+                let alias = null;
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                    alias = this.consumeAnyIdentifierOrKeyword().value;
+                } else if (
+                    this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                    (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                        UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                        !CLAUSE_KEYWORDS.has(this.currentToken.value))
+                ) {
+                    alias = this.consumeIdentifier().value;
+                }
+
+                if (!alias) {
+                    const err = new Error('Parser error: subquery in FROM must have an alias');
+                    err.sqlState = '42601';
+                    throw err;
+                }
+
+                let columnAliases = null;
+                if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                    columnAliases = this._parseParenthesizedColumnList();
+                }
+
+                return {
+                    type: 'DERIVED_TABLE',
+                    subquery,
+                    alias,
+                    columnAliases
+                };
+            }
+            const from = this.parseFromItem();
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
             return from;
         } else {
@@ -622,7 +745,29 @@ export default class Parser {
             } else {
                 this.eat(TOKEN_TYPES.IDENTIFIER);
             }
-            alias = aliasToken.value;
+            // Preserve exact case for double-quoted aliases (e.g. AS "TABLE_CAT" for JDBC)
+            if (aliasToken.quoted && aliasToken.rawValue !== undefined) {
+                alias = aliasToken.rawValue;
+            } else if (aliasToken.type === TOKEN_TYPES.KEYWORD) {
+                alias = String(aliasToken.value).toLowerCase();
+            } else {
+                alias = aliasToken.value;
+            }
+        } else if (
+            this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                !CLAUSE_KEYWORDS.has(this.currentToken.value))
+        ) {
+            const aliasToken = this.currentToken;
+            this.eat(aliasToken.type);
+            if (aliasToken.quoted && aliasToken.rawValue !== undefined) {
+                alias = aliasToken.rawValue;
+            } else if (aliasToken.type === TOKEN_TYPES.KEYWORD) {
+                alias = String(aliasToken.value).toLowerCase();
+            } else {
+                alias = aliasToken.value;
+            }
         }
 
         return {
@@ -990,7 +1135,7 @@ export default class Parser {
                 return { type: 'TYPED_LITERAL', value, dataType: typeName };
             }
             // If no string follows, treat as identifier (for column references)
-            return { type: 'IDENTIFIER', value: typeName };
+            return { type: 'IDENTIFIER', value: typeName.toLowerCase() };
         }
 
         if (token.type === TOKEN_TYPES.NUMBER) {
@@ -1016,7 +1161,8 @@ export default class Parser {
             this.eat(TOKEN_TYPES.PARAMETER);
             return { type: 'PARAMETER', index: token.value };
         } else if (token.type === TOKEN_TYPES.IDENTIFIER || token.type === TOKEN_TYPES.KEYWORD) { // Handle IDENTIFIERs and other KEYWORDs
-            const identifierOrFunctionName = token.value;
+            const rawIdent = token.value;
+            const normalizedIdent = token.type === TOKEN_TYPES.KEYWORD ? String(rawIdent).toLowerCase() : rawIdent;
             this.eat(token.type); // Consume the IDENTIFIER or KEYWORD
 
             if (this.currentToken.type === TOKEN_TYPES.DOT) {
@@ -1024,11 +1170,10 @@ export default class Parser {
                 // Support table.* qualified wildcard syntax
                 if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
                     this.eat(TOKEN_TYPES.ASTERISK);
-                    return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute: '*' };
+                    return { type: 'SCOPED_IDENTIFIER', table: normalizedIdent, attribute: '*' };
                 }
-                const secondPart = this.currentToken.value;
-                this.eat(TOKEN_TYPES.IDENTIFIER);
-                if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN && identifierOrFunctionName.toLowerCase() === 'pg_catalog') {
+                const secondPart = this.consumeAnyIdentifierOrKeyword().value;
+                if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN && normalizedIdent === 'pg_catalog') {
                     return this.parseFunctionCall(secondPart);
                 }
                 if (this.currentToken.type === TOKEN_TYPES.DOT) {
@@ -1036,21 +1181,20 @@ export default class Parser {
                     // Support schema.table.* qualified wildcard syntax
                     if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
                         this.eat(TOKEN_TYPES.ASTERISK);
-                        return { type: 'SCOPED_IDENTIFIER', schema: identifierOrFunctionName, table: secondPart, attribute: '*' };
+                        return { type: 'SCOPED_IDENTIFIER', schema: normalizedIdent, table: secondPart, attribute: '*' };
                     }
-                    const attribute = this.currentToken.value;
-                    this.eat(TOKEN_TYPES.IDENTIFIER);
-                    return { type: 'SCOPED_IDENTIFIER', schema: identifierOrFunctionName, table: secondPart, attribute };
+                    const attribute = this.consumeAnyIdentifierOrKeyword().value;
+                    return { type: 'SCOPED_IDENTIFIER', schema: normalizedIdent, table: secondPart, attribute };
                 }
-                return { type: 'SCOPED_IDENTIFIER', table: identifierOrFunctionName, attribute: secondPart };
+                return { type: 'SCOPED_IDENTIFIER', table: normalizedIdent, attribute: secondPart };
             }
 
             if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
                 // It's a function call
-                return this.parseFunctionCall(identifierOrFunctionName); // Pass the function name
+                return this.parseFunctionCall(rawIdent); // Pass the function name
             } else {
                 // It's just an identifier
-                return { type: 'IDENTIFIER', value: identifierOrFunctionName };
+                return { type: 'IDENTIFIER', value: normalizedIdent };
             }
         } else if (token.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
@@ -1259,11 +1403,36 @@ export default class Parser {
     parseCreateStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT CREATE
 
+        // Handle CREATE OR REPLACE VIEW
+        let orReplace = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'OR') {
+            this.eat(TOKEN_TYPES.KEYWORD); // OR
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'REPLACE') {
+                throw new Error(`Parser error: Expected 'REPLACE' after 'CREATE OR', got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // REPLACE
+            orReplace = true;
+        }
+
         // Handle CREATE UNIQUE INDEX
         let isUnique = false;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UNIQUE') {
+            if (orReplace) {
+                throw new Error("Parser error: OR REPLACE cannot be used with UNIQUE");
+            }
             isUnique = true;
             this.eat(TOKEN_TYPES.KEYWORD);
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VIEW') {
+            if (isUnique) {
+                throw new Error("Parser error: UNIQUE cannot be used with CREATE VIEW");
+            }
+            return this.parseCreateViewStatement(orReplace);
+        }
+
+        if (orReplace) {
+            throw new Error(`Parser error: Expected 'VIEW' after 'CREATE OR REPLACE', got ${this.currentToken.value}`);
         }
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
@@ -1291,7 +1460,62 @@ export default class Parser {
             return this.parseCreateDatabaseStatement();
         }
 
-        throw new Error(`Expected 'TABLE', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
+        throw new Error(`Expected 'TABLE', 'VIEW', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
+    }
+
+    /**
+     * Parses CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [schema.]view_name [(col1, ...)] AS <query>.
+     * @param {boolean} [orReplace=false] - Whether OR REPLACE was specified
+     * @returns {Object} AST node for CREATE_VIEW_STATEMENT
+     */
+    parseCreateViewStatement(orReplace = false) {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT VIEW
+
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD); // IF
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'NOT') {
+                throw new Error("Parser error: Expected 'NOT' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // NOT
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+            ifNotExists = true;
+        }
+
+        const { schemaName, tableName: viewName } = this.parseQualifiedTableName();
+
+        let columnAliases = null;
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            columnAliases = this._parseParenthesizedColumnList();
+        }
+
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'AS') {
+            throw new Error(`Parser error: Expected 'AS' in CREATE VIEW, got ${this.currentToken.value}`);
+        }
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT AS
+
+        const queryStart = this.currentToken.start ?? 0;
+        const query = this.parseSelectOrSetOperation({ consumeSemicolon: false });
+        const queryEnd = this.currentToken.start ?? this.lexer.input.length;
+        const querySql = this.lexer.input.slice(queryStart, queryEnd).trim();
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'CREATE_VIEW_STATEMENT',
+            schemaName,
+            viewName,
+            orReplace,
+            ifNotExists,
+            columnAliases,
+            query,
+            querySql
+        };
     }
 
     /**
@@ -1316,8 +1540,7 @@ export default class Parser {
             ifNotExists = true;
         }
 
-        const schemaName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const schemaName = this.consumeIdentifier().value;
 
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
@@ -1352,8 +1575,7 @@ export default class Parser {
             ifNotExists = true;
         }
 
-        const databaseName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const databaseName = this.consumeIdentifier().value;
 
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
@@ -1375,8 +1597,7 @@ export default class Parser {
     parseCreateIndexStatement(isUnique) {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT INDEX
 
-        const indexName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const indexName = this.consumeIdentifier().value;
 
         if (this.currentToken.value !== 'ON') {
             throw new Error("Parser error: Expected 'ON' after index name");
@@ -1388,12 +1609,10 @@ export default class Parser {
         // Parse indexed columns: (col1, col2, ...)
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
         const columns = [];
-        columns.push(this.currentToken.value);
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        columns.push(this.consumeIdentifier().value);
         while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
-            columns.push(this.currentToken.value);
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            columns.push(this.consumeIdentifier().value);
         }
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
 
@@ -1402,12 +1621,10 @@ export default class Parser {
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INCLUDE') {
             this.eat(TOKEN_TYPES.KEYWORD); // EAT INCLUDE
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            includeColumns.push(this.currentToken.value);
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            includeColumns.push(this.consumeIdentifier().value);
             while (this.currentToken.type === TOKEN_TYPES.COMMA) {
                 this.eat(TOKEN_TYPES.COMMA);
-                includeColumns.push(this.currentToken.value);
-                this.eat(TOKEN_TYPES.IDENTIFIER);
+                includeColumns.push(this.consumeIdentifier().value);
             }
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
         }
@@ -1703,7 +1920,7 @@ export default class Parser {
     parseDefaultExpression() {
         const tok = this.currentToken;
         const disallowedKeywords = new Set([
-            'NOT', 'PRIMARY', 'UNIQUE', 'REFERENCES', 'CONSTRAINT', 'DEFAULT', 'FOREIGN'
+            'NOT', 'PRIMARY', 'UNIQUE', 'REFERENCES', 'CONSTRAINT', 'DEFAULT', 'FOREIGN', 'CHECK'
         ]);
         if (
             tok.type === TOKEN_TYPES.COMMA ||
@@ -1728,6 +1945,7 @@ export default class Parser {
         const expressions = [];
         const foreignKeys = [];
         const uniqueConstraints = [];
+        const checkConstraints = [];
         const deferredTablePrimaryKeys = [];
         let primaryKeyColumns = null;
         let primaryKeyConstraintName = null;
@@ -1747,8 +1965,7 @@ export default class Parser {
         ];
 
         const parseColumnDef = () => {
-            const colName = this.currentToken.value;
-            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const colName = this.consumeIdentifier().value;
             const typeInfo = this.parseColumnType();
 
             let isPrimaryKey = false;
@@ -1762,8 +1979,7 @@ export default class Parser {
                 let constraintName = null;
                 if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
                     this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINT
-                    constraintName = this.currentToken.value;
-                    this.eat(TOKEN_TYPES.IDENTIFIER);
+                    constraintName = this.consumeIdentifier().value;
                 }
 
                 if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
@@ -1825,6 +2041,15 @@ export default class Parser {
                         name: constraintName || `${tableName}_${colName}_key`,
                         columns: [colName]
                     });
+                } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CHECK') {
+                    this.eat(TOKEN_TYPES.KEYWORD); // CHECK
+                    this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                    const checkExpr = this.parseExpression();
+                    this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                    checkConstraints.push({
+                        name: constraintName || `${tableName}_${colName}_check`,
+                        expression: checkExpr
+                    });
                 } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'REFERENCES') {
                     this.eat(TOKEN_TYPES.KEYWORD); // REFERENCES
                     const refInfo = this._parseReferencesClause();
@@ -1872,8 +2097,22 @@ export default class Parser {
             let constraintName = null;
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
                 this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINT
-                constraintName = this.currentToken.value;
-                this.eat(TOKEN_TYPES.IDENTIFIER);
+                constraintName = this.consumeIdentifier().value;
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CHECK') {
+                this.eat(TOKEN_TYPES.KEYWORD); // CHECK
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                const checkExpr = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                const defaultName = checkConstraints.length === 0
+                    ? `${tableName}_check`
+                    : `${tableName}_check${checkConstraints.length + 1}`;
+                checkConstraints.push({
+                    name: constraintName || defaultName,
+                    expression: checkExpr
+                });
+                return;
             }
 
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
@@ -1926,13 +2165,13 @@ export default class Parser {
                 return;
             }
 
-            throw new Error(`Parser error: Expected PRIMARY KEY, UNIQUE, or FOREIGN KEY in table constraint, got ${this.currentToken.value}`);
+            throw new Error(`Parser error: Expected PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK in table constraint, got ${this.currentToken.value}`);
         };
 
         const parseTableElement = () => {
             if (
                 this.currentToken.type === TOKEN_TYPES.KEYWORD &&
-                ['CONSTRAINT', 'PRIMARY', 'FOREIGN', 'UNIQUE'].includes(this.currentToken.value)
+                ['CONSTRAINT', 'PRIMARY', 'FOREIGN', 'UNIQUE', 'CHECK'].includes(this.currentToken.value)
             ) {
                 parseTableConstraint();
             } else {
@@ -2030,7 +2269,8 @@ export default class Parser {
             }),
             ...(primaryKeyConstraintName && { primaryKeyConstraintName }),
             ...(uniqueConstraints.length > 0 && { uniqueConstraints }),
-            ...(foreignKeys.length > 0 && { foreignKeys })
+            ...(foreignKeys.length > 0 && { foreignKeys }),
+            ...(checkConstraints.length > 0 && { checkConstraints })
         };
     }
 
@@ -2072,6 +2312,45 @@ export default class Parser {
                 schemaName,
                 tableName,
                 ...(cascade && { cascade: true })
+            };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VIEW') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT VIEW
+
+            let ifExists = false;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                    throw new Error("Parser error: Expected 'EXISTS' after 'IF'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifExists = true;
+            }
+
+            const { schemaName, tableName: viewName } = this.parseQualifiedTableName();
+
+            let cascade = false;
+            if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'cascade') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CASCADE')) {
+                this.eat(this.currentToken.type);
+                cascade = true;
+            } else if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'restrict') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RESTRICT')) {
+                this.eat(this.currentToken.type);
+                cascade = false;
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'DROP_VIEW_STATEMENT',
+                schemaName,
+                viewName,
+                ifExists,
+                cascade
             };
         }
 
@@ -2165,7 +2444,7 @@ export default class Parser {
             };
         }
 
-        throw new Error(`Expected 'TABLE', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
+        throw new Error(`Expected 'TABLE', 'VIEW', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
     }
 
     parseInsertStatement() {
@@ -2186,18 +2465,10 @@ export default class Parser {
         let columns = null;
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER && this.currentToken.type !== TOKEN_TYPES.KEYWORD) {
-                throw new Error(`Expected column name, got ${this.currentToken.type} (${this.currentToken.value})`);
-            }
-            columns = [this.currentToken.value];
-            this.eat(this.currentToken.type);
+            columns = [this.consumeAnyIdentifierOrKeyword().value];
             while (this.currentToken.type === TOKEN_TYPES.COMMA) {
                 this.eat(TOKEN_TYPES.COMMA);
-                if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER && this.currentToken.type !== TOKEN_TYPES.KEYWORD) {
-                    throw new Error(`Expected column name, got ${this.currentToken.type} (${this.currentToken.value})`);
-                }
-                columns.push(this.currentToken.value);
-                this.eat(this.currentToken.type);
+                columns.push(this.consumeAnyIdentifierOrKeyword().value);
             }
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
         }
@@ -2376,10 +2647,53 @@ export default class Parser {
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'WORK' || this.currentToken.value === 'TRANSACTION')) {
             this.eat(TOKEN_TYPES.KEYWORD);
         }
+        if (
+            (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'to') ||
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TO')
+        ) {
+            this.eat(this.currentToken.type); // EAT TO
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SAVEPOINT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // EAT SAVEPOINT
+            }
+            const name = this.consumeIdentifier('Parser error: Expected savepoint name after ROLLBACK TO').value;
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'ROLLBACK_TO_SAVEPOINT_STATEMENT', name };
+        }
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
         return { type: 'ROLLBACK_TRANSACTION' };
+    }
+
+    /**
+     * Parses SAVEPOINT <name> statement.
+     * @returns {Object} AST node for SAVEPOINT_STATEMENT
+     */
+    parseSavepointStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT SAVEPOINT
+        const name = this.consumeIdentifier('Parser error: Expected savepoint name after SAVEPOINT').value;
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'SAVEPOINT_STATEMENT', name };
+    }
+
+    /**
+     * Parses RELEASE [SAVEPOINT] <name> statement.
+     * @returns {Object} AST node for RELEASE_SAVEPOINT_STATEMENT
+     */
+    parseReleaseSavepointStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT RELEASE
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SAVEPOINT') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT SAVEPOINT
+        }
+        const name = this.consumeIdentifier('Parser error: Expected savepoint name after RELEASE').value;
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'RELEASE_SAVEPOINT_STATEMENT', name };
     }
 
     /**
@@ -2440,8 +2754,7 @@ export default class Parser {
         // and add complex if needed or if simple to add.
         // The synopsis includes: { column_name = { expression | DEFAULT } ...
 
-        const column = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const column = this.consumeIdentifier().value;
 
         this.eat(TOKEN_TYPES.EQUAL);
 
@@ -2863,8 +3176,7 @@ export default class Parser {
     parseUseStatement() {
         this.eat(this.currentToken.type); // EAT USE
 
-        const databaseName = this.currentToken.value;
-        this.eat(TOKEN_TYPES.IDENTIFIER);
+        const databaseName = this.consumeIdentifier().value;
 
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
@@ -2915,6 +3227,10 @@ export default class Parser {
             ast = this.parseCommitStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ROLLBACK') {
             ast = this.parseRollbackStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SAVEPOINT') {
+            ast = this.parseSavepointStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RELEASE') {
+            ast = this.parseReleaseSavepointStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
             ast = this.parseDeleteStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SHOW') {

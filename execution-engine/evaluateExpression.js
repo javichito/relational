@@ -364,6 +364,19 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const colDef = tableColumns[columnIndex];
         const lookupTableData = (c) => tables.get(c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
         const resolveRowKey = (c) => c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
+        // Derived tables and expanded views are not in the catalog tables map, so fall back to relativeIndex
+        const findRelativeIndex = (c) => {
+            const tableData = lookupTableData(c);
+            if (tableData) {
+                return tableData.columns.findIndex(col => col.name.toLowerCase() === columnName.toLowerCase());
+            }
+            if (typeof c.relativeIndex === 'number') {
+                return c.relativeIndex;
+            }
+            return tableColumns
+                .filter(tc => (tc.tableAlias || tc.tableName) === (c.tableAlias || c.tableName) && tc.schemaName === c.schemaName)
+                .findIndex(tc => tc.name.toLowerCase() === columnName.toLowerCase());
+        };
 
         if (fromClause) {
             const isJoin = (fromClause.type === 'JOIN_CLAUSE' || fromClause.type === 'BoundJoin' ||
@@ -378,8 +391,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
                 // If effectiveRow has the rowKey, it's a combined join row
                 if (rowArr) {
-                    const tableData = lookupTableData(colDef);
-                    const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
+                    const relativeIndex = findRelativeIndex(colDef);
                     return rowArr[relativeIndex];
                 }
             }
@@ -390,12 +402,9 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             // Pushed down filters operate on flat table rows prior to materializing combined 
             // join rows, requiring resolution via table-specific relative indexing.
             if (colDef && colDef.tableName) {
-                const tableData = lookupTableData(colDef);
-                if (tableData) {
-                    const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
-                    if (relativeIndex !== -1 && relativeIndex < effectiveRow.length) {
-                        return effectiveRow[relativeIndex];
-                    }
+                const relativeIndex = findRelativeIndex(colDef);
+                if (relativeIndex !== -1 && relativeIndex < effectiveRow.length) {
+                    return effectiveRow[relativeIndex];
                 }
             }
         }
@@ -406,8 +415,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             const schemaTableKey = colDef.schemaName ? `${colDef.schemaName}.${colDef.tableName}` : colDef.tableName;
             const rowArr = effectiveRow[rowKey] ?? effectiveRow[colDef.tableAlias || colDef.tableName] ?? effectiveRow[schemaTableKey];
             if (rowArr) {
-                const tableData = lookupTableData(colDef);
-                const relativeIndex = tableData.columns.findIndex(c => c.name.toLowerCase() === columnName.toLowerCase());
+                const relativeIndex = findRelativeIndex(colDef);
                 return rowArr[relativeIndex];
             }
         }
@@ -933,9 +941,12 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
             if (key && !keyed[key]) {
                 const lookupName = col.schemaName ? `${col.schemaName}.${col.tableName}` : col.tableName;
                 const tableData = tables.get(lookupName);
-                if (tableData) {
-                    const start = cols.findIndex(c => (c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName)) === key);
-                    keyed[key] = sourceRow.slice(start, start + tableData.columns.length);
+                const start = cols.findIndex(c => (c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName)) === key);
+                const colCount = tableData
+                    ? tableData.columns.length
+                    : cols.filter(c => (c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName)) === key).length;
+                if (colCount > 0) {
+                    keyed[key] = sourceRow.slice(start, start + colCount);
                 }
             }
         }

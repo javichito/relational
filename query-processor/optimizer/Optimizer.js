@@ -1,6 +1,7 @@
 import {
     PhysicalSeqScan,
     PhysicalVirtualScan,
+    PhysicalDerivedScan,
     PhysicalFilter,
     PhysicalProject,
     PhysicalNestedLoopJoin,
@@ -159,6 +160,16 @@ export class Optimizer {
 
             case 'LogicalVirtualScan':
                 return new PhysicalVirtualScan(logicalNode.tableName, logicalNode.alias, logicalNode.tableDescriptor);
+
+            case 'LogicalDerivedScan': {
+                const subPhysPlan = logicalNode.subqueryPlan ? this.optimize(logicalNode.subqueryPlan, params) : null;
+                return new PhysicalDerivedScan(
+                    logicalNode.alias,
+                    logicalNode.tableDescriptor,
+                    logicalNode.boundSubquery,
+                    subPhysPlan
+                );
+            }
 
             case 'LogicalFilter': {
                 const child = logicalNode.children[0];

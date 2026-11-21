@@ -486,6 +486,12 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     if (s && _matchesClassHints(t.name, s.oid, 'r', hints)) {
                         yield _buildClassTableRow(catalog, s, t);
                     }
+                } else if (obj && obj.type === 'view') {
+                    const v = obj.descriptor;
+                    const s = catalog.getSchema(v.schema ?? 'public');
+                    if (s && _matchesClassHints(v.name, s.oid, 'v', hints)) {
+                        yield _buildClassViewRow(s, v);
+                    }
                 } else if (obj && obj.type === 'index') {
                     const idx = obj.descriptor;
                     const s = catalog.getSchema(idx.schema ?? 'public');
@@ -510,6 +516,16 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     } else {
                         for (const t of s.tables.values()) {
                             yield _buildClassTableRow(catalog, s, t);
+                        }
+                    }
+                }
+                if (hints.relkind === undefined || hints.relkind === 'v') {
+                    if (hints.relname !== undefined) {
+                        const v = s.views?.get(hints.relname);
+                        if (v) yield _buildClassViewRow(s, v);
+                    } else if (s.views) {
+                        for (const v of s.views.values()) {
+                            yield _buildClassViewRow(s, v);
                         }
                     }
                 }
@@ -539,9 +555,9 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
             let tablesIter;
             if (hints.attrelid !== undefined) {
                 const obj = catalog.getObjectByOid(hints.attrelid);
-                tablesIter = (obj && obj.type === 'table') ? [obj.descriptor] : [];
+                tablesIter = (obj && (obj.type === 'table' || obj.type === 'view')) ? [obj.descriptor] : [];
             } else {
-                tablesIter = _iterateAllTables(catalog);
+                tablesIter = _iterateAllTablesAndViews(catalog);
             }
 
             for (const table of tablesIter) {
@@ -778,9 +794,18 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     if (t) {
                         yield ['relational', s.name, t.name, t.isVirtual ? 'VIEW' : 'BASE TABLE'];
                     }
+                    const v = s.views?.get(hints.table_name);
+                    if (v) {
+                        yield ['relational', s.name, v.name, 'VIEW'];
+                    }
                 } else {
                     for (const t of s.tables.values()) {
                         yield ['relational', s.name, t.name, t.isVirtual ? 'VIEW' : 'BASE TABLE'];
+                    }
+                    if (s.views) {
+                        for (const v of s.views.values()) {
+                            yield ['relational', s.name, v.name, 'VIEW'];
+                        }
                     }
                 }
             }
@@ -817,6 +842,31 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         ];
                     }
                 }
+
+                if (s.views) {
+                    const viewsIter = hints.table_name !== undefined
+                        ? (s.views.has(hints.table_name) ? [s.views.get(hints.table_name)] : [])
+                        : s.views.values();
+                    for (const v of viewsIter) {
+                        for (let i = 0; i < v.columns.length; i++) {
+                            const col = v.columns[i];
+                            if (hints.column_name !== undefined && col.name !== hints.column_name) continue;
+                            yield [
+                                'relational',
+                                s.name,
+                                v.name,
+                                col.name,
+                                i + 1,
+                                null,
+                                'YES',
+                                col.dataType.toLowerCase(),
+                                col.maxLength ?? null,
+                                'NO',
+                                'NO'
+                            ];
+                        }
+                    }
+                }
             }
             return;
         }
@@ -832,6 +882,34 @@ function* _iterateAllTables(catalog) {
             yield t;
         }
     }
+}
+
+function* _iterateAllTablesAndViews(catalog) {
+    yield* _iterateAllTables(catalog);
+    for (const s of catalog.schemas.values()) {
+        if (s.views) {
+            for (const v of s.views.values()) {
+                yield v;
+            }
+        }
+    }
+}
+
+function _buildClassViewRow(schema, view) {
+    return [
+        view.oid,
+        view.name,
+        schema.oid,
+        'v',
+        0,
+        view.columns.length,
+        false,
+        true,
+        'p',
+        POSTGRES_ROLE_OID,
+        0,
+        0
+    ];
 }
 
 function _matchesClassHints(relname, relnamespace, relkind, hints) {
@@ -1059,6 +1137,26 @@ function _buildTableConstraintRows(catalog, schema, table) {
             ' ',
             ' ',
             attnums,
+            null
+        ]);
+    }
+
+    for (const chk of table.checkConstraints || []) {
+        rows.push([
+            getConstraintOid(table.oid, slot++),
+            chk.name,
+            schema.oid,
+            'c',
+            false,
+            false,
+            true,
+            table.oid,
+            0,
+            0,
+            ' ',
+            ' ',
+            ' ',
+            null,
             null
         ]);
     }

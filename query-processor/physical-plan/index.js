@@ -1,6 +1,7 @@
 export { PhysicalNode } from './PhysicalNode.js';
 export { PhysicalSeqScan } from './PhysicalSeqScan.js';
 export { PhysicalVirtualScan } from './PhysicalVirtualScan.js';
+export { PhysicalDerivedScan } from './PhysicalDerivedScan.js';
 export { PhysicalIndexScan } from './PhysicalIndexScan.js';
 export { PhysicalPkScan } from './PhysicalPkScan.js';
 export { PhysicalFilter } from './PhysicalFilter.js';

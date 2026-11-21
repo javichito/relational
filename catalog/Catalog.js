@@ -1,6 +1,7 @@
 import { open, mkdir, rename } from 'node:fs/promises';
 import path from 'path';
 import { TableDescriptor } from './TableDescriptor.js';
+import { ViewDescriptor } from './ViewDescriptor.js';
 import { ColumnDescriptor } from './ColumnDescriptor.js';
 import { IndexDescriptor } from './IndexDescriptor.js';
 import { Statistics } from './Statistics.js';
@@ -200,6 +201,11 @@ export class Catalog {
                         }
                         this.stats.dropTable(`${edit.name}.${table.name}`);
                     }
+                    for (const view of schema.views.values()) {
+                        if (view.oid !== null && view.oid !== undefined) {
+                            this.oidToObject.delete(view.oid);
+                        }
+                    }
                     if (schema.oid !== null && schema.oid !== undefined) {
                         this.oidToObject.delete(schema.oid);
                     }
@@ -224,7 +230,8 @@ export class Catalog {
                 const table = new TableDescriptor(edit.name, columns, edit.primaryKey ?? null, schemaName, oid, false, {
                     primaryKeyColumns,
                     primaryKeyConstraintName: edit.primaryKeyConstraintName ?? null,
-                    foreignKeys: edit.foreignKeys ?? []
+                    foreignKeys: edit.foreignKeys ?? [],
+                    checkConstraints: edit.checkConstraints ?? []
                 });
                 schema.tables.set(edit.name, table);
                 this._recordOid(oid, 'table', table);
@@ -235,6 +242,44 @@ export class Catalog {
                     }
                 }
                 this.stats.initTable(`${schemaName}.${edit.name}`);
+                break;
+            }
+            case 'CREATE_VIEW': {
+                const schemaName = edit.schema ?? 'public';
+                let schema = this.schemas.get(schemaName);
+                if (!schema) {
+                    const schemaOid = getWellKnownSchemaOid(schemaName) ?? this._allocateOid();
+                    schema = new SchemaDescriptor(schemaName, new Map(), schemaOid);
+                    this.schemas.set(schemaName, schema);
+                    this._recordOid(schemaOid, 'schema', schema);
+                }
+                const existing = schema.views.get(edit.name);
+                const columns = (edit.columns || []).map(c => ColumnDescriptor.fromJSON(c));
+                const oid = edit.oid ?? existing?.oid ?? this._allocateOid();
+                const view = new ViewDescriptor(
+                    edit.name,
+                    edit.querySql,
+                    columns,
+                    schemaName,
+                    oid,
+                    edit.columnAliases ?? null
+                );
+                schema.views.set(edit.name, view);
+                this._recordOid(oid, 'view', view);
+                break;
+            }
+            case 'DROP_VIEW': {
+                const schemaName = edit.schema ?? 'public';
+                const schema = this.schemas.get(schemaName);
+                if (schema) {
+                    const view = schema.views.get(edit.name);
+                    if (view) {
+                        if (view.oid !== null && view.oid !== undefined) {
+                            this.oidToObject.delete(view.oid);
+                        }
+                        schema.views.delete(edit.name);
+                    }
+                }
                 break;
             }
             case 'SET_SEQUENCE': {
@@ -422,7 +467,19 @@ export class Catalog {
                         primaryKey: table.primaryKey,
                         ...(pkCols.length > 0 && { primaryKeyColumns: pkCols }),
                         ...(table.primaryKeyConstraintName && { primaryKeyConstraintName: table.primaryKeyConstraintName }),
-                        ...(table.foreignKeys.length > 0 && { foreignKeys: table.foreignKeys })
+                        ...(table.foreignKeys.length > 0 && { foreignKeys: table.foreignKeys }),
+                        ...(table.checkConstraints.length > 0 && { checkConstraints: table.checkConstraints })
+                    });
+                }
+                for (const view of schema.views.values()) {
+                    edits.push({
+                        type: 'CREATE_VIEW',
+                        schema: schema.name,
+                        name: view.name,
+                        oid: view.oid,
+                        querySql: view.querySql,
+                        columns: view.columns.map(c => c.toJSON()),
+                        ...(view.columnAliases && { columnAliases: [...view.columnAliases] })
                     });
                 }
             }
@@ -592,11 +649,15 @@ export class Catalog {
             throw catalogError(`Schema ${name} doesn't exist`, '3F000');
         }
 
-        if (schema.tables.size > 0 && !cascade) {
+        if ((schema.tables.size > 0 || schema.views.size > 0) && !cascade) {
             throw catalogError(`Schema ${name} is not empty and cascade is false`, '2BP01');
         }
 
         if (cascade) {
+            for (const viewName of [...schema.views.keys()]) {
+                // eslint-disable-next-line no-await-in-loop
+                await this.dropView(viewName, false, name);
+            }
             for (const tableName of schema.tables.keys()) {
                 // eslint-disable-next-line no-await-in-loop
                 await this.dropTable(tableName, false, name);
@@ -706,7 +767,7 @@ export class Catalog {
         if (!schema) {
             throw catalogError(`Schema ${schemaName} doesn't exist`, '3F000');
         }
-        if (schema.tables.has(name)) {
+        if (schema.tables.has(name) || schema.views.has(name)) {
             throw catalogError(`Table ${name} already exists in schema ${schemaName}`, '42P07');
         }
 
@@ -722,6 +783,7 @@ export class Catalog {
         const oid = this._allocateOid();
         const primaryKeyConstraintName = options.primaryKeyConstraintName ?? null;
         const foreignKeys = Array.isArray(options.foreignKeys) ? options.foreignKeys : [];
+        const checkConstraints = Array.isArray(options.checkConstraints) ? options.checkConstraints : [];
 
         const edit = {
             type: 'CREATE_TABLE',
@@ -732,7 +794,8 @@ export class Catalog {
             primaryKey,
             ...(primaryKeyColumns.length > 0 && { primaryKeyColumns }),
             ...(primaryKeyConstraintName && { primaryKeyConstraintName }),
-            ...(foreignKeys.length > 0 && { foreignKeys })
+            ...(foreignKeys.length > 0 && { foreignKeys }),
+            ...(checkConstraints.length > 0 && { checkConstraints })
         };
 
         await this._appendEdit(edit);
@@ -792,6 +855,120 @@ export class Catalog {
     listTables(schema = 'public') {
         const s = this.schemas.get(schema);
         return s ? [...s.tables.keys()] : [];
+    }
+
+    // ==================== View Operations ====================
+
+    /**
+     * Resolve a view by explicit schema name and view name.
+     * @param {string} schemaName - Schema name
+     * @param {string} viewName - View name
+     * @returns {ViewDescriptor|null}
+     */
+    resolveView(schemaName, viewName) {
+        const schema = this.schemas.get(schemaName);
+        if (!schema) return null;
+        return schema.views.get(viewName) ?? null;
+    }
+
+    /**
+     * Resolve a view using a search path.
+     * @param {string} viewName - View name
+     * @param {string[]} searchPath - Schema search path
+     * @returns {{ schema: string, view: ViewDescriptor }|null}
+     */
+    resolveViewBySearchPath(viewName, searchPath) {
+        for (const schemaName of searchPath) {
+            const view = this.resolveView(schemaName, viewName);
+            if (view) {
+                return { schema: schemaName, view };
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Create or replace a SQL view and persist it to MANIFEST.
+     * @param {string} schemaName - Schema name
+     * @param {string} name - View name
+     * @param {string} querySql - Original SQL query defining the view
+     * @param {Array<Object|ColumnDescriptor>} columnDefs - Derived output column definitions
+     * @param {string[]|null} [columnAliases=null] - Optional explicit column aliases
+     * @param {boolean} [orReplace=false] - Whether to replace an existing view
+     * @param {boolean} [ifNotExists=false] - Whether to silently succeed if the view already exists
+     * @returns {Promise<ViewDescriptor>}
+     */
+    async createView(schemaName, name, querySql, columnDefs, columnAliases = null, orReplace = false, ifNotExists = false) {
+        if (isVirtualSchemaName(schemaName)) {
+            throw catalogError(`Cannot create view in system schema ${schemaName}`, '42501');
+        }
+        const schema = this.schemas.get(schemaName);
+        if (!schema) {
+            throw catalogError(`Schema ${schemaName} doesn't exist`, '3F000');
+        }
+        if (schema.tables.has(name)) {
+            throw catalogError(`Relation "${name}" already exists as a table in schema ${schemaName}`, orReplace ? '42809' : '42P07');
+        }
+        const existing = schema.views.get(name);
+        if (existing) {
+            if (ifNotExists) {
+                return existing;
+            }
+            if (!orReplace) {
+                throw catalogError(`View ${name} already exists in schema ${schemaName}`, '42P07');
+            }
+        }
+
+        const columns = columnDefs.map(c => (c instanceof ColumnDescriptor ? c : new ColumnDescriptor(c)));
+        const oid = existing?.oid ?? this._allocateOid();
+        const edit = {
+            type: 'CREATE_VIEW',
+            schema: schemaName,
+            name,
+            oid,
+            querySql,
+            columns: columns.map(c => c.toJSON()),
+            ...(columnAliases && { columnAliases: [...columnAliases] })
+        };
+
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+
+        return schema.views.get(name);
+    }
+
+    /**
+     * Drop a SQL view and persist the removal to MANIFEST.
+     * @param {string} name - View name
+     * @param {boolean} [ifExists=false] - Don't error if view doesn't exist
+     * @param {string} [schema='public'] - Schema name
+     */
+    async dropView(name, ifExists = false, schema = 'public') {
+        if (isVirtualSchemaName(schema)) {
+            throw catalogError(`Cannot drop view in system schema ${schema}`, '42501');
+        }
+        const s = this.schemas.get(schema);
+        if (s && s.tables.has(name)) {
+            throw catalogError(`"${name}" is not a view`, '42809');
+        }
+        if (!s || !s.views.has(name)) {
+            if (ifExists) return;
+            throw catalogError(`View ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+
+        const edit = { type: 'DROP_VIEW', schema, name };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * List all view names in a schema.
+     * @param {string} [schema='public'] - Schema name
+     * @returns {string[]}
+     */
+    listViews(schema = 'public') {
+        const s = this.schemas.get(schema);
+        return s ? [...s.views.keys()] : [];
     }
 
     // ==================== Sequence Operations ====================

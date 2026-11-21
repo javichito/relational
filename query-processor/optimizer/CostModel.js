@@ -153,6 +153,15 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             ownCost = rowCount * CPU_TUPLE_COST;
             break;
         }
+        case 'PhysicalDerivedScan': {
+            if (physicalNode.subqueryPlan) {
+                annotateCosts(physicalNode.subqueryPlan, catalog, classifyFn);
+                ownCost = (physicalNode.subqueryPlan.estimatedCost || 0) + CPU_TUPLE_COST;
+            } else {
+                ownCost = 10 * CPU_TUPLE_COST;
+            }
+            break;
+        }
         case 'PhysicalIndexScan': {
             const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
             const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);

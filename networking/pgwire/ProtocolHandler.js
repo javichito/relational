@@ -5,9 +5,120 @@ import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
 import { QueryProxy, classifySqlState, isPgWireDebugEnabled } from './QueryProxy.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
-import { getDatabaseManager, cleanupSession, releaseTransactionSnapshot } from '../../execution-engine/index.js';
+import { getDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
 
 export { isPgWireDebugEnabled };
+
+/**
+ * Splits a Simple Query (`'Q'`) SQL string on top-level semicolons while ignoring
+ * semicolons inside single-quoted strings, double-quoted identifiers, single-line
+ * `--` comments, and nested `/* ... *\/` block comments.
+ * @param {string} sql - Raw SQL query string
+ * @returns {string[]} Non-empty trimmed SQL statements
+ */
+export function splitSimpleQueryStatements(sql) {
+    if (!sql || typeof sql !== 'string') {
+        return [];
+    }
+
+    const statements = [];
+    let start = 0;
+    let i = 0;
+    const len = sql.length;
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    let inLineComment = false;
+    let blockCommentDepth = 0;
+
+    while (i < len) {
+        const ch = sql[i];
+        const next = i + 1 < len ? sql[i + 1] : '';
+
+        if (inLineComment) {
+            if (ch === '\n') {
+                inLineComment = false;
+            }
+            i++;
+            continue;
+        }
+
+        if (blockCommentDepth > 0) {
+            if (ch === '/' && next === '*') {
+                blockCommentDepth++;
+                i += 2;
+                continue;
+            }
+            if (ch === '*' && next === '/') {
+                blockCommentDepth--;
+                i += 2;
+                continue;
+            }
+            i++;
+            continue;
+        }
+
+        if (inSingleQuote) {
+            if (ch === "'") {
+                if (next === "'") {
+                    i += 2;
+                    continue;
+                }
+                inSingleQuote = false;
+            }
+            i++;
+            continue;
+        }
+
+        if (inDoubleQuote) {
+            if (ch === '"') {
+                if (next === '"') {
+                    i += 2;
+                    continue;
+                }
+                inDoubleQuote = false;
+            }
+            i++;
+            continue;
+        }
+
+        if (ch === '-' && next === '-') {
+            inLineComment = true;
+            i += 2;
+            continue;
+        }
+        if (ch === '/' && next === '*') {
+            blockCommentDepth = 1;
+            i += 2;
+            continue;
+        }
+        if (ch === "'") {
+            inSingleQuote = true;
+            i++;
+            continue;
+        }
+        if (ch === '"') {
+            inDoubleQuote = true;
+            i++;
+            continue;
+        }
+
+        if (ch === ';') {
+            const stmt = sql.slice(start, i).trim();
+            if (stmt.length > 0) {
+                statements.push(stmt);
+            }
+            start = i + 1;
+        }
+        i++;
+    }
+
+    const tail = sql.slice(start).trim();
+    if (tail.length > 0) {
+        statements.push(tail);
+    }
+
+    return statements;
+}
 
 const require = createRequire(import.meta.url);
 const { version: RELATIONAL_VERSION } = require('../../package.json');
@@ -100,8 +211,7 @@ export class ProtocolHandler {
      */
     markTransactionFailed() {
         if (this.session?.transaction) {
-            releaseTransactionSnapshot(this.session.transaction);
-            this.session.transaction.failed = true;
+            markTransactionAborted(this.session.transaction);
         }
     }
 
@@ -381,6 +491,11 @@ export class ProtocolHandler {
 
                 // Pause draining buffered messages so pipelined Simple Queries execute strictly in FIFO order
                 this.pendingExecute = true;
+                const statements = splitSimpleQueryStatements(query);
+                if (statements.length > 1) {
+                    this.executeMultiStatementSimpleQuery(statements);
+                    break;
+                }
                 try {
                     this.onQueryHandler(query, (error, result) => {
                         this.pendingExecute = false;
@@ -989,10 +1104,55 @@ export class ProtocolHandler {
     }
 
     /**
-     * Sends result for a Simple Query command followed by ReadyForQuery.
+     * Executes a sequence of Simple Query statements one by one, emitting
+     * RowDescription/DataRow/CommandComplete for each and a single ReadyForQuery
+     * at the end (stopping immediately on the first error per PostgreSQL v3 protocol).
+     * @param {string[]} statements - Non-empty SQL statements
+     */
+    executeMultiStatementSimpleQuery(statements) {
+        let index = 0;
+
+        const runNext = () => {
+            if (index >= statements.length) {
+                this.pendingExecute = false;
+                this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                this.handleData(Buffer.alloc(0));
+                return;
+            }
+
+            const stmt = statements[index++];
+            try {
+                this.onQueryHandler(stmt, (error, result) => {
+                    if (error) {
+                        this.pendingExecute = false;
+                        const errCode = error.code || classifySqlState(error);
+                        this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
+                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                        this.handleData(Buffer.alloc(0));
+                        return;
+                    }
+                    this.sendSingleStatementResult(result);
+                    runNext();
+                });
+            } catch (e) {
+                this.pendingExecute = false;
+                console.error('Unhandled query error:', e);
+                this.markTransactionFailed();
+                this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
+                this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                this.handleData(Buffer.alloc(0));
+            }
+        };
+
+        runNext();
+    }
+
+    /**
+     * Sends RowDescription/DataRow/CommandComplete for a single Simple Query result
+     * without emitting ReadyForQuery.
      * @param {*} result
      */
-    sendResult(result) {
+    sendSingleStatementResult(result) {
         let tag = 'SELECT 0';
         if (result && Array.isArray(result.rows) && result.column_names) {
             const fields = this.buildFields(result);
@@ -1011,6 +1171,14 @@ export class ProtocolHandler {
         }
 
         this.socket.write(MessageBuilder.commandComplete(tag));
+    }
+
+    /**
+     * Sends result for a Simple Query command followed by ReadyForQuery.
+     * @param {*} result
+     */
+    sendResult(result) {
+        this.sendSingleStatementResult(result);
         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
     }
 }
