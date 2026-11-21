@@ -17,8 +17,49 @@ export default class Lexer {
     }
 
     skipWhitespace() {
-        while (this.currentChar && /\s/.test(this.currentChar)) {
-            this.advance();
+        while (this.currentChar) {
+            if (/\s/.test(this.currentChar)) {
+                this.advance();
+                continue;
+            }
+
+            // Single-line SQL comment: -- ... until newline or EOF
+            if (this.currentChar === '-' && this.input[this.position + 1] === '-') {
+                this.advance();
+                this.advance();
+                while (this.currentChar && this.currentChar !== '\n') {
+                    this.advance();
+                }
+                continue;
+            }
+
+            // Block comment: /* ... */ with PostgreSQL-compatible nested block comment support
+            if (this.currentChar === '/' && this.input[this.position + 1] === '*') {
+                this.advance();
+                this.advance();
+                let depth = 1;
+                while (this.currentChar && depth > 0) {
+                    if (this.currentChar === '/' && this.input[this.position + 1] === '*') {
+                        depth++;
+                        this.advance();
+                        this.advance();
+                    } else if (this.currentChar === '*' && this.input[this.position + 1] === '/') {
+                        depth--;
+                        this.advance();
+                        this.advance();
+                    } else {
+                        this.advance();
+                    }
+                }
+                if (depth > 0) {
+                    const err = new Error('Parse error: Unterminated block comment');
+                    err.sqlState = '42601';
+                    throw err;
+                }
+                continue;
+            }
+
+            break;
         }
     }
 
@@ -178,6 +219,9 @@ export default class Lexer {
             'INT',
             'BIGINT',
             'REAL',
+            'FLOAT',
+            'FLOAT4',
+            'FLOAT8',
             'DOUBLE',
             'PRECISION',
             'VARCHAR',
@@ -193,7 +237,13 @@ export default class Lexer {
             'WITH',
             'WITHOUT',
             'ZONE',
+            'CONSTRAINT',
             'PRIMARY',
+            'FOREIGN',
+            'REFERENCES',
+            'CASCADE',
+            'RESTRICT',
+            'ACTION',
             'KEY',
             'INDEX',
             'INCLUDE',

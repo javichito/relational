@@ -2,6 +2,7 @@ import evaluateExpression, { evaluateExpressionAsync } from '../../execution-eng
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { encodePrimaryKey, fromStorageRow, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
+import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
@@ -428,6 +429,43 @@ export class PhysicalUpdate extends PhysicalNode {
                         }
                     }
 
+                    // Phase 4: Validate child foreign key constraints (parent existence)
+                    if (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0) {
+                        const ssiTxId = (tx.isolationLevel === 'serializable' && tx.ssiRegistered && ctx.ssiManager)
+                            ? tx.txId
+                            : null;
+                        for (const u of plannedUpdates) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await ForeignKeyManager.validateChildRow({
+                                childTable: table,
+                                childSchema: this.schema,
+                                childRow: u.newRow,
+                                catalog: ctx.catalog,
+                                lsm: ctx.lsm,
+                                indexManager: ctx.indexManager,
+                                readTs: constraintReadTs,
+                                overlay: stagedOverlay,
+                                ssiManager: ctx.ssiManager,
+                                ssiTxId
+                            });
+                        }
+                    }
+
+                    // Phase 5: Enforce ON UPDATE actions across referencing child tables
+                    await ForeignKeyManager.applyParentUpdates({
+                        parentTable: table,
+                        parentSchema: this.schema,
+                        updatedParentRows: plannedUpdates,
+                        stagedOverlay,
+                        catalog: ctx.catalog,
+                        lsm: ctx.lsm,
+                        indexManager: ctx.indexManager,
+                        lockManager: ctx.lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs: constraintReadTs
+                    });
+
                     tx.writeOverlay = stagedOverlay;
                 } catch (err) {
                     handleUpdateTransactionError(ctx.session);
@@ -486,6 +524,97 @@ export class PhysicalUpdate extends PhysicalNode {
                                 `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
                                 '23505'
                             );
+                        }
+                    }
+
+                    // Build an overlay representation for FK validation and ON UPDATE cascades
+                    const hasChildFks = Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0;
+                    const hasParentRefs = ctx.catalog
+                        ? ForeignKeyManager.findReferencingForeignKeys(ctx.catalog, this.schema, this.tableName).length > 0
+                        : false;
+
+                    if (hasChildFks || hasParentRefs) {
+                        const autoOverlay = new Map();
+                        for (const u of plannedUpdates) {
+                            if (u.newKey !== u.key) {
+                                autoOverlay.set(u.key, {
+                                    type: 'del',
+                                    schemaName: this.schema,
+                                    tableName: this.tableName,
+                                    encodedPk: u.encodedPk,
+                                    row: null,
+                                    baseRow: u.row,
+                                    baseTxId: u.baseTxId,
+                                    isNew: false
+                                });
+                            }
+                        }
+                        for (const u of plannedUpdates) {
+                            if (u.newKey === u.key) {
+                                autoOverlay.set(u.key, {
+                                    type: 'put',
+                                    schemaName: this.schema,
+                                    tableName: this.tableName,
+                                    encodedPk: u.encodedPk,
+                                    row: u.newRow,
+                                    baseRow: u.row,
+                                    baseTxId: u.baseTxId,
+                                    isNew: false
+                                });
+                            } else {
+                                const prev = autoOverlay.get(u.newKey);
+                                autoOverlay.set(u.newKey, {
+                                    type: 'put',
+                                    schemaName: this.schema,
+                                    tableName: this.tableName,
+                                    encodedPk: u.newEncodedPk,
+                                    row: u.newRow,
+                                    baseRow: prev ? prev.baseRow : null,
+                                    baseTxId: prev ? prev.baseTxId : null,
+                                    isNew: !prev
+                                });
+                            }
+                        }
+
+                        if (hasChildFks) {
+                            for (const u of plannedUpdates) {
+                                // eslint-disable-next-line no-await-in-loop
+                                await ForeignKeyManager.validateChildRow({
+                                    childTable: table,
+                                    childSchema: this.schema,
+                                    childRow: u.newRow,
+                                    catalog: ctx.catalog,
+                                    lsm: ctx.lsm,
+                                    indexManager: ctx.indexManager,
+                                    readTs: Infinity,
+                                    overlay: autoOverlay
+                                });
+                            }
+                        }
+
+                        if (hasParentRefs) {
+                            await ForeignKeyManager.applyParentUpdates({
+                                parentTable: table,
+                                parentSchema: this.schema,
+                                updatedParentRows: plannedUpdates,
+                                stagedOverlay: autoOverlay,
+                                catalog: ctx.catalog,
+                                lsm: ctx.lsm,
+                                indexManager: ctx.indexManager,
+                                lockManager: null,
+                                lockTxId: null,
+                                timeoutMs,
+                                readTs: Infinity
+                            });
+
+                            await ForeignKeyManager.commitAutocommitOverlay({
+                                overlay: autoOverlay,
+                                catalog: ctx.catalog,
+                                indexManager: ctx.indexManager,
+                                unifiedWal: ctx.unifiedWal,
+                                txManager: ctx.txManager
+                            });
+                            return;
                         }
                     }
 

@@ -108,7 +108,8 @@ export function coerceTextParameter(str, targetType) {
             return new Decimal(trimmed);
         }
 
-        case 'REAL': {
+        case 'REAL':
+        case 'FLOAT4': {
             const trimmed = str.trim();
             if (!NUMERIC_REGEX.test(trimmed)) {
                 throw new ValidationError(`Invalid input syntax for type real: "${str}"`, '22P02');
@@ -120,7 +121,10 @@ export function coerceTextParameter(str, targetType) {
             return floatVal;
         }
 
-        case 'DOUBLE PRECISION': {
+        case 'DOUBLE PRECISION':
+        case 'FLOAT':
+        case 'FLOAT8':
+        case 'DOUBLE': {
             const trimmed = str.trim();
             if (!NUMERIC_REGEX.test(trimmed)) {
                 throw new ValidationError(`Invalid input syntax for type double precision: "${str}"`, '22P02');

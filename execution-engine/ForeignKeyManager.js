@@ -1,0 +1,1287 @@
+import ValidationError from './errors/ValidationError.js';
+import {
+    compareValues,
+    encodePrimaryKey,
+    fromStorageRow,
+    validateAndCastValue
+} from './ValueUtils.js';
+import * as TypeSystem from '../query-processor/binder/TypeSystem.js';
+import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
+import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
+import { toStorageRow } from './ValueUtils.js';
+
+/**
+ * Checks whether two SQL data types are compatible as child and parent columns in a FOREIGN KEY.
+ * Requires matching type category (integer/float/numeric, string, boolean, or identical temporal type).
+ * @param {string} childType - Child column data type
+ * @param {string} parentType - Referenced parent column data type
+ * @returns {boolean}
+ */
+export function areForeignKeyTypesCompatible(childType, parentType) {
+    if (!childType || !parentType) return false;
+    const c = childType.toUpperCase();
+    const p = parentType.toUpperCase();
+    if (c === p) return true;
+    if (TypeSystem.isNumeric(c) && TypeSystem.isNumeric(p)) return true;
+    if (TypeSystem.isText(c) && TypeSystem.isText(p)) return true;
+    if (TypeSystem.isBoolean(c) && TypeSystem.isBoolean(p)) return true;
+    if (TypeSystem.isTemporal(c) && TypeSystem.isTemporal(p)) return c === p;
+    return false;
+}
+
+/**
+ * Validates and normalizes all FOREIGN KEY constraint definitions on a `CREATE TABLE` statement
+ * before the table is persisted to the Catalog.
+ * Supports references to existing parent tables as well as self-referential foreign keys.
+ *
+ * @param {Object} params
+ * @param {import('../catalog/Catalog.js').Catalog} params.catalog
+ * @param {string} params.targetSchema
+ * @param {string} params.tableName
+ * @param {Array<Object>} params.columns - Child column definitions from CREATE TABLE
+ * @param {Array<{name: string, columns: string[]}>} [params.uniqueConstraints=[]] - Child table UNIQUE constraints
+ * @param {Array<Object>} [params.foreignKeys=[]] - Raw FK AST nodes
+ * @param {string[]} [params.searchPath=['public']] - Active session search path
+ * @returns {Array<{name: string, columns: string[], refSchema: string, refTable: string, refColumns: string[], onDelete: string, onUpdate: string}>}
+ */
+export function validateAndResolveForeignKeys({
+    catalog,
+    targetSchema,
+    tableName,
+    columns,
+    uniqueConstraints = [],
+    foreignKeys = [],
+    searchPath = ['public']
+}) {
+    if (!Array.isArray(foreignKeys) || foreignKeys.length === 0) {
+        return [];
+    }
+
+    const childPkCol = columns.find(c => c.primaryKey)?.name ?? null;
+    const resolvedFks = [];
+
+    for (const fk of foreignKeys) {
+        for (const colName of fk.columns) {
+            const childCol = columns.find(c => c.name === colName);
+            if (!childCol) {
+                throw new ValidationError(
+                    `Column "${colName}" referenced in foreign key constraint does not exist`,
+                    '42703'
+                );
+            }
+        }
+
+        const isSelfRef = fk.refTable === tableName && (!fk.refSchema || fk.refSchema === targetSchema);
+        let refSchema;
+        let parentColumns;
+        let parentPk;
+        let parentUniqueColSets;
+
+        if (isSelfRef) {
+            refSchema = targetSchema;
+            parentColumns = columns;
+            parentPk = childPkCol;
+            parentUniqueColSets = uniqueConstraints.map(u => u.columns);
+        } else {
+            let parentTable = null;
+            if (fk.refSchema) {
+                refSchema = fk.refSchema;
+                parentTable = catalog.resolveTable(refSchema, fk.refTable);
+            } else {
+                parentTable = catalog.resolveTable(targetSchema, fk.refTable);
+                if (parentTable) {
+                    refSchema = targetSchema;
+                } else {
+                    const found = catalog.resolveTableBySearchPath(fk.refTable, searchPath);
+                    if (found) {
+                        refSchema = found.schema;
+                        parentTable = found.table;
+                    }
+                }
+            }
+
+            if (!parentTable) {
+                const displayRef = fk.refSchema ? `${fk.refSchema}.${fk.refTable}` : fk.refTable;
+                throw new ValidationError(`Referenced table "${displayRef}" does not exist`, '42P01');
+            }
+
+            parentColumns = parentTable.columns;
+            parentPk = parentTable.primaryKey;
+            parentUniqueColSets = [...parentTable.indexes.values()]
+                .filter(idx => idx.unique)
+                .map(idx => idx.columns);
+        }
+
+        let refColumns = fk.refColumns ? [...fk.refColumns] : null;
+        if (!refColumns || refColumns.length === 0) {
+            if (!parentPk) {
+                throw new ValidationError(
+                    `there is no primary key for referenced table "${fk.refTable}"`,
+                    '42830'
+                );
+            }
+            refColumns = [parentPk];
+        }
+
+        if (fk.columns.length !== refColumns.length) {
+            throw new ValidationError(
+                `number of referencing and referenced columns for foreign key "${fk.name}" disagree`,
+                '42830'
+            );
+        }
+
+        for (let i = 0; i < refColumns.length; i++) {
+            const refColName = refColumns[i];
+            const parentCol = parentColumns.find(c => c.name === refColName);
+            if (!parentCol) {
+                throw new ValidationError(
+                    `Column "${refColName}" referenced in foreign key constraint does not exist in table "${fk.refTable}"`,
+                    '42703'
+                );
+            }
+
+            const childCol = columns.find(c => c.name === fk.columns[i]);
+            if (!areForeignKeyTypesCompatible(childCol.dataType, parentCol.dataType)) {
+                throw new ValidationError(
+                    `foreign key constraint "${fk.name}" cannot be implemented: key columns "${childCol.name}" and "${parentCol.name}" are of incompatible types: ${childCol.dataType} and ${parentCol.dataType}`,
+                    '42804'
+                );
+            }
+        }
+
+        // Verify referenced parent columns match the parent's PRIMARY KEY or a UNIQUE constraint/index
+        const matchesPk = Boolean(parentPk && refColumns.length === 1 && refColumns[0] === parentPk);
+        const matchesUnique = parentUniqueColSets.some(
+            uCols => uCols.length === refColumns.length && uCols.every((c, idx) => c === refColumns[idx])
+        );
+        if (!matchesPk && !matchesUnique) {
+            throw new ValidationError(
+                `there is no unique constraint matching given keys for referenced table "${fk.refTable}"`,
+                '42830'
+            );
+        }
+
+        resolvedFks.push({
+            name: fk.name,
+            columns: [...fk.columns],
+            refSchema,
+            refTable: fk.refTable,
+            refColumns,
+            onDelete: fk.onDelete ?? 'NO ACTION',
+            onUpdate: fk.onUpdate ?? 'NO ACTION'
+        });
+    }
+
+    return resolvedFks;
+}
+
+/**
+ * ForeignKeyManager - Enforces runtime referential integrity across INSERT, UPDATE, DELETE,
+ * COMMIT, and DROP TABLE operations.
+ *
+ * Uses O(1) primary-key lookups (`buildRowKey` + `lsm.getVersionedWithMeta`) whenever the
+ * referenced or referencing column is the table's PRIMARY KEY (as in BenchBase SmallBank's
+ * `accounts(custid)`, `savings(custid)`, and `checking(custid)`), falling back to secondary
+ * index lookups or versioned range scans only for non-PK columns.
+ */
+export class ForeignKeyManager {
+    /**
+     * Find all foreign keys across all live tables in the catalog that reference `(parentSchema, parentTable)`.
+     * @param {import('../catalog/Catalog.js').Catalog} catalog
+     * @param {string} parentSchema
+     * @param {string} parentTable
+     * @param {Object} [options={}]
+     * @param {boolean} [options.excludeSelf=false] - Exclude self-referential FKs (used by DROP TABLE)
+     * @returns {Array<{ childSchema: string, childTable: import('../catalog/TableDescriptor.js').TableDescriptor, fk: Object }>}
+     */
+    static findReferencingForeignKeys(catalog, parentSchema, parentTable, { excludeSelf = false } = {}) {
+        const results = [];
+        for (const schema of catalog.schemas.values()) {
+            if (schema.isVirtual) continue;
+            for (const table of schema.tables.values()) {
+                if (table.isVirtual || !Array.isArray(table.foreignKeys) || table.foreignKeys.length === 0) {
+                    continue;
+                }
+                if (excludeSelf && schema.name === parentSchema && table.name === parentTable) {
+                    continue;
+                }
+                for (const fk of table.foreignKeys) {
+                    const refSchema = fk.refSchema ?? schema.name;
+                    if (refSchema === parentSchema && fk.refTable === parentTable) {
+                        results.push({
+                            childSchema: schema.name,
+                            childTable: table,
+                            fk
+                        });
+                    }
+                }
+            }
+        }
+        return results;
+    }
+
+    /**
+     * Verify that every foreign key constraint on `childTable` has a matching parent row
+     * for `childRow` at the given MVCC `readTs` and transaction `overlay`.
+     * Per SQL standard `MATCH SIMPLE`, if any FK column value in `childRow` is `NULL`, the check succeeds.
+     *
+     * @param {Object} params
+     * @param {import('../catalog/TableDescriptor.js').TableDescriptor} params.childTable
+     * @param {string} params.childSchema
+     * @param {Array} params.childRow
+     * @param {import('../catalog/Catalog.js').Catalog} params.catalog
+     * @param {import('../storage/lsm/LSMTree.js').LSMTree} params.lsm
+     * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
+     * @param {number} [params.readTs=Infinity]
+     * @param {Map<string, Object>|null} [params.overlay=null]
+     * @param {import('./SsiManager.js').SsiManager|null} [params.ssiManager=null]
+     * @param {number|null} [params.ssiTxId=null]
+     */
+    static async validateChildRow({
+        childTable,
+        childSchema,
+        childRow,
+        catalog,
+        lsm,
+        indexManager,
+        readTs = Infinity,
+        overlay = null,
+        ssiManager = null,
+        ssiTxId = null
+    }) {
+        if (!Array.isArray(childTable.foreignKeys) || childTable.foreignKeys.length === 0) {
+            return;
+        }
+
+        for (const fk of childTable.foreignKeys) {
+            const childColIndices = fk.columns.map(colName =>
+                childTable.columns.findIndex(c => c.name === colName)
+            );
+            const fkValues = childColIndices.map(idx => (idx >= 0 ? childRow[idx] : null));
+
+            // MATCH SIMPLE: if any referencing column is NULL, no parent lookup is required
+            if (fkValues.some(v => v === null || v === undefined)) {
+                continue;
+            }
+
+            const parentSchema = fk.refSchema ?? childSchema;
+            const parentTable = catalog.resolveTable(parentSchema, fk.refTable);
+            if (!parentTable) {
+                throw new ValidationError(
+                    `insert or update on table "${childTable.name}" violates foreign key constraint "${fk.name}"`,
+                    '23503'
+                );
+            }
+
+            // eslint-disable-next-line no-await-in-loop
+            const exists = await this._parentKeyExists({
+                parentTable,
+                parentSchema,
+                refColumns: fk.refColumns,
+                targetValues: fkValues,
+                lsm,
+                indexManager,
+                readTs,
+                overlay,
+                ssiManager,
+                ssiTxId
+            });
+
+            if (!exists) {
+                throw new ValidationError(
+                    `insert or update on table "${childTable.name}" violates foreign key constraint "${fk.name}": key (${fk.columns.join(', ')})=(${fkValues.join(', ')}) is not present in table "${parentTable.name}"`,
+                    '23503'
+                );
+            }
+        }
+    }
+
+    /**
+     * Checks whether a parent row with `refColumns = targetValues` exists in `parentTable`.
+     * Uses O(1) primary-key lookup when `refColumns` is the parent's `PRIMARY KEY`.
+     * @private
+     */
+    static async _parentKeyExists({
+        parentTable,
+        parentSchema,
+        refColumns,
+        targetValues,
+        lsm,
+        indexManager,
+        readTs,
+        overlay,
+        ssiManager,
+        ssiTxId
+    }) {
+        const parentColIndices = refColumns.map(colName =>
+            parentTable.columns.findIndex(c => c.name === colName)
+        );
+        const parentColDefs = parentColIndices.map(idx => parentTable.columns[idx]);
+
+        // Coerce target values to the parent column types so PK / index encoding matches parent storage
+        const coercedTargets = targetValues.map((val, i) => {
+            try {
+                return validateAndCastValue(val, { ...parentColDefs[i], notNull: false });
+            } catch {
+                return val;
+            }
+        });
+
+        // Fast path 1: O(1) primary key point lookup when refColumns is the parent's single-column PK
+        if (refColumns.length === 1 && parentTable.primaryKey === refColumns[0]) {
+            const pkColDef = parentColDefs[0];
+            const encodedPk = encodePrimaryKey(coercedTargets[0], pkColDef.dataType);
+            const parentRowKey = buildRowKey(parentTable.name, encodedPk, parentSchema);
+
+            if (ssiManager && ssiTxId !== null) {
+                ssiManager.recordReadKey(ssiTxId, parentRowKey);
+            }
+
+            if (overlay && overlay.has(parentRowKey)) {
+                const ov = overlay.get(parentRowKey);
+                return ov.type === 'put';
+            }
+
+            const meta = await lsm.getVersionedWithMeta(parentRowKey, readTs);
+            return meta !== null;
+        }
+
+        // Check overlay puts first for non-PK parent columns
+        const touchedParentKeys = new Set();
+        if (overlay && overlay.size > 0) {
+            for (const [key, entry] of overlay.entries()) {
+                if (entry.schemaName === parentSchema && entry.tableName === parentTable.name) {
+                    touchedParentKeys.add(key);
+                    if (entry.type === 'put') {
+                        const matches = parentColIndices.every((colIdx, i) =>
+                            compareValues(entry.row[colIdx], coercedTargets[i]) === 0
+                        );
+                        if (matches) {
+                            if (ssiManager && ssiTxId !== null) {
+                                ssiManager.recordReadKey(ssiTxId, key);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fast path 2: Secondary index lookup when an index on parentTable covers refColumns
+        const matchingIndex = this._findMatchingIndex(indexManager, parentTable.name, parentSchema, refColumns);
+        if (matchingIndex) {
+            for await (const entry of matchingIndex.scanVersioned(coercedTargets, coercedTargets, parentColDefs, { readTs })) {
+                const encodedPk = matchingIndex.extractPKFromKey(entry.key);
+                const parentRowKey = buildRowKey(parentTable.name, encodedPk, parentSchema);
+                if (touchedParentKeys.has(parentRowKey)) {
+                    continue;
+                }
+                const rowMeta = await lsm.getVersionedWithMeta(parentRowKey, readTs);
+                if (rowMeta !== null) {
+                    if (ssiManager && ssiTxId !== null) {
+                        ssiManager.recordReadKey(ssiTxId, parentRowKey);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Fallback: versioned table scan
+        const { startKey, endKey } = buildRowScanRange(parentTable.name, parentSchema);
+        for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+            if (touchedParentKeys.has(entry.key)) {
+                continue;
+            }
+            const row = fromStorageRow(entry.value);
+            const matches = parentColIndices.every((colIdx, i) =>
+                compareValues(row[colIdx], coercedTargets[i]) === 0
+            );
+            if (matches) {
+                if (ssiManager && ssiTxId !== null) {
+                    ssiManager.recordReadKey(ssiTxId, entry.key);
+                }
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Find a secondary index on `(schemaName, tableName)` whose leading columns match `colNames`.
+     * @private
+     */
+    static _findMatchingIndex(indexManager, tableName, schemaName, colNames) {
+        if (!indexManager) return null;
+        const indexes = indexManager.getIndexesForTable(tableName, schemaName) || [];
+        for (const idx of indexes) {
+            const idxCols = idx.indexDef.columns;
+            if (idxCols.length >= colNames.length && colNames.every((c, i) => idxCols[i] === c)) {
+                return idx;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Find all live child rows in `childTable` whose `fk.columns` equal `parentKeyValues`,
+     * merging `overlay` with committed storage at `readTs`.
+     * Uses O(1) primary-key lookup when `fk.columns` is the child table's `PRIMARY KEY`
+     * (e.g. `savings.custid` and `checking.custid` in `SmallBank`).
+     *
+     * @param {Object} params
+     * @param {import('../catalog/TableDescriptor.js').TableDescriptor} params.childTable
+     * @param {string} params.childSchema
+     * @param {Object} params.fk
+     * @param {Array} params.parentKeyValues
+     * @param {import('../storage/lsm/LSMTree.js').LSMTree} params.lsm
+     * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
+     * @param {number} params.readTs
+     * @param {Map<string, Object>} params.overlay
+     * @returns {Promise<Array<{ key: string, encodedPk: string, row: Array, baseRow: Array|null, baseTxId: number|null, isNew: boolean }>>}
+     */
+    static async findReferencingChildRows({
+        childTable,
+        childSchema,
+        fk,
+        parentKeyValues,
+        lsm,
+        indexManager,
+        readTs,
+        overlay
+    }) {
+        const childColIndices = fk.columns.map(colName =>
+            childTable.columns.findIndex(c => c.name === colName)
+        );
+        const childColDefs = childColIndices.map(idx => childTable.columns[idx]);
+
+        const coercedTargets = parentKeyValues.map((val, i) => {
+            try {
+                return validateAndCastValue(val, { ...childColDefs[i], notNull: false });
+            } catch {
+                return val;
+            }
+        });
+
+        // Fast path 1: O(1) primary key point lookup when fk.columns is the child's single-column PK
+        if (fk.columns.length === 1 && childTable.primaryKey === fk.columns[0]) {
+            const pkColDef = childColDefs[0];
+            const encodedPk = encodePrimaryKey(coercedTargets[0], pkColDef.dataType);
+            const childRowKey = buildRowKey(childTable.name, encodedPk, childSchema);
+
+            if (overlay && overlay.has(childRowKey)) {
+                const ov = overlay.get(childRowKey);
+                if (ov.type === 'put') {
+                    return [{
+                        key: childRowKey,
+                        encodedPk,
+                        row: [...ov.row],
+                        baseRow: ov.baseRow,
+                        baseTxId: ov.baseTxId,
+                        isNew: ov.isNew
+                    }];
+                }
+                return [];
+            }
+
+            const meta = await lsm.getVersionedWithMeta(childRowKey, readTs);
+            if (meta === null) {
+                return [];
+            }
+            const row = fromStorageRow(meta.value);
+            return [{
+                key: childRowKey,
+                encodedPk,
+                row,
+                baseRow: row,
+                baseTxId: meta.txId,
+                isNew: false
+            }];
+        }
+
+        const matched = [];
+        const touchedChildKeys = new Set();
+
+        if (overlay && overlay.size > 0) {
+            for (const [key, entry] of overlay.entries()) {
+                if (entry.schemaName === childSchema && entry.tableName === childTable.name) {
+                    touchedChildKeys.add(key);
+                    if (entry.type === 'put') {
+                        const isMatch = childColIndices.every((colIdx, i) =>
+                            compareValues(entry.row[colIdx], coercedTargets[i]) === 0
+                        );
+                        if (isMatch) {
+                            matched.push({
+                                key,
+                                encodedPk: entry.encodedPk,
+                                row: [...entry.row],
+                                baseRow: entry.baseRow,
+                                baseTxId: entry.baseTxId,
+                                isNew: entry.isNew
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fast path 2: Secondary index lookup on childTable if fk.columns matches an index prefix
+        const matchingIndex = this._findMatchingIndex(indexManager, childTable.name, childSchema, fk.columns);
+        if (matchingIndex && matchingIndex.indexDef.columns.length === fk.columns.length) {
+            for await (const entry of matchingIndex.scanVersioned(coercedTargets, coercedTargets, childColDefs, { readTs })) {
+                const encodedPk = matchingIndex.extractPKFromKey(entry.key);
+                const childRowKey = buildRowKey(childTable.name, encodedPk, childSchema);
+                if (touchedChildKeys.has(childRowKey)) {
+                    continue;
+                }
+                const meta = await lsm.getVersionedWithMeta(childRowKey, readTs);
+                if (meta !== null) {
+                    const row = fromStorageRow(meta.value);
+                    matched.push({
+                        key: childRowKey,
+                        encodedPk,
+                        row,
+                        baseRow: row,
+                        baseTxId: meta.txId,
+                        isNew: false
+                    });
+                }
+            }
+            return matched;
+        }
+
+        // Fallback: versioned range scan of child table
+        const { startKey, endKey } = buildRowScanRange(childTable.name, childSchema);
+        for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+            if (touchedChildKeys.has(entry.key)) {
+                continue;
+            }
+            const row = fromStorageRow(entry.value);
+            const isMatch = childColIndices.every((colIdx, i) =>
+                compareValues(row[colIdx], coercedTargets[i]) === 0
+            );
+            if (isMatch) {
+                const encodedPk = entry.key.split(':').slice(2).join(':');
+                matched.push({
+                    key: entry.key,
+                    encodedPk,
+                    row,
+                    baseRow: row,
+                    baseTxId: entry.txId,
+                    isNew: false
+                });
+            }
+        }
+
+        return matched;
+    }
+
+    /**
+     * Enforces `ON DELETE` referential actions (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`)
+     * on all referencing child tables when parent rows are deleted.
+     * Mutates `stagedOverlay` in place with any cascaded child deletes or updates and acquires row locks
+     * on affected child rows when `lockManager` and `lockTxId` are provided.
+     *
+     * @param {Object} params
+     * @param {import('../catalog/TableDescriptor.js').TableDescriptor} params.parentTable
+     * @param {string} params.parentSchema
+     * @param {Array<{ key: string, row: Array }>} params.deletedParentRows
+     * @param {Map<string, Object>} params.stagedOverlay - Working overlay containing the parent deletes
+     * @param {import('../catalog/Catalog.js').Catalog} params.catalog
+     * @param {import('../storage/lsm/LSMTree.js').LSMTree} params.lsm
+     * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
+     * @param {import('./LockManager.js').LockManager|null} [params.lockManager=null]
+     * @param {number|null} [params.lockTxId=null]
+     * @param {number} [params.timeoutMs=0]
+     * @param {number} [params.readTs=Infinity]
+     */
+    static async applyParentDeletes({
+        parentTable,
+        parentSchema,
+        deletedParentRows,
+        stagedOverlay,
+        catalog,
+        lsm,
+        indexManager,
+        lockManager = null,
+        lockTxId = null,
+        timeoutMs = 0,
+        readTs = Infinity
+    }) {
+        const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
+        if (referencing.length === 0 || deletedParentRows.length === 0) {
+            return;
+        }
+
+        for (const { childSchema, childTable, fk } of referencing) {
+            const parentColIndices = fk.refColumns.map(colName =>
+                parentTable.columns.findIndex(c => c.name === colName)
+            );
+
+            for (const parentDel of deletedParentRows) {
+                const parentKeyValues = parentColIndices.map(idx => parentDel.row[idx]);
+                if (parentKeyValues.some(v => v === null || v === undefined)) {
+                    continue;
+                }
+
+                // If another row with the exact same referenced key remains live (e.g. non-PK unique edge case), skip
+                // eslint-disable-next-line no-await-in-loop
+                const stillPresent = await this._parentKeyExists({
+                    parentTable,
+                    parentSchema,
+                    refColumns: fk.refColumns,
+                    targetValues: parentKeyValues,
+                    lsm,
+                    indexManager,
+                    readTs,
+                    overlay: stagedOverlay
+                });
+                if (stillPresent) {
+                    continue;
+                }
+
+                // eslint-disable-next-line no-await-in-loop
+                const childRows = await this.findReferencingChildRows({
+                    childTable,
+                    childSchema,
+                    fk,
+                    parentKeyValues,
+                    lsm,
+                    indexManager,
+                    readTs,
+                    overlay: stagedOverlay
+                });
+
+                if (childRows.length === 0) {
+                    continue;
+                }
+
+                const action = (fk.onDelete || 'NO ACTION').toUpperCase();
+                if (action === 'NO ACTION' || action === 'RESTRICT') {
+                    throw new ValidationError(
+                        `update or delete on table "${parentTable.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
+                        '23503'
+                    );
+                }
+
+                if (action === 'CASCADE') {
+                    const cascadedChildDeletes = [];
+                    for (const child of childRows) {
+                        if (lockManager && lockTxId !== null) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await lockManager.acquire(lockTxId, child.key, 'EXCLUSIVE', { timeoutMs });
+                        }
+                        if (child.isNew) {
+                            stagedOverlay.delete(child.key);
+                        } else {
+                            stagedOverlay.set(child.key, {
+                                type: 'del',
+                                schemaName: childSchema,
+                                tableName: childTable.name,
+                                encodedPk: child.encodedPk,
+                                row: null,
+                                baseRow: child.baseRow,
+                                baseTxId: child.baseTxId,
+                                isNew: false
+                            });
+                        }
+                        cascadedChildDeletes.push({ key: child.key, row: child.row });
+                    }
+
+                    // Recursively cascade if childTable is itself a referenced parent table
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.applyParentDeletes({
+                        parentTable: childTable,
+                        parentSchema: childSchema,
+                        deletedParentRows: cascadedChildDeletes,
+                        stagedOverlay,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs
+                    });
+                } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
+                    const newChildValues = fk.columns.map(() => null);
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._updateReferencingChildRows({
+                        childTable,
+                        childSchema,
+                        fk,
+                        childRows,
+                        newChildValues,
+                        stagedOverlay,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs
+                    });
+                }
+            }
+        }
+    }
+
+    /**
+     * Enforces `ON UPDATE` referential actions (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`)
+     * on all referencing child tables when parent key columns are modified.
+     *
+     * @param {Object} params
+     * @param {import('../catalog/TableDescriptor.js').TableDescriptor} params.parentTable
+     * @param {string} params.parentSchema
+     * @param {Array<{ key: string, newKey: string, row: Array, newRow: Array }>} params.updatedParentRows
+     * @param {Map<string, Object>} params.stagedOverlay - Working overlay containing the parent updates
+     * @param {import('../catalog/Catalog.js').Catalog} params.catalog
+     * @param {import('../storage/lsm/LSMTree.js').LSMTree} params.lsm
+     * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
+     * @param {import('./LockManager.js').LockManager|null} [params.lockManager=null]
+     * @param {number|null} [params.lockTxId=null]
+     * @param {number} [params.timeoutMs=0]
+     * @param {number} [params.readTs=Infinity]
+     */
+    static async applyParentUpdates({
+        parentTable,
+        parentSchema,
+        updatedParentRows,
+        stagedOverlay,
+        catalog,
+        lsm,
+        indexManager,
+        lockManager = null,
+        lockTxId = null,
+        timeoutMs = 0,
+        readTs = Infinity
+    }) {
+        const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
+        if (referencing.length === 0 || updatedParentRows.length === 0) {
+            return;
+        }
+
+        for (const { childSchema, childTable, fk } of referencing) {
+            const parentColIndices = fk.refColumns.map(colName =>
+                parentTable.columns.findIndex(c => c.name === colName)
+            );
+
+            for (const parentUpd of updatedParentRows) {
+                const oldValues = parentColIndices.map(idx => parentUpd.row[idx]);
+                const newValues = parentColIndices.map(idx => parentUpd.newRow[idx]);
+
+                // If the referenced parent column(s) did not change on this row, no FK action is triggered
+                const changed = oldValues.some((oldVal, i) => compareValues(oldVal, newValues[i]) !== 0);
+                if (!changed || oldValues.some(v => v === null || v === undefined)) {
+                    continue;
+                }
+
+                // eslint-disable-next-line no-await-in-loop
+                const childRows = await this.findReferencingChildRows({
+                    childTable,
+                    childSchema,
+                    fk,
+                    parentKeyValues: oldValues,
+                    lsm,
+                    indexManager,
+                    readTs,
+                    overlay: stagedOverlay
+                });
+
+                if (childRows.length === 0) {
+                    continue;
+                }
+
+                const action = (fk.onUpdate || 'NO ACTION').toUpperCase();
+                if (action === 'NO ACTION' || action === 'RESTRICT') {
+                    // Check if the old key value is still satisfied by another parent row (e.g. key swap in same statement)
+                    // eslint-disable-next-line no-await-in-loop
+                    const oldStillExists = await this._parentKeyExists({
+                        parentTable,
+                        parentSchema,
+                        refColumns: fk.refColumns,
+                        targetValues: oldValues,
+                        lsm,
+                        indexManager,
+                        readTs,
+                        overlay: stagedOverlay
+                    });
+                    if (!oldStillExists) {
+                        throw new ValidationError(
+                            `update or delete on table "${parentTable.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
+                            '23503'
+                        );
+                    }
+                    continue;
+                }
+
+                if (action === 'CASCADE') {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._updateReferencingChildRows({
+                        childTable,
+                        childSchema,
+                        fk,
+                        childRows,
+                        newChildValues: newValues,
+                        stagedOverlay,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs
+                    });
+                } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
+                    const nullValues = fk.columns.map(() => null);
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._updateReferencingChildRows({
+                        childTable,
+                        childSchema,
+                        fk,
+                        childRows,
+                        newChildValues: nullValues,
+                        stagedOverlay,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs
+                    });
+                }
+            }
+        }
+    }
+
+    /**
+     * Applies a cascaded column update (`ON UPDATE CASCADE` or `ON DELETE/UPDATE SET NULL`)
+     * to a list of referencing child rows in `stagedOverlay`, handling child PK moves, NOT NULL
+     * and UNIQUE checks, and recursive child-to-grandchild cascades.
+     * @private
+     */
+    static async _updateReferencingChildRows({
+        childTable,
+        childSchema,
+        fk,
+        childRows,
+        newChildValues,
+        stagedOverlay,
+        catalog,
+        lsm,
+        indexManager,
+        lockManager,
+        lockTxId,
+        timeoutMs,
+        readTs
+    }) {
+        const childColIndices = fk.columns.map(colName =>
+            childTable.columns.findIndex(c => c.name === colName)
+        );
+        const pkColName = childTable.primaryKey;
+        const pkColIndex = pkColName ? childTable.columns.findIndex(c => c.name === pkColName) : -1;
+
+        const cascadedUpdates = [];
+
+        for (const child of childRows) {
+            if (lockManager && lockTxId !== null) {
+                // eslint-disable-next-line no-await-in-loop
+                await lockManager.acquire(lockTxId, child.key, 'EXCLUSIVE', { timeoutMs });
+            }
+
+            const newRow = [...child.row];
+            let pkWasUpdated = false;
+
+            for (let i = 0; i < childColIndices.length; i++) {
+                const colIdx = childColIndices[i];
+                const colDef = childTable.columns[colIdx];
+                const rawVal = newChildValues[i];
+                if ((rawVal === null || rawVal === undefined) && (colDef.notNull || colDef.primaryKey)) {
+                    throw new ValidationError(
+                        `null value in column "${colDef.name}" of relation "${childTable.name}" violates not-null constraint`,
+                        '23502'
+                    );
+                }
+                const casted = validateAndCastValue(rawVal, colDef);
+                if (colIdx === pkColIndex && compareValues(newRow[colIdx], casted) !== 0) {
+                    pkWasUpdated = true;
+                }
+                newRow[colIdx] = casted;
+            }
+
+            let newEncodedPk = child.encodedPk;
+            let newKey = child.key;
+            if (pkWasUpdated && pkColIndex >= 0) {
+                const pkVal = newRow[pkColIndex];
+                newEncodedPk = encodePrimaryKey(pkVal, childTable.columns[pkColIndex].dataType);
+                newKey = buildRowKey(childTable.name, newEncodedPk, childSchema);
+                if (lockManager && lockTxId !== null && newKey !== child.key) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await lockManager.acquire(lockTxId, newKey, 'EXCLUSIVE', { timeoutMs });
+                }
+            }
+
+            if (newKey === child.key) {
+                stagedOverlay.set(child.key, {
+                    type: 'put',
+                    schemaName: childSchema,
+                    tableName: childTable.name,
+                    encodedPk: child.encodedPk,
+                    row: newRow,
+                    baseRow: child.baseRow,
+                    baseTxId: child.baseTxId,
+                    isNew: child.isNew
+                });
+            } else {
+                // Vacate old child PK
+                if (child.isNew) {
+                    stagedOverlay.delete(child.key);
+                } else {
+                    stagedOverlay.set(child.key, {
+                        type: 'del',
+                        schemaName: childSchema,
+                        tableName: childTable.name,
+                        encodedPk: child.encodedPk,
+                        row: null,
+                        baseRow: child.baseRow,
+                        baseTxId: child.baseTxId,
+                        isNew: false
+                    });
+                }
+
+                // Place updated child row at newKey
+                const targetOv = stagedOverlay.get(newKey);
+                if (targetOv && targetOv.type === 'put') {
+                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                }
+                if (targetOv && targetOv.type === 'del') {
+                    stagedOverlay.set(newKey, {
+                        type: 'put',
+                        schemaName: childSchema,
+                        tableName: childTable.name,
+                        encodedPk: newEncodedPk,
+                        row: newRow,
+                        baseRow: targetOv.baseRow,
+                        baseTxId: targetOv.baseTxId,
+                        isNew: false
+                    });
+                } else {
+                    // eslint-disable-next-line no-await-in-loop
+                    const existing = await lsm.getVersionedWithMeta(newKey, readTs);
+                    if (existing !== null) {
+                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkColName}`, '23505');
+                    }
+                    stagedOverlay.set(newKey, {
+                        type: 'put',
+                        schemaName: childSchema,
+                        tableName: childTable.name,
+                        encodedPk: newEncodedPk,
+                        row: newRow,
+                        baseRow: null,
+                        baseTxId: null,
+                        isNew: true
+                    });
+                }
+            }
+
+            // Validate any other foreign keys on childTable
+            // eslint-disable-next-line no-await-in-loop
+            await this.validateChildRow({
+                childTable,
+                childSchema,
+                childRow: newRow,
+                catalog,
+                lsm,
+                indexManager,
+                readTs,
+                overlay: stagedOverlay
+            });
+
+            cascadedUpdates.push({
+                key: child.key,
+                newKey,
+                row: child.row,
+                newRow
+            });
+        }
+
+        // Validate secondary UNIQUE constraints on childTable after applying cascaded updates
+        if (indexManager) {
+            const overlayExcludedPKs = new Set();
+            const overlayLiveRows = [];
+            for (const entry of stagedOverlay.values()) {
+                if (entry.schemaName === childSchema && entry.tableName === childTable.name) {
+                    if (!entry.isNew) {
+                        overlayExcludedPKs.add(entry.encodedPk);
+                    }
+                    if (entry.type === 'put') {
+                        overlayLiveRows.push({ encodedPk: entry.encodedPk, row: entry.row });
+                    }
+                }
+            }
+            for (const live of overlayLiveRows) {
+                const otherLive = overlayLiveRows.filter(r => r.encodedPk !== live.encodedPk);
+                // eslint-disable-next-line no-await-in-loop
+                const uniqueViolation = await indexManager.checkUniqueConstraints(
+                    live.row,
+                    childTable,
+                    childTable.name,
+                    live.encodedPk,
+                    childSchema,
+                    { readTs, overlayExcludedPKs, overlayAddedRows: otherLive }
+                );
+                if (uniqueViolation.violated) {
+                    throw new ValidationError(
+                        `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
+                        '23505'
+                    );
+                }
+            }
+        }
+
+        // Recursively cascade if childTable's own referenced key columns were updated
+        await this.applyParentUpdates({
+            parentTable: childTable,
+            parentSchema: childSchema,
+            updatedParentRows: cascadedUpdates,
+            stagedOverlay,
+            catalog,
+            lsm,
+            indexManager,
+            lockManager,
+            lockTxId,
+            timeoutMs,
+            readTs
+        });
+    }
+
+    /**
+     * Re-validates all foreign key constraints affected by `overlay` against the latest
+     * committed state (`readTs = Infinity`) under `commitMutex` at `COMMIT` time,
+     * preventing concurrent transactions from breaking referential integrity under MVCC.
+     *
+     * @param {Object} params
+     * @param {Map<string, Object>} params.overlay
+     * @param {import('../catalog/Catalog.js').Catalog} params.catalog
+     * @param {import('../storage/lsm/LSMTree.js').LSMTree} params.lsm
+     * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
+     */
+    static async validateCommitOverlay({ overlay, catalog, lsm, indexManager }) {
+        if (!overlay || overlay.size === 0) {
+            return;
+        }
+
+        for (const entry of overlay.values()) {
+            const table = catalog.resolveTable(entry.schemaName, entry.tableName);
+            if (!table) continue;
+
+            if (entry.type === 'put') {
+                // 1. Validate child row's foreign keys against latest committed state + overlay
+                if (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.validateChildRow({
+                        childTable: table,
+                        childSchema: entry.schemaName,
+                        childRow: entry.row,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        readTs: Infinity,
+                        overlay
+                    });
+                }
+
+                // 2. If this put modified a referenced parent key in-place, verify no committed child row still points to old key
+                if (!entry.isNew && entry.baseRow) {
+                    const referencing = this.findReferencingForeignKeys(catalog, entry.schemaName, entry.tableName);
+                    for (const { childSchema, childTable, fk } of referencing) {
+                        const parentColIndices = fk.refColumns.map(colName =>
+                            table.columns.findIndex(c => c.name === colName)
+                        );
+                        const oldValues = parentColIndices.map(idx => entry.baseRow[idx]);
+                        const newValues = parentColIndices.map(idx => entry.row[idx]);
+                        const changed = oldValues.some((v, i) => compareValues(v, newValues[i]) !== 0);
+                        if (!changed || oldValues.some(v => v === null || v === undefined)) {
+                            continue;
+                        }
+                        // eslint-disable-next-line no-await-in-loop
+                        const oldStillExists = await this._parentKeyExists({
+                            parentTable: table,
+                            parentSchema: entry.schemaName,
+                            refColumns: fk.refColumns,
+                            targetValues: oldValues,
+                            lsm,
+                            indexManager,
+                            readTs: Infinity,
+                            overlay
+                        });
+                        if (oldStillExists) {
+                            continue;
+                        }
+                        // eslint-disable-next-line no-await-in-loop
+                        const referencingChildren = await this.findReferencingChildRows({
+                            childTable,
+                            childSchema,
+                            fk,
+                            parentKeyValues: oldValues,
+                            lsm,
+                            indexManager,
+                            readTs: Infinity,
+                            overlay
+                        });
+                        if (referencingChildren.length > 0) {
+                            throw new ValidationError(
+                                `update or delete on table "${table.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
+                                '23503'
+                            );
+                        }
+                    }
+                }
+            } else if (entry.type === 'del' && entry.baseRow) {
+                // 3. Verify no live child row (including concurrently inserted ones) still references a deleted parent row
+                const referencing = this.findReferencingForeignKeys(catalog, entry.schemaName, entry.tableName);
+                for (const { childSchema, childTable, fk } of referencing) {
+                    const parentColIndices = fk.refColumns.map(colName =>
+                        table.columns.findIndex(c => c.name === colName)
+                    );
+                    const oldValues = parentColIndices.map(idx => entry.baseRow[idx]);
+                    if (oldValues.some(v => v === null || v === undefined)) {
+                        continue;
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    const oldStillExists = await this._parentKeyExists({
+                        parentTable: table,
+                        parentSchema: entry.schemaName,
+                        refColumns: fk.refColumns,
+                        targetValues: oldValues,
+                        lsm,
+                        indexManager,
+                        readTs: Infinity,
+                        overlay
+                    });
+                    if (oldStillExists) {
+                        continue;
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    const referencingChildren = await this.findReferencingChildRows({
+                        childTable,
+                        childSchema,
+                        fk,
+                        parentKeyValues: oldValues,
+                        lsm,
+                        indexManager,
+                        readTs: Infinity,
+                        overlay
+                    });
+                    if ( referencingChildren.length > 0) {
+                        throw new ValidationError(
+                            `update or delete on table "${table.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
+                            '23503'
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Flushes a staged overlay (including any cascaded foreign key child deletes or updates)
+     * atomically to `unifiedWal.multiLSMBatch`, publishes `commitTs`, and updates `catalog` row stats.
+     * Used by autocommit `UPDATE` and `DELETE` when foreign key cascades touch multiple tables.
+     *
+     * @param {Object} params
+     * @param {Map<string, Object>} params.overlay
+     * @param {import('../catalog/Catalog.js').Catalog} params.catalog
+     * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
+     * @param {import('../storage/lsm/UnifiedWal.js').UnifiedWal} params.unifiedWal
+     * @param {import('./TransactionManager.js').TransactionManager|null} params.txManager
+     */
+    static async commitAutocommitOverlay({ overlay, catalog, indexManager, unifiedWal, txManager }) {
+        if (!overlay || overlay.size === 0) {
+            return;
+        }
+
+        const commitTs = txManager ? await txManager.allocateCommitTs() : null;
+        const primaryDeletes = [];
+        const primaryPuts = [];
+        const indexDeletes = new Map();
+        const indexPuts = new Map();
+        const statDeltas = new Map();
+
+        const pushGrouped = (groupedMap) => {
+            for (const [indexName, entries] of groupedMap) {
+                for (const idxEntry of entries) {
+                    const isDel = idxEntry.type === 'del' || idxEntry.value?._mvccDel === true;
+                    const bucket = isDel ? indexDeletes : indexPuts;
+                    if (!bucket.has(indexName)) bucket.set(indexName, []);
+                    bucket.get(indexName).push(idxEntry);
+                }
+            }
+        };
+
+        for (const [key, entry] of overlay.entries()) {
+            const qualifiedTable = `${entry.schemaName}.${entry.tableName}`;
+            const table = catalog.resolveTable(entry.schemaName, entry.tableName);
+            const versionedKey = commitTs !== null ? encodeVersionedKey(key, commitTs) : key;
+
+            if (entry.type === 'put') {
+                primaryPuts.push({ type: 'put', key: versionedKey, value: toStorageRow(entry.row) });
+                if (entry.isNew) {
+                    statDeltas.set(qualifiedTable, (statDeltas.get(qualifiedTable) ?? 0) + 1);
+                    if (table && indexManager) {
+                        pushGrouped(indexManager.buildInsertEntriesGrouped(
+                            entry.row, entry.encodedPk, table, entry.tableName, entry.schemaName, commitTs
+                        ));
+                    }
+                } else if (table && indexManager) {
+                    pushGrouped(indexManager.buildUpdateEntriesGrouped(
+                        entry.baseRow, entry.row, entry.encodedPk, entry.encodedPk,
+                        table, entry.tableName, entry.schemaName, commitTs
+                    ));
+                }
+            } else {
+                if (commitTs !== null) {
+                    primaryDeletes.push({ type: 'put', key: versionedKey, value: MVCC_TOMBSTONE });
+                } else {
+                    primaryDeletes.push({ type: 'del', key });
+                }
+                statDeltas.set(qualifiedTable, (statDeltas.get(qualifiedTable) ?? 0) - 1);
+                if (table && indexManager) {
+                    pushGrouped(indexManager.buildDeleteEntriesGrouped(
+                        entry.baseRow, entry.encodedPk, table, entry.tableName, entry.schemaName, commitTs
+                    ));
+                }
+            }
+        }
+
+        const lsmBatches = new Map();
+        const primaryEntries = [...primaryDeletes, ...primaryPuts];
+        if (primaryEntries.length > 0) {
+            lsmBatches.set('primary', primaryEntries);
+        }
+        const allIndexNames = new Set([...indexDeletes.keys(), ...indexPuts.keys()]);
+        for (const indexName of allIndexNames) {
+            const merged = [
+                ...(indexDeletes.get(indexName) || []),
+                ...(indexPuts.get(indexName) || [])
+            ];
+            if (merged.length > 0) {
+                lsmBatches.set(indexName, merged);
+            }
+        }
+
+        if (lsmBatches.size > 0) {
+            await unifiedWal.multiLSMBatch(lsmBatches);
+        }
+        if (txManager && commitTs !== null) {
+            txManager.publishCommitTs(commitTs);
+        }
+        for (const [qualifiedName, delta] of statDeltas) {
+            if (delta !== 0) {
+                catalog.updateStats(qualifiedName, delta);
+            }
+        }
+    }
+}

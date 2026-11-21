@@ -168,12 +168,13 @@ const doArithmetic = (left, right, op) => {
             case '/': return l / r;
         }
     }
-    // Pure integer arithmetic: keep Math.trunc for division
+    const isFloatArithmetic = (typeof left === 'number' && !Number.isInteger(left)) ||
+        (typeof right === 'number' && !Number.isInteger(right));
     switch (op) {
         case '+': return left + right;
         case '-': return left - right;
         case '*': return left * right;
-        case '/': return Math.trunc(left / right);
+        case '/': return isFloatArithmetic ? (left / right) : Math.trunc(left / right);
     }
 };
 
@@ -1178,16 +1179,41 @@ function applyCast(value, targetType) {
             throw new ValidationError(`Cannot cast ${typeof value} to NUMERIC`);
         }
         case 'REAL':
-        case 'DOUBLE PRECISION': {
-            if (typeof value === 'number') return value;
-            if (isDecimal(value)) return value.toNumber();
-            if (typeof value === 'bigint') return Number(value);
-            if (typeof value === 'string') {
-                const n = Number(value);
-                if (isNaN(n)) throw new ValidationError(`Invalid input syntax for type ${target.toLowerCase()}: "${value}"`);
-                return n;
+        case 'FLOAT4': {
+            let num;
+            if (typeof value === 'number') num = value;
+            else if (isDecimal(value)) num = value.toNumber();
+            else if (typeof value === 'bigint') num = Number(value);
+            else if (typeof value === 'string') {
+                num = Number(value.trim());
+                if (value.trim() === '' || isNaN(num)) throw new ValidationError(`Invalid input syntax for type real: "${value}"`, '22P02');
+            } else {
+                throw new ValidationError(`Cannot cast ${typeof value} to ${target}`, '42846');
             }
-            throw new ValidationError(`Cannot cast ${typeof value} to ${target}`);
+            const f32 = Math.fround(num);
+            if (!Number.isFinite(f32)) {
+                throw new ValidationError(`Value is out of range for REAL`, '22003');
+            }
+            return f32;
+        }
+        case 'DOUBLE PRECISION':
+        case 'FLOAT':
+        case 'FLOAT8':
+        case 'DOUBLE': {
+            let num;
+            if (typeof value === 'number') num = value;
+            else if (isDecimal(value)) num = value.toNumber();
+            else if (typeof value === 'bigint') num = Number(value);
+            else if (typeof value === 'string') {
+                num = Number(value.trim());
+                if (value.trim() === '' || isNaN(num)) throw new ValidationError(`Invalid input syntax for type double precision: "${value}"`, '22P02');
+            } else {
+                throw new ValidationError(`Cannot cast ${typeof value} to ${target}`, '42846');
+            }
+            if (!Number.isFinite(num)) {
+                throw new ValidationError(`Value is out of range for DOUBLE PRECISION`, '22003');
+            }
+            return num;
         }
         case 'BOOLEAN': {
             if (typeof value === 'boolean') return value;

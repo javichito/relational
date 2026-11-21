@@ -15,7 +15,7 @@ const BUILTIN_TYPE_METADATA = Object.freeze([
     { oid: BUILTIN_TYPE_OIDS.INTEGER,          typname: 'int4',        typlen: 4,  typcategory: 'N', sqlNames: ['INTEGER', 'INT', 'INT4'] },
     { oid: BUILTIN_TYPE_OIDS.TEXT,             typname: 'text',        typlen: -1, typcategory: 'S', sqlNames: ['TEXT', 'STRING'] },
     { oid: BUILTIN_TYPE_OIDS.REAL,             typname: 'float4',      typlen: 4,  typcategory: 'N', sqlNames: ['REAL', 'FLOAT4'] },
-    { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION, typname: 'float8',      typlen: 8,  typcategory: 'N', sqlNames: ['DOUBLE PRECISION', 'FLOAT8'] },
+    { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION, typname: 'float8',      typlen: 8,  typcategory: 'N', sqlNames: ['DOUBLE PRECISION', 'FLOAT8', 'FLOAT', 'DOUBLE'] },
     { oid: BUILTIN_TYPE_OIDS.CHAR,             typname: 'bpchar',      typlen: -1, typcategory: 'S', sqlNames: ['CHAR', 'BPCHAR', 'CHARACTER'] },
     { oid: BUILTIN_TYPE_OIDS.VARCHAR,          typname: 'varchar',     typlen: -1, typcategory: 'S', sqlNames: ['VARCHAR', 'CHARACTER VARYING'] },
     { oid: BUILTIN_TYPE_OIDS.DATE,             typname: 'date',        typlen: 4,  typcategory: 'D', sqlNames: ['DATE'] },

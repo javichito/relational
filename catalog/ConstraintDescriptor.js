@@ -10,7 +10,7 @@ export class ConstraintDescriptor {
      * @param {Object} def - Constraint definition
      * @param {string} def.name - Constraint name
      * @param {string} def.tableName - Table this constraint belongs to
-     * @param {'PRIMARY_KEY'|'NOT_NULL'|'UNIQUE'} def.constraintType - Constraint type
+     * @param {'PRIMARY_KEY'|'NOT_NULL'|'UNIQUE'|'FOREIGN_KEY'} def.constraintType - Constraint type
      * @param {string[]} def.columns - Constrained column names
      */
     constructor(def) {
@@ -54,7 +54,7 @@ export class ConstraintDescriptor {
         // PRIMARY KEY constraint
         if (table.primaryKey) {
             constraints.push(new ConstraintDescriptor({
-                name: `${table.name}_pkey`,
+                name: table.primaryKeyConstraintName || `${table.name}_pkey`,
                 tableName: table.name,
                 constraintType: 'PRIMARY_KEY',
                 columns: [table.primaryKey]
@@ -81,6 +81,18 @@ export class ConstraintDescriptor {
                     tableName: table.name,
                     constraintType: 'UNIQUE',
                     columns: [...index.columns]
+                }));
+            }
+        }
+
+        // FOREIGN KEY constraints
+        if (Array.isArray(table.foreignKeys)) {
+            for (const fk of table.foreignKeys) {
+                constraints.push(new ConstraintDescriptor({
+                    name: fk.name,
+                    tableName: table.name,
+                    constraintType: 'FOREIGN_KEY',
+                    columns: [...fk.columns]
                 }));
             }
         }

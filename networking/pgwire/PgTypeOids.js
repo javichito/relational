@@ -19,7 +19,11 @@ const PG_TYPE_MAP = new Map([
 
     // Floating point
     ['REAL',              { typeOid: 700,  typeLen: 4,   typeMod: -1 }],
+    ['FLOAT4',            { typeOid: 700,  typeLen: 4,   typeMod: -1 }],
     ['DOUBLE PRECISION',  { typeOid: 701,  typeLen: 8,   typeMod: -1 }],
+    ['FLOAT',             { typeOid: 701,  typeLen: 8,   typeMod: -1 }],
+    ['FLOAT8',            { typeOid: 701,  typeLen: 8,   typeMod: -1 }],
+    ['DOUBLE',            { typeOid: 701,  typeLen: 8,   typeMod: -1 }],
 
     // Arbitrary precision
     ['NUMERIC',           { typeOid: 1700, typeLen: -1,  typeMod: -1 }],

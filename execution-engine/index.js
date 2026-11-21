@@ -23,6 +23,7 @@ import { Binder } from '../query-processor/binder/Binder.js';
 import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 import { parseLockTimeoutMs } from './LockManager.js';
 import { createEmptyWriteSummary } from './SsiManager.js';
+import { ForeignKeyManager, validateAndResolveForeignKeys } from './ForeignKeyManager.js';
 
 export { ValidationError, DivisionByZeroError };
 
@@ -524,6 +525,9 @@ export function describeSql(ast, session = null, paramTypes = []) {
  * @returns {Promise<string>} Null-terminated JSON response string
  */
 export default async (ast, session = null, params = null, paramTypes = []) => {
+    if (!ast) {
+        return `{"status":"ok"}\0`;
+    }
     const gucs = GucRegistry.ensureSession(session);
     const searchPath = session?.searchPath ?? gucs.getSearchPathArray();
     if (session && !session.currentDatabase) {
@@ -733,6 +737,14 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             }
                         }
                     }
+
+                    // Phase 1.25: Re-validate referential integrity against latest committed state
+                    await ForeignKeyManager.validateCommitOverlay({
+                        overlay,
+                        catalog,
+                        lsm,
+                        indexManager
+                    });
                 }
 
                 // Phase 1.5: SSI dangerous-structure check BEFORE allocating commitTs or writing WAL
@@ -934,7 +946,51 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 throw new ValidationError(`Table ${ast.tableName} already exists`, '42P07');
             }
             const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
-            await catalog.createTable(targetSchema, ast.tableName, columns);
+            const uniqueConstraints = ast.uniqueConstraints || [];
+            for (const uq of uniqueConstraints) {
+                if (catalog.hasIndex(uq.name, targetSchema)) {
+                    throw new ValidationError(`Relation "${uq.name}" already exists in schema ${targetSchema}`, '42P07');
+                }
+            }
+
+            const resolvedForeignKeys = validateAndResolveForeignKeys({
+                catalog,
+                targetSchema,
+                tableName: ast.tableName,
+                columns,
+                uniqueConstraints,
+                foreignKeys: ast.foreignKeys || [],
+                searchPath
+            });
+
+            const createdTable = await catalog.createTable(targetSchema, ast.tableName, columns, {
+                primaryKeyConstraintName: ast.primaryKeyConstraintName ?? null,
+                foreignKeys: resolvedForeignKeys
+            });
+
+            // Automatically create backing unique secondary indexes for column/table-level UNIQUE constraints
+            for (const uq of uniqueConstraints) {
+                const indexDef = {
+                    name: uq.name,
+                    tableName: ast.tableName,
+                    schema: targetSchema,
+                    columns: uq.columns,
+                    includeColumns: [],
+                    unique: true
+                };
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef, targetSchema);
+                const readTs = txManager.lastCommittedTs;
+                // eslint-disable-next-line no-await-in-loop
+                const commitTs = await txManager.allocateCommitTs();
+                // eslint-disable-next-line no-await-in-loop
+                const index = await indexManager.createIndex(indexDef, createdTable, lsm, { readTs, commitTs });
+                unifiedWal.register(`idx:${targetSchema}.${indexDef.name}`, index.lsm);
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.createIndex(indexDef);
+                txManager.publishCommitTs(commitTs);
+            }
+
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
@@ -944,6 +1000,42 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             if (resolved) {
                 const { schema: schemaName } = resolved;
                 assertWritableSchema(schemaName);
+
+                // Check for referencing foreign key constraints on other live tables
+                const dependents = ForeignKeyManager.findReferencingForeignKeys(
+                    catalog,
+                    schemaName,
+                    ast.tableName,
+                    { excludeSelf: true }
+                );
+                if (dependents.length > 0) {
+                    if (!ast.cascade) {
+                        const depNames = [...new Set(dependents.map(d => d.childTable.name))].join(', ');
+                        throw new ValidationError(
+                            `cannot drop table ${ast.tableName} because other objects depend on it (foreign key constraint on ${depNames})`,
+                            '2BP01'
+                        );
+                    }
+                    // DROP TABLE ... CASCADE removes referencing foreign keys from dependent child tables
+                    const affectedChildren = new Map();
+                    for (const dep of dependents) {
+                        const childKey = `${dep.childSchema}.${dep.childTable.name}`;
+                        if (!affectedChildren.has(childKey)) {
+                            affectedChildren.set(childKey, {
+                                childSchema: dep.childSchema,
+                                childTable: dep.childTable
+                            });
+                        }
+                    }
+                    for (const { childSchema, childTable } of affectedChildren.values()) {
+                        const remainingFks = childTable.foreignKeys.filter(
+                            fk => !((fk.refSchema ?? childSchema) === schemaName && fk.refTable === ast.tableName)
+                        );
+                        // eslint-disable-next-line no-await-in-loop
+                        await catalog.updateTableForeignKeys(childSchema, childTable.name, remainingFks);
+                    }
+                }
+
                 const tableIndexes = catalog.getIndexesForTable(ast.tableName, schemaName);
 
                 // Drop from catalog first for crash safety: orphaned LSM data is
@@ -1126,6 +1218,26 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             isNew: true
                         });
                     }
+
+                    // Validate foreign key constraints (parent existence) after staging so self-referential batch inserts work
+                    if (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0) {
+                        const ssiTxId = (tx.isolationLevel === 'serializable' && tx.ssiRegistered && ssiManager)
+                            ? tx.txId
+                            : null;
+                        // eslint-disable-next-line no-await-in-loop
+                        await ForeignKeyManager.validateChildRow({
+                            childTable: table,
+                            childSchema: schemaName,
+                            childRow: row,
+                            catalog,
+                            lsm,
+                            indexManager,
+                            readTs,
+                            overlay: stagedOverlay,
+                            ssiManager,
+                            ssiTxId
+                        });
+                    }
                 }
 
                 tx.writeOverlay = stagedOverlay;
@@ -1173,6 +1285,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                 await commitMutex.runExclusive(async () => {
                     const batchAddedRows = [];
+                    const batchOverlay = (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0)
+                        ? new Map()
+                        : null;
 
                     for (const { key, encodedPk, row } of preparedRows) {
                         if (pkColIndex >= 0) {
@@ -1196,6 +1311,29 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         }
 
                         batchAddedRows.push({ encodedPk, row });
+                        if (batchOverlay) {
+                            batchOverlay.set(key, {
+                                type: 'put',
+                                schemaName,
+                                tableName,
+                                encodedPk,
+                                row,
+                                baseRow: null,
+                                baseTxId: null,
+                                isNew: true
+                            });
+                            // eslint-disable-next-line no-await-in-loop
+                            await ForeignKeyManager.validateChildRow({
+                                childTable: table,
+                                childSchema: schemaName,
+                                childRow: row,
+                                catalog,
+                                lsm,
+                                indexManager,
+                                readTs: Infinity,
+                                overlay: batchOverlay
+                            });
+                        }
                     }
 
                     const commitTs = await txManager.allocateCommitTs();

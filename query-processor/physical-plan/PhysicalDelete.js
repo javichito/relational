@@ -1,6 +1,8 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { fromStorageRow, toStorageRow } from '../../execution-engine/ValueUtils.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
+import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
+import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
@@ -175,40 +177,84 @@ export class PhysicalDelete extends PhysicalNode {
             }
 
             if (tx) {
-                const writeOverlay = tx.writeOverlay;
+                const stagedOverlay = new Map(tx.writeOverlay);
+                const constraintReadTs = isSnapshotIsolation ? readTs : Infinity;
 
-                for (const del of plannedDeletes) {
-                    const prev = writeOverlay.get(del.key);
-                    if (prev && prev.isNew) {
-                        // Row was created in this same transaction — deleting it is a net no-op
-                        writeOverlay.delete(del.key);
-                    } else if (prev) {
-                        // Preserve original committed baseRow/baseTxId from earlier UPDATE in this tx
-                        writeOverlay.set(del.key, {
-                            type: 'del',
-                            schemaName: this.schema,
-                            tableName: this.tableName,
-                            encodedPk: del.encodedPk,
-                            row: null,
-                            baseRow: prev.baseRow,
-                            baseTxId: prev.baseTxId,
-                            isNew: false
-                        });
-                    } else {
-                        writeOverlay.set(del.key, {
-                            type: 'del',
-                            schemaName: this.schema,
-                            tableName: this.tableName,
-                            encodedPk: del.encodedPk,
-                            row: null,
-                            baseRow: del.row,
-                            baseTxId: del.baseTxId,
-                            isNew: false
-                        });
+                try {
+                    for (const del of plannedDeletes) {
+                        const prev = stagedOverlay.get(del.key);
+                        if (prev && prev.isNew) {
+                            // Row was created in this same transaction — deleting it is a net no-op
+                            stagedOverlay.delete(del.key);
+                        } else if (prev) {
+                            // Preserve original committed baseRow/baseTxId from earlier UPDATE in this tx
+                            stagedOverlay.set(del.key, {
+                                type: 'del',
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                encodedPk: del.encodedPk,
+                                row: null,
+                                baseRow: prev.baseRow,
+                                baseTxId: prev.baseTxId,
+                                isNew: false
+                            });
+                        } else {
+                            stagedOverlay.set(del.key, {
+                                type: 'del',
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                encodedPk: del.encodedPk,
+                                row: null,
+                                baseRow: del.row,
+                                baseTxId: del.baseTxId,
+                                isNew: false
+                            });
+                        }
                     }
+
+                    await ForeignKeyManager.applyParentDeletes({
+                        parentTable: table,
+                        parentSchema: this.schema,
+                        deletedParentRows: plannedDeletes,
+                        stagedOverlay,
+                        catalog: ctx.catalog,
+                        lsm: ctx.lsm,
+                        indexManager: ctx.indexManager,
+                        lockManager: ctx.lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs: constraintReadTs
+                    });
+
+                    tx.writeOverlay = stagedOverlay;
+                } catch (err) {
+                    if (ctx.session?.transaction) {
+                        if (tx.snapshot && tx.txManager) {
+                            tx.txManager.releaseSnapshot(tx.snapshot);
+                            tx.snapshot = null;
+                        }
+                        if (tx.lockManager) {
+                            tx.lockManager.releaseAll(tx.txId);
+                        }
+                        if (!tx.committed && tx.ssiRegistered && tx.ssiManager) {
+                            tx.ssiManager.abortTransaction(tx.txId);
+                            tx.ssiRegistered = false;
+                        }
+                        if (ctx.session.trackFailedTransaction) {
+                            tx.failed = true;
+                        } else {
+                            if (tx.preTxGucs) {
+                                const gucs = GucRegistry.ensureSession(ctx.session);
+                                gucs.restore(tx.preTxGucs);
+                                ctx.session.searchPath = gucs.getSearchPathArray();
+                            }
+                            ctx.session.transaction = null;
+                        }
+                    }
+                    throw err;
                 }
             } else {
-                // Autocommit mode: validate OCC, allocate commitTs, write MVCC tombstones, publish commitTs
+                // Autocommit mode: validate OCC, enforce ON DELETE actions, allocate commitTs, write MVCC tombstones, publish commitTs
                 await ctx.commitMutex.runExclusive(async () => {
                     for (const del of plannedDeletes) {
                         // eslint-disable-next-line no-await-in-loop
@@ -223,6 +269,49 @@ export class PhysicalDelete extends PhysicalNode {
                                 '40001'
                             );
                         }
+                    }
+
+                    const hasParentRefs = ctx.catalog
+                        ? ForeignKeyManager.findReferencingForeignKeys(ctx.catalog, this.schema, this.tableName).length > 0
+                        : false;
+
+                    if (hasParentRefs) {
+                        const autoOverlay = new Map();
+                        for (const del of plannedDeletes) {
+                            autoOverlay.set(del.key, {
+                                type: 'del',
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                encodedPk: del.encodedPk,
+                                row: null,
+                                baseRow: del.row,
+                                baseTxId: del.baseTxId,
+                                isNew: false
+                            });
+                        }
+
+                        await ForeignKeyManager.applyParentDeletes({
+                            parentTable: table,
+                            parentSchema: this.schema,
+                            deletedParentRows: plannedDeletes,
+                            stagedOverlay: autoOverlay,
+                            catalog: ctx.catalog,
+                            lsm: ctx.lsm,
+                            indexManager: ctx.indexManager,
+                            lockManager: null,
+                            lockTxId: null,
+                            timeoutMs,
+                            readTs: Infinity
+                        });
+
+                        await ForeignKeyManager.commitAutocommitOverlay({
+                            overlay: autoOverlay,
+                            catalog: ctx.catalog,
+                            indexManager: ctx.indexManager,
+                            unifiedWal: ctx.unifiedWal,
+                            txManager: ctx.txManager
+                        });
+                        return;
                     }
 
                     const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
