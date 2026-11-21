@@ -1,0 +1,188 @@
+# Extended pg_catalog virtual system tables, synthetic PK index entries,
+# and current_schema() introspection (#203)
+
+# ============================================================================
+# 1. Setup schema, tables (single & composite PK, FK, defaults, indexes)
+# ============================================================================
+
+statement ok
+CREATE SCHEMA pgcat_s1
+
+statement ok
+CREATE TABLE pgcat_parents (
+    id INTEGER PRIMARY KEY,
+    code VARCHAR(32) NOT NULL DEFAULT 'init',
+    tag TEXT
+)
+
+statement ok
+CREATE UNIQUE INDEX idx_pgcat_parents_code ON pgcat_parents (code)
+
+statement ok
+CREATE INDEX idx_pgcat_parents_tag ON pgcat_parents (tag)
+
+statement ok
+CREATE TABLE pgcat_composite (
+    tenant_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL,
+    label TEXT DEFAULT 'none',
+    CONSTRAINT pk_pgcat_composite PRIMARY KEY (tenant_id, item_id)
+)
+
+statement ok
+CREATE TABLE pgcat_children (
+    cid INTEGER PRIMARY KEY,
+    parent_id INTEGER REFERENCES pgcat_parents(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    tenant_id INTEGER,
+    item_id INTEGER,
+    CONSTRAINT fk_pgcat_comp FOREIGN KEY (tenant_id, item_id) REFERENCES pgcat_composite(tenant_id, item_id) ON DELETE SET NULL
+)
+
+# ============================================================================
+# 2. pg_catalog.pg_settings
+# ============================================================================
+
+query TT
+SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('max_index_keys', 'max_identifier_length', 'block_size', 'client_encoding') ORDER BY name
+----
+block_size	8192
+client_encoding	UTF8
+max_identifier_length	63
+max_index_keys	32
+
+query T
+SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys'
+----
+32
+
+# ============================================================================
+# 3. pg_catalog.pg_am, pg_database, pg_roles, pg_user, pg_description
+# ============================================================================
+
+query ITTB
+SELECT oid, amname, amtype, amcanorder FROM pg_catalog.pg_am
+----
+403	btree	i	true
+
+query TITTBB
+SELECT datname, encoding, datcollate, datctype, datistemplate, datallowconn FROM pg_catalog.pg_database WHERE datname = 'relational'
+----
+relational	6	C	C	false	true
+
+query ITBB
+SELECT oid, rolname, rolsuper, rolcanlogin FROM pg_catalog.pg_roles
+----
+10	postgres	true	true
+
+query TIBB
+SELECT usename, usesysid, usesuper, usecreatedb FROM pg_catalog.pg_user
+----
+postgres	10	true	true
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_description
+----
+0
+
+# ============================================================================
+# 4. Synthetic PK index entries in pg_class (relkind = 'i') & pg_index
+# ============================================================================
+
+query TTII
+SELECT c.relname, c.relkind, c.relnatts, c.relam FROM pg_catalog.pg_class c WHERE c.relname IN ('pgcat_parents_pkey', 'pk_pgcat_composite', 'idx_pgcat_parents_code', 'idx_pgcat_parents_tag') ORDER BY c.relname
+----
+idx_pgcat_parents_code	i	1	403
+idx_pgcat_parents_tag	i	1	403
+pgcat_parents_pkey	i	1	403
+pk_pgcat_composite	i	2	403
+
+query TBBIT
+SELECT ci.relname, i.indisprimary, i.indisunique, i.indnatts, i.indkey FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ci ON i.indexrelid = ci.oid JOIN pg_catalog.pg_class ct ON i.indrelid = ct.oid WHERE ct.relname IN ('pgcat_parents', 'pgcat_composite') ORDER BY ci.relname
+----
+idx_pgcat_parents_code	false	true	1	2
+idx_pgcat_parents_tag	false	false	1	3
+pgcat_parents_pkey	true	true	1	1
+pk_pgcat_composite	true	true	2	1 2
+
+# Join pg_class -> pg_index -> pg_am
+query TT
+SELECT ci.relname, am.amname FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ci ON i.indexrelid = ci.oid JOIN pg_catalog.pg_am am ON ci.relam = am.oid WHERE ci.relname = 'pgcat_parents_pkey'
+----
+pgcat_parents_pkey	btree
+
+# ============================================================================
+# 5. pg_catalog.pg_constraint (PK, FK, UNIQUE)
+# ============================================================================
+
+query TTTTTT
+SELECT con.conname, con.contype, con.confupdtype, con.confdeltype, con.conkey, con.confkey FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON con.conrelid = c.oid WHERE c.relname = 'pgcat_children' AND con.contype = 'f' ORDER BY con.conname
+----
+fk_pgcat_comp f a n 3 4 1 2
+pgcat_children_parent_id_fkey f r c 2 1
+
+query TTT
+SELECT con.conname, con.contype, con.conkey FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON con.conrelid = c.oid WHERE c.relname IN ('pgcat_parents', 'pgcat_composite', 'pgcat_children') AND con.contype IN ('p', 'u') ORDER BY con.contype, con.conname
+----
+pgcat_children_pkey p 1
+pgcat_parents_pkey p 1
+pk_pgcat_composite p 1 2
+idx_pgcat_parents_code u 2
+
+# ============================================================================
+# 6. pg_catalog.pg_attrdef
+# ============================================================================
+
+query TIT
+SELECT c.relname, d.adnum, d.adbin FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_class c ON d.adrelid = c.oid WHERE c.relname IN ('pgcat_parents', 'pgcat_composite') ORDER BY c.relname, d.adnum
+----
+pgcat_composite	3	'none'
+pgcat_parents	2	'init'
+
+# ============================================================================
+# 7. current_schema()
+# ============================================================================
+
+query T
+SELECT current_schema()
+----
+public
+
+statement ok
+SET search_path TO pgcat_s1, public
+
+query T
+SELECT current_schema()
+----
+pgcat_s1
+
+statement ok
+SET search_path TO public
+
+# ============================================================================
+# 8. Read-only enforcement on new virtual system tables
+# ============================================================================
+
+statement error
+INSERT INTO pg_catalog.pg_settings (name, setting, category, short_desc, context, vartype, source) VALUES ('x', '1', 'c', 'd', 'user', 'string', 'default')
+
+statement error
+DELETE FROM pg_catalog.pg_constraint
+
+statement error
+DROP TABLE pg_catalog.pg_am
+
+# ============================================================================
+# 9. Cleanup
+# ============================================================================
+
+statement ok
+DROP TABLE pgcat_children
+
+statement ok
+DROP TABLE pgcat_composite
+
+statement ok
+DROP TABLE pgcat_parents
+
+statement ok
+DROP SCHEMA pgcat_s1

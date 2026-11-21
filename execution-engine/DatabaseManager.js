@@ -188,6 +188,7 @@ export class DatabaseManager {
             await lsm.open();
 
             catalog = new Catalog(dbDir);
+            catalog.listDatabases = () => this.listDatabases();
             await catalog.open();
 
             const tables = catalog.getTablesView();
