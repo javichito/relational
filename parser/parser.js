@@ -815,7 +815,7 @@ export default class Parser {
     }
 
     parseComparison() {
-        let node = this.parseAdditive();
+        let node = this.parseConcat();
 
         while (true) {
             const token = this.currentToken;
@@ -843,12 +843,12 @@ export default class Parser {
                     const nodeType = quantifier === 'ALL' ? 'SUBQUERY_ALL' : 'SUBQUERY_ANY';
                     node = { type: nodeType, left: node, operator: token.type, subquery };
                 } else {
-                    node = { type: 'BINARY_EXPRESSION', left: node, operator: token.type, right: this.parseAdditive() };
+                    node = { type: 'BINARY_EXPRESSION', left: node, operator: token.type, right: this.parseConcat() };
                 }
             } else if (token.type === TOKEN_TYPES.KEYWORD && (token.value === 'LIKE' || token.value === 'ILIKE')) {
                 const op = token.value;
                 this.eat(TOKEN_TYPES.KEYWORD);
-                node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseAdditive() };
+                node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseConcat() };
             } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'IN') {
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                 this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
@@ -903,7 +903,7 @@ export default class Parser {
                         node = {
                             type: 'UNARY_EXPRESSION',
                             operator: 'NOT',
-                            right: { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseAdditive() }
+                            right: { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseConcat() }
                         };
                         continue;
                     }
@@ -914,12 +914,12 @@ export default class Parser {
                     isNot = true;
                 }
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT BETWEEN
-                const lowerBound = this.parseAdditive();
+                const lowerBound = this.parseConcat();
                 if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AND')) {
                     throw new Error(`Expected AND after BETWEEN lower bound, got ${this.currentToken.value}`);
                 }
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT AND
-                const upperBound = this.parseAdditive();
+                const upperBound = this.parseConcat();
                 node = { type: 'BETWEEN_EXPRESSION', left: node, lowerBound, upperBound };
                 if (isNot) {
                     node = { type: 'UNARY_EXPRESSION', operator: 'NOT', right: node };
@@ -940,6 +940,20 @@ export default class Parser {
             } else {
                 break;
             }
+        }
+        return node;
+    }
+
+    /**
+     * Parses left-associative string concatenation (`||`) expressions with precedence
+     * between additive arithmetic and comparison operators per PostgreSQL grammar.
+     * @returns {Object} Expression AST node
+     */
+    parseConcat() {
+        let node = this.parseAdditive();
+        while (this.currentToken.type === TOKEN_TYPES.CONCAT) {
+            this.eat(TOKEN_TYPES.CONCAT);
+            node = { type: 'BINARY_EXPRESSION', left: node, operator: '||', right: this.parseAdditive() };
         }
         return node;
     }
@@ -992,10 +1006,10 @@ export default class Parser {
             };
         }
 
-        // SQL standard niladic temporal expressions: CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_TIME (with optional empty ())
+        // SQL standard niladic temporal and session expressions (with optional empty ())
         if (
             token.type === TOKEN_TYPES.KEYWORD &&
-            ['CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME'].includes(token.value)
+            ['CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_USER', 'SESSION_USER'].includes(token.value)
         ) {
             const fnName = token.value;
             this.eat(TOKEN_TYPES.KEYWORD);
@@ -1201,6 +1215,149 @@ export default class Parser {
     parseFunctionCall(functionName) {
         // functionName is already consumed
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        const upperName = functionName.toUpperCase();
+
+        // Special SQL syntax: EXTRACT(field FROM source)
+        if (upperName === 'EXTRACT') {
+            let fieldName;
+            if (this.currentToken.type === TOKEN_TYPES.STRING) {
+                fieldName = this.currentToken.value;
+                this.eat(TOKEN_TYPES.STRING);
+            } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER || this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+                fieldName = this.currentToken.value.toLowerCase();
+                this.eat(this.currentToken.type);
+            } else {
+                throw new Error(`Parser error: Expected field name in EXTRACT, got ${this.currentToken.value}`);
+            }
+            if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM')) {
+                throw new Error(`Parser error: Expected FROM in EXTRACT, got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const sourceExpr = this.parseExpression();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return {
+                type: 'FUNCTION_CALL',
+                functionName: 'EXTRACT',
+                arguments: [
+                    { type: 'LITERAL', value: fieldName, dataType: 'STRING' },
+                    sourceExpr
+                ]
+            };
+        }
+
+        // Special SQL syntax: POSITION(substr IN str)
+        if (upperName === 'POSITION') {
+            // Parse with parseConcat so the IN keyword is not consumed by parseComparison's IN-list rule
+            const substrExpr = this.parseConcat();
+            if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IN')) {
+                throw new Error(`Parser error: Expected IN in POSITION, got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const strExpr = this.parseExpression();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return {
+                type: 'FUNCTION_CALL',
+                functionName: 'POSITION',
+                arguments: [substrExpr, strExpr]
+            };
+        }
+
+        // Special SQL syntax: SUBSTRING(str FROM start [FOR len]) and standard SUBSTRING(str, start [, len])
+        if (upperName === 'SUBSTRING' && this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+            const firstExpr = this.parseExpression();
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                const startExpr = this.parseExpression();
+                const subArgs = [firstExpr, startExpr];
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FOR') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                    subArgs.push(this.parseExpression());
+                }
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                return {
+                    type: 'FUNCTION_CALL',
+                    functionName,
+                    arguments: subArgs
+                };
+            }
+            const subArgs = [firstExpr];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                subArgs.push(this.parseExpression());
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return {
+                type: 'FUNCTION_CALL',
+                functionName,
+                arguments: subArgs
+            };
+        }
+
+        // Special SQL syntax: TRIM([LEADING|TRAILING|BOTH] [chars] FROM str) and TRIM(str [, chars])
+        if (upperName === 'TRIM' && this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+            let mode = null;
+            if (
+                (this.currentToken.type === TOKEN_TYPES.IDENTIFIER || this.currentToken.type === TOKEN_TYPES.KEYWORD) &&
+                ['LEADING', 'TRAILING', 'BOTH'].includes(String(this.currentToken.value).toUpperCase())
+            ) {
+                mode = String(this.currentToken.value).toUpperCase();
+                this.eat(this.currentToken.type);
+            }
+
+            if (mode !== null) {
+                let charsExpr = null;
+                if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM')) {
+                    charsExpr = this.parseExpression();
+                }
+                if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM')) {
+                    throw new Error(`Parser error: Expected FROM in TRIM, got ${this.currentToken.value}`);
+                }
+                this.eat(TOKEN_TYPES.KEYWORD);
+                const strExpr = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                const normalizedFn = mode === 'LEADING' ? 'LTRIM' : (mode === 'TRAILING' ? 'RTRIM' : 'TRIM');
+                return {
+                    type: 'FUNCTION_CALL',
+                    functionName: normalizedFn,
+                    arguments: charsExpr ? [strExpr, charsExpr] : [strExpr]
+                };
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                const strExpr = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                return {
+                    type: 'FUNCTION_CALL',
+                    functionName: 'TRIM',
+                    arguments: [strExpr]
+                };
+            }
+
+            const firstExpr = this.parseExpression();
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                const strExpr = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                return {
+                    type: 'FUNCTION_CALL',
+                    functionName: 'TRIM',
+                    arguments: [strExpr, firstExpr]
+                };
+            }
+            const trimArgs = [firstExpr];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                trimArgs.push(this.parseExpression());
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return {
+                type: 'FUNCTION_CALL',
+                functionName: 'TRIM',
+                arguments: trimArgs
+            };
+        }
+
         const args = [];
         let distinct = false;
         if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) { // Handle no arguments
@@ -1500,7 +1657,7 @@ export default class Parser {
             this.eat(TOKEN_TYPES.KEYWORD);
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
             const lowerType = columnType.toLowerCase();
-            if (lowerType === 'int4' || lowerType === 'int8' || lowerType === 'int2' || lowerType === 'float4' || lowerType === 'float8') {
+            if (lowerType === 'int4' || lowerType === 'int8' || lowerType === 'int2' || lowerType === 'float4' || lowerType === 'float8' || lowerType === 'regclass') {
                 this.eat(TOKEN_TYPES.IDENTIFIER);
             } else {
                 throw new Error(`Parser error: Unknown column type: ${columnType}`);
@@ -1512,6 +1669,21 @@ export default class Parser {
         // Normalize type names to uppercase to ensure compatibility with case-preserved identifiers.
         columnType = columnType.toUpperCase();
         const isFloatWithPrecision = columnType === 'FLOAT';
+        let isSerial = false;
+
+        if (columnType === 'SMALLSERIAL') {
+            columnType = 'SMALLINT';
+            isSerial = true;
+        } else if (columnType === 'SERIAL') {
+            columnType = 'INTEGER';
+            isSerial = true;
+        } else if (columnType === 'BIGSERIAL') {
+            columnType = 'BIGINT';
+            isSerial = true;
+        } else if (columnType === 'REGCLASS') {
+            // Coerce regclass casts to TEXT so sequence-name casts like 'public.t_id_seq'::regclass evaluate cleanly
+            columnType = 'TEXT';
+        }
 
         // Handle compound types: CHARACTER VARYING, DOUBLE PRECISION
         if (columnType === 'CHARACTER' && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VARYING') {
@@ -1625,6 +1797,10 @@ export default class Parser {
 
         const result = { dataType: columnType, maxLength };
         if (scale !== null) result.scale = scale;
+        if (isSerial) {
+            result.isSerial = true;
+            result.notNull = true;
+        }
         return result;
     }
 
@@ -1757,7 +1933,7 @@ export default class Parser {
             err.sqlState = '42601';
             throw err;
         }
-        return this.parseAdditive();
+        return this.parseConcat();
     }
 
     parseCreateTableStatement() {
@@ -1910,7 +2086,8 @@ export default class Parser {
                 dataType: typeInfo.dataType,
                 ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
                 ...(isPrimaryKey && { primaryKey: true }),
-                ...((isNotNull || isPrimaryKey) && { notNull: true }),
+                ...((isNotNull || isPrimaryKey || typeInfo.isSerial) && { notNull: true }),
+                ...(typeInfo.isSerial && { isSerial: true }),
                 ...(isUnique && { unique: true }),
                 ...(hasDefault && { hasDefault: true, defaultExpr })
             });
@@ -2302,6 +2479,11 @@ export default class Parser {
                 throw new Error(`Parser error: Expected 'VALUES' after 'DEFAULT', got ${this.currentToken.value}`);
             }
             this.eat(TOKEN_TYPES.KEYWORD); // EAT VALUES
+            let returning = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                returning = this.parseSelectList();
+            }
             if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
                 this.eat(TOKEN_TYPES.SEMICOLON);
             }
@@ -2311,7 +2493,8 @@ export default class Parser {
                 expressions: [{ type: 'ROW_DEFINITION', expressions: [] }],
                 defaultValues: true,
                 schemaName,
-                tableName
+                tableName,
+                ...(returning && { returning })
             };
         }
 
@@ -2327,6 +2510,12 @@ export default class Parser {
             expressions.push(this.parseInsertIntoRowDefinition());
         }
 
+        let returning = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            returning = this.parseSelectList();
+        }
+
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
@@ -2336,7 +2525,8 @@ export default class Parser {
             columns,
             expressions,
             schemaName,
-            tableName
+            tableName,
+            ...(returning && { returning })
         };
     }
 

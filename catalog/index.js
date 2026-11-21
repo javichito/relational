@@ -12,11 +12,21 @@ export {
     PG_CATALOG_OID,
     PUBLIC_SCHEMA_OID,
     INFORMATION_SCHEMA_OID,
+    BTREE_AM_OID,
+    POSTGRES_ROLE_OID,
+    PK_INDEX_OID_OFFSET,
+    CONSTRAINT_OID_OFFSET,
+    ATTRDEF_OID_OFFSET,
+    DATABASE_OID_BASE,
     WELL_KNOWN_SCHEMA_OIDS,
     BUILTIN_TYPE_OIDS,
     VIRTUAL_TABLE_OIDS,
     getWellKnownSchemaOid,
     isNormalOid,
-    isSystemOid
+    isSystemOid,
+    getSyntheticPkIndexOid,
+    getTableOidFromSyntheticPkIndexOid,
+    getConstraintOid,
+    getAttrdefOid
 } from './oid.js';
-export { streamVirtualTableRows, isVirtualSchemaName } from './VirtualSystemTables.js';
+export { streamVirtualTableRows, isVirtualSchemaName, getPgTypeMeta } from './VirtualSystemTables.js';

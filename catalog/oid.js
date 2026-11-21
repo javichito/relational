@@ -10,6 +10,15 @@ export const FIRST_NORMAL_OID = 16384;
 export const PG_CATALOG_OID = 11;
 export const PUBLIC_SCHEMA_OID = 2200;
 export const INFORMATION_SCHEMA_OID = 13000;
+export const BTREE_AM_OID = 403;
+export const POSTGRES_ROLE_OID = 10;
+
+// Deterministic high-range offsets for synthetic catalog objects (PK indexes, constraints, defaults)
+// so virtual pg_catalog rows have stable OIDs without mutating Catalog.nextOid or colliding with user OIDs.
+export const PK_INDEX_OID_OFFSET = 1000000000;
+export const CONSTRAINT_OID_OFFSET = 1100000000;
+export const ATTRDEF_OID_OFFSET = 1200000000;
+export const DATABASE_OID_BASE = 13400;
 
 export const WELL_KNOWN_SCHEMA_OIDS = Object.freeze({
     pg_catalog: PG_CATALOG_OID,
@@ -22,8 +31,16 @@ export const VIRTUAL_TABLE_OIDS = Object.freeze({
     'pg_catalog.pg_type': 1247,
     'pg_catalog.pg_attribute': 1249,
     'pg_catalog.pg_class': 1259,
+    'pg_catalog.pg_database': 1262,
+    'pg_catalog.pg_am': 2601,
+    'pg_catalog.pg_attrdef': 2604,
+    'pg_catalog.pg_constraint': 2606,
+    'pg_catalog.pg_description': 2609,
     'pg_catalog.pg_index': 2610,
     'pg_catalog.pg_namespace': 2615,
+    'pg_catalog.pg_roles': 12054,
+    'pg_catalog.pg_user': 12058,
+    'pg_catalog.pg_settings': 12077,
     'pg_catalog.pg_tables': 12085,
     'information_schema.schemata': 13001,
     'information_schema.tables': 13002,
@@ -76,4 +93,47 @@ export function isNormalOid(oid) {
  */
 export function isSystemOid(oid) {
     return Number.isInteger(oid) && oid > 0 && oid < FIRST_NORMAL_OID;
+}
+
+/**
+ * Compute the deterministic synthetic OID for a table's primary-key index entry
+ * in `pg_catalog.pg_class` and `pg_catalog.pg_index`.
+ * @param {number} tableOid - Owning table OID
+ * @returns {number}
+ */
+export function getSyntheticPkIndexOid(tableOid) {
+    return PK_INDEX_OID_OFFSET + tableOid;
+}
+
+/**
+ * Recover the owning table OID from a synthetic primary-key index OID, or null
+ * if the given OID is not in the synthetic primary-key index range.
+ * @param {number} indexOid - Candidate index OID
+ * @returns {number|null}
+ */
+export function getTableOidFromSyntheticPkIndexOid(indexOid) {
+    if (Number.isInteger(indexOid) && indexOid >= PK_INDEX_OID_OFFSET && indexOid < CONSTRAINT_OID_OFFSET) {
+        return indexOid - PK_INDEX_OID_OFFSET;
+    }
+    return null;
+}
+
+/**
+ * Compute a deterministic synthetic OID for a `pg_catalog.pg_constraint` row.
+ * @param {number} tableOid - Owning table OID
+ * @param {number} slot - Zero-based constraint slot within the table
+ * @returns {number}
+ */
+export function getConstraintOid(tableOid, slot) {
+    return CONSTRAINT_OID_OFFSET + tableOid * 64 + slot;
+}
+
+/**
+ * Compute a deterministic synthetic OID for a `pg_catalog.pg_attrdef` row.
+ * @param {number} tableOid - Owning table OID
+ * @param {number} attnum - 1-based column ordinal position
+ * @returns {number}
+ */
+export function getAttrdefOid(tableOid, attnum) {
+    return ATTRDEF_OID_OFFSET + tableOid * 256 + attnum;
 }

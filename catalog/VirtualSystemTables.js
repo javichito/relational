@@ -1,11 +1,19 @@
 import { ColumnDescriptor, formatDefaultExpr } from './ColumnDescriptor.js';
 import { TableDescriptor } from './TableDescriptor.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
+import { GUC_DEFINITIONS, defaultGucRegistry } from '../execution-engine/GucRegistry.js';
 import {
     PG_CATALOG_OID,
     INFORMATION_SCHEMA_OID,
+    BTREE_AM_OID,
+    POSTGRES_ROLE_OID,
+    DATABASE_OID_BASE,
     BUILTIN_TYPE_OIDS,
-    VIRTUAL_TABLE_OIDS
+    VIRTUAL_TABLE_OIDS,
+    getSyntheticPkIndexOid,
+    getTableOidFromSyntheticPkIndexOid,
+    getConstraintOid,
+    getAttrdefOid
 } from './oid.js';
 
 const BUILTIN_TYPE_METADATA = Object.freeze([
@@ -33,6 +41,88 @@ for (const entry of BUILTIN_TYPE_METADATA) {
     }
 }
 const DEFAULT_PG_TYPE_META = BUILTIN_TYPE_METADATA.find(t => t.oid === BUILTIN_TYPE_OIDS.TEXT);
+
+const STATIC_PG_SETTINGS = Object.freeze([
+    {
+        name: 'block_size',
+        setting: '8192',
+        unit: null,
+        category: 'Preset Options',
+        short_desc: 'Shows the size of a disk block.',
+        context: 'internal',
+        vartype: 'integer',
+        source: 'default'
+    },
+    {
+        name: 'lc_collate',
+        setting: 'C',
+        unit: null,
+        category: 'Preset Options',
+        short_desc: 'Shows the collation order locale.',
+        context: 'internal',
+        vartype: 'string',
+        source: 'default'
+    },
+    {
+        name: 'lc_ctype',
+        setting: 'C',
+        unit: null,
+        category: 'Preset Options',
+        short_desc: 'Shows the character classification and case conversion locale.',
+        context: 'internal',
+        vartype: 'string',
+        source: 'default'
+    },
+    {
+        name: 'max_identifier_length',
+        setting: '63',
+        unit: null,
+        category: 'Preset Options',
+        short_desc: 'Shows the maximum identifier length.',
+        context: 'internal',
+        vartype: 'integer',
+        source: 'default'
+    },
+    {
+        name: 'max_index_keys',
+        setting: '32',
+        unit: null,
+        category: 'Preset Options',
+        short_desc: 'Shows the maximum number of index keys.',
+        context: 'internal',
+        vartype: 'integer',
+        source: 'default'
+    },
+    {
+        name: 'server_version_num',
+        setting: '90000',
+        unit: null,
+        category: 'Preset Options',
+        short_desc: 'Shows the server version as an integer.',
+        context: 'internal',
+        vartype: 'integer',
+        source: 'default'
+    }
+]);
+
+const FK_ACTION_TO_PG_CODE = Object.freeze({
+    'NO ACTION': 'a',
+    'RESTRICT': 'r',
+    'CASCADE': 'c',
+    'SET NULL': 'n',
+    'SET DEFAULT': 'd'
+});
+
+/**
+ * Look up PostgreSQL built-in type metadata (`oid`, `typname`, `typlen`, `typcategory`)
+ * for an internal SQL type name.
+ * @param {string|null|undefined} sqlType - Internal SQL type name (e.g. 'INTEGER', 'VARCHAR')
+ * @returns {{ oid: number, typname: string, typlen: number, typcategory: string }}
+ */
+export function getPgTypeMeta(sqlType) {
+    if (!sqlType) return DEFAULT_PG_TYPE_META;
+    return SQL_TYPE_TO_PG_META.get(String(sqlType).toUpperCase()) ?? DEFAULT_PG_TYPE_META;
+}
 
 const VIRTUAL_SCHEMA_DEFS = [
     {
@@ -62,7 +152,9 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'relhasindex', dataType: 'BOOLEAN', notNull: true },
                     { name: 'relispopulated', dataType: 'BOOLEAN', notNull: true },
                     { name: 'relpersistence', dataType: 'TEXT', notNull: true },
-                    { name: 'relowner', dataType: 'INTEGER', notNull: true }
+                    { name: 'relowner', dataType: 'INTEGER', notNull: true },
+                    { name: 'relam', dataType: 'INTEGER', notNull: true },
+                    { name: 'relpages', dataType: 'INTEGER', notNull: true }
                 ]
             },
             {
@@ -105,7 +197,8 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'indisunique', dataType: 'BOOLEAN', notNull: true },
                     { name: 'indisprimary', dataType: 'BOOLEAN', notNull: true },
                     { name: 'indisvalid', dataType: 'BOOLEAN', notNull: true },
-                    { name: 'indkey', dataType: 'TEXT', notNull: true }
+                    { name: 'indkey', dataType: 'TEXT', notNull: true },
+                    { name: 'indisclustered', dataType: 'BOOLEAN', notNull: true }
                 ]
             },
             {
@@ -121,6 +214,118 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'typisdefined', dataType: 'BOOLEAN', notNull: true },
                     { name: 'typdelim', dataType: 'TEXT', notNull: true },
                     { name: 'typbasetype', dataType: 'INTEGER', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_settings',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_settings'],
+                columns: [
+                    { name: 'name', dataType: 'TEXT', notNull: true },
+                    { name: 'setting', dataType: 'TEXT', notNull: true },
+                    { name: 'unit', dataType: 'TEXT' },
+                    { name: 'category', dataType: 'TEXT', notNull: true },
+                    { name: 'short_desc', dataType: 'TEXT', notNull: true },
+                    { name: 'context', dataType: 'TEXT', notNull: true },
+                    { name: 'vartype', dataType: 'TEXT', notNull: true },
+                    { name: 'source', dataType: 'TEXT', notNull: true },
+                    { name: 'boot_val', dataType: 'TEXT' },
+                    { name: 'reset_val', dataType: 'TEXT' }
+                ]
+            },
+            {
+                name: 'pg_constraint',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_constraint'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'conname', dataType: 'TEXT', notNull: true },
+                    { name: 'connamespace', dataType: 'INTEGER', notNull: true },
+                    { name: 'contype', dataType: 'TEXT', notNull: true },
+                    { name: 'condeferrable', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'condeferred', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'convalidated', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'conrelid', dataType: 'INTEGER', notNull: true },
+                    { name: 'conindid', dataType: 'INTEGER', notNull: true },
+                    { name: 'confrelid', dataType: 'INTEGER', notNull: true },
+                    { name: 'confupdtype', dataType: 'TEXT', notNull: true },
+                    { name: 'confdeltype', dataType: 'TEXT', notNull: true },
+                    { name: 'confmatchtype', dataType: 'TEXT', notNull: true },
+                    { name: 'conkey', dataType: 'TEXT' },
+                    { name: 'confkey', dataType: 'TEXT' }
+                ]
+            },
+            {
+                name: 'pg_attrdef',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_attrdef'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'adrelid', dataType: 'INTEGER', notNull: true },
+                    { name: 'adnum', dataType: 'INTEGER', notNull: true },
+                    { name: 'adbin', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_description',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_description'],
+                columns: [
+                    { name: 'objoid', dataType: 'INTEGER', notNull: true },
+                    { name: 'classoid', dataType: 'INTEGER', notNull: true },
+                    { name: 'objsubid', dataType: 'INTEGER', notNull: true },
+                    { name: 'description', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_am',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_am'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'amname', dataType: 'TEXT', notNull: true },
+                    { name: 'amtype', dataType: 'TEXT', notNull: true },
+                    { name: 'amcanorder', dataType: 'BOOLEAN', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_database',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_database'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'datname', dataType: 'TEXT', notNull: true },
+                    { name: 'datdba', dataType: 'INTEGER', notNull: true },
+                    { name: 'encoding', dataType: 'INTEGER', notNull: true },
+                    { name: 'datcollate', dataType: 'TEXT', notNull: true },
+                    { name: 'datctype', dataType: 'TEXT', notNull: true },
+                    { name: 'datistemplate', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'datallowconn', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'datconnlimit', dataType: 'INTEGER', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_roles',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_roles'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'rolname', dataType: 'TEXT', notNull: true },
+                    { name: 'rolsuper', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'rolinherit', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'rolcreaterole', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'rolcreatedb', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'rolcanlogin', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'rolreplication', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'rolconnlimit', dataType: 'INTEGER', notNull: true },
+                    { name: 'rolbypassrls', dataType: 'BOOLEAN', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_user',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_user'],
+                columns: [
+                    { name: 'usename', dataType: 'TEXT', notNull: true },
+                    { name: 'usesysid', dataType: 'INTEGER', notNull: true },
+                    { name: 'usecreatedb', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'usesuper', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'userepl', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'usebypassrls', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'passwd', dataType: 'TEXT' },
+                    { name: 'valuntil', dataType: 'TEXT' }
                 ]
             }
         ]
@@ -168,6 +373,22 @@ const VIRTUAL_SCHEMA_DEFS = [
         ]
     }
 ];
+
+/**
+ * Formats a column's default expression for system catalog views and PgJDBC metadata.
+ * Serial columns synthesize `nextval(...::regclass)` so clients detect auto-increment behavior.
+ * @param {import('./ColumnDescriptor.js').ColumnDescriptor} col - Column descriptor
+ * @param {string} schemaName - Owning schema name
+ * @param {string} tableName - Owning table name
+ * @returns {string|null} Default expression SQL string, or null if absent
+ */
+export function getColumnDefaultDisplay(col, schemaName, tableName) {
+    if (col.isSerial) {
+        const seqName = col.sequenceName || `${schemaName}.${tableName}_${col.name}_seq`;
+        return `nextval('${seqName}'::regclass)`;
+    }
+    return col.hasDefault ? formatDefaultExpr(col.defaultExpr) : null;
+}
 
 /**
  * Return true if a schema name is a built-in virtual system schema.
@@ -242,6 +463,22 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
 
         case 'pg_catalog.pg_class': {
             if (hints.oid !== undefined) {
+                const pkTableOid = getTableOidFromSyntheticPkIndexOid(hints.oid);
+                if (pkTableOid !== null) {
+                    const obj = catalog.getObjectByOid(pkTableOid);
+                    if (obj && obj.type === 'table' && !obj.descriptor.isVirtual) {
+                        const t = obj.descriptor;
+                        const pkCols = _getTablePkColumns(t);
+                        if (pkCols.length > 0) {
+                            const s = catalog.getSchema(t.schema ?? 'public');
+                            const pkName = _getPkIndexName(t);
+                            if (s && !t.indexes.has(pkName) && _matchesClassHints(pkName, s.oid, 'i', hints)) {
+                                yield _buildClassPkIndexRow(s, t, pkName, pkCols.length);
+                            }
+                        }
+                    }
+                    return;
+                }
                 const obj = catalog.getObjectByOid(hints.oid);
                 if (obj && obj.type === 'table') {
                     const t = obj.descriptor;
@@ -299,6 +536,15 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                                 yield _buildClassIndexRow(s, idx);
                             }
                         }
+                        if (!t.isVirtual) {
+                            const pkCols = _getTablePkColumns(t);
+                            if (pkCols.length > 0) {
+                                const pkName = _getPkIndexName(t);
+                                if (!t.indexes.has(pkName) && (hints.relname === undefined || pkName === hints.relname)) {
+                                    yield _buildClassPkIndexRow(s, t, pkName, pkCols.length);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -328,7 +574,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         i + 1,
                         typmod,
                         Boolean(col.notNull || col.primaryKey),
-                        Boolean(col.hasDefault),
+                        Boolean(col.hasDefault || col.isSerial),
                         false
                     ];
                 }
@@ -360,6 +606,19 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
 
         case 'pg_catalog.pg_index': {
             if (hints.indexrelid !== undefined) {
+                const pkTableOid = getTableOidFromSyntheticPkIndexOid(hints.indexrelid);
+                if (pkTableOid !== null) {
+                    const obj = catalog.getObjectByOid(pkTableOid);
+                    if (obj && obj.type === 'table' && !obj.descriptor.isVirtual) {
+                        const table = obj.descriptor;
+                        const pkCols = _getTablePkColumns(table);
+                        const pkName = _getPkIndexName(table);
+                        if (pkCols.length > 0 && !table.indexes.has(pkName) && (hints.indrelid === undefined || table.oid === hints.indrelid)) {
+                            yield _buildPgPkIndexRow(table, pkCols);
+                        }
+                    }
+                    return;
+                }
                 const obj = catalog.getObjectByOid(hints.indexrelid);
                 if (obj && obj.type === 'index') {
                     const idx = obj.descriptor;
@@ -377,12 +636,27 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     for (const idx of table.indexes.values()) {
                         yield _buildPgIndexRow(idx, table);
                     }
+                    if (!table.isVirtual) {
+                        const pkCols = _getTablePkColumns(table);
+                        const pkName = _getPkIndexName(table);
+                        if (pkCols.length > 0 && !table.indexes.has(pkName)) {
+                            yield _buildPgPkIndexRow(table, pkCols);
+                        }
+                    }
                 }
                 return;
             }
             for (const idx of catalog.indexes.values()) {
                 const table = catalog.resolveTable(idx.schema ?? 'public', idx.tableName);
                 yield _buildPgIndexRow(idx, table);
+            }
+            for (const table of _iterateAllTables(catalog)) {
+                if (table.isVirtual) continue;
+                const pkCols = _getTablePkColumns(table);
+                const pkName = _getPkIndexName(table);
+                if (pkCols.length > 0 && !table.indexes.has(pkName)) {
+                    yield _buildPgPkIndexRow(table, pkCols);
+                }
             }
             return;
         }
@@ -393,6 +667,104 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                 if (hints.typname !== undefined && t.typname !== hints.typname) continue;
                 yield [t.oid, t.typname, PG_CATALOG_OID, t.typlen, 'b', t.typcategory, true, ',', 0];
             }
+            return;
+        }
+
+        case 'pg_catalog.pg_settings': {
+            for (const row of _iteratePgSettingsRows()) {
+                if (hints.name !== undefined && row[0] !== hints.name) continue;
+                yield row;
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_constraint': {
+            let tablesIter;
+            if (hints.conrelid !== undefined) {
+                const obj = catalog.getObjectByOid(hints.conrelid);
+                tablesIter = (obj && obj.type === 'table') ? [obj.descriptor] : [];
+            } else {
+                tablesIter = _iterateAllTables(catalog);
+            }
+
+            for (const table of tablesIter) {
+                if (table.isVirtual) continue;
+                const schema = catalog.getSchema(table.schema ?? 'public');
+                if (!schema) continue;
+                if (hints.connamespace !== undefined && schema.oid !== hints.connamespace) continue;
+
+                for (const row of _buildTableConstraintRows(catalog, schema, table)) {
+                    if (hints.oid !== undefined && row[0] !== hints.oid) continue;
+                    if (hints.conname !== undefined && row[1] !== hints.conname) continue;
+                    if (hints.contype !== undefined && row[3] !== hints.contype) continue;
+                    if (hints.confrelid !== undefined && row[9] !== hints.confrelid) continue;
+                    yield row;
+                }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_attrdef': {
+            let tablesIter;
+            if (hints.adrelid !== undefined) {
+                const obj = catalog.getObjectByOid(hints.adrelid);
+                tablesIter = (obj && obj.type === 'table') ? [obj.descriptor] : [];
+            } else {
+                tablesIter = _iterateAllTables(catalog);
+            }
+
+            for (const table of tablesIter) {
+                if (table.isVirtual) continue;
+                const tableSchema = table.schema ?? 'public';
+                for (let i = 0; i < table.columns.length; i++) {
+                    const col = table.columns[i];
+                    if (!col.hasDefault && !col.isSerial) continue;
+                    const attnum = i + 1;
+                    if (hints.adnum !== undefined && attnum !== hints.adnum) continue;
+                    const oid = getAttrdefOid(table.oid, attnum);
+                    if (hints.oid !== undefined && oid !== hints.oid) continue;
+                    yield [oid, table.oid, attnum, getColumnDefaultDisplay(col, tableSchema, table.name) ?? ''];
+                }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_description': {
+            return;
+        }
+
+        case 'pg_catalog.pg_am': {
+            if (hints.oid !== undefined && hints.oid !== BTREE_AM_OID) return;
+            if (hints.amname !== undefined && hints.amname !== 'btree') return;
+            yield [BTREE_AM_OID, 'btree', 'i', true];
+            return;
+        }
+
+        case 'pg_catalog.pg_database': {
+            const dbNames = typeof catalog.listDatabases === 'function'
+                ? catalog.listDatabases()
+                : ['relational'];
+            for (let i = 0; i < dbNames.length; i++) {
+                const datname = dbNames[i];
+                const oid = DATABASE_OID_BASE + i;
+                if (hints.oid !== undefined && oid !== hints.oid) continue;
+                if (hints.datname !== undefined && datname !== hints.datname) continue;
+                yield [oid, datname, POSTGRES_ROLE_OID, 6, 'C', 'C', false, true, -1];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_roles': {
+            if (hints.oid !== undefined && hints.oid !== POSTGRES_ROLE_OID) return;
+            if (hints.rolname !== undefined && hints.rolname !== 'postgres') return;
+            yield [POSTGRES_ROLE_OID, 'postgres', true, true, true, true, true, true, -1, true];
+            return;
+        }
+
+        case 'pg_catalog.pg_user': {
+            if (hints.usename !== undefined && hints.usename !== 'postgres') return;
+            if (hints.usesysid !== undefined && hints.usesysid !== POSTGRES_ROLE_OID) return;
+            yield ['postgres', POSTGRES_ROLE_OID, true, true, true, true, '********', null];
             return;
         }
 
@@ -461,7 +833,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                             t.name,
                             col.name,
                             i + 1,
-                            col.hasDefault ? formatDefaultExpr(col.defaultExpr) : null,
+                            getColumnDefaultDisplay(col, s.name, t.name),
                             (col.notNull || col.primaryKey) ? 'NO' : 'YES',
                             col.dataType.toLowerCase(),
                             col.maxLength ?? null,
@@ -504,11 +876,17 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
     }
 }
 
-function* _iterateAllTablesAndViews(catalog) {
+function* _iterateAllTables(catalog) {
     for (const s of catalog.schemas.values()) {
         for (const t of s.tables.values()) {
             yield t;
         }
+    }
+}
+
+function* _iterateAllTablesAndViews(catalog) {
+    yield* _iterateAllTables(catalog);
+    for (const s of catalog.schemas.values()) {
         if (s.views) {
             for (const v of s.views.values()) {
                 yield v;
@@ -528,7 +906,9 @@ function _buildClassViewRow(schema, view) {
         false,
         true,
         'p',
-        10
+        POSTGRES_ROLE_OID,
+        0,
+        0
     ];
 }
 
@@ -537,6 +917,18 @@ function _matchesClassHints(relname, relnamespace, relkind, hints) {
     if (hints.relnamespace !== undefined && relnamespace !== hints.relnamespace) return false;
     if (hints.relkind !== undefined && relkind !== hints.relkind) return false;
     return true;
+}
+
+function _getTablePkColumns(table) {
+    if (!table) return [];
+    if (typeof table.getPrimaryKeyColumns === 'function') {
+        return table.getPrimaryKeyColumns();
+    }
+    return table.primaryKey ? [table.primaryKey] : [];
+}
+
+function _getPkIndexName(table) {
+    return table.primaryKeyConstraintName || `${table.name}_pkey`;
 }
 
 function _buildClassTableRow(catalog, schema, table) {
@@ -551,7 +943,9 @@ function _buildClassTableRow(catalog, schema, table) {
         table.indexes.size > 0,
         true,
         'p',
-        10
+        POSTGRES_ROLE_OID,
+        0,
+        0
     ];
 }
 
@@ -566,7 +960,26 @@ function _buildClassIndexRow(schema, index) {
         false,
         true,
         'p',
-        10
+        POSTGRES_ROLE_OID,
+        BTREE_AM_OID,
+        0
+    ];
+}
+
+function _buildClassPkIndexRow(schema, table, pkName, keyCount) {
+    return [
+        getSyntheticPkIndexOid(table.oid),
+        pkName,
+        schema.oid,
+        'i',
+        0,
+        keyCount,
+        false,
+        true,
+        'p',
+        POSTGRES_ROLE_OID,
+        BTREE_AM_OID,
+        0
     ];
 }
 
@@ -577,9 +990,7 @@ function _buildPgIndexRow(index, table) {
             return idx >= 0 ? idx + 1 : 0;
         }).join(' ')
         : '';
-    const pkCols = table && typeof table.getPrimaryKeyColumns === 'function'
-        ? table.getPrimaryKeyColumns()
-        : (table?.primaryKey ? [table.primaryKey] : []);
+    const pkCols = _getTablePkColumns(table);
     const isPrimary = Boolean(
         pkCols.length > 0 &&
         index.columns.length === pkCols.length &&
@@ -593,6 +1004,162 @@ function _buildPgIndexRow(index, table) {
         Boolean(index.unique),
         isPrimary,
         true,
-        indkey
+        indkey,
+        false
     ];
+}
+
+function _buildPgPkIndexRow(table, pkCols) {
+    const indkey = pkCols.map(colName => {
+        const idx = table.columns.findIndex(c => c.name === colName);
+        return idx >= 0 ? idx + 1 : 0;
+    }).join(' ');
+    return [
+        getSyntheticPkIndexOid(table.oid),
+        table.oid,
+        pkCols.length,
+        pkCols.length,
+        true,
+        true,
+        true,
+        indkey,
+        false
+    ];
+}
+
+function* _iteratePgSettingsRows() {
+    for (const key of Object.keys(GUC_DEFINITIONS).sort()) {
+        const def = GUC_DEFINITIONS[key];
+        const setting = defaultGucRegistry.get(key);
+        const vartype = def.type === 'boolean' ? 'bool' : def.type;
+        const context = def.readOnly ? 'internal' : 'user';
+        yield [
+            def.name,
+            setting,
+            null,
+            'Client Connection Defaults',
+            def.description,
+            context,
+            vartype,
+            'default',
+            def.defaultValue,
+            def.defaultValue
+        ];
+    }
+    for (const s of STATIC_PG_SETTINGS) {
+        yield [
+            s.name,
+            s.setting,
+            s.unit,
+            s.category,
+            s.short_desc,
+            s.context,
+            s.vartype,
+            s.source,
+            s.setting,
+            s.setting
+        ];
+    }
+}
+
+function _buildTableConstraintRows(catalog, schema, table) {
+    const rows = [];
+    let slot = 0;
+
+    const pkCols = _getTablePkColumns(table);
+    if (pkCols.length > 0) {
+        const pkAttnums = pkCols.map(c => table.columns.findIndex(col => col.name === c) + 1);
+        rows.push([
+            getConstraintOid(table.oid, slot++),
+            _getPkIndexName(table),
+            schema.oid,
+            'p',
+            false,
+            false,
+            true,
+            table.oid,
+            getSyntheticPkIndexOid(table.oid),
+            0,
+            ' ',
+            ' ',
+            ' ',
+            pkAttnums.join(' '),
+            null
+        ]);
+    }
+
+    for (const fk of table.foreignKeys || []) {
+        const refSchema = fk.refSchema ?? schema.name;
+        const refTable = catalog.resolveTable(refSchema, fk.refTable);
+        const conkey = fk.columns.map(c => table.columns.findIndex(col => col.name === c) + 1).join(' ');
+        const confkey = refTable
+            ? fk.refColumns.map(c => refTable.columns.findIndex(col => col.name === c) + 1).join(' ')
+            : null;
+        const refPkIndexOid = refTable && _getTablePkColumns(refTable).length > 0
+            ? getSyntheticPkIndexOid(refTable.oid)
+            : 0;
+        const upCode = FK_ACTION_TO_PG_CODE[String(fk.onUpdate || 'NO ACTION').toUpperCase()] || 'a';
+        const delCode = FK_ACTION_TO_PG_CODE[String(fk.onDelete || 'NO ACTION').toUpperCase()] || 'a';
+        rows.push([
+            getConstraintOid(table.oid, slot++),
+            fk.name,
+            schema.oid,
+            'f',
+            false,
+            false,
+            true,
+            table.oid,
+            refPkIndexOid,
+            refTable?.oid ?? 0,
+            upCode,
+            delCode,
+            's',
+            conkey,
+            confkey
+        ]);
+    }
+
+    for (const idx of table.indexes.values()) {
+        if (!idx.unique) continue;
+        const attnums = idx.columns.map(c => table.columns.findIndex(col => col.name === c) + 1).join(' ');
+        rows.push([
+            getConstraintOid(table.oid, slot++),
+            idx.name,
+            schema.oid,
+            'u',
+            false,
+            false,
+            true,
+            table.oid,
+            idx.oid,
+            0,
+            ' ',
+            ' ',
+            ' ',
+            attnums,
+            null
+        ]);
+    }
+
+    for (const chk of table.checkConstraints || []) {
+        rows.push([
+            getConstraintOid(table.oid, slot++),
+            chk.name,
+            schema.oid,
+            'c',
+            false,
+            false,
+            true,
+            table.oid,
+            0,
+            0,
+            ' ',
+            ' ',
+            ' ',
+            null,
+            null
+        ]);
+    }
+
+    return rows;
 }

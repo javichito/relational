@@ -412,6 +412,7 @@ export class ProtocolHandler {
         }
         if (this.session) {
             this.session.currentDatabase = targetDb;
+            this.session.user = this.startupParams.user || 'postgres';
         }
         this.state = STATE_AUTHENTICATED;
         this.socket.write(MessageBuilder.authenticationOk());

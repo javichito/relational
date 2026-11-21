@@ -648,11 +648,64 @@ export class Binder {
             return fullRow;
         });
 
+        let boundReturning = null;
+        if (node.returning) {
+            const retContext = new BindingContext(this.catalog);
+            retContext.registerTable(node.tableName, table, schema);
+            boundReturning = [];
+            for (const r of node.returning) {
+                const expr = r.type === 'SELECT_EXPRESSION' ? r.expression : r;
+                if (expr.type === 'ASTERISK') {
+                    const expanded = retContext.getAllColumns();
+                    for (const c of expanded) {
+                        boundReturning.push({
+                            type: 'BoundSelectExpression',
+                            expression: expr,
+                            boundExpression: {
+                                type: 'BoundColumn',
+                                column: c.column,
+                                table: c.table,
+                                schema: c.schema,
+                                dataType: c.dataType
+                            },
+                            alias: null
+                        });
+                    }
+                } else if (expr.type === 'QUALIFIED_ASTERISK') {
+                    const expanded = retContext.getAllColumns(expr.table, expr.schema || null);
+                    for (const c of expanded) {
+                        boundReturning.push({
+                            type: 'BoundSelectExpression',
+                            expression: expr,
+                            boundExpression: {
+                                type: 'BoundColumn',
+                                column: c.column,
+                                table: c.table,
+                                schema: c.schema,
+                                dataType: c.dataType
+                            },
+                            alias: null
+                        });
+                    }
+                } else {
+                    const aliasValue = r.alias ? (typeof r.alias === 'string' ? r.alias : r.alias.value) : null;
+                    boundReturning.push({
+                        type: 'BoundSelectExpression',
+                        expression: expr,
+                        boundExpression: this.expressionBinder.bindExpression(expr, retContext),
+                        alias: aliasValue
+                    });
+                }
+            }
+        }
+
         return {
             type: 'BoundInsert',
             schema,
             table: node.tableName,
-            values
+            tableDescriptor: table,
+            values,
+            returning: boundReturning
         };
     }
 
