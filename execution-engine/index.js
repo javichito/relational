@@ -53,11 +53,12 @@ export function getCatalogReader(databaseName = DEFAULT_DATABASE) {
     return {
         getSchema: (name) => catalog.getSchema(name),
         getSchemasList: () => catalog.getSchemasList(),
-        listSchemas: () => catalog.listSchemas(),
+        listSchemas: (includeVirtual = false) => catalog.listSchemas(includeVirtual),
         listTables: (schemaName) => catalog.listTables(schemaName),
         resolveTable: (schemaName, tableName) => catalog.resolveTable(schemaName, tableName),
         resolveTableBySearchPath: (tableName, searchPath) => catalog.resolveTableBySearchPath(tableName, searchPath),
         getIndexesForTable: (tableName, schemaName) => catalog.getIndexesForTable(tableName, schemaName),
+        getRowCount: (key) => catalog.getRowCount(key),
         hasDatabase: (name) => databaseManager.hasDatabase(name),
         listDatabases: () => databaseManager.listDatabases()
     };

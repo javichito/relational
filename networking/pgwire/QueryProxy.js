@@ -94,37 +94,6 @@ function ensureSessionDefaults(session) {
     }
 }
 
-/**
- * Builds RowDescription field descriptors for psql backslash commands without executing side effects.
- * @param {string} query - Trimmed backslash command
- * @returns {Array<Object>|null}
- */
-function describeBackslashCommand(query) {
-    const trimmed = query.replace(/;+\s*$/, '').trim();
-    const makeTextFields = (names) => names.map(name => ({
-        name,
-        tableOid: 0,
-        columnAttrNum: 0,
-        ...resolveFieldDescriptor('TEXT')
-    }));
-
-    if (/^\\c(?:onnect)?(?:\s+\S+)?\s*$/i.test(trimmed)) {
-        return makeTextFields(['current_database']);
-    }
-    if (/^\\dn\+?\s*$/i.test(trimmed)) {
-        return makeTextFields(['schema_name']);
-    }
-    if (/^\\dt\+?(?:\s+\S+)?\s*$/i.test(trimmed)) {
-        return makeTextFields(['schema_name', 'table_name']);
-    }
-    if (/^\\d\+?\s+\S+\s*$/i.test(trimmed)) {
-        return makeTextFields([
-            'schema_name', 'table_name', 'column_name', 'data_type', 'is_not_null', 'constraints', 'indexes'
-        ]);
-    }
-    return null;
-}
-
 export class QueryProxy {
     /**
      * Parses and analyzes a SQL statement for PgWire Parse and Describe ('S'/'P') messages,
@@ -148,7 +117,7 @@ export class QueryProxy {
         }
 
         if (session?.transaction?.failed) {
-            if (query.startsWith('\\') || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
+            if (IntrospectionHandler.matches(query) || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
                 throw new ValidationError(
                     'current transaction is aborted, commands ignored until end of transaction block',
                     '25P02'
@@ -156,16 +125,9 @@ export class QueryProxy {
             }
         }
 
-        if (query.startsWith('\\')) {
-            const fields = describeBackslashCommand(query);
-            if (fields) {
-                return {
-                    isEmpty: false,
-                    paramOids: [],
-                    inferredParamTypes: [],
-                    resultFields: fields
-                };
-            }
+        const introspectionDesc = IntrospectionHandler.describe(query, clientParamOids);
+        if (introspectionDesc) {
+            return introspectionDesc;
         }
 
         if (/^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
@@ -253,10 +215,10 @@ export class QueryProxy {
                 return callback(null, []);
             }
 
-            // While a transaction is aborted, shortcut handlers (backslash commands and
+            // While a transaction is aborted, shortcut handlers (introspection and
             // SELECT version()) must not bypass the 25P02 aborted-transaction rejection.
             if (session?.transaction?.failed) {
-                if (query.startsWith('\\') || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
+                if (IntrospectionHandler.matches(query) || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
                     const abortedErr = new ValidationError(
                         'current transaction is aborted, commands ignored until end of transaction block',
                         '25P02'
@@ -268,7 +230,8 @@ export class QueryProxy {
             const introspectionResult = IntrospectionHandler.handle(
                 query,
                 session,
-                getCatalogReader(session?.currentDatabase)
+                getCatalogReader(session?.currentDatabase),
+                options?.params ?? null
             );
             if (introspectionResult) {
                 return callback(null, introspectionResult);

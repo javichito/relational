@@ -419,11 +419,12 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
             expect(dnMsgs.find(m => m.type === 'T').fields.map(f => f.name)).toEqual(['Name', 'Owner']);
             expect(dnMsgs.filter(m => m.type === 'D').map(m => m.values[0])).toEqual(['analytics', 'billing', 'information_schema', 'public']);
 
-            // psql \dt analytics.* query
+            // psql \dt analytics.* query (without relkind filter, includes synthetic PK index entry)
             const psqlDtSchema = 'SELECT n.nspname as "Schema", c.relname as "Name", \'table\' as "Type", pg_catalog.pg_get_userbyid(c.relowner) as "Owner" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname ~ \'^(analytics)$\';';
             const dtSchemaMsgs = await sendAndCollect(conn.socket, buildSimpleQuery(psqlDtSchema));
             expect(dtSchemaMsgs.filter(m => m.type === 'D').map(m => m.values)).toEqual([
-                ['analytics', 'events', 'table', 'postgres']
+                ['analytics', 'events', 'table', 'postgres'],
+                ['analytics', 'events_pkey', 'table', 'postgres']
             ]);
 
             // pg_namespace OIDs
@@ -493,15 +494,18 @@ describe('Phase 6: PgWire Protocol Schema Integration (In-Process)', () => {
                 ['FROM pg_catalog.pg_class']
             ]);
 
-            // nspname ~ '^(analytics|billing)$' matches both schemas
+            // nspname ~ '^(analytics|billing)$' matches both schemas (tables and their synthetic PK indexes)
             const regexMsgs = await sendAndCollect(
                 conn.socket,
                 buildSimpleQuery("SELECT n.nspname, c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname ~ '^(analytics|billing)$' ORDER BY 1, 2;")
             );
             expect(regexMsgs.filter(m => m.type === 'D').map(m => m.values)).toEqual([
                 ['analytics', 'events'],
+                ['analytics', 'events_pkey'],
                 ['billing', 'invoices'],
-                ['billing', 'users']
+                ['billing', 'invoices_pkey'],
+                ['billing', 'users'],
+                ['billing', 'users_pkey']
             ]);
 
             // relkind = 'v' filters out base tables ('r')
