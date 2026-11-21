@@ -5,6 +5,25 @@
 
 import { writeBinaryValue } from './BinaryResultWriter.js';
 
+const PG_TIMESTAMP_TYPES = new Set([1114, 1184]);
+
+/**
+ * Formats a column value into PostgreSQL's text-mode wire representation.
+ * PostgreSQL's default `ISO` DateStyle separates the date and time components of
+ * TIMESTAMP (OID 1114) and TIMESTAMPTZ (OID 1184) with an ASCII space (`YYYY-MM-DD HH:MM:SS[.ffffff]`),
+ * which standard drivers such as pgjdbc `TimestampUtils.parseBackendTimestamp` require.
+ * @param {*} val - Non-null column value
+ * @param {number|undefined} typeOid - PostgreSQL column type OID
+ * @returns {string}
+ */
+function formatTextWireValue(val, typeOid) {
+    const str = String(val);
+    if (PG_TIMESTAMP_TYPES.has(typeOid) && str.length >= 19 && str[10] === 'T') {
+        return `${str.slice(0, 10)} ${str.slice(11)}`;
+    }
+    return str;
+}
+
 export class MessageBuilder {
     /**
      * Builds an AuthenticationOk message.
@@ -100,7 +119,7 @@ export class MessageBuilder {
             const formatCode = field?.formatCode ?? 0;
             const dataBuf = formatCode === 1
                 ? writeBinaryValue(val, field?.typeOid ?? 25)
-                : Buffer.from(String(val), 'utf8');
+                : Buffer.from(formatTextWireValue(val, field?.typeOid), 'utf8');
             const lenBuf = Buffer.alloc(4);
             lenBuf.writeUInt32BE(dataBuf.length, 0);
             length += 4 + dataBuf.length;

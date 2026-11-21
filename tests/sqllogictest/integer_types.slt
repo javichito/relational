@@ -277,7 +277,7 @@ SELECT a, b, c FROM t1
 ----
 NULL	NULL	NULL
 
-# can mix integer types in table
+# can mix integer types in table and coerce cross-integer casts within range
 statement ok
 DROP TABLE IF EXISTS t1
 
@@ -287,10 +287,20 @@ CREATE TABLE t1(a SMALLINT, b INT, c BIGINT)
 statement ok
 INSERT INTO t1 VALUES(100, 1000000, 9007199254740991)
 
+statement ok
+INSERT INTO t1 VALUES('200'::bigint, '2000000'::bigint, '300'::smallint)
+
+statement error
+INSERT INTO t1 VALUES('40000'::bigint, 1, 1)
+
+statement error
+INSERT INTO t1 VALUES(1, '3000000000'::bigint, 1)
+
 query III
-SELECT a, b, c FROM t1
+SELECT a, b, c FROM t1 ORDER BY a
 ----
 100	1000000	9007199254740991
+200	2000000	300
 
 # Cleanup
 statement ok

@@ -535,7 +535,7 @@ describe('PgWire Extended Query Protocol & Native Typed Parameters (#184)', () =
             expect(findMsg(sel, 'E')).toBeUndefined();
             expect(findMsg(sel, 'D').values).toEqual([
                 '1', '-32000', '9007199254740993', '123.45', 'true',
-                '2025-03-15', '14:30:00', '2025-03-15T14:30:00', '2025-03-15T14:30:00.000Z'
+                '2025-03-15', '14:30:00', '2025-03-15 14:30:00', '2025-03-15 14:30:00.000Z'
             ]);
 
             // Overflow and invalid syntax SQLSTATEs
@@ -1192,12 +1192,30 @@ describe('PgWire Extended Query Protocol & Native Typed Parameters (#184)', () =
             const txtOutTs = await runExtended(socket, 'SELECT $1', [writeBinaryValue('2026-06-12T12:00:00', 1114)], {
                 paramOids: [1114], paramFormatCodes: [1]
             });
-            expect(findMsg(txtOutTs, 'D').values[0]).toBe('2026-06-12T12:00:00');
+            expect(findMsg(txtOutTs, 'D').values[0]).toBe('2026-06-12 12:00:00');
 
             const txtOutTstz = await runExtended(socket, 'SELECT $1', [writeBinaryValue('2026-06-12T12:00:00.000Z', 1184)], {
                 paramOids: [1184], paramFormatCodes: [1]
             });
-            expect(findMsg(txtOutTstz, 'D').values[0]).toBe('2026-06-12T12:00:00.000Z');
+            expect(findMsg(txtOutTstz, 'D').values[0]).toBe('2026-06-12 12:00:00.000Z');
+
+            // Cross-integer assignment coercion (int8/int2 into INTEGER/SMALLINT) for pgjdbc setLong compatibility
+            const crossIntIns = await runExtended(
+                socket,
+                'INSERT INTO ext_types (id, s, b) VALUES ($1, $2, $3)',
+                [writeBinaryValue(99n, 20), writeBinaryValue(123n, 20), writeBinaryValue(456, 23)],
+                { paramOids: [20, 20, 23], paramFormatCodes: [1] }
+            );
+            expect(findMsg(crossIntIns, 'E')).toBeUndefined();
+            expect(findMsg(crossIntIns, 'C').tag).toBe('INSERT 0 1');
+
+            const crossIntOverflow = await runExtended(
+                socket,
+                'INSERT INTO ext_types (id, s) VALUES ($1, $2)',
+                [writeBinaryValue(3000000000n, 20), writeBinaryValue(1n, 20)],
+                { paramOids: [20, 20], paramFormatCodes: [1] }
+            );
+            expect(findMsg(crossIntOverflow, 'E').errorFields.C).toBe('22003');
 
             // Failed transaction state transitions cleanly on Parse error and recovers on Extended ROLLBACK
             const txBegin = await runExtended(socket, 'BEGIN', []);
