@@ -64,9 +64,9 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
 
     if (expression.type === 'UNARY_EXPRESSION') {
         const rightType = getExpressionDataType(expression.right, tableColumns, fromClause, selectExpressions, tables);
-        if (expression.operator === TOKEN_TYPES.MINUS) {
+        if (expression.operator === TOKEN_TYPES.MINUS || expression.operator === TOKEN_TYPES.PLUS) {
             if (!isNumericType(rightType) && rightType !== 'NULL') {
-                throw new ValidationError(`Invalid operand type for unary minus: ${rightType}`);
+                throw new ValidationError(`Invalid operand type for unary ${expression.operator}: ${rightType}`);
             }
             if (rightType === 'NUMERIC' || rightType === 'DECIMAL') return 'NUMERIC';
             if (rightType === 'BIGINT') return 'BIGINT';
@@ -136,8 +136,11 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             const rightIsTemporal = isTemporalType(rightType) || rightType === 'NULL';
             const bothTemporal = leftIsTemporal && rightIsTemporal;
 
-            // Enforce same-type temporal comparison (PostgreSQL behavior)
-            if (bothTemporal && leftType !== 'NULL' && rightType !== 'NULL' && leftType !== rightType) {
+            // Enforce compatible temporal comparison (same type or TIMESTAMP <-> TIMESTAMPTZ)
+            const isTimestampPair =
+                (leftType === 'TIMESTAMP' && rightType === 'TIMESTAMPTZ') ||
+                (leftType === 'TIMESTAMPTZ' && rightType === 'TIMESTAMP');
+            if (bothTemporal && leftType !== 'NULL' && rightType !== 'NULL' && leftType !== rightType && !isTimestampPair) {
                 throw new ValidationError(`Cannot compare ${leftType} with ${rightType}. Temporal types must match.`);
             }
 
@@ -161,12 +164,13 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
     }
 
     if (expression.type === 'FUNCTION_CALL') {
-        if (expression.functionName === 'COUNT') return 'INTEGER';
-        if (expression.functionName === 'AVG' || expression.functionName === 'SUM') return 'NUMERIC';
-        if (expression.functionName === 'MIN' || expression.functionName === 'MAX' || expression.functionName === 'ABS') {
+        const fnName = expression.functionName?.toUpperCase();
+        if (fnName === 'COUNT') return 'INTEGER';
+        if (fnName === 'AVG' || fnName === 'SUM') return 'NUMERIC';
+        if (fnName === 'MIN' || fnName === 'MAX' || fnName === 'ABS') {
             return getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables);
         }
-        if (expression.functionName === 'MOD') {
+        if (fnName === 'MOD') {
             const leftType = getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables);
             const rightType = getExpressionDataType(expression.arguments[1], tableColumns, fromClause, selectExpressions, tables);
             if (leftType === 'NUMERIC' || leftType === 'DECIMAL' || rightType === 'NUMERIC' || rightType === 'DECIMAL') {
@@ -174,10 +178,14 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         }
+        if (fnName === 'CURRENT_TIMESTAMP' || fnName === 'NOW') return 'TIMESTAMP';
+        if (fnName === 'CURRENT_DATE') return 'DATE';
+        if (fnName === 'CURRENT_TIME') return 'TIME';
         if (
-            expression.functionName?.toUpperCase() === 'VERSION' ||
-            expression.functionName?.toUpperCase() === 'PG_GET_USERBYID' ||
-            expression.functionName?.toUpperCase() === 'CURRENT_DATABASE'
+            fnName === 'VERSION' ||
+            fnName === 'PG_GET_USERBYID' ||
+            fnName === 'CURRENT_DATABASE' ||
+            fnName === 'CURRENT_SETTING'
         ) {
             return 'TEXT';
         }

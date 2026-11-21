@@ -1,0 +1,506 @@
+# PR 10 (#134): Column DEFAULT Values, Explicit NULL Constraints, Temporal Niladic Functions,
+# PgJDBC Timestamp Formats, Implicit Comma Joins, and Aggregate DISTINCT
+
+# ============================================================================
+# 1. Column DEFAULT Values & Explicit NULL Constraints
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS m2_defaults
+
+statement ok
+CREATE TABLE m2_defaults (
+    id INTEGER PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'active',
+    retries INTEGER DEFAULT 0,
+    delta INTEGER DEFAULT -5,
+    boost INTEGER DEFAULT +10,
+    ratio DOUBLE PRECISION DEFAULT 3.14,
+    balance NUMERIC(12, 2) DEFAULT 0::numeric,
+    flag BOOLEAN DEFAULT true,
+    disabled BOOLEAN DEFAULT false,
+    note TEXT NULL DEFAULT NULL,
+    calc INTEGER DEFAULT 1 + 2 * 3,
+    due_date DATE DEFAULT '2025-01-01'::date
+)
+
+# Omitted columns use their DEFAULT expressions
+statement ok
+INSERT INTO m2_defaults (id) VALUES (1)
+
+query ITIIIRRBBTIT
+SELECT id, status, retries, delta, boost, ratio, balance, flag, disabled, note, calc, due_date FROM m2_defaults WHERE id = 1
+----
+1	active	0	-5	10	3.14	0	true	false	NULL	7	2025-01-01
+
+# Explicit DEFAULT keyword inside VALUES (...)
+statement ok
+INSERT INTO m2_defaults VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+
+query ITIIIRRBBTIT
+SELECT id, status, retries, delta, boost, ratio, balance, flag, disabled, note, calc, due_date FROM m2_defaults WHERE id = 2
+----
+2	active	0	-5	10	3.14	0	true	false	NULL	7	2025-01-01
+
+# Explicit NULL in VALUES does NOT substitute the column DEFAULT
+statement ok
+INSERT INTO m2_defaults (id, status, retries, delta, flag, note) VALUES (3, 'custom', NULL, NULL, NULL, 'kept')
+
+query ITIIBT
+SELECT id, status, retries, delta, flag, note FROM m2_defaults WHERE id = 3
+----
+3	custom	NULL	NULL	NULL	kept
+
+# Explicit NULL on a NOT NULL column with DEFAULT still fails (does NOT use default)
+statement error
+INSERT INTO m2_defaults (id, status) VALUES (4, NULL)
+
+# UPDATE ... SET col = DEFAULT restores the column default
+statement ok
+UPDATE m2_defaults SET status = 'paused', retries = 99, delta = 42 WHERE id = 1
+
+query ITII
+SELECT id, status, retries, delta FROM m2_defaults WHERE id = 1
+----
+1	paused	99	42
+
+statement ok
+UPDATE m2_defaults SET status = DEFAULT, retries = DEFAULT, delta = DEFAULT WHERE id = 1
+
+query ITII
+SELECT id, status, retries, delta FROM m2_defaults WHERE id = 1
+----
+1	active	0	-5
+
+# Constraint orderings: DEFAULT before NOT NULL, DEFAULT NULL before NULL, CONSTRAINT name
+statement ok
+DROP TABLE IF EXISTS m2_order
+
+statement ok
+CREATE TABLE m2_order (
+    id INTEGER DEFAULT 1 CONSTRAINT pk_m2_order PRIMARY KEY,
+    label VARCHAR(20) DEFAULT 'ok' NOT NULL,
+    delivered TIMESTAMP DEFAULT NULL NULL,
+    tag CHAR(3) NOT NULL DEFAULT 'A'
+)
+
+statement ok
+INSERT INTO m2_order DEFAULT VALUES
+
+query ITTT
+SELECT id, label, delivered, tag FROM m2_order
+----
+1	ok	NULL	A  
+
+# information_schema.columns exposes column_default and pg_attribute exposes atthasdef
+query TT
+SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'm2_order' ORDER BY ordinal_position
+----
+id	1
+label	'ok'
+delivered	NULL
+tag	'A'
+
+query TB
+SELECT a.attname, a.atthasdef FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid WHERE c.relname = 'm2_order' ORDER BY a.attnum
+----
+id	true
+label	true
+delivered	true
+tag	true
+
+# Conflicting NULL / NOT NULL declarations rejected
+statement error
+CREATE TABLE m2_bad1 (id INTEGER NULL NOT NULL)
+
+statement error
+CREATE TABLE m2_bad2 (id INTEGER NOT NULL NULL)
+
+# Duplicate DEFAULT rejected
+statement error
+CREATE TABLE m2_bad3 (id INTEGER DEFAULT 1 DEFAULT 2)
+
+# Missing expression after DEFAULT rejected
+statement error
+CREATE TABLE m2_bad4 (id INTEGER DEFAULT NOT NULL)
+
+# Incompatible DEFAULT type rejected at CREATE TABLE time
+statement error
+CREATE TABLE m2_bad5 (id INTEGER DEFAULT 'abc')
+
+# String length overflow in DEFAULT rejected at CREATE TABLE time
+statement error
+CREATE TABLE m2_bad6 (code VARCHAR(3) DEFAULT 'toolong')
+
+# Column reference in DEFAULT rejected
+statement error
+CREATE TABLE m2_bad7 (a INTEGER, b INTEGER DEFAULT a)
+
+# Subquery and aggregate in DEFAULT rejected
+statement error
+CREATE TABLE m2_bad8 (a INTEGER DEFAULT (SELECT 1))
+
+statement error
+CREATE TABLE m2_bad9 (a INTEGER DEFAULT COUNT(*))
+
+# ============================================================================
+# 2. Temporal Niladic Functions (CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_TIME, NOW())
+# ============================================================================
+
+query BBBBB
+SELECT CURRENT_TIMESTAMP IS NOT NULL, CURRENT_TIMESTAMP() IS NOT NULL, NOW() IS NOT NULL, CURRENT_DATE IS NOT NULL, CURRENT_TIME IS NOT NULL
+----
+true	true	true	true	true
+
+query BBBB
+SELECT CURRENT_DATE() IS NOT NULL, CURRENT_TIME() IS NOT NULL, CURRENT_TIMESTAMP >= TIMESTAMP '2020-01-01 00:00:00', CURRENT_DATE >= DATE '2020-01-01'
+----
+true	true	true	true
+
+# Functions reject extraneous arguments
+statement error
+SELECT NOW(1)
+
+# Dynamic temporal defaults on TPC-C style table
+statement ok
+DROP TABLE IF EXISTS m2_tpcc_customer
+
+statement ok
+CREATE TABLE m2_tpcc_customer (
+    c_id INTEGER PRIMARY KEY,
+    c_since TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    c_created TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    c_day DATE NOT NULL DEFAULT CURRENT_DATE,
+    c_clock TIME NOT NULL DEFAULT CURRENT_TIME,
+    ol_delivery_d TIMESTAMP NULL DEFAULT NULL
+)
+
+statement ok
+INSERT INTO m2_tpcc_customer (c_id) VALUES (10)
+
+query IBBBBT
+SELECT c_id, c_since IS NOT NULL, c_created IS NOT NULL, c_day IS NOT NULL, c_clock IS NOT NULL, ol_delivery_d FROM m2_tpcc_customer WHERE c_id = 10
+----
+10	true	true	true	true	NULL
+
+# Temporal comparisons in WHERE with CURRENT_TIMESTAMP and NOW()
+query I
+SELECT c_id FROM m2_tpcc_customer WHERE c_since <= CURRENT_TIMESTAMP AND c_created <= NOW() AND c_day <= CURRENT_DATE
+----
+10
+
+# ============================================================================
+# 3. PgJDBC TIMESTAMP / TIMESTAMPTZ Format Compatibility
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS m2_ts
+
+statement ok
+CREATE TABLE m2_ts (id INTEGER PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ)
+
+statement ok
+INSERT INTO m2_ts VALUES (1, '2026-11-21 10:28:00.123+01', '2026-11-21 10:28:00.123+01')
+
+statement ok
+INSERT INTO m2_ts VALUES (2, '2026-11-21 10:28:00.123456Z', '2026-11-21 10:28:00.123456Z')
+
+statement ok
+INSERT INTO m2_ts VALUES (3, '2026-11-21 10:28:00.123456789-05', '2026-11-21 10:28:00.123456789-05')
+
+statement ok
+INSERT INTO m2_ts VALUES (4, '2026-11-21 10:28:00+00', '2026-11-21 10:28:00+00')
+
+query ITT
+SELECT id, ts, tz FROM m2_ts ORDER BY id
+----
+1	2026-11-21T10:28:00.123000	2026-11-21T09:28:00.123Z
+2	2026-11-21T10:28:00.123456	2026-11-21T10:28:00.123Z
+3	2026-11-21T10:28:00.123456	2026-11-21T15:28:00.123Z
+4	2026-11-21T10:28:00	2026-11-21T10:28:00.000Z
+
+# Cross-coercion between TIMESTAMP and TIMESTAMPTZ
+statement ok
+INSERT INTO m2_ts VALUES (5, TIMESTAMPTZ '2026-11-21T09:28:00.123Z', TIMESTAMP '2026-11-21 09:28:00.123')
+
+query ITT
+SELECT id, ts, tz FROM m2_ts WHERE id = 5
+----
+5	2026-11-21T09:28:00.123000	2026-11-21T09:28:00.123Z
+
+# Invalid timezone offsets are rejected
+statement error
+INSERT INTO m2_ts VALUES (6, '2026-11-21 10:28:00+25', NULL)
+
+statement error
+INSERT INTO m2_ts VALUES (7, NULL, '2026-11-21 10:28:00+01:99')
+
+# ============================================================================
+# 4. Implicit Comma Joins & Explicit CROSS JOIN (including TATP & TPC-C shapes)
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS m2_special_facility
+
+statement ok
+DROP TABLE IF EXISTS m2_call_forwarding
+
+statement ok
+CREATE TABLE m2_special_facility (s_id INTEGER, sf_type INTEGER, is_active INTEGER)
+
+statement ok
+CREATE TABLE m2_call_forwarding (s_id INTEGER, sf_type INTEGER, start_time INTEGER, end_time INTEGER, numberx VARCHAR(15))
+
+statement ok
+INSERT INTO m2_special_facility VALUES (1, 1, 1), (1, 2, 0), (2, 1, 1)
+
+statement ok
+INSERT INTO m2_call_forwarding VALUES (1, 1, 0, 8, '555-0001'), (1, 1, 8, 16, '555-0002'), (1, 2, 0, 24, '555-0003'), (2, 1, 8, 16, '555-0004')
+
+# TATP GetNewDestination query shape (aliased 2-table comma join)
+query T
+SELECT cf.numberx FROM m2_special_facility sf, m2_call_forwarding cf WHERE sf.s_id = 1 AND sf.sf_type = 1 AND sf.is_active = 1 AND cf.s_id = sf.s_id AND cf.sf_type = sf.sf_type AND cf.start_time <= 8 AND 8 < cf.end_time
+----
+555-0002
+
+# PredicatePushdown pushes single-table filters and promotes equi-join CROSS -> INNER
+query T
+EXPLAIN SELECT cf.numberx FROM m2_special_facility sf, m2_call_forwarding cf WHERE sf.s_id = 1 AND cf.start_time <= 8 AND cf.s_id = sf.s_id
+----
+Project (cost=7.13)
+  NestedLoopJoin (INNER) (cost=7.12)
+    Filter (cost=3.04)
+      SeqScan [m2_special_facility AS sf] (cost=3.03)
+    Filter (cost=4.05)
+      SeqScan [m2_call_forwarding AS cf] (cost=4.04)
+
+# 3-table comma join with aliases
+statement ok
+DROP TABLE IF EXISTS m2_a
+
+statement ok
+DROP TABLE IF EXISTS m2_b
+
+statement ok
+DROP TABLE IF EXISTS m2_c
+
+statement ok
+CREATE TABLE m2_a (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+CREATE TABLE m2_b (id INTEGER PRIMARY KEY, a_id INTEGER, tag TEXT)
+
+statement ok
+CREATE TABLE m2_c (id INTEGER PRIMARY KEY, b_id INTEGER, score INTEGER)
+
+statement ok
+INSERT INTO m2_a VALUES (1, 'alpha'), (2, 'beta')
+
+statement ok
+INSERT INTO m2_b VALUES (10, 1, 'b1'), (20, 2, 'b2')
+
+statement ok
+INSERT INTO m2_c VALUES (100, 10, 500), (200, 20, 900)
+
+query ITTI
+SELECT a.id, a.val, b.tag, c.score FROM m2_a a, m2_b b, m2_c c WHERE a.id = b.a_id AND b.id = c.b_id ORDER BY a.id
+----
+1	alpha	b1	500
+2	beta	b2	900
+
+# Connected greedy join ordering anchors on PK-filtered table and eliminates CROSS joins
+query T
+EXPLAIN SELECT a.id, c.score FROM m2_c c, m2_a a, m2_b b WHERE b.a_id = a.id AND c.b_id = b.id AND a.id = 1
+----
+Project (cost=4.39)
+  NestedLoopJoin (INNER) (cost=4.39)
+    NestedLoopJoin (INNER) (cost=2.32)
+      PkScan [m2_a AS a (id)] (cost=0.25)
+      SeqScan [m2_b AS b] (cost=2.02)
+    SeqScan [m2_c AS c] (cost=2.02)
+
+query II
+SELECT a.id, c.score FROM m2_c c, m2_a a, m2_b b WHERE b.a_id = a.id AND c.b_id = b.id AND a.id = 1
+----
+1	500
+
+# Explicit CROSS JOIN
+query II rowsort
+SELECT a.id, b.id FROM m2_a a CROSS JOIN m2_b b
+----
+1	10
+1	20
+2	10
+2	20
+
+# Self comma join with aliases works; duplicate unaliased table is rejected
+query II
+SELECT x.id, y.id FROM m2_a x, m2_a y WHERE x.id < y.id
+----
+1	2
+
+statement error
+SELECT * FROM m2_a, m2_a
+
+# Mixed comma join + explicit JOIN precedence (FROM a, b JOIN c ON b.id = c.b_id)
+query ITI
+SELECT m2_a.id, m2_b.tag, m2_c.score FROM m2_a, m2_b JOIN m2_c ON m2_b.id = m2_c.b_id WHERE m2_a.id = m2_b.a_id ORDER BY m2_a.id
+----
+1	b1	500
+2	b2	900
+
+# ============================================================================
+# 5. Aggregate DISTINCT (COUNT, SUM, AVG, MIN, MAX) & TPC-C StockLevel shape
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS m2_order_line
+
+statement ok
+DROP TABLE IF EXISTS m2_stock
+
+statement ok
+CREATE TABLE m2_order_line (ol_w_id INTEGER, ol_d_id INTEGER, ol_o_id INTEGER, ol_i_id INTEGER)
+
+statement ok
+CREATE TABLE m2_stock (s_w_id INTEGER, s_i_id INTEGER, s_quantity INTEGER)
+
+statement ok
+INSERT INTO m2_order_line VALUES (1, 1, 100, 10), (1, 1, 101, 10), (1, 1, 102, 20), (1, 1, 103, 30), (1, 1, 90, 40)
+
+statement ok
+INSERT INTO m2_stock VALUES (1, 10, 5), (1, 20, 8), (1, 30, 50), (1, 40, 2)
+
+# TPC-C StockLevel query shape: COUNT(DISTINCT (s_i_id)) over unaliased comma join
+query I
+SELECT COUNT(DISTINCT (s_i_id)) AS stock_count FROM m2_order_line, m2_stock WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id < 105 AND ol_o_id >= 100 AND s_w_id = 1 AND s_i_id = ol_i_id AND s_quantity < 15
+----
+2
+
+# Duplicates, NULLs, arithmetic expression, BIGINT, and NUMERIC scales
+statement ok
+DROP TABLE IF EXISTS m2_agg
+
+statement ok
+CREATE TABLE m2_agg (grp TEXT, v INTEGER, big_v BIGINT, num_v NUMERIC)
+
+statement ok
+INSERT INTO m2_agg VALUES ('A', 10, 9007199254740993, 10.0), ('A', 10, 9007199254740993, 10.00), ('A', 20, 9007199254740994, 20.5), ('A', NULL, NULL, NULL), ('B', 5, 5, 5.0), ('B', 5, 5, 5.00), ('C', NULL, NULL, NULL)
+
+query IIIIRRR
+SELECT COUNT(*), COUNT(v), COUNT(DISTINCT v), COUNT(DISTINCT (v)), SUM(DISTINCT v), AVG(DISTINCT v), SUM(DISTINCT num_v) FROM m2_agg
+----
+7	5	3	3	35	11.666666666666666667	35.5
+
+query II
+SELECT COUNT(DISTINCT big_v), COUNT(DISTINCT v + 1) FROM m2_agg
+----
+3	3
+
+# GROUP BY + HAVING + ORDER BY COUNT(DISTINCT ...)
+query TIIIR
+SELECT grp, COUNT(DISTINCT v) AS dc, SUM(DISTINCT v), MIN(DISTINCT v), AVG(DISTINCT num_v) FROM m2_agg GROUP BY grp ORDER BY COUNT(DISTINCT v) DESC, grp ASC
+----
+A	2	30	10	15.25
+B	1	5	5	5
+C	0	NULL	NULL	NULL
+
+query TI
+SELECT grp, COUNT(DISTINCT v) FROM m2_agg GROUP BY grp HAVING COUNT(DISTINCT v) > 1
+----
+A	2
+
+# Empty table aggregate DISTINCT behavior
+statement ok
+DROP TABLE IF EXISTS m2_empty
+
+statement ok
+CREATE TABLE m2_empty (v INTEGER)
+
+query IRR
+SELECT COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) FROM m2_empty
+----
+0	NULL	NULL
+
+# Invalid aggregate DISTINCT uses
+statement error
+SELECT COUNT(DISTINCT *) FROM m2_agg
+
+statement error
+SELECT ABS(DISTINCT v) FROM m2_agg
+
+statement error
+SELECT SUM(DISTINCT grp) FROM m2_agg
+
+# Foreign key ON DELETE SET DEFAULT uses the column's DEFAULT expression
+statement ok
+DROP TABLE IF EXISTS m2_child
+
+statement ok
+DROP TABLE IF EXISTS m2_parent
+
+statement ok
+CREATE TABLE m2_parent (id INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE m2_child (id INTEGER PRIMARY KEY, parent_id INTEGER DEFAULT 0 REFERENCES m2_parent(id) ON DELETE SET DEFAULT)
+
+statement ok
+INSERT INTO m2_parent VALUES (0), (1)
+
+statement ok
+INSERT INTO m2_child VALUES (10, 1)
+
+statement ok
+DELETE FROM m2_parent WHERE id = 1
+
+query II
+SELECT id, parent_id FROM m2_child
+----
+10	0
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS m2_child
+
+statement ok
+DROP TABLE IF EXISTS m2_parent
+
+statement ok
+DROP TABLE IF EXISTS m2_empty
+
+statement ok
+DROP TABLE IF EXISTS m2_agg
+
+statement ok
+DROP TABLE IF EXISTS m2_order_line
+
+statement ok
+DROP TABLE IF EXISTS m2_stock
+
+statement ok
+DROP TABLE IF EXISTS m2_c
+
+statement ok
+DROP TABLE IF EXISTS m2_b
+
+statement ok
+DROP TABLE IF EXISTS m2_a
+
+statement ok
+DROP TABLE IF EXISTS m2_call_forwarding
+
+statement ok
+DROP TABLE IF EXISTS m2_special_facility
+
+statement ok
+DROP TABLE IF EXISTS m2_ts
+
+statement ok
+DROP TABLE IF EXISTS m2_tpcc_customer
+
+statement ok
+DROP TABLE IF EXISTS m2_order
+
+statement ok
+DROP TABLE IF EXISTS m2_defaults

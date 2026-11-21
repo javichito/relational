@@ -3,6 +3,7 @@ import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { encodePrimaryKey, fromStorageRow, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
+import { evaluateColumnDefault } from '../../execution-engine/DefaultUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
@@ -212,8 +213,13 @@ export class PhysicalUpdate extends PhysicalNode {
                     }
 
                     let newValue;
-                    if (update.value.type === 'DEFAULT') {
-                        newValue = table.columns[colIndex].default !== undefined ? table.columns[colIndex].default : null;
+                    if (update.value.type === 'DEFAULT' || update.value.type === 'BoundDefault') {
+                        try {
+                            newValue = evaluateColumnDefault(table.columns[colIndex], ctx.tables, ctx.session);
+                        } catch (err) {
+                            handleUpdateTransactionError(ctx.session);
+                            throw err;
+                        }
                     } else if (update.value.type === 'NULL') {
                         newValue = null;
                     } else {

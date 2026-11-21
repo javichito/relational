@@ -7,6 +7,7 @@ import { defaultGucRegistry } from "./GucRegistry.js";
 import {
     Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
+    getCurrentDate, getCurrentTime, getCurrentTimestamp, serializeKeyValue,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
 } from "./ValueUtils.js";
 import { resolveParameterValue } from "./ParameterUtils.js";
@@ -411,13 +412,21 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
     if (expression.type === 'UNARY_EXPRESSION' || expression.type === 'BoundUnaryExpression') {
         const right = evalChild(expression.right);
 
-        if (expression.operator === TOKEN_TYPES.MINUS) {
+        if (expression.operator === TOKEN_TYPES.MINUS || expression.operator === '-') {
             if (!isNumeric(right) && right !== null) {
                 throw new ValidationError(`Invalid operand type for unary minus: ${typeof right}`);
             }
             if (right === null) return null;
             if (isDecimal(right)) return right.negated();
             return -right;
+        }
+
+        if (expression.operator === TOKEN_TYPES.PLUS || expression.operator === '+') {
+            if (!isNumeric(right) && right !== null) {
+                throw new ValidationError(`Invalid operand type for unary plus: ${typeof right}`);
+            }
+            if (right === null) return null;
+            return right;
         }
 
         if (expression.operator === 'NOT') {
@@ -512,12 +521,15 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             const bothBoolean = (typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null);
             const bothString = (typeof left === 'string' || left === null) && (typeof right === 'string' || right === null);
 
-            // For temporal types, enforce same-type comparison (PostgreSQL behavior)
+            // For temporal types, enforce compatible comparison (same type or TIMESTAMP <-> TIMESTAMPTZ)
             const leftTemporalType = getTemporalType(left);
             const rightTemporalType = getTemporalType(right);
             const bothTemporal = (leftTemporalType !== null || left === null) && (rightTemporalType !== null || right === null);
+            const compatibleTimestampPair =
+                (leftTemporalType === 'TIMESTAMP' && rightTemporalType === 'TIMESTAMPTZ') ||
+                (leftTemporalType === 'TIMESTAMPTZ' && rightTemporalType === 'TIMESTAMP');
 
-            if (bothTemporal && leftTemporalType !== null && rightTemporalType !== null && leftTemporalType !== rightTemporalType) {
+            if (bothTemporal && leftTemporalType !== null && rightTemporalType !== null && leftTemporalType !== rightTemporalType && !compatibleTimestampPair) {
                 throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
             }
 
@@ -538,8 +550,10 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 if (leftIsNumeric && rightIsNumeric) {
                     // Numeric comparison (Number, BigInt, Decimal)
                 } else if (leftTemporalType !== null && rightTemporalType !== null) {
-                    // Temporal vs Temporal: must match specific type (DATE vs DATE)
-                    if (leftTemporalType !== rightTemporalType) {
+                    const compatibleTimestampPair =
+                        (leftTemporalType === 'TIMESTAMP' && rightTemporalType === 'TIMESTAMPTZ') ||
+                        (leftTemporalType === 'TIMESTAMPTZ' && rightTemporalType === 'TIMESTAMP');
+                    if (leftTemporalType !== rightTemporalType && !compatibleTimestampPair) {
                         throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
                     }
                 } else if (typeof left !== typeof right) {
@@ -642,23 +656,53 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             }
 
             const rows = row.rows;
+            const isDistinct = Boolean(expression.distinct);
 
             if (functionName === 'COUNT') {
                 if (args.length === 0) {
                     throw new ValidationError('COUNT requires an argument');
                 }
                 if (args[0].type === 'ASTERISK' || args[0].type === 'BoundStar') {
+                    if (isDistinct) {
+                        throw new ValidationError('DISTINCT cannot be used with * in COUNT', '42601');
+                    }
                     return rows.length;
                 }
-                // COUNT(expression) - count non-null values
-                const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params));
-                return values.filter(v => v !== null).length;
+                // COUNT(expression) / COUNT(DISTINCT expression) - count non-null values (deduplicated per group when DISTINCT)
+                if (isDistinct) {
+                    const seen = new Set();
+                    for (const r of rows) {
+                        const v = evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
+                        if (v !== null && v !== undefined) {
+                            seen.add(serializeKeyValue(v));
+                        }
+                    }
+                    return seen.size;
+                }
+                let count = 0;
+                for (const r of rows) {
+                    const v = evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
+                    if (v !== null && v !== undefined) {
+                        count++;
+                    }
+                }
+                return count;
             }
 
             if (rows.length === 0) return null;
 
-            const values = rows.map(r => evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params));
-            const validValues = values.filter(v => v !== null);
+            const validValues = [];
+            const seen = isDistinct ? new Set() : null;
+            for (const r of rows) {
+                const v = evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
+                if (v === null || v === undefined) continue;
+                if (seen) {
+                    const key = serializeKeyValue(v);
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                }
+                validValues.push(v);
+            }
 
             if (functionName === 'SUM') {
                 if (validValues.length === 0) return null;
@@ -764,6 +808,22 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 const paramName = String(argsEvaluated[0]);
                 return missingOk ? registry.getOrNull(paramName) : registry.get(paramName);
             }
+            case 'CURRENT_TIMESTAMP':
+            case 'NOW':
+                if (argsEvaluated.length > 0) {
+                    throw new ValidationError(`${functionName} takes no arguments`, '42883');
+                }
+                return getCurrentTimestamp();
+            case 'CURRENT_DATE':
+                if (argsEvaluated.length > 0) {
+                    throw new ValidationError('CURRENT_DATE takes no arguments', '42883');
+                }
+                return getCurrentDate();
+            case 'CURRENT_TIME':
+                if (argsEvaluated.length > 0) {
+                    throw new ValidationError('CURRENT_TIME takes no arguments', '42883');
+                }
+                return getCurrentTime();
             case 'PG_GET_USERBYID':
                 if (argsEvaluated.length !== 1) {
                     throw new ValidationError(`pg_get_userbyid takes 1 argument, got ${argsEvaluated.length}`);
@@ -1250,6 +1310,9 @@ function applyCast(value, targetType) {
         }
         case 'TIMESTAMP': {
             if (isTimestamp(value)) return value;
+            if (isTimestampTZ(value)) {
+                return parseTimestamp(value.value);
+            }
             if (typeof value === 'string') {
                 try { return parseTimestamp(value); }
                 catch { throw new ValidationError(`Invalid input syntax for type timestamp: "${value}"`); }
@@ -1261,6 +1324,12 @@ function applyCast(value, targetType) {
         }
         case 'TIMESTAMPTZ': {
             if (isTimestampTZ(value)) return value;
+            if (isTimestamp(value)) {
+                return parseTimestampTZ(`${value.value}Z`);
+            }
+            if (isDate(value)) {
+                return parseTimestampTZ(`${value.toString()}T00:00:00Z`);
+            }
             if (typeof value === 'string') {
                 try { return parseTimestampTZ(value); }
                 catch { throw new ValidationError(`Invalid input syntax for type timestamptz: "${value}"`); }

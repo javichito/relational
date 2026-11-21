@@ -20,6 +20,22 @@ export const isTemporal = (type) => TypeCategories.TEMPORAL.includes(type?.toUpp
 export const isBoolean = (type) => TypeCategories.BOOLEAN.includes(type?.toUpperCase());
 
 /**
+ * Checks whether two temporal SQL type names can be directly compared (identical type,
+ * or TIMESTAMP vs TIMESTAMPTZ per PostgreSQL semantics).
+ * @param {string} leftType
+ * @param {string} rightType
+ * @returns {boolean}
+ */
+export function isComparableTemporalPair(leftType, rightType) {
+    if (!leftType || !rightType) return false;
+    const l = leftType.toUpperCase();
+    const r = rightType.toUpperCase();
+    if (!isTemporal(l) || !isTemporal(r)) return false;
+    if (l === r) return true;
+    return (l === 'TIMESTAMP' && r === 'TIMESTAMPTZ') || (l === 'TIMESTAMPTZ' && r === 'TIMESTAMP');
+}
+
+/**
  * Checks if two types are compatible for assignment or comparison.
  * @param {string} targetType 
  * @param {string} sourceType 
@@ -46,6 +62,14 @@ export function isCompatible(targetType, sourceType) {
     // String to Temporal (Implicit Cast)
     if (isTemporal(target) && isText(source)) return true;
 
+    // TIMESTAMP <-> TIMESTAMPTZ implicit assignment compatibility (PostgreSQL behavior)
+    if (
+        (target === 'TIMESTAMP' && source === 'TIMESTAMPTZ') ||
+        (target === 'TIMESTAMPTZ' && source === 'TIMESTAMP')
+    ) {
+        return true;
+    }
+
     return false;
 }
 
@@ -69,6 +93,11 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
         }
         return 'INTEGER';
     }
+
+    // Temporal functions
+    if (name === 'CURRENT_TIMESTAMP' || name === 'NOW') return 'TIMESTAMP';
+    if (name === 'CURRENT_DATE') return 'DATE';
+    if (name === 'CURRENT_TIME') return 'TIME';
 
     // Scalar functions compatibility
     if (name === 'VERSION' || name === 'CURRENT_SETTING' || name === 'PG_GET_USERBYID' || name === 'CURRENT_DATABASE') return 'TEXT';
