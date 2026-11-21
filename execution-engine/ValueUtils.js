@@ -774,6 +774,54 @@ export { Decimal };
 // Type Validation and Casting
 // ============================================================================
 
+const NUMERIC_STRING_REGEX = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+const INTEGER_ASSIGNMENT_LIMITS = Object.freeze({
+    SMALLINT: { min: -32768n, max: 32767n, asBigInt: false, rangeLabel: '(-32768 to 32767)' },
+    INTEGER: { min: -2147483648n, max: 2147483647n, asBigInt: false, rangeLabel: '(-2147483648 to 2147483647)' },
+    BIGINT: { min: -9223372036854775808n, max: 9223372036854775807n, asBigInt: true, rangeLabel: '' }
+});
+
+/**
+ * Parses a decimal integer string for PostgreSQL assignment coercion (`DEFAULT '0'`).
+ * @param {string} str - Raw string input
+ * @param {string} targetType - Target SQL integer type name
+ * @returns {bigint}
+ */
+function parseIntegerString(str, targetType) {
+    const trimmed = str.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+        throw valueError(`Invalid input syntax for type ${targetType.toLowerCase()}: "${str}"`, '22P02');
+    }
+    return BigInt(trimmed);
+}
+
+/**
+ * Validates and coerces an integer or integer-string value into the target signed bit width.
+ * @param {*} value - Runtime value
+ * @param {string} valueType - Runtime type tag
+ * @param {object} colDef - Column descriptor
+ * @param {'SMALLINT'|'INTEGER'|'BIGINT'} targetType - Canonical integer type
+ * @returns {number|bigint}
+ */
+function coerceIntegerAssignment(value, valueType, colDef, targetType) {
+    let bigVal;
+    if (valueType === 'STRING') {
+        bigVal = parseIntegerString(value, targetType);
+    } else if (isInteger(value)) {
+        bigVal = toBigInt(value);
+    } else {
+        throw valueError(`Cannot store ${valueType} into ${targetType} column ${colDef.name}`, '42804');
+    }
+
+    const limits = INTEGER_ASSIGNMENT_LIMITS[targetType];
+    if (bigVal < limits.min || bigVal > limits.max) {
+        const suffix = limits.rangeLabel ? ` ${limits.rangeLabel}` : '';
+        throw valueError(`Value ${value} is out of range for ${targetType}${suffix}`, '22003');
+    }
+    return limits.asBigInt ? bigVal : Number(bigVal);
+}
+
 /**
  * Validates a value against column constraints and returning the properly cast
  * value (e.g. coercing integer types to BigInt if needed or capping string length).
@@ -797,72 +845,63 @@ export function validateAndCastValue(value, colDef) {
         return null;
     }
 
-    // Integer types with range validation (allowing cross-integer assignment among SMALLINT/INTEGER/BIGINT)
+    // Integer types with signed range validation and numeric string assignment coercion
     if (columnType === 'INTEGER' || columnType === 'INT') {
-        if (!isInteger(value) && valueType !== 'NULL') {
-            throw valueError(`Cannot store ${valueType} into INTEGER column ${colDef.name}`, '42804');
-        }
-        if (valueType !== 'NULL') {
-            const numVal = typeof value === 'bigint' ? Number(value) : value;
-            if ((typeof value === 'bigint' && (value < -2147483648n || value > 2147483647n)) ||
-                numVal < -2147483648 || numVal > 2147483647) {
-                throw valueError(`Value ${value} is out of range for INTEGER (-2147483648 to 2147483647)`, '22003');
-            }
-            return numVal;
-        }
+        return coerceIntegerAssignment(value, valueType, colDef, 'INTEGER');
     } else if (columnType === 'SMALLINT') {
-        if (!isInteger(value) && valueType !== 'NULL') {
-            throw valueError(`Cannot store ${valueType} into SMALLINT column ${colDef.name}`, '42804');
-        }
-        if (valueType !== 'NULL') {
-            const numVal = typeof value === 'bigint' ? Number(value) : value;
-            if ((typeof value === 'bigint' && (value < -32768n || value > 32767n)) ||
-                numVal < -32768 || numVal > 32767) {
-                throw valueError(`Value ${value} is out of range for SMALLINT (-32768 to 32767)`, '22003');
-            }
-            return numVal;
-        }
+        return coerceIntegerAssignment(value, valueType, colDef, 'SMALLINT');
     } else if (columnType === 'BIGINT') {
-        // BIGINT accepts both INTEGER and BIGINT values
-        if (!isInteger(value) && valueType !== 'NULL') {
-            throw valueError(`Cannot store ${valueType} into BIGINT column ${colDef.name}`, '42804');
-        }
-        // Coerce to BigInt for proper 8-byte integer storage
-        if (valueType !== 'NULL') {
-            const bigVal = toBigInt(value);
-            if (bigVal < -9223372036854775808n || bigVal > 9223372036854775807n) {
-                throw valueError(`Value ${value} is out of range for BIGINT`, '22003');
-            }
-            return bigVal;
-        }
+        return coerceIntegerAssignment(value, valueType, colDef, 'BIGINT');
     } else if (columnType === 'BOOLEAN') {
         if (valueType !== 'BOOLEAN' && valueType !== 'NULL') {
             throw valueError(`Cannot store ${valueType} into BOOLEAN column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'DECIMAL' || columnType === 'NUMERIC') {
+        if (valueType === 'STRING') {
+            const trimmed = value.trim();
+            if (!NUMERIC_STRING_REGEX.test(trimmed)) {
+                throw valueError(`Invalid input syntax for type numeric: "${value}"`, '22P02');
+            }
+            const dec = new Decimal(trimmed);
+            if (!dec.isFinite()) {
+                throw valueError(`Value is out of range for ${columnType}`, '22003');
+            }
+            return dec;
+        }
         if (!isNumeric(value) && valueType !== 'NULL') {
             throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'REAL') {
-        // REAL: 4-byte float with overflow detection
-        if (!isNumeric(value) && valueType !== 'NULL') {
+        let floatVal;
+        if (valueType === 'STRING') {
+            const trimmed = value.trim();
+            if (!NUMERIC_STRING_REGEX.test(trimmed)) {
+                throw valueError(`Invalid input syntax for type real: "${value}"`, '22P02');
+            }
+            floatVal = Math.fround(Number(trimmed));
+        } else if (isNumeric(value)) {
+            floatVal = toFloat32(value);
+        } else {
             throw valueError(`Cannot store ${valueType} into REAL column ${colDef.name}`, '42804');
         }
-        if (valueType !== 'NULL') {
-            const floatVal = toFloat32(value);
-            // Check for overflow (value becomes Infinity) or non-finite inputs
-            if (!Number.isFinite(floatVal)) {
-                throw valueError(`Value is out of range for REAL (±3.4e38)`, '22003');
-            }
-            return floatVal;
+        if (!Number.isFinite(floatVal)) {
+            throw valueError(`Value is out of range for REAL (±3.4e38)`, '22003');
         }
+        return floatVal;
     } else if (columnType === 'DOUBLE PRECISION') {
-        // DOUBLE PRECISION: 8-byte float (native JS number)
-        if (!isNumeric(value) && valueType !== 'NULL') {
+        let floatVal;
+        if (valueType === 'STRING') {
+            const trimmed = value.trim();
+            if (!NUMERIC_STRING_REGEX.test(trimmed)) {
+                throw valueError(`Invalid input syntax for type double precision: "${value}"`, '22P02');
+            }
+            floatVal = Number(trimmed);
+        } else if (isNumeric(value)) {
+            floatVal = toFloat(value);
+        } else {
             throw valueError(`Cannot store ${valueType} into DOUBLE PRECISION column ${colDef.name}`, '42804');
         }
-        const floatVal = toFloat(value);
-        if (valueType !== 'NULL' && !Number.isFinite(floatVal)) {
+        if (!Number.isFinite(floatVal)) {
             throw valueError(`Value is out of range for DOUBLE PRECISION`, '22003');
         }
         return floatVal;

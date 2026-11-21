@@ -551,3 +551,34 @@ INSERT INTO m2_coercion VALUES (2, DATE '2026-11-21', DATE '2026-11-21', 1234567
 
 statement ok
 DROP TABLE IF EXISTS m2_coercion
+
+# Numeric string literal assignment coercion (e.g. DEFAULT '0' in Wikipedia DDL)
+statement ok
+DROP TABLE IF EXISTS m2_num_str_defaults
+
+statement ok
+CREATE TABLE m2_num_str_defaults (
+    i INTEGER NOT NULL DEFAULT '0',
+    s SMALLINT NOT NULL DEFAULT '1',
+    b BIGINT NOT NULL DEFAULT '42',
+    n NUMERIC(10, 2) NOT NULL DEFAULT '3.14',
+    d DOUBLE PRECISION NOT NULL DEFAULT '2.5'
+)
+
+statement ok
+INSERT INTO m2_num_str_defaults DEFAULT VALUES
+
+query IIIRR
+SELECT i, s, b, n, d FROM m2_num_str_defaults
+----
+0	1	42	3.14	2.5
+
+# Out-of-range or invalid numeric strings still fail
+statement error
+INSERT INTO m2_num_str_defaults (s) VALUES ('99999')
+
+statement error
+INSERT INTO m2_num_str_defaults (i) VALUES ('abc')
+
+statement ok
+DROP TABLE IF EXISTS m2_num_str_defaults

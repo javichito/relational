@@ -150,7 +150,9 @@ export function validateColumnDefaults(columns, catalog, tables, session = null)
             // character length limits to INSERT/UPDATE evaluation, matching PostgreSQL DDL behavior.
             validateAndCastValue(sampleVal, { ...col, notNull: false, maxLength: null });
         } catch (err) {
-            throw new ValidationError(err.message, err.sqlState || '42804');
+            // Preserve 42804 (datatype_mismatch) for incompatible DEFAULT expressions even when string coercion throws 22P02
+            const sqlState = err.sqlState === '22P02' ? '42804' : (err.sqlState || '42804');
+            throw new ValidationError(err.message, sqlState);
         }
     }
 }
