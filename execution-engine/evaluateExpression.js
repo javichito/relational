@@ -11,6 +11,12 @@ import {
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
 } from "./ValueUtils.js";
 import { resolveParameterValue } from "./ParameterUtils.js";
+import {
+    evaluateScalarFunction,
+    evaluateAsyncScalarFunction,
+    isAsyncScalarFunction,
+    valueToString
+} from "./ScalarFunctions.js";
 
 const MAX_REGEX_PATTERN_LENGTH = 1024;
 const MAX_REGEX_CACHE = 256;
@@ -574,6 +580,10 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         }
 
         switch (expression.operator) {
+            case '||':
+            case TOKEN_TYPES.CONCAT:
+                if (left === null || right === null) return null;
+                return valueToString(left) + valueToString(right);
             case TOKEN_TYPES.PLUS:
                 return doArithmetic(left, right, '+');
             case TOKEN_TYPES.MINUS:
@@ -829,8 +839,13 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     throw new ValidationError(`pg_get_userbyid takes 1 argument, got ${argsEvaluated.length}`);
                 }
                 return argsEvaluated[0] === null || argsEvaluated[0] === undefined ? null : 'postgres';
-            default:
+            default: {
+                const scalarResult = evaluateScalarFunction(functionName, argsEvaluated, { tables, session });
+                if (scalarResult.handled) {
+                    return scalarResult.value;
+                }
                 throw new Error(`Unknown function: ${functionName}`);
+            }
         }
     }
     if (expression.type === 'BoundStar') {
@@ -1073,10 +1088,16 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         }
 
         const resolvedArgs = [];
+        const resolvedValues = [];
         const args = expression.arguments || expression.args || [];
         for (const arg of args) {
+            // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order (e.g. nextval)
             const val = await evaluateExpressionAsync(tables, arg, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+            resolvedValues.push(val);
             resolvedArgs.push({ type: 'BoundLiteral', value: val, dataType: arg.dataType || 'UNKNOWN' });
+        }
+        if (isAsyncScalarFunction(functionName)) {
+            return await evaluateAsyncScalarFunction(functionName, resolvedValues, { tables, session });
         }
         return evaluateExpression(tables, {
             ...expression,

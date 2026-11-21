@@ -1,0 +1,647 @@
+# ==============================================================================
+# SERIAL / SMALLSERIAL / BIGSERIAL & Sequence Functions & ::regclass
+# ==============================================================================
+
+statement ok
+CREATE TABLE items (
+    id SERIAL PRIMARY KEY,
+    small_id SMALLSERIAL,
+    big_id BIGSERIAL,
+    name TEXT NOT NULL
+);
+
+query T
+SELECT pg_get_serial_sequence('items', 'id');
+----
+public.items_id_seq
+
+query T
+SELECT pg_get_serial_sequence('public.items', 'small_id');
+----
+public.items_small_id_seq
+
+query T
+SELECT pg_get_serial_sequence('items', 'big_id');
+----
+public.items_big_id_seq
+
+query T
+SELECT pg_get_serial_sequence('items', 'name');
+----
+NULL
+
+# currval before nextval in session must fail
+statement error
+SELECT currval('public.items_id_seq');
+
+# Auto-populated serial columns with INSERT ... RETURNING
+query IIIT
+INSERT INTO items (name) VALUES ('alpha') RETURNING id, small_id, big_id, name;
+----
+1 1 1 alpha
+
+query I
+SELECT currval('public.items_id_seq');
+----
+1
+
+query I
+SELECT currval('items_id_seq'::regclass);
+----
+1
+
+# Multi-row INSERT ... RETURNING *
+query IIIT
+INSERT INTO items (name) VALUES ('beta'), ('gamma') RETURNING *;
+----
+2 2 2 beta
+3 3 3 gamma
+
+# Explicit DEFAULT keyword on serial column + RETURNING expression & alias
+query IT
+INSERT INTO items (id, name) VALUES (DEFAULT, 'delta') RETURNING id * 10 AS scaled_id, name || '!' AS label;
+----
+40 delta!
+
+# nextval & setval with ::regclass
+query I
+SELECT nextval('public.items_id_seq'::regclass);
+----
+5
+
+query I
+SELECT currval('public.items_id_seq');
+----
+5
+
+query I
+SELECT setval('public.items_id_seq'::regclass, 100);
+----
+100
+
+query I
+SELECT nextval('public.items_id_seq');
+----
+101
+
+# setval with is_called = false returns the exact value on next nextval
+query I
+SELECT setval('public.items_id_seq'::regclass, 200, false);
+----
+200
+
+query IIIT
+INSERT INTO items (name) VALUES ('epsilon') RETURNING items.*;
+----
+200 5 5 epsilon
+
+# DEFAULT VALUES with RETURNING
+statement ok
+CREATE TABLE auto_only (
+    id SERIAL PRIMARY KEY,
+    tag TEXT DEFAULT 'auto' || '_tag'
+);
+
+query IT
+INSERT INTO auto_only DEFAULT VALUES RETURNING id, tag;
+----
+1 auto_tag
+
+query IT
+INSERT INTO auto_only DEFAULT VALUES RETURNING *;
+----
+2 auto_tag
+
+# Transactional INSERT ... RETURNING with ROLLBACK and COMMIT
+statement ok
+BEGIN;
+
+query IT
+INSERT INTO auto_only (tag) VALUES ('in_tx') RETURNING id, tag;
+----
+3 in_tx
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT COUNT(*) FROM auto_only;
+----
+2
+
+statement ok
+BEGIN;
+
+query IT
+INSERT INTO auto_only (tag) VALUES ('committed') RETURNING id, tag;
+----
+4 committed
+
+statement ok
+COMMIT;
+
+query IT rowsort
+SELECT id, tag FROM auto_only;
+----
+1 auto_tag
+2 auto_tag
+4 committed
+
+# DROP TABLE cleans up owned serial sequences
+statement ok
+DROP TABLE auto_only;
+
+statement error
+SELECT nextval('public.auto_only_id_seq');
+
+statement ok
+DROP TABLE items;
+
+# ==============================================================================
+# || String Concatenation Operator (#132)
+# ==============================================================================
+
+query T
+SELECT 'hello' || ' ' || 'world';
+----
+hello world
+
+query T
+SELECT 'id=' || 42;
+----
+id=42
+
+query T
+SELECT 'a' || NULL;
+----
+NULL
+
+query T
+SELECT NULL || 'b';
+----
+NULL
+
+query B
+SELECT 'foo' || 'bar' = 'foobar';
+----
+true
+
+query B
+SELECT 'foo' || 'bar' LIKE 'foo%';
+----
+true
+
+query T
+SELECT 'sum=' || (10 + 5);
+----
+sum=15
+
+# ==============================================================================
+# Expanded String Scalar Functions (#135)
+# ==============================================================================
+
+query T
+SELECT CONCAT('a', NULL, 'b', 123);
+----
+ab123
+
+query T
+SELECT CONCAT(NULL, NULL);
+----
+(empty)
+
+query T
+SELECT CONCAT_WS('-', 'a', NULL, 'b', 'c');
+----
+a-b-c
+
+query T
+SELECT CONCAT_WS(NULL, 'a', 'b');
+----
+NULL
+
+query T
+SELECT MD5('hello');
+----
+5d41402abc4b2a76b9719d911017c592
+
+query T
+SELECT MD5(NULL);
+----
+NULL
+
+query T
+SELECT SUBSTR('postgresql', 5, 3);
+----
+gre
+
+query T
+SELECT SUBSTR('postgresql', 5);
+----
+gresql
+
+query T
+SELECT SUBSTRING('postgresql', 1, 4);
+----
+post
+
+query T
+SELECT SUBSTRING('postgresql' FROM 5 FOR 3);
+----
+gre
+
+query T
+SELECT SUBSTRING('postgresql' FROM 5);
+----
+gresql
+
+query T
+SELECT TRIM('   hello   ');
+----
+hello
+
+query T
+SELECT TRIM('xxhelloxx', 'x');
+----
+hello
+
+query T
+SELECT TRIM(BOTH 'xy' FROM 'xyhelloyx');
+----
+hello
+
+query T
+SELECT TRIM(LEADING '0' FROM '00042');
+----
+42
+
+query T
+SELECT TRIM(TRAILING '!' FROM 'hi!!!');
+----
+hi
+
+query T
+SELECT LTRIM('   hello   ');
+----
+hello   
+
+query T
+SELECT LTRIM('xxhello', 'x');
+----
+hello
+
+query T
+SELECT RTRIM('   hello   ');
+----
+   hello
+
+query T
+SELECT RTRIM('helloxx', 'x');
+----
+hello
+
+query T
+SELECT REPLACE('abcdefabcdef', 'cd', 'XX');
+----
+abXXefabXXef
+
+query I
+SELECT POSITION('om' IN 'Thomas');
+----
+3
+
+query I
+SELECT POSITION('zz' IN 'Thomas');
+----
+0
+
+query I
+SELECT STRPOS('high', 'ig');
+----
+2
+
+query T
+SELECT LEFT('abcde', 2);
+----
+ab
+
+query T
+SELECT LEFT('abcde', -2);
+----
+abc
+
+query T
+SELECT RIGHT('abcde', 2);
+----
+de
+
+query T
+SELECT RIGHT('abcde', -2);
+----
+cde
+
+query T
+SELECT LPAD('hi', 5, 'xy');
+----
+xyxhi
+
+query T
+SELECT RPAD('hi', 5, 'xy');
+----
+hixyx
+
+query T
+SELECT LPAD('hello', 3);
+----
+hel
+
+query T
+SELECT REPEAT('Pg', 3);
+----
+PgPgPg
+
+query T
+SELECT REVERSE('abcde');
+----
+edcba
+
+query T
+SELECT SPLIT_PART('abc~@~def~@~ghi', '~@~', 2);
+----
+def
+
+query T
+SELECT SPLIT_PART('a,b,c', ',', -1);
+----
+c
+
+query T
+SELECT SPLIT_PART('a,b,c', ',', 5);
+----
+(empty)
+
+query T
+SELECT INITCAP('hi THOMAS, how are you?');
+----
+Hi Thomas, How Are You?
+
+# ==============================================================================
+# Expanded Math Scalar Functions (#135)
+# ==============================================================================
+
+query R
+SELECT ROUND(3.14159, 2);
+----
+3.14
+
+query R
+SELECT ROUND(42.5);
+----
+43
+
+query R
+SELECT ROUND(1234, -2);
+----
+1200
+
+query I
+SELECT CEIL(4.2);
+----
+5
+
+query I
+SELECT CEILING(-4.2);
+----
+-4
+
+query I
+SELECT FLOOR(4.8);
+----
+4
+
+query I
+SELECT FLOOR(-4.2);
+----
+-5
+
+query R
+SELECT TRUNC(42.899, 2);
+----
+42.89
+
+query R
+SELECT TRUNCATE(-42.899, 1);
+----
+-42.8
+
+query R
+SELECT TRUNC(1234, -2);
+----
+1200
+
+query R
+SELECT POWER(2, 10);
+----
+1024
+
+query R
+SELECT POW(3, 3);
+----
+27
+
+query R
+SELECT SQRT(16);
+----
+4
+
+statement error
+SELECT SQRT(-1);
+
+query I
+SELECT SIGN(-42);
+----
+-1
+
+query I
+SELECT SIGN(0);
+----
+0
+
+query I
+SELECT SIGN(42);
+----
+1
+
+query B
+SELECT RANDOM() >= 0 AND RANDOM() < 1;
+----
+true
+
+query R
+SELECT ROUND(LN(2.718281828459045), 4);
+----
+1
+
+statement error
+SELECT LN(0);
+
+query R
+SELECT LOG(1000);
+----
+3
+
+query R
+SELECT LOG(2, 8);
+----
+3
+
+statement error
+SELECT LOG(1, 10);
+
+# ==============================================================================
+# Date/Time & Utility Scalar Functions (#135)
+# ==============================================================================
+
+query I
+SELECT EXTRACT(YEAR FROM TIMESTAMP '2024-07-15 14:35:22');
+----
+2024
+
+query I
+SELECT EXTRACT(MONTH FROM DATE '2024-07-15');
+----
+7
+
+query I
+SELECT EXTRACT(DAY FROM DATE '2024-07-15');
+----
+15
+
+query I
+SELECT EXTRACT(HOUR FROM TIMESTAMP '2024-07-15 14:35:22');
+----
+14
+
+query I
+SELECT EXTRACT(MINUTE FROM TIMESTAMP '2024-07-15 14:35:22');
+----
+35
+
+query I
+SELECT EXTRACT(SECOND FROM TIMESTAMP '2024-07-15 14:35:22');
+----
+22
+
+query I
+SELECT EXTRACT(QUARTER FROM DATE '2024-07-15');
+----
+3
+
+query I
+SELECT EXTRACT(DOW FROM DATE '2024-07-15');
+----
+1
+
+query I
+SELECT EXTRACT(ISODOW FROM DATE '2024-07-14');
+----
+7
+
+query I
+SELECT DATE_PART('year', DATE '2025-03-10');
+----
+2025
+
+query I
+SELECT DATE_PART('doy', DATE '2024-02-01');
+----
+32
+
+query T
+SELECT DATE_TRUNC('hour', TIMESTAMP '2024-07-15 14:35:22');
+----
+2024-07-15T14:00:00
+
+query T
+SELECT DATE_TRUNC('month', TIMESTAMP '2024-07-15 14:35:22');
+----
+2024-07-01T00:00:00
+
+query T
+SELECT DATE_TRUNC('year', DATE '2024-07-15');
+----
+2024-01-01T00:00:00
+
+query T
+SELECT AGE(TIMESTAMP '2024-05-10 00:00:00', TIMESTAMP '2020-03-05 00:00:00');
+----
+4 years 2 mons 5 days
+
+query T
+SELECT AGE(TIMESTAMP '2024-05-10 10:30:00', TIMESTAMP '2024-05-10 08:15:00');
+----
+02:15:00
+
+query T
+SELECT SLEEP(0.01);
+----
+NULL
+
+query T
+SELECT PG_SLEEP(0.01);
+----
+NULL
+
+# ==============================================================================
+# Conditional & Session Scalar Functions (#135)
+# ==============================================================================
+
+query I
+SELECT GREATEST(1, 5, 3, NULL);
+----
+5
+
+query I
+SELECT LEAST(1, 5, 3, NULL);
+----
+1
+
+query T
+SELECT GREATEST(NULL, NULL);
+----
+NULL
+
+query T
+SELECT LEAST('banana', 'apple', 'cherry');
+----
+apple
+
+query T
+SELECT CURRENT_SCHEMA();
+----
+public
+
+query T
+SELECT CURRENT_SCHEMAS(false);
+----
+{public}
+
+query T
+SELECT CURRENT_SCHEMAS(true);
+----
+{pg_catalog,public}
+
+query T
+SELECT CURRENT_DATABASE();
+----
+relational
+
+query T
+SELECT CURRENT_USER;
+----
+postgres
+
+query T
+SELECT SESSION_USER;
+----
+postgres

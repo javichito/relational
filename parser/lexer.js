@@ -220,6 +220,9 @@ export default class Lexer {
             'SMALLINT',
             'INT',
             'BIGINT',
+            'SERIAL',
+            'SMALLSERIAL',
+            'BIGSERIAL',
             'REAL',
             'FLOAT',
             'FLOAT4',
@@ -239,6 +242,8 @@ export default class Lexer {
             'CURRENT_TIMESTAMP',
             'CURRENT_DATE',
             'CURRENT_TIME',
+            'CURRENT_USER',
+            'SESSION_USER',
             'WITH',
             'WITHOUT',
             'ZONE',
@@ -447,6 +452,15 @@ export default class Lexer {
                     throw err;
                 }
                 return new Token(TOKEN_TYPES.PARAMETER, idx);
+            }
+
+            if (this.currentChar === '|') {
+                if (this.input[this.position + 1] === '|') {
+                    this.advance();
+                    this.advance();
+                    return new Token(TOKEN_TYPES.CONCAT, '||');
+                }
+                throw new Error(`Lexer error: Unexpected character '|' at position ${this.position}`);
             }
 
             if (this.currentChar === '.') {
