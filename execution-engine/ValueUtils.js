@@ -778,20 +778,30 @@ export function validateAndCastValue(value, colDef) {
         return null;
     }
 
-    // Integer types with range validation
+    // Integer types with range validation (allowing cross-integer assignment among SMALLINT/INTEGER/BIGINT)
     if (columnType === 'INTEGER' || columnType === 'INT') {
-        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+        if (!isInteger(value) && valueType !== 'NULL') {
             throw valueError(`Cannot store ${valueType} into INTEGER column ${colDef.name}`, '42804');
         }
-        if (valueType === 'INTEGER' && (value < -2147483648 || value > 2147483647)) {
-            throw valueError(`Value ${value} is out of range for INTEGER (-2147483648 to 2147483647)`, '22003');
+        if (valueType !== 'NULL') {
+            const numVal = typeof value === 'bigint' ? Number(value) : value;
+            if ((typeof value === 'bigint' && (value < -2147483648n || value > 2147483647n)) ||
+                numVal < -2147483648 || numVal > 2147483647) {
+                throw valueError(`Value ${value} is out of range for INTEGER (-2147483648 to 2147483647)`, '22003');
+            }
+            return numVal;
         }
     } else if (columnType === 'SMALLINT') {
-        if (valueType !== 'INTEGER' && valueType !== 'NULL') {
+        if (!isInteger(value) && valueType !== 'NULL') {
             throw valueError(`Cannot store ${valueType} into SMALLINT column ${colDef.name}`, '42804');
         }
-        if (valueType === 'INTEGER' && (value < -32768 || value > 32767)) {
-            throw valueError(`Value ${value} is out of range for SMALLINT (-32768 to 32767)`, '22003');
+        if (valueType !== 'NULL') {
+            const numVal = typeof value === 'bigint' ? Number(value) : value;
+            if ((typeof value === 'bigint' && (value < -32768n || value > 32767n)) ||
+                numVal < -32768 || numVal > 32767) {
+                throw valueError(`Value ${value} is out of range for SMALLINT (-32768 to 32767)`, '22003');
+            }
+            return numVal;
         }
     } else if (columnType === 'BIGINT') {
         // BIGINT accepts both INTEGER and BIGINT values
