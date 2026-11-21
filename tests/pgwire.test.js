@@ -1781,7 +1781,7 @@ describe('PgWire Protocol Integration', () => {
             );
             const tsRow = findMsg(tsMsgs, 'D');
             expect(tsRow).toBeDefined();
-            expect(tsRow.values[0]).toBe('2026-06-12T12:00:00');
+            expect(tsRow.values[0]).toBe('2026-06-12 12:00:00');
 
             // 3. TIMESTAMPTZ
             const tstzMsgs = await client.sendExtendedQueryBinary(
@@ -1789,7 +1789,7 @@ describe('PgWire Protocol Integration', () => {
             );
             const tstzRow = findMsg(tstzMsgs, 'D');
             expect(tstzRow).toBeDefined();
-            expect(tstzRow.values[0]).toBe('2026-06-12T12:00:00.000Z');
+            expect(tstzRow.values[0]).toBe('2026-06-12 12:00:00.000Z');
 
             client.destroy();
         });

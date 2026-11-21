@@ -432,10 +432,10 @@ describe('PR 10 (#134): Column Defaults Persistence, PgJDBC Timestamps, Comma Jo
             const selMsgs = await sendAndCollect(socket, selectAll);
             const dataRows = selMsgs.filter(m => m.type === 'D').map(m => m.values);
             expect(dataRows).toHaveLength(3);
-            expect(dataRows[0]).toEqual(['1', '2026-11-21T10:28:00.123000', '2026-11-21T09:28:00.123Z', null]);
-            expect(dataRows[1]).toEqual(['2', '2026-11-21T09:28:00.123000', '2026-11-21T10:28:00.123Z', null]);
+            expect(dataRows[0]).toEqual(['1', '2026-11-21 10:28:00.123000', '2026-11-21 09:28:00.123Z', null]);
+            expect(dataRows[1]).toEqual(['2', '2026-11-21 09:28:00.123000', '2026-11-21 10:28:00.123Z', null]);
             expect(dataRows[2][0]).toBe('3');
-            expect(dataRows[2][1]).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}$/);
+            expect(dataRows[2][1]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/);
             expect(dataRows[2][3]).toBeNull();
 
             await queryExec('DROP TABLE IF EXISTS pgjdbc_orders;', session);
