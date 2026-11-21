@@ -62,15 +62,34 @@ export function isCompatible(targetType, sourceType) {
     // String to Temporal (Implicit Cast)
     if (isTemporal(target) && isText(source)) return true;
 
-    // TIMESTAMP <-> TIMESTAMPTZ implicit assignment compatibility (PostgreSQL behavior)
+    // TIMESTAMP <-> TIMESTAMPTZ and DATE -> TIMESTAMP/TIMESTAMPTZ compatibility (PostgreSQL semantics)
     if (
         (target === 'TIMESTAMP' && source === 'TIMESTAMPTZ') ||
-        (target === 'TIMESTAMPTZ' && source === 'TIMESTAMP')
+        (target === 'TIMESTAMPTZ' && source === 'TIMESTAMP') ||
+        ((target === 'TIMESTAMP' || target === 'TIMESTAMPTZ') && source === 'DATE')
     ) {
         return true;
     }
 
     return false;
+}
+
+/**
+ * Checks whether a value of `sourceType` can be assigned to a column of `targetType`
+ * in INSERT, UPDATE, or DEFAULT contexts (PostgreSQL assignment cast semantics).
+ * Allows scalar/temporal-to-text assignment casts without relaxing comparison compatibility.
+ * @param {string} targetType - Target column SQL type
+ * @param {string} sourceType - Source expression SQL type
+ * @returns {boolean}
+ */
+export function isAssignable(targetType, sourceType) {
+    if (isCompatible(targetType, sourceType)) {
+        return true;
+    }
+    if (!targetType || !sourceType) return true;
+    const target = targetType.toUpperCase();
+    const source = sourceType.toUpperCase();
+    return isText(target) && (isNumeric(source) || isBoolean(source) || isTemporal(source));
 }
 
 /**

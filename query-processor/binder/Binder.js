@@ -639,7 +639,7 @@ export class Binder {
                     val, new BindingContext(this.catalog), null, targetColDef.dataType
                 );
 
-                if (!TypeSystem.isCompatible(targetColDef.dataType, boundVal.dataType)) {
+                if (!TypeSystem.isAssignable(targetColDef.dataType, boundVal.dataType)) {
                     throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`, '42804');
                 }
                 fullRow[targetColIndex] = boundVal;
@@ -735,7 +735,7 @@ export class Binder {
             }
             const value = this.expressionBinder.bindExpression(u.value, context, null, column.dataType);
 
-            if (!TypeSystem.isCompatible(column.dataType, value.dataType)) {
+            if (!TypeSystem.isAssignable(column.dataType, value.dataType)) {
                 throw new ValidationError(`Column ${column.name} expects ${column.dataType}, but got ${value.dataType}`, '42804');
             }
 
