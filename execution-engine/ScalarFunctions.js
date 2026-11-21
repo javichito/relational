@@ -1,0 +1,1046 @@
+import { createHash } from 'node:crypto';
+import ValidationError from './errors/ValidationError.js';
+import {
+    Decimal, isDecimal, isNumeric, compareValues,
+    TimestampValue, TimestampTZValue, IntervalValue,
+    isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
+    parseDate, parseTime, parseTimestamp, parseTimestampTZ, getCurrentDate
+} from './ValueUtils.js';
+
+const ASYNC_SCALAR_FUNCTIONS = new Set(['NEXTVAL', 'SETVAL', 'SLEEP', 'PG_SLEEP']);
+
+/**
+ * Checks whether a scalar function requires asynchronous execution (e.g. MANIFEST persistence or timer).
+ * @param {string} functionName - Uppercase SQL function name
+ * @returns {boolean}
+ */
+export function isAsyncScalarFunction(functionName) {
+    return ASYNC_SCALAR_FUNCTIONS.has(functionName.toUpperCase());
+}
+
+/**
+ * Converts a non-null SQL runtime value to its canonical string representation.
+ * @param {*} val - Runtime SQL value
+ * @returns {string}
+ */
+export function valueToString(val) {
+    if (isTemporal(val) || isDecimal(val) || typeof val === 'bigint') {
+        return val.toString();
+    }
+    return String(val);
+}
+
+/**
+ * Converts a SQL numeric runtime value to a finite JavaScript number.
+ * @param {*} val - Runtime SQL value
+ * @param {string} fnName - Calling function name for error messages
+ * @returns {number}
+ */
+function requireNumber(val, fnName) {
+    if (!isNumeric(val)) {
+        throw new ValidationError(`Invalid argument type for ${fnName}: expected numeric value`, '42883');
+    }
+    if (isDecimal(val)) return val.toNumber();
+    if (typeof val === 'bigint') return Number(val);
+    return val;
+}
+
+/**
+ * Converts a SQL numeric runtime value to a truncated JavaScript integer.
+ * @param {*} val - Runtime SQL value
+ * @param {string} fnName - Calling function name for error messages
+ * @returns {number}
+ */
+function requireInteger(val, fnName) {
+    const num = requireNumber(val, fnName);
+    if (!Number.isFinite(num)) {
+        throw new ValidationError(`Invalid integer argument for ${fnName}`, '22023');
+    }
+    return Math.trunc(num);
+}
+
+/**
+ * Converts a SQL numeric runtime value to a Decimal instance.
+ * @param {*} val - Runtime SQL value
+ * @param {string} fnName - Calling function name for error messages
+ * @returns {Decimal}
+ */
+function requireDecimal(val, fnName) {
+    if (!isNumeric(val)) {
+        throw new ValidationError(`Invalid argument type for ${fnName}: expected numeric value`, '42883');
+    }
+    if (isDecimal(val)) return val;
+    if (typeof val === 'bigint') return new Decimal(val.toString());
+    return new Decimal(val);
+}
+
+/**
+ * Extracts structured calendar/clock components from a DATE, TIME, TIMESTAMP, TIMESTAMPTZ, or ISO string.
+ * @param {*} source - Temporal value or ISO string
+ * @param {string} fnName - Calling function name for error messages
+ * @returns {{ kind: string, year: number, month: number, day: number, hour: number, minute: number, second: number, micros: number, utcMs: number|null }}
+ */
+function decomposeTemporal(source, fnName) {
+    let val = source;
+    if (typeof val === 'string') {
+        const s = val.trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+            val = parseDate(s);
+        } else if (/^\d{2}:\d{2}:\d{2}/.test(s)) {
+            val = parseTime(s);
+        } else if (/(Z|[+-]\d{2}(?::\d{2})?)$/i.test(s)) {
+            val = parseTimestampTZ(s);
+        } else {
+            val = parseTimestamp(s);
+        }
+    }
+
+    if (isDate(val)) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(val.value);
+        const year = parseInt(m[1], 10);
+        const month = parseInt(m[2], 10);
+        const day = parseInt(m[3], 10);
+        return {
+            kind: 'DATE',
+            year, month, day,
+            hour: 0, minute: 0, second: 0, micros: 0,
+            utcMs: Date.UTC(year, month - 1, day, 0, 0, 0, 0)
+        };
+    }
+
+    if (isTime(val)) {
+        const m = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/.exec(val.value);
+        const hour = parseInt(m[1], 10);
+        const minute = parseInt(m[2], 10);
+        const second = parseInt(m[3], 10);
+        const micros = m[4] ? parseInt(m[4].slice(0, 6).padEnd(6, '0'), 10) : 0;
+        return {
+            kind: 'TIME',
+            year: 0, month: 0, day: 0,
+            hour, minute, second, micros,
+            utcMs: null
+        };
+    }
+
+    if (isTimestamp(val) || isTimestampTZ(val)) {
+        const raw = val.value.replace(/Z$/, '');
+        const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/.exec(raw);
+        if (!m) {
+            throw new ValidationError(`Invalid temporal value for ${fnName}: ${val.value}`, '22007');
+        }
+        const year = parseInt(m[1], 10);
+        const month = parseInt(m[2], 10);
+        const day = parseInt(m[3], 10);
+        const hour = parseInt(m[4], 10);
+        const minute = parseInt(m[5], 10);
+        const second = parseInt(m[6], 10);
+        const micros = m[7] ? parseInt(m[7].slice(0, 6).padEnd(6, '0'), 10) : 0;
+        const ms = Math.floor(micros / 1000);
+        return {
+            kind: isTimestampTZ(val) ? 'TIMESTAMPTZ' : 'TIMESTAMP',
+            year, month, day,
+            hour, minute, second, micros,
+            utcMs: Date.UTC(year, month - 1, day, hour, minute, second, ms)
+        };
+    }
+
+    throw new ValidationError(`Invalid temporal argument for ${fnName}`, '42883');
+}
+
+/**
+ * Parses an IntervalValue's string into component fields for EXTRACT/DATE_PART.
+ * @param {IntervalValue} intervalVal
+ * @returns {{ years: number, months: number, days: number, hours: number, minutes: number, seconds: number }}
+ */
+function decomposeInterval(intervalVal) {
+    const str = intervalVal.value;
+    const result = { years: 0, months: 0, days: 0, hours: 0, minutes: 0, seconds: 0 };
+
+    // ISO 8601 duration format: P[nY][nM][nD][T[nH][nM][nS]]
+    const iso = /^(-?)P(?:(-?\d+)Y)?(?:(-?\d+)M)?(?:(-?\d+)D)?(?:T(?:(-?\d+)H)?(?:(-?\d+)M)?(?:(-?\d+(?:\.\d+)?)S)?)?$/i.exec(str);
+    if (iso && str.includes('P')) {
+        const sign = iso[1] === '-' ? -1 : 1;
+        if (iso[2]) result.years = sign * parseInt(iso[2], 10);
+        if (iso[3]) result.months = sign * parseInt(iso[3], 10);
+        if (iso[4]) result.days = sign * parseInt(iso[4], 10);
+        if (iso[5]) result.hours = sign * parseInt(iso[5], 10);
+        if (iso[6]) result.minutes = sign * parseInt(iso[6], 10);
+        if (iso[7]) result.seconds = sign * parseFloat(iso[7]);
+        return result;
+    }
+
+    // PostgreSQL text interval format (e.g. '1 year 2 mons 3 days 04:05:06')
+    const partRegex = /(-?\d+(?:\.\d+)?)\s*(years?|mons?|months?|days?|hours?|minutes?|mins?|seconds?|secs?)/gi;
+    let m;
+    while ((m = partRegex.exec(str)) !== null) {
+        const val = parseFloat(m[1]);
+        const unit = m[2].toLowerCase();
+        if (unit.startsWith('year')) result.years += val;
+        else if (unit.startsWith('mon')) result.months += val;
+        else if (unit.startsWith('day')) result.days += val;
+        else if (unit.startsWith('hour')) result.hours += val;
+        else if (unit.startsWith('min')) result.minutes += val;
+        else if (unit.startsWith('sec')) result.seconds += val;
+    }
+    const hms = /(-?)(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(str);
+    if (hms) {
+        const sign = hms[1] === '-' ? -1 : 1;
+        result.hours += sign * parseInt(hms[2], 10);
+        result.minutes += sign * parseInt(hms[3], 10);
+        result.seconds += sign * parseFloat(hms[4]);
+    }
+    return result;
+}
+
+/**
+ * Computes the ISO 8601 week number (1..53) for a UTC calendar date.
+ * @param {number} year
+ * @param {number} month - 1..12
+ * @param {number} day - 1..31
+ * @returns {number}
+ */
+function getIsoWeek(year, month, day) {
+    const d = new Date(Date.UTC(year, month - 1, day));
+    const dayNum = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+    return Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+}
+
+/**
+ * Evaluates EXTRACT(field FROM source) and DATE_PART(field, source).
+ * @param {string} field - Unit name (case-insensitive)
+ * @param {*} source - Temporal value
+ * @param {string} fnName - 'EXTRACT' or 'DATE_PART'
+ * @returns {number}
+ */
+function evaluateExtract(field, source, fnName) {
+    const unit = String(field).trim().toLowerCase();
+
+    if (isInterval(source)) {
+        const iv = decomposeInterval(source);
+        switch (unit) {
+            case 'year':
+            case 'years': return iv.years;
+            case 'month':
+            case 'months': return iv.months;
+            case 'day':
+            case 'days': return iv.days;
+            case 'hour':
+            case 'hours': return iv.hours;
+            case 'minute':
+            case 'minutes': return iv.minutes;
+            case 'second':
+            case 'seconds': return iv.seconds;
+            case 'epoch':
+                return iv.years * 31557600 + iv.months * 2592000 + iv.days * 86400 +
+                    iv.hours * 3600 + iv.minutes * 60 + iv.seconds;
+            default:
+                throw new ValidationError(`interval units "${field}" not recognized`, '22023');
+        }
+    }
+
+    const parts = decomposeTemporal(source, fnName);
+    const totalSeconds = parts.second + parts.micros / 1_000_000;
+
+    switch (unit) {
+        case 'year':
+        case 'years':
+            return parts.year;
+        case 'month':
+        case 'months':
+            return parts.month;
+        case 'day':
+        case 'days':
+            return parts.day;
+        case 'hour':
+        case 'hours':
+            return parts.hour;
+        case 'minute':
+        case 'minutes':
+            return parts.minute;
+        case 'second':
+        case 'seconds':
+            return totalSeconds;
+        case 'millisecond':
+        case 'milliseconds':
+            return parts.second * 1000 + parts.micros / 1000;
+        case 'microsecond':
+        case 'microseconds':
+            return parts.second * 1_000_000 + parts.micros;
+        case 'dow': {
+            if (parts.kind === 'TIME') throw new ValidationError('TIME has no day of week', '22023');
+            return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay();
+        }
+        case 'isodow': {
+            if (parts.kind === 'TIME') throw new ValidationError('TIME has no ISO day of week', '22023');
+            const dow = new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay();
+            return dow === 0 ? 7 : dow;
+        }
+        case 'doy': {
+            if (parts.kind === 'TIME') throw new ValidationError('TIME has no day of year', '22023');
+            const start = Date.UTC(parts.year, 0, 1);
+            const cur = Date.UTC(parts.year, parts.month - 1, parts.day);
+            return Math.floor((cur - start) / 86400000) + 1;
+        }
+        case 'week': {
+            if (parts.kind === 'TIME') throw new ValidationError('TIME has no week', '22023');
+            return getIsoWeek(parts.year, parts.month, parts.day);
+        }
+        case 'quarter':
+            if (parts.kind === 'TIME') throw new ValidationError('TIME has no quarter', '22023');
+            return Math.floor((parts.month - 1) / 3) + 1;
+        case 'decade':
+            return Math.floor(parts.year / 10);
+        case 'century':
+            return parts.year > 0 ? Math.ceil(parts.year / 100) : Math.floor(parts.year / 100);
+        case 'millennium':
+            return parts.year > 0 ? Math.ceil(parts.year / 1000) : Math.floor(parts.year / 1000);
+        case 'epoch': {
+            if (parts.kind === 'TIME') {
+                return parts.hour * 3600 + parts.minute * 60 + totalSeconds;
+            }
+            const baseSec = Math.floor(parts.utcMs / 1000);
+            const subSec = (parts.micros % 1_000_000) / 1_000_000;
+            return baseSec + subSec;
+        }
+        default:
+            throw new ValidationError(`timestamp units "${field}" not recognized`, '22023');
+    }
+}
+
+/**
+ * Pads an integer with leading zeros to a fixed width.
+ * @param {number} n
+ * @param {number} [width=2]
+ * @returns {string}
+ */
+function padZero(n, width = 2) {
+    return String(n).padStart(width, '0');
+}
+
+/**
+ * Evaluates DATE_TRUNC(field, source).
+ * @param {string} field - Precision unit name
+ * @param {*} source - Temporal value or string
+ * @returns {TimestampValue|TimestampTZValue}
+ */
+function evaluateDateTrunc(field, source) {
+    const unit = String(field).trim().toLowerCase();
+    const parts = decomposeTemporal(source, 'DATE_TRUNC');
+    if (parts.kind === 'TIME') {
+        throw new ValidationError('DATE_TRUNC is not supported on TIME values', '22023');
+    }
+
+    let { year, month, day, hour, minute, second, micros } = parts;
+    switch (unit) {
+        case 'millennium':
+            year = Math.floor((year - 1) / 1000) * 1000 + 1;
+            month = 1; day = 1; hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        case 'century':
+            year = Math.floor((year - 1) / 100) * 100 + 1;
+            month = 1; day = 1; hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        case 'decade':
+            year = Math.floor(year / 10) * 10;
+            month = 1; day = 1; hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        case 'year':
+            month = 1; day = 1; hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        case 'quarter':
+            month = Math.floor((month - 1) / 3) * 3 + 1;
+            day = 1; hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        case 'month':
+            day = 1; hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        case 'week': {
+            const d = new Date(Date.UTC(year, month - 1, day));
+            const isoDow = d.getUTCDay() === 0 ? 7 : d.getUTCDay();
+            d.setUTCDate(d.getUTCDate() - (isoDow - 1));
+            year = d.getUTCFullYear();
+            month = d.getUTCMonth() + 1;
+            day = d.getUTCDate();
+            hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        }
+        case 'day':
+            hour = 0; minute = 0; second = 0; micros = 0;
+            break;
+        case 'hour':
+            minute = 0; second = 0; micros = 0;
+            break;
+        case 'minute':
+            second = 0; micros = 0;
+            break;
+        case 'second':
+            micros = 0;
+            break;
+        case 'milliseconds':
+            micros = Math.floor(micros / 1000) * 1000;
+            break;
+        case 'microseconds':
+            break;
+        default:
+            throw new ValidationError(`timestamp units "${field}" not recognized`, '22023');
+    }
+
+    const frac = micros > 0 ? `.${padZero(micros, 6)}` : '';
+    const base = `${padZero(year, 4)}-${padZero(month)}-${padZero(day)}T${padZero(hour)}:${padZero(minute)}:${padZero(second)}${frac}`;
+    return parts.kind === 'TIMESTAMPTZ' ? new TimestampTZValue(`${base}Z`) : new TimestampValue(base);
+}
+
+/**
+ * Evaluates PostgreSQL symbolic calendar difference AGE(ts1 [, ts2]).
+ * @param {*} arg1 - First timestamp/date
+ * @param {*} [arg2] - Optional second timestamp/date (defaults to CURRENT_DATE when omitted)
+ * @returns {IntervalValue}
+ */
+function evaluateAge(arg1, arg2 = undefined) {
+    let later;
+    let earlier;
+    if (arg2 === undefined) {
+        later = decomposeTemporal(getCurrentDate(), 'AGE');
+        earlier = decomposeTemporal(arg1, 'AGE');
+    } else {
+        later = decomposeTemporal(arg1, 'AGE');
+        earlier = decomposeTemporal(arg2, 'AGE');
+    }
+
+    let negative = false;
+    if (later.utcMs < earlier.utcMs || (later.utcMs === earlier.utcMs && later.micros < earlier.micros)) {
+        negative = true;
+        const tmp = later;
+        later = earlier;
+        earlier = tmp;
+    }
+
+    let years = later.year - earlier.year;
+    let months = later.month - earlier.month;
+    let days = later.day - earlier.day;
+    let hours = later.hour - earlier.hour;
+    let minutes = later.minute - earlier.minute;
+    let seconds = later.second - earlier.second;
+
+    if (seconds < 0) { seconds += 60; minutes -= 1; }
+    if (minutes < 0) { minutes += 60; hours -= 1; }
+    if (hours < 0) { hours += 24; days -= 1; }
+    if (days < 0) {
+        // Borrow days from the month preceding later's month
+        const prevMonthDays = new Date(Date.UTC(later.year, later.month - 1, 0)).getUTCDate();
+        days += prevMonthDays;
+        months -= 1;
+    }
+    if (months < 0) { months += 12; years -= 1; }
+
+    const sign = negative ? '-' : '';
+    const tokens = [];
+    if (years !== 0) tokens.push(`${sign}${years} ${years === 1 ? 'year' : 'years'}`);
+    if (months !== 0) tokens.push(`${sign}${months} ${months === 1 ? 'mon' : 'mons'}`);
+    if (days !== 0) tokens.push(`${sign}${days} ${days === 1 ? 'day' : 'days'}`);
+    if (hours !== 0 || minutes !== 0 || seconds !== 0 || tokens.length === 0) {
+        tokens.push(`${sign}${padZero(hours)}:${padZero(minutes)}:${padZero(seconds)}`);
+    }
+    return new IntervalValue(tokens.join(' '));
+}
+
+/**
+ * Strips characters in `charSet` from the start, end, or both ends of `str`.
+ * @param {string} str
+ * @param {string} chars
+ * @param {'LEADING'|'TRAILING'|'BOTH'} mode
+ * @returns {string}
+ */
+function trimChars(str, chars, mode) {
+    const set = new Set([...chars]);
+    const arr = [...str];
+    let start = 0;
+    let end = arr.length;
+    if (mode === 'LEADING' || mode === 'BOTH') {
+        while (start < end && set.has(arr[start])) start++;
+    }
+    if (mode === 'TRAILING' || mode === 'BOTH') {
+        while (end > start && set.has(arr[end - 1])) end--;
+    }
+    return arr.slice(start, end).join('');
+}
+
+/**
+ * Resolves the sequence name for a table column via `pg_get_serial_sequence(table_name, column_name)`.
+ * @param {string} tableNameArg - Table name (bare or schema-qualified)
+ * @param {string} colNameArg - Column name
+ * @param {import('../catalog/Catalog.js').Catalog|null} catalog
+ * @param {string[]} searchPath
+ * @returns {string|null}
+ */
+function resolveSerialSequenceName(tableNameArg, colNameArg, catalog, searchPath) {
+    if (!catalog) {
+        throw new ValidationError('Catalog unavailable for pg_get_serial_sequence');
+    }
+    const stripQuotes = (s) => s.trim().replace(/^"(.+)"$/, '$1').toLowerCase();
+    const rawTable = String(tableNameArg).trim();
+    let resolvedSchema;
+    let tableDesc;
+    if (rawTable.includes('.')) {
+        const dotIdx = rawTable.indexOf('.');
+        resolvedSchema = stripQuotes(rawTable.slice(0, dotIdx));
+        const bareTable = stripQuotes(rawTable.slice(dotIdx + 1));
+        tableDesc = catalog.resolveTable(resolvedSchema, bareTable);
+    } else {
+        const bareTable = stripQuotes(rawTable);
+        const found = catalog.resolveTableBySearchPath(bareTable, searchPath);
+        if (found) {
+            resolvedSchema = found.schema;
+            tableDesc = found.table;
+        }
+    }
+    if (!tableDesc) {
+        throw new ValidationError(`relation "${tableNameArg}" does not exist`, '42P01');
+    }
+    const targetCol = stripQuotes(String(colNameArg));
+    const col = tableDesc.columns.find(c => c.name.toLowerCase() === targetCol);
+    if (!col) {
+        throw new ValidationError(`column "${colNameArg}" of relation "${tableDesc.name}" does not exist`, '42703');
+    }
+    if (!col.isSerial) {
+        return null;
+    }
+    return col.sequenceName || `${resolvedSchema}.${tableDesc.name}_${col.name}_seq`;
+}
+
+/**
+ * Evaluates a synchronous scalar SQL function. Returns `{ handled: true, value }` when
+ * `functionName` is recognized, or `{ handled: false }` otherwise.
+ * @param {string} functionName - Uppercase SQL function name
+ * @param {Array<*>} args - Already-evaluated argument values
+ * @param {{ tables?: Object, session?: Object|null }} [ctx={}] - Execution context
+ * @returns {{ handled: boolean, value?: * }}
+ */
+export function evaluateScalarFunction(functionName, args, ctx = {}) {
+    const { tables, session } = ctx;
+    const catalog = tables?.catalog || null;
+    const searchPath = session?.searchPath || ['public'];
+
+    switch (functionName) {
+        // ==================== String Functions ====================
+        case 'CONCAT': {
+            if (args.length < 1) {
+                throw new ValidationError('CONCAT requires at least 1 argument', '42883');
+            }
+            let out = '';
+            for (const a of args) {
+                if (a !== null && a !== undefined) {
+                    out += valueToString(a);
+                }
+            }
+            return { handled: true, value: out };
+        }
+        case 'CONCAT_WS': {
+            if (args.length < 1) {
+                throw new ValidationError('CONCAT_WS requires at least 1 argument', '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            const sep = valueToString(args[0]);
+            const parts = [];
+            for (let i = 1; i < args.length; i++) {
+                if (args[i] !== null && args[i] !== undefined) {
+                    parts.push(valueToString(args[i]));
+                }
+            }
+            return { handled: true, value: parts.join(sep) };
+        }
+        case 'MD5': {
+            if (args.length !== 1) {
+                throw new ValidationError(`MD5 takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            return { handled: true, value: createHash('md5').update(valueToString(args[0])).digest('hex') };
+        }
+        case 'SUBSTR':
+        case 'SUBSTRING': {
+            if (args.length < 2 || args.length > 3) {
+                throw new ValidationError(`${functionName} takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const start = requireInteger(args[1], functionName);
+            if (args.length === 2) {
+                const startIdx = Math.max(0, start - 1);
+                return { handled: true, value: str.slice(startIdx) };
+            }
+            const len = requireInteger(args[2], functionName);
+            if (len < 0) {
+                throw new ValidationError('negative substring length not allowed', '22011');
+            }
+            const endPos = start + len - 1;
+            if (len === 0 || endPos < 1) return { handled: true, value: '' };
+            const actualStart = Math.max(1, start);
+            const actualLen = endPos - actualStart + 1;
+            return { handled: true, value: str.slice(actualStart - 1, actualStart - 1 + actualLen) };
+        }
+        case 'TRIM':
+        case 'BTRIM': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`${functionName} takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const chars = args.length === 2 ? valueToString(args[1]) : ' ';
+            return { handled: true, value: trimChars(valueToString(args[0]), chars, 'BOTH') };
+        }
+        case 'LTRIM': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`LTRIM takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const chars = args.length === 2 ? valueToString(args[1]) : ' ';
+            return { handled: true, value: trimChars(valueToString(args[0]), chars, 'LEADING') };
+        }
+        case 'RTRIM': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`RTRIM takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const chars = args.length === 2 ? valueToString(args[1]) : ' ';
+            return { handled: true, value: trimChars(valueToString(args[0]), chars, 'TRAILING') };
+        }
+        case 'REPLACE': {
+            if (args.length !== 3) {
+                throw new ValidationError(`REPLACE takes 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const from = valueToString(args[1]);
+            const to = valueToString(args[2]);
+            if (from === '') return { handled: true, value: str };
+            return { handled: true, value: str.split(from).join(to) };
+        }
+        case 'POSITION': {
+            if (args.length !== 2) {
+                throw new ValidationError(`POSITION takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const substr = valueToString(args[0]);
+            const str = valueToString(args[1]);
+            return { handled: true, value: str.indexOf(substr) + 1 };
+        }
+        case 'STRPOS': {
+            if (args.length !== 2) {
+                throw new ValidationError(`STRPOS takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const substr = valueToString(args[1]);
+            return { handled: true, value: str.indexOf(substr) + 1 };
+        }
+        case 'LEFT': {
+            if (args.length !== 2) {
+                throw new ValidationError(`LEFT takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const n = requireInteger(args[1], 'LEFT');
+            if (n >= 0) return { handled: true, value: str.slice(0, n) };
+            return { handled: true, value: str.slice(0, Math.max(0, str.length + n)) };
+        }
+        case 'RIGHT': {
+            if (args.length !== 2) {
+                throw new ValidationError(`RIGHT takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const n = requireInteger(args[1], 'RIGHT');
+            if (n === 0) return { handled: true, value: '' };
+            if (n > 0) return { handled: true, value: str.slice(Math.max(0, str.length - n)) };
+            return { handled: true, value: str.slice(Math.min(str.length, -n)) };
+        }
+        case 'LPAD':
+        case 'RPAD': {
+            if (args.length < 2 || args.length > 3) {
+                throw new ValidationError(`${functionName} takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const targetLen = requireInteger(args[1], functionName);
+            const fill = args.length === 3 ? valueToString(args[2]) : ' ';
+            if (targetLen <= 0) return { handled: true, value: '' };
+            if (str.length >= targetLen) return { handled: true, value: str.slice(0, targetLen) };
+            if (fill.length === 0) return { handled: true, value: str };
+            const needed = targetLen - str.length;
+            const pad = fill.repeat(Math.ceil(needed / fill.length)).slice(0, needed);
+            return { handled: true, value: functionName === 'LPAD' ? pad + str : str + pad };
+        }
+        case 'REPEAT': {
+            if (args.length !== 2) {
+                throw new ValidationError(`REPEAT takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const n = requireInteger(args[1], 'REPEAT');
+            if (n <= 0) return { handled: true, value: '' };
+            return { handled: true, value: str.repeat(n) };
+        }
+        case 'REVERSE': {
+            if (args.length !== 1) {
+                throw new ValidationError(`REVERSE takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            return { handled: true, value: [...valueToString(args[0])].reverse().join('') };
+        }
+        case 'SPLIT_PART': {
+            if (args.length !== 3) {
+                throw new ValidationError(`SPLIT_PART takes 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const delim = valueToString(args[1]);
+            const field = requireInteger(args[2], 'SPLIT_PART');
+            if (field === 0) {
+                throw new ValidationError('field position must not be zero', '22023');
+            }
+            if (delim === '') {
+                return { handled: true, value: (field === 1 || field === -1) ? str : '' };
+            }
+            const parts = str.split(delim);
+            const idx = field > 0 ? field - 1 : parts.length + field;
+            return { handled: true, value: (idx >= 0 && idx < parts.length) ? parts[idx] : '' };
+        }
+        case 'INITCAP': {
+            if (args.length !== 1) {
+                throw new ValidationError(`INITCAP takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const init = valueToString(args[0])
+                .toLowerCase()
+                .replace(/(^|[^a-zA-Z0-9])([a-zA-Z])/g, (_, sep, ch) => sep + ch.toUpperCase());
+            return { handled: true, value: init };
+        }
+
+        // ==================== Math Functions ====================
+        case 'ROUND': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`ROUND takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const dec = requireDecimal(args[0], 'ROUND');
+            const places = args.length === 2 ? requireInteger(args[1], 'ROUND') : 0;
+            if (places >= 0) {
+                return { handled: true, value: dec.toDecimalPlaces(places, Decimal.ROUND_HALF_UP) };
+            }
+            const factor = new Decimal(10).pow(-places);
+            return { handled: true, value: dec.div(factor).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).times(factor) };
+        }
+        case 'CEIL':
+        case 'CEILING': {
+            if (args.length !== 1) {
+                throw new ValidationError(`${functionName} takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (isDecimal(args[0])) return { handled: true, value: args[0].ceil() };
+            const res = Math.ceil(requireNumber(args[0], functionName));
+            return { handled: true, value: Object.is(res, -0) ? 0 : res };
+        }
+        case 'FLOOR': {
+            if (args.length !== 1) {
+                throw new ValidationError(`FLOOR takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (isDecimal(args[0])) return { handled: true, value: args[0].floor() };
+            const res = Math.floor(requireNumber(args[0], 'FLOOR'));
+            return { handled: true, value: Object.is(res, -0) ? 0 : res };
+        }
+        case 'TRUNC':
+        case 'TRUNCATE': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`${functionName} takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const dec = requireDecimal(args[0], functionName);
+            const places = args.length === 2 ? requireInteger(args[1], functionName) : 0;
+            if (places >= 0) {
+                return { handled: true, value: dec.toDecimalPlaces(places, Decimal.ROUND_DOWN) };
+            }
+            const factor = new Decimal(10).pow(-places);
+            return { handled: true, value: dec.div(factor).toDecimalPlaces(0, Decimal.ROUND_DOWN).times(factor) };
+        }
+        case 'POWER':
+        case 'POW': {
+            if (args.length !== 2) {
+                throw new ValidationError(`${functionName} takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            const base = requireNumber(args[0], functionName);
+            const exp = requireNumber(args[1], functionName);
+            const res = Math.pow(base, exp);
+            if (!Number.isFinite(res)) {
+                throw new ValidationError('invalid argument for power function', '2201E');
+            }
+            return { handled: true, value: res };
+        }
+        case 'SQRT': {
+            if (args.length !== 1) {
+                throw new ValidationError(`SQRT takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const n = requireNumber(args[0], 'SQRT');
+            if (n < 0) {
+                throw new ValidationError('cannot take square root of a negative number', '2201F');
+            }
+            return { handled: true, value: Math.sqrt(n) };
+        }
+        case 'SIGN': {
+            if (args.length !== 1) {
+                throw new ValidationError(`SIGN takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (isDecimal(args[0])) {
+                if (args[0].isZero()) return { handled: true, value: 0 };
+                return { handled: true, value: args[0].isNegative() ? -1 : 1 };
+            }
+            const n = requireNumber(args[0], 'SIGN');
+            return { handled: true, value: n > 0 ? 1 : (n < 0 ? -1 : 0) };
+        }
+        case 'RANDOM': {
+            if (args.length !== 0) {
+                throw new ValidationError('RANDOM takes no arguments', '42883');
+            }
+            return { handled: true, value: Math.random() };
+        }
+        case 'LN': {
+            if (args.length !== 1) {
+                throw new ValidationError(`LN takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const n = requireNumber(args[0], 'LN');
+            if (n <= 0) {
+                throw new ValidationError('cannot take logarithm of zero or a negative number', '2201E');
+            }
+            return { handled: true, value: Math.log(n) };
+        }
+        case 'LOG': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`LOG takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            if (args.length === 1) {
+                const n = requireNumber(args[0], 'LOG');
+                if (n <= 0) {
+                    throw new ValidationError('cannot take logarithm of zero or a negative number', '2201E');
+                }
+                return { handled: true, value: Math.log10(n) };
+            }
+            const base = requireNumber(args[0], 'LOG');
+            const num = requireNumber(args[1], 'LOG');
+            if (base <= 0 || base === 1 || num <= 0) {
+                throw new ValidationError('cannot take logarithm of zero or a negative number', '2201E');
+            }
+            return { handled: true, value: Math.log(num) / Math.log(base) };
+        }
+
+        // ==================== Date/Time Functions ====================
+        case 'EXTRACT':
+        case 'DATE_PART': {
+            if (args.length !== 2) {
+                throw new ValidationError(`${functionName} takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: evaluateExtract(args[0], args[1], functionName) };
+        }
+        case 'DATE_TRUNC': {
+            if (args.length !== 2) {
+                throw new ValidationError(`DATE_TRUNC takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: evaluateDateTrunc(args[0], args[1]) };
+        }
+        case 'AGE': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`AGE takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
+            return { handled: true, value: args.length === 1 ? evaluateAge(args[0]) : evaluateAge(args[0], args[1]) };
+        }
+
+        // ==================== Conditional Functions ====================
+        case 'GREATEST':
+        case 'LEAST': {
+            if (args.length < 1) {
+                throw new ValidationError(`${functionName} requires at least 1 argument`, '42883');
+            }
+            let best = null;
+            for (const val of args) {
+                if (val === null || val === undefined) continue;
+                if (best === null) {
+                    best = val;
+                } else {
+                    const cmp = compareValues(val, best);
+                    if ((functionName === 'GREATEST' && cmp > 0) || (functionName === 'LEAST' && cmp < 0)) {
+                        best = val;
+                    }
+                }
+            }
+            return { handled: true, value: best };
+        }
+
+        // ==================== Session Functions ====================
+        case 'CURRENT_SCHEMA': {
+            if (args.length !== 0) {
+                throw new ValidationError('CURRENT_SCHEMA takes no arguments', '42883');
+            }
+            if (catalog) {
+                const found = searchPath.find(s => Boolean(catalog.getSchema(s)));
+                return { handled: true, value: found ?? null };
+            }
+            return { handled: true, value: searchPath[0] ?? 'public' };
+        }
+        case 'CURRENT_SCHEMAS': {
+            if (args.length !== 1) {
+                throw new ValidationError(`CURRENT_SCHEMAS takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (typeof args[0] !== 'boolean') {
+                throw new ValidationError('CURRENT_SCHEMAS argument must be boolean', '42804');
+            }
+            const includeImplicit = args[0];
+            const active = [];
+            if (includeImplicit && !searchPath.includes('pg_catalog')) {
+                active.push('pg_catalog');
+            }
+            for (const s of searchPath) {
+                if (!catalog || catalog.getSchema(s)) {
+                    active.push(s);
+                }
+            }
+            return { handled: true, value: `{${active.join(',')}}` };
+        }
+        case 'CURRENT_USER':
+        case 'SESSION_USER': {
+            if (args.length !== 0) {
+                throw new ValidationError(`${functionName} takes no arguments`, '42883');
+            }
+            return { handled: true, value: session?.user || 'postgres' };
+        }
+
+        // ==================== Sync Sequence Functions ====================
+        case 'PG_GET_SERIAL_SEQUENCE': {
+            if (args.length !== 2) {
+                throw new ValidationError(`pg_get_serial_sequence takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: resolveSerialSequenceName(args[0], args[1], catalog, searchPath) };
+        }
+        case 'CURRVAL': {
+            if (args.length !== 1) {
+                throw new ValidationError(`currval takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (!catalog) {
+                throw new ValidationError('Catalog unavailable for currval');
+            }
+            const seqName = valueToString(args[0]);
+            const seq = catalog.getSequence(seqName, searchPath);
+            if (!seq) {
+                throw new ValidationError(`relation "${seqName}" does not exist`, '42P01');
+            }
+            if (session) {
+                if (!session.sequenceValues || !session.sequenceValues.has(seq.key)) {
+                    throw new ValidationError(`currval of sequence "${seqName}" is not yet defined in this session`, '55000');
+                }
+                return { handled: true, value: session.sequenceValues.get(seq.key) };
+            }
+            if (!seq.isCalled) {
+                throw new ValidationError(`currval of sequence "${seqName}" is not yet defined in this session`, '55000');
+            }
+            return { handled: true, value: seq.value };
+        }
+
+        default:
+            return { handled: false };
+    }
+}
+
+/**
+ * Evaluates an asynchronous scalar SQL function (`NEXTVAL`, `SETVAL`, `SLEEP`, `PG_SLEEP`).
+ * @param {string} functionName - Uppercase SQL function name
+ * @param {Array<*>} args - Already-evaluated argument values
+ * @param {{ tables?: Object, session?: Object|null }} [ctx={}] - Execution context
+ * @returns {Promise<*>}
+ */
+export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) {
+    const { tables, session } = ctx;
+    const catalog = tables?.catalog || null;
+    const searchPath = session?.searchPath || ['public'];
+
+    switch (functionName) {
+        case 'NEXTVAL': {
+            if (args.length !== 1) {
+                throw new ValidationError(`nextval takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return null;
+            if (!catalog) {
+                throw new ValidationError('Catalog unavailable for nextval');
+            }
+            const seqName = valueToString(args[0]);
+            const { key, value } = await catalog.nextval(seqName, searchPath);
+            if (session) {
+                if (!session.sequenceValues) session.sequenceValues = new Map();
+                session.sequenceValues.set(key, value);
+            }
+            return value;
+        }
+        case 'SETVAL': {
+            if (args.length < 2 || args.length > 3) {
+                throw new ValidationError(`setval takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) return null;
+            if (!catalog) {
+                throw new ValidationError('Catalog unavailable for setval');
+            }
+            const seqName = valueToString(args[0]);
+            const nextVal = typeof args[1] === 'bigint' ? args[1] : BigInt(requireInteger(args[1], 'SETVAL'));
+            let isCalled = true;
+            if (args.length === 3) {
+                if (typeof args[2] !== 'boolean') {
+                    throw new ValidationError('setval third argument must be boolean', '42804');
+                }
+                isCalled = args[2];
+            }
+            const { key, value } = await catalog.setval(seqName, nextVal, isCalled, searchPath);
+            if (session && isCalled) {
+                if (!session.sequenceValues) session.sequenceValues = new Map();
+                session.sequenceValues.set(key, value);
+            }
+            return value;
+        }
+        case 'SLEEP':
+        case 'PG_SLEEP': {
+            if (args.length !== 1) {
+                throw new ValidationError(`${functionName} takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return null;
+            const seconds = requireNumber(args[0], functionName);
+            if (!Number.isFinite(seconds)) {
+                throw new ValidationError(`Invalid duration for ${functionName}`, '22023');
+            }
+            if (seconds > 0) {
+                const ms = Math.round(seconds * 1000);
+                await new Promise(resolve => setTimeout(resolve, ms));
+            }
+            return null;
+        }
+        default: {
+            const syncRes = evaluateScalarFunction(functionName, args, ctx);
+            if (syncRes.handled) return syncRes.value;
+            throw new Error(`Unknown function: ${functionName}`);
+        }
+    }
+}

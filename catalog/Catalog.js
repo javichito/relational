@@ -46,6 +46,7 @@ export class Catalog {
         this.schemas = new Map();
         this.tables = this.getTablesView();
         this.indexes = new Map();
+        this.sequences = new Map();
         this.oidToObject = new Map();
         this.nextOid = FIRST_NORMAL_OID;
         this.pendingOps = new Map();  // Track incomplete DDL operations
@@ -53,6 +54,7 @@ export class Catalog {
         this._state = Catalog.State.CLOSED;
         this._manifestHandle = null;
         this._manifestMutex = new Mutex();
+        this._sequenceMutex = new Mutex();
     }
 
     get state() {
@@ -103,6 +105,7 @@ export class Catalog {
     async _replayManifest() {
         this.schemas.clear();
         this.indexes.clear();
+        this.sequences.clear();
         this.oidToObject.clear();
         this.pendingOps.clear();
         this.nextOid = FIRST_NORMAL_OID;
@@ -190,6 +193,11 @@ export class Catalog {
                         if (table.oid !== null && table.oid !== undefined) {
                             this.oidToObject.delete(table.oid);
                         }
+                        for (const col of table.columns) {
+                            if (col.isSerial) {
+                                this.sequences.delete(col.sequenceName || `${edit.name}.${table.name}_${col.name}_seq`);
+                            }
+                        }
                         this.stats.dropTable(`${edit.name}.${table.name}`);
                     }
                     if (schema.oid !== null && schema.oid !== undefined) {
@@ -220,7 +228,20 @@ export class Catalog {
                 });
                 schema.tables.set(edit.name, table);
                 this._recordOid(oid, 'table', table);
+                for (const col of columns) {
+                    if (col.isSerial) {
+                        const seqKey = col.sequenceName || `${schemaName}.${edit.name}_${col.name}_seq`;
+                        this.sequences.set(seqKey, { value: 1n, isCalled: false });
+                    }
+                }
                 this.stats.initTable(`${schemaName}.${edit.name}`);
+                break;
+            }
+            case 'SET_SEQUENCE': {
+                this.sequences.set(edit.name, {
+                    value: BigInt(edit.value),
+                    isCalled: Boolean(edit.isCalled)
+                });
                 break;
             }
             case 'UPDATE_TABLE_CONSTRAINTS': {
@@ -261,6 +282,11 @@ export class Catalog {
                         }
                         if (table.oid !== null && table.oid !== undefined) {
                             this.oidToObject.delete(table.oid);
+                        }
+                        for (const col of table.columns) {
+                            if (col.isSerial) {
+                                this.sequences.delete(col.sequenceName || `${schemaName}.${table.name}_${col.name}_seq`);
+                            }
                         }
                         schema.tables.delete(edit.name);
                     }
@@ -406,6 +432,15 @@ export class Catalog {
                     type: 'CREATE_INDEX',
                     schema: index.schema ?? 'public',
                     index: index.toJSON()
+                });
+            }
+
+            for (const [seqName, seq] of this.sequences.entries()) {
+                edits.push({
+                    type: 'SET_SEQUENCE',
+                    name: seqName,
+                    value: seq.value.toString(),
+                    isCalled: seq.isCalled
                 });
             }
 
@@ -675,7 +710,11 @@ export class Catalog {
             throw catalogError(`Table ${name} already exists in schema ${schemaName}`, '42P07');
         }
 
-        const columns = cols.map(c => new ColumnDescriptor(c));
+        const columns = cols.map(c => new ColumnDescriptor(
+            c.isSerial
+                ? { ...c, notNull: true, sequenceName: c.sequenceName || `${schemaName}.${name}_${c.name}_seq` }
+                : c
+        ));
         const primaryKeyColumns = Array.isArray(options.primaryKeyColumns) && options.primaryKeyColumns.length > 0
             ? [...options.primaryKeyColumns]
             : columns.filter(c => c.primaryKey).map(c => c.name);
@@ -753,6 +792,104 @@ export class Catalog {
     listTables(schema = 'public') {
         const s = this.schemas.get(schema);
         return s ? [...s.tables.keys()] : [];
+    }
+
+    // ==================== Sequence Operations ====================
+
+    /**
+     * Resolves a sequence name (bare or schema-qualified, optionally double-quoted)
+     * against the catalog and search path.
+     * @param {string} seqName - Sequence name (e.g. 't_id_seq' or 'public.t_id_seq')
+     * @param {string[]} [searchPath=['public']] - Schema search path
+     * @returns {{ key: string, seq: { value: bigint, isCalled: boolean } } | null}
+     */
+    resolveSequenceKey(seqName, searchPath = ['public']) {
+        const clean = String(seqName).trim();
+        const stripQuotes = (part) => part.replace(/^"(.+)"$/, '$1').toLowerCase();
+        if (clean.includes('.')) {
+            const dotIdx = clean.indexOf('.');
+            const schemaPart = stripQuotes(clean.slice(0, dotIdx).trim());
+            const namePart = stripQuotes(clean.slice(dotIdx + 1).trim());
+            const key = `${schemaPart}.${namePart}`;
+            const seq = this.sequences.get(key);
+            return seq ? { key, seq } : null;
+        }
+        const bare = stripQuotes(clean);
+        for (const schemaName of searchPath) {
+            const key = `${schemaName}.${bare}`;
+            const seq = this.sequences.get(key);
+            if (seq) {
+                return { key, seq };
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns the current sequence metadata without advancing it.
+     * @param {string} seqName - Sequence name
+     * @param {string[]} [searchPath=['public']] - Schema search path
+     * @returns {{ key: string, value: bigint, isCalled: boolean } | null}
+     */
+    getSequence(seqName, searchPath = ['public']) {
+        const resolved = this.resolveSequenceKey(seqName, searchPath);
+        if (!resolved) return null;
+        return { key: resolved.key, value: resolved.seq.value, isCalled: resolved.seq.isCalled };
+    }
+
+    /**
+     * Advances a sequence and persists its new high-water mark to MANIFEST
+     * so restarts never reuse allocated IDs.
+     * @param {string} seqName - Sequence name
+     * @param {string[]} [searchPath=['public']] - Schema search path
+     * @returns {Promise<{ key: string, value: bigint }>}
+     */
+    async nextval(seqName, searchPath = ['public']) {
+        return this._sequenceMutex.runExclusive(async () => {
+            const resolved = this.resolveSequenceKey(seqName, searchPath);
+            if (!resolved) {
+                throw catalogError(`relation "${seqName}" does not exist`, '42P01');
+            }
+            const { key, seq } = resolved;
+            const nextValue = seq.isCalled ? seq.value + 1n : seq.value;
+            const edit = {
+                type: 'SET_SEQUENCE',
+                name: key,
+                value: nextValue.toString(),
+                isCalled: true
+            };
+            await this._appendEdit(edit);
+            this._applyEdit(edit);
+            return { key, value: nextValue };
+        });
+    }
+
+    /**
+     * Sets a sequence's current value and `isCalled` flag, persisting the change to MANIFEST.
+     * @param {string} seqName - Sequence name
+     * @param {number|bigint} nextVal - New sequence value
+     * @param {boolean} [isCalled=true] - Whether the value has already been returned
+     * @param {string[]} [searchPath=['public']] - Schema search path
+     * @returns {Promise<{ key: string, value: bigint }>}
+     */
+    async setval(seqName, nextVal, isCalled = true, searchPath = ['public']) {
+        return this._sequenceMutex.runExclusive(async () => {
+            const resolved = this.resolveSequenceKey(seqName, searchPath);
+            if (!resolved) {
+                throw catalogError(`relation "${seqName}" does not exist`, '42P01');
+            }
+            const { key } = resolved;
+            const valBigInt = typeof nextVal === 'bigint' ? nextVal : BigInt(Math.trunc(Number(nextVal)));
+            const edit = {
+                type: 'SET_SEQUENCE',
+                name: key,
+                value: valBigInt.toString(),
+                isCalled: Boolean(isCalled)
+            };
+            await this._appendEdit(edit);
+            this._applyEdit(edit);
+            return { key, value: valBigInt };
+        });
     }
 
     // ==================== Index Operations ====================
@@ -994,6 +1131,7 @@ export class Catalog {
     getTablesView() {
         const catalog = this;
         return {
+            catalog,
             get(name) {
                 return catalog.getTable(name);
             },

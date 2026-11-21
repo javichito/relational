@@ -1,4 +1,4 @@
-import evaluateExpression from './evaluateExpression.js';
+import { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
 import { isParameterDescriptor } from './ParameterUtils.js';
 import { GucRegistry } from './GucRegistry.js';
@@ -399,6 +399,20 @@ export function describeSql(ast, session = null, paramTypes = []) {
         const fromColumns = leftmost ? collectBoundFromColumns(leftmost.from) : [];
         const selectList = leftmost ? leftmost.selectList : [];
         const resultColumns = describeProjectionList(selectList, fromColumns, leftmost?.from || null, catalog, tables);
+        return { inferredParamTypes, resultColumns };
+    }
+
+    if (boundNode?.type === 'BoundInsert') {
+        if (!boundNode.returning) {
+            return { inferredParamTypes, resultColumns: null };
+        }
+        const schemaName = boundNode.schema ?? 'public';
+        const table = boundNode.tableDescriptor || tables.get(`${schemaName}.${boundNode.table}`);
+        const baseCols = (table?.columns || []).map(c => ({
+            ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.table
+        }));
+        const fromClause = { type: 'BoundTable', schema: schemaName, table: boundNode.table, alias: boundNode.table };
+        const resultColumns = describeProjectionList(boundNode.returning, baseCols, fromClause, catalog, tables);
         return { inferredParamTypes, resultColumns };
     }
 
@@ -1080,25 +1094,53 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
         }
 
+        const evaluateInsertDefault = async (colDef) => {
+            if (colDef && colDef.isSerial && !colDef.hasDefault) {
+                const seqKey = colDef.sequenceName || `${schemaName}.${tableName}_${colDef.name}_seq`;
+                const { key, value } = await catalog.nextval(seqKey, searchPath);
+                if (session) {
+                    if (!session.sequenceValues) session.sequenceValues = new Map();
+                    session.sequenceValues.set(key, value);
+                }
+                return value;
+            }
+            return evaluateColumnDefault(colDef, tables, session);
+        };
+
         let rows;
         if (boundNode && boundNode.type === 'BoundInsert') {
-            rows = boundNode.values.map(row =>
-                row.map((expr, colIdx) => {
+            rows = [];
+            for (const rowExprs of boundNode.values) {
+                const evaluatedRow = [];
+                for (let colIdx = 0; colIdx < rowExprs.length; colIdx++) {
+                    const expr = rowExprs[colIdx];
                     if (expr.type === 'BoundDefault' || expr.type === 'DEFAULT') {
-                        return evaluateColumnDefault(table.columns[colIdx], tables, session);
+                        // eslint-disable-next-line no-await-in-loop -- sequential allocation preserves deterministic serial order
+                        evaluatedRow.push(await evaluateInsertDefault(table.columns[colIdx]));
+                    } else {
+                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order (e.g. nextval)
+                        evaluatedRow.push(await evaluateExpressionAsync(tables, expr, [], [], [], null, null, false, session, params));
                     }
-                    return evaluateExpression(tables, expr, [], [], [], null, false, session, params);
-                })
-            );
+                }
+                rows.push(evaluatedRow);
+            }
         } else {
-            rows = ast.expressions
-                .filter(exp => exp.type === 'ROW_DEFINITION')
-                .map(exp => exp.expressions.map((columnExpression, colIdx) => {
+            rows = [];
+            const rowDefs = ast.expressions.filter(exp => exp.type === 'ROW_DEFINITION');
+            for (const exp of rowDefs) {
+                const evaluatedRow = [];
+                for (let colIdx = 0; colIdx < exp.expressions.length; colIdx++) {
+                    const columnExpression = exp.expressions[colIdx];
                     if (columnExpression.type === 'DEFAULT') {
-                        return evaluateColumnDefault(table.columns[colIdx], tables, session);
+                        // eslint-disable-next-line no-await-in-loop
+                        evaluatedRow.push(await evaluateInsertDefault(table.columns[colIdx]));
+                    } else {
+                        // eslint-disable-next-line no-await-in-loop
+                        evaluatedRow.push(await evaluateExpressionAsync(tables, columnExpression, [], [], [], null, null, false, session, params));
                     }
-                    return evaluateExpression(tables, columnExpression, [], [], [], null, false, session, params);
-                }));
+                }
+                rows.push(evaluatedRow);
+            }
         }
 
         rows.forEach(row => {
@@ -1398,6 +1440,25 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             }
         }
         const rowCount = rows.length;
+        if (boundNode && boundNode.type === 'BoundInsert' && boundNode.returning) {
+            const retCols = table.columns.map(c => ({
+                ...c, schemaName, tableName, tableAlias: tableName
+            }));
+            const fromClause = { type: 'BoundTable', schema: schemaName, table: tableName, alias: tableName };
+            const projectedRows = [];
+            for (const row of rows) {
+                const projected = [];
+                for (const se of boundNode.returning) {
+                    // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order
+                    const val = await evaluateExpressionAsync(
+                        tables, se.boundExpression || se.expression, row, retCols, boundNode.returning, fromClause, null, false, session, params
+                    );
+                    projected.push(val);
+                }
+                projectedRows.push({ _projected: projected, _sourceRow: row });
+            }
+            return planExecutor.formatResult(projectedRows, boundNode.returning, retCols, fromClause, session, `INSERT 0 ${rowCount}`, rowCount, params);
+        }
         return `{"status":"ok","command":"INSERT 0 ${rowCount}","rowCount":${rowCount}}\0`;
     } else if (ast.type === 'UPDATE_STATEMENT' || (boundNode && boundNode.type === 'BoundUpdate')) {
         const isBoundUpdate = boundNode && boundNode.type === 'BoundUpdate';

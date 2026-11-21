@@ -207,16 +207,24 @@ export class ExpressionBinder {
         const booleanOps = [...comparisonOps, ...patternOps];
         const numericOps = ['+', '-', '*', '/', 'PLUS', 'MINUS', 'MULTIPLY', 'DIVIDE', 'ASTERISK', 'SLASH'];
         const logicalOps = ['AND', 'OR'];
+        const isConcatOp = expr.operator === '||' || expr.operator === 'CONCAT';
 
         const operandHint = logicalOps.includes(expr.operator)
             ? 'BOOLEAN'
-            : (patternOps.includes(expr.operator) ? 'TEXT' : null);
+            : ((patternOps.includes(expr.operator) || isConcatOp) ? 'TEXT' : null);
 
         const left = this.bindExpression(expr.left, context, aliases, operandHint);
         const right = this.bindExpression(expr.right, context, aliases, operandHint);
 
         // Propagate concrete operand types to unconstrained sibling parameters
-        if (comparisonOps.includes(expr.operator)) {
+        if (isConcatOp) {
+            if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
+                this.binder.inferParameterType(left.index, 'TEXT');
+            }
+            if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType)) {
+                this.binder.inferParameterType(right.index, 'TEXT');
+            }
+        } else if (comparisonOps.includes(expr.operator)) {
             if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(right.dataType)) {
                 this.binder.inferParameterType(left.index, right.dataType);
             } else if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType) && this._isConcreteType(left.dataType)) {
@@ -234,7 +242,9 @@ export class ExpressionBinder {
 
         let dataType = 'UNKNOWN';
 
-        if (logicalOps.includes(expr.operator)) {
+        if (isConcatOp) {
+            dataType = 'TEXT';
+        } else if (logicalOps.includes(expr.operator)) {
             if (!TypeSystem.isBoolean(left.dataType) && left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`Invalid operand type for ${expr.operator}: ${left.dataType}. Must be BOOLEAN.`, '42804');
             }
@@ -314,10 +324,28 @@ export class ExpressionBinder {
         const funcName = expr.functionName.toUpperCase();
         const args = expr.arguments.map((arg, idx) => {
             let argHint = null;
-            if (['ABS', 'SUM', 'AVG'].includes(funcName)) {
+            if (['ABS', 'SUM', 'AVG', 'CEIL', 'CEILING', 'FLOOR', 'SQRT', 'SIGN', 'LN', 'LOG', 'POWER', 'POW', 'SLEEP', 'PG_SLEEP'].includes(funcName)) {
                 argHint = TypeSystem.isNumeric(expectedType) ? expectedType : 'NUMERIC';
-            } else if (['LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH', 'UPPER', 'LOWER'].includes(funcName)) {
+            } else if (['ROUND', 'TRUNC', 'TRUNCATE'].includes(funcName)) {
+                argHint = idx === 0 ? 'NUMERIC' : 'INTEGER';
+            } else if ([
+                'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH', 'UPPER', 'LOWER',
+                'MD5', 'TRIM', 'BTRIM', 'LTRIM', 'RTRIM', 'REPLACE', 'POSITION', 'STRPOS',
+                'REVERSE', 'INITCAP', 'PG_GET_SERIAL_SEQUENCE', 'NEXTVAL', 'CURRVAL'
+            ].includes(funcName)) {
                 argHint = 'TEXT';
+            } else if (['SUBSTR', 'SUBSTRING'].includes(funcName)) {
+                argHint = idx === 0 ? 'TEXT' : 'INTEGER';
+            } else if (['LEFT', 'RIGHT', 'REPEAT'].includes(funcName)) {
+                argHint = idx === 0 ? 'TEXT' : 'INTEGER';
+            } else if (['LPAD', 'RPAD'].includes(funcName)) {
+                argHint = idx === 1 ? 'INTEGER' : 'TEXT';
+            } else if (funcName === 'SPLIT_PART') {
+                argHint = idx === 2 ? 'INTEGER' : 'TEXT';
+            } else if (funcName === 'SETVAL') {
+                argHint = idx === 0 ? 'TEXT' : (idx === 1 ? 'BIGINT' : 'BOOLEAN');
+            } else if (funcName === 'CURRENT_SCHEMAS') {
+                argHint = 'BOOLEAN';
             } else if (funcName === 'CURRENT_SETTING') {
                 argHint = idx === 0 ? 'TEXT' : 'BOOLEAN';
             } else if (funcName === 'PG_GET_USERBYID') {
@@ -336,7 +364,13 @@ export class ExpressionBinder {
         }
         const argTypes = args.map(a => a.dataType);
 
-        const dataType = TypeSystem.inferFunctionReturnType(funcName, argTypes);
+        let dataType = TypeSystem.inferFunctionReturnType(funcName, argTypes);
+        if (funcName === 'GREATEST' || funcName === 'LEAST') {
+            if (args.length < 1) {
+                throw new ValidationError(`${funcName} requires at least 1 argument`, '42883');
+            }
+            dataType = this.inferCommonType(argTypes);
+        }
         const isAgg = ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(funcName);
         const distinct = Boolean(expr.distinct);
 
@@ -370,7 +404,7 @@ export class ExpressionBinder {
             }
         }
 
-        if (['CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME', 'NOW'].includes(funcName)) {
+        if (['CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME', 'NOW', 'RANDOM', 'CURRENT_SCHEMA', 'CURRENT_USER', 'SESSION_USER'].includes(funcName)) {
             if (args.length > 0) {
                 throw new ValidationError(`${funcName} takes no arguments`, '42883');
             }

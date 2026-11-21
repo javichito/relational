@@ -131,6 +131,8 @@ export class ColumnDescriptor {
         this.notNull = def.notNull ?? false;
         this.primaryKey = def.primaryKey ?? false;
         this.maxLength = def.maxLength ?? null;
+        this.isSerial = def.isSerial ?? false;
+        this.sequenceName = def.sequenceName ?? null;
 
         let defaultExpr = def.defaultExpr !== undefined && def.defaultExpr !== null
             ? deserializeDefaultExpr(def.defaultExpr)
@@ -167,6 +169,8 @@ export class ColumnDescriptor {
             notNull: this.notNull,
             primaryKey: this.primaryKey,
             ...(this.maxLength !== null && { maxLength: this.maxLength }),
+            ...(this.isSerial && { isSerial: true }),
+            ...(this.sequenceName !== null && { sequenceName: this.sequenceName }),
             ...(this.hasDefault && {
                 hasDefault: true,
                 defaultExpr: serializeDefaultExpr(this.defaultExpr)

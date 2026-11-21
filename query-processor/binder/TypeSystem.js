@@ -93,14 +93,49 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
         }
         return 'INTEGER';
     }
+    if (['ROUND', 'CEIL', 'CEILING', 'FLOOR', 'TRUNC', 'TRUNCATE'].includes(name)) return 'NUMERIC';
+    if (['POWER', 'POW', 'SQRT', 'RANDOM', 'LN', 'LOG'].includes(name)) return 'DOUBLE PRECISION';
+    if (name === 'SIGN') return 'INTEGER';
 
-    // Temporal functions
+    // String
+    if ([
+        'CONCAT', 'CONCAT_WS', 'MD5', 'SUBSTR', 'SUBSTRING',
+        'TRIM', 'BTRIM', 'LTRIM', 'RTRIM', 'REPLACE',
+        'LEFT', 'RIGHT', 'LPAD', 'RPAD', 'REPEAT', 'REVERSE',
+        'SPLIT_PART', 'INITCAP', 'UPPER', 'LOWER'
+    ].includes(name)) {
+        return 'TEXT';
+    }
+    if (['POSITION', 'STRPOS', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH'].includes(name)) {
+        return 'INTEGER';
+    }
+
+    // Temporal & Utility
     if (name === 'CURRENT_TIMESTAMP' || name === 'NOW') return 'TIMESTAMP';
     if (name === 'CURRENT_DATE') return 'DATE';
     if (name === 'CURRENT_TIME') return 'TIME';
+    if (name === 'EXTRACT' || name === 'DATE_PART') return 'DOUBLE PRECISION';
+    if (name === 'DATE_TRUNC') return argTypes[1]?.toUpperCase() === 'TIMESTAMPTZ' ? 'TIMESTAMPTZ' : 'TIMESTAMP';
+    if (name === 'AGE') return 'INTERVAL';
+    if (name === 'SLEEP' || name === 'PG_SLEEP') return 'TEXT';
 
-    // Scalar functions compatibility
-    if (name === 'VERSION' || name === 'CURRENT_SETTING' || name === 'PG_GET_USERBYID' || name === 'CURRENT_DATABASE') return 'TEXT';
+    // Sequences
+    if (['NEXTVAL', 'CURRVAL', 'SETVAL'].includes(name)) return 'BIGINT';
+    if (name === 'PG_GET_SERIAL_SEQUENCE') return 'TEXT';
+
+    // Conditional
+    if (name === 'GREATEST' || name === 'LEAST') {
+        return argTypes.find(t => t && t !== 'NULL' && t !== 'UNKNOWN') || 'ANY';
+    }
+
+    // Session & metadata
+    if ([
+        'VERSION', 'CURRENT_SETTING', 'PG_GET_USERBYID',
+        'CURRENT_DATABASE', 'CURRENT_SCHEMA', 'CURRENT_SCHEMAS',
+        'CURRENT_USER', 'SESSION_USER'
+    ].includes(name)) {
+        return 'TEXT';
+    }
 
     return 'ANY';
 }

@@ -375,6 +375,22 @@ const VIRTUAL_SCHEMA_DEFS = [
 ];
 
 /**
+ * Formats a column's default expression for system catalog views and PgJDBC metadata.
+ * Serial columns synthesize `nextval(...::regclass)` so clients detect auto-increment behavior.
+ * @param {import('./ColumnDescriptor.js').ColumnDescriptor} col - Column descriptor
+ * @param {string} schemaName - Owning schema name
+ * @param {string} tableName - Owning table name
+ * @returns {string|null} Default expression SQL string, or null if absent
+ */
+export function getColumnDefaultDisplay(col, schemaName, tableName) {
+    if (col.isSerial) {
+        const seqName = col.sequenceName || `${schemaName}.${tableName}_${col.name}_seq`;
+        return `nextval('${seqName}'::regclass)`;
+    }
+    return col.hasDefault ? formatDefaultExpr(col.defaultExpr) : null;
+}
+
+/**
  * Return true if a schema name is a built-in virtual system schema.
  * @param {string} schemaName - Schema name to check
  * @returns {boolean}
@@ -542,7 +558,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         i + 1,
                         typmod,
                         Boolean(col.notNull || col.primaryKey),
-                        Boolean(col.hasDefault),
+                        Boolean(col.hasDefault || col.isSerial),
                         false
                     ];
                 }
@@ -683,14 +699,15 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
 
             for (const table of tablesIter) {
                 if (table.isVirtual) continue;
+                const tableSchema = table.schema ?? 'public';
                 for (let i = 0; i < table.columns.length; i++) {
                     const col = table.columns[i];
-                    if (!col.hasDefault) continue;
+                    if (!col.hasDefault && !col.isSerial) continue;
                     const attnum = i + 1;
                     if (hints.adnum !== undefined && attnum !== hints.adnum) continue;
                     const oid = getAttrdefOid(table.oid, attnum);
                     if (hints.oid !== undefined && oid !== hints.oid) continue;
-                    yield [oid, table.oid, attnum, formatDefaultExpr(col.defaultExpr) ?? ''];
+                    yield [oid, table.oid, attnum, getColumnDefaultDisplay(col, tableSchema, table.name) ?? ''];
                 }
             }
             return;
@@ -791,7 +808,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                             t.name,
                             col.name,
                             i + 1,
-                            col.hasDefault ? formatDefaultExpr(col.defaultExpr) : null,
+                            getColumnDefaultDisplay(col, s.name, t.name),
                             (col.notNull || col.primaryKey) ? 'NO' : 'YES',
                             col.dataType.toLowerCase(),
                             col.maxLength ?? null,

@@ -25,6 +25,7 @@ export const TOKEN_TYPES = {
     NULL: 'NULL',
     DOT: 'DOT',
     DOUBLE_COLON: 'DOUBLE_COLON',
+    CONCAT: 'CONCAT',
     PARAMETER: 'PARAMETER',
     EOF: 'EOF'
 };
