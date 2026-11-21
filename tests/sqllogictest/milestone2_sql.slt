@@ -128,9 +128,18 @@ CREATE TABLE m2_bad4 (id INTEGER DEFAULT NOT NULL)
 statement error
 CREATE TABLE m2_bad5 (id INTEGER DEFAULT 'abc')
 
-# String length overflow in DEFAULT rejected at CREATE TABLE time
-statement error
+# Lazy DEFAULT character length check matches PostgreSQL (succeeds at CREATE TABLE, fails when evaluated)
+statement ok
 CREATE TABLE m2_bad6 (code VARCHAR(3) DEFAULT 'toolong')
+
+statement ok
+INSERT INTO m2_bad6 VALUES ('ok')
+
+statement error
+INSERT INTO m2_bad6 DEFAULT VALUES
+
+statement ok
+DROP TABLE m2_bad6
 
 # Column reference in DEFAULT rejected
 statement error
@@ -504,3 +513,41 @@ DROP TABLE IF EXISTS m2_order
 
 statement ok
 DROP TABLE IF EXISTS m2_defaults
+
+# ============================================================================
+# 7. PostgreSQL Assignment Coercion & Date-Only Timestamp Compatibility
+# ============================================================================
+
+# Date-only timestamps with optional timezone offset (emitted by pgjdbc setDate + reWriteBatchedInserts)
+query TTT
+SELECT '2026-11-21 +01'::timestamp, '2026-11-21'::timestamp, '2026-11-21 +01'::timestamptz
+----
+2026-11-21T00:00:00	2026-11-21T00:00:00	2026-11-20T23:00:00.000Z
+
+statement ok
+DROP TABLE IF EXISTS m2_coercion
+
+statement ok
+CREATE TABLE m2_coercion (
+    id BIGINT PRIMARY KEY,
+    ts TIMESTAMP,
+    tz TIMESTAMPTZ,
+    code VARCHAR(10),
+    flag TEXT,
+    touched VARCHAR(14) NOT NULL DEFAULT '\0\0\0\0\0\0\0\0\0\0\0\0\0\0'
+)
+
+statement ok
+INSERT INTO m2_coercion VALUES (1, DATE '2026-11-21', DATE '2026-11-21', 42, true, '20261121000000')
+
+query ITTTTT
+SELECT id, ts, tz, code, flag, touched FROM m2_coercion WHERE id = 1
+----
+1	2026-11-21T00:00:00	2026-11-21T00:00:00.000Z	42	true	20261121000000
+
+# BIGINT -> VARCHAR assignment coercion respects maxLength
+statement error
+INSERT INTO m2_coercion VALUES (2, DATE '2026-11-21', DATE '2026-11-21', 12345678901, false, '20261121000000')
+
+statement ok
+DROP TABLE IF EXISTS m2_coercion

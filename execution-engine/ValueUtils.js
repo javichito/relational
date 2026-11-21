@@ -115,6 +115,9 @@ export const getTemporalType = (val) => {
 // ISO 8601 date: YYYY-MM-DD
 const DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 
+// Date-only timestamp strings (e.g. '2026-11-21 +01' emitted by pgjdbc setDate with reWriteBatchedInserts)
+const DATE_ONLY_TIMESTAMP_REGEX = /^(\d{4})-(\d{2})-(\d{2})(?:\s*(Z|z|[+-]\d{2}(?::\d{2})?))?$/;
+
 // ISO 8601 time: HH:MM:SS or HH:MM:SS.fraction (up to 9 digits from Java Timestamp/Time, normalized to 6)
 const TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
 
@@ -241,43 +244,63 @@ export const parseTime = (str) => {
 };
 
 /**
+ * Validates calendar and clock components for TIMESTAMP and TIMESTAMPTZ values.
+ * Prevents JavaScript Date silent rollover on out-of-range dates or times.
+ */
+function validateDateTimeComponents(year, month, day, hour, minute, second, typeName, originalStr) {
+    if (month < 1 || month > 12) {
+        throw valueError(`Invalid month ${month} in ${typeName} '${originalStr}'.`, '22008');
+    }
+    const maxDay = getDaysInMonth(year, month);
+    if (day < 1 || day > maxDay) {
+        throw valueError(`Invalid day ${day} for month ${month} in ${typeName} '${originalStr}'.`, '22008');
+    }
+    if (hour < 0 || hour > 23) {
+        throw valueError(`Invalid hour ${hour} in ${typeName} '${originalStr}'.`, '22008');
+    }
+    if (minute < 0 || minute > 59) {
+        throw valueError(`Invalid minute ${minute} in ${typeName} '${originalStr}'.`, '22008');
+    }
+    if (second < 0 || second > 59) {
+        throw valueError(`Invalid second ${second} in ${typeName} '${originalStr}'.`, '22008');
+    }
+}
+
+/**
  * Parses and validates an ISO 8601 timestamp string.
- * Accepts optional trailing timezone offsets (e.g. `Z`, `+01`, `+01:00` as sent by pgjdbc)
- * and discards the offset for `TIMESTAMP WITHOUT TIME ZONE` per PostgreSQL semantics.
+ * Accepts optional trailing timezone offsets (e.g. `Z`, `+01`, `+01:00`) and date-only
+ * forms (e.g. `'2026-11-21 +01'` sent by pgjdbc) defaulting time to `00:00:00`.
  * @param {string} str - Timestamp string.
  * @returns {TimestampValue} Parsed timestamp value.
  * @throws {Error} If the timestamp is invalid.
  */
 export const parseTimestamp = (str) => {
     const match = TIMESTAMP_REGEX.exec(str);
-    if (!match) {
-        throw valueError(`Invalid TIMESTAMP format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction].`, '22007');
+    let yyyy, mo, dd, hh, mi, ss, fraction, tzSuffix;
+    if (match) {
+        [, yyyy, mo, dd, hh, mi, ss, fraction = '', tzSuffix = null] = match;
+    } else {
+        const dateOnly = DATE_ONLY_TIMESTAMP_REGEX.exec(str);
+        if (!dateOnly) {
+            throw valueError(`Invalid TIMESTAMP format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction].`, '22007');
+        }
+        [, yyyy, mo, dd, tzSuffix = null] = dateOnly;
+        hh = '00';
+        mi = '00';
+        ss = '00';
+        fraction = '';
     }
-    const year = parseInt(match[1], 10);
-    const month = parseInt(match[2], 10);
-    const day = parseInt(match[3], 10);
-    const hour = parseInt(match[4], 10);
-    const minute = parseInt(match[5], 10);
-    const second = parseInt(match[6], 10);
-    const fraction = match[7] || '';
-    const tzSuffix = match[8] || null;
 
-    if (month < 1 || month > 12) {
-        throw valueError(`Invalid month ${month} in TIMESTAMP '${str}'.`, '22008');
-    }
-    const maxDay = getDaysInMonth(year, month);
-    if (day < 1 || day > maxDay) {
-        throw valueError(`Invalid day ${day} for month ${month} in TIMESTAMP '${str}'.`, '22008');
-    }
-    if (hour < 0 || hour > 23) {
-        throw valueError(`Invalid hour ${hour} in TIMESTAMP '${str}'.`, '22008');
-    }
-    if (minute < 0 || minute > 59) {
-        throw valueError(`Invalid minute ${minute} in TIMESTAMP '${str}'.`, '22008');
-    }
-    if (second < 0 || second > 59) {
-        throw valueError(`Invalid second ${second} in TIMESTAMP '${str}'.`, '22008');
-    }
+    validateDateTimeComponents(
+        parseInt(yyyy, 10),
+        parseInt(mo, 10),
+        parseInt(dd, 10),
+        parseInt(hh, 10),
+        parseInt(mi, 10),
+        parseInt(ss, 10),
+        'TIMESTAMP',
+        str
+    );
 
     if (tzSuffix) {
         // Validate offset bounds even though TIMESTAMP WITHOUT TIME ZONE discards the zone
@@ -286,53 +309,49 @@ export const parseTimestamp = (str) => {
 
     // Normalize to T separator and 6-digit fractional seconds for consistent sorting
     const normalizedFraction = normalizeMicrosFraction(fraction);
-    const normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${normalizedFraction}`;
+    const normalized = `${yyyy}-${mo}-${dd}T${hh}:${mi}:${ss}${normalizedFraction}`;
     return new TimestampValue(normalized);
 };
 
 /**
  * Parses and validates an ISO 8601 timestamp with timezone string.
  * Accepts both full `±HH:MM` and short `±HH` offsets (e.g. `+01` from pgjdbc)
- * and converts to UTC for storage.
+ * as well as date-only forms with a timezone suffix, converting to UTC for storage.
  * @param {string} str - Timestamp with timezone string.
  * @returns {TimestampTZValue} Parsed timestamp value in UTC.
  * @throws {Error} If the timestamp is invalid.
  */
 export const parseTimestampTZ = (str) => {
     const match = TIMESTAMPTZ_REGEX.exec(str);
-    if (!match) {
-        throw valueError(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH[:MM]).`, '22007');
+    let yyyy, mo, dd, hh, mi, ss, fraction, rawTz;
+    if (match) {
+        [, yyyy, mo, dd, hh, mi, ss, fraction = '', rawTz] = match;
+    } else {
+        const dateOnly = DATE_ONLY_TIMESTAMP_REGEX.exec(str);
+        if (!dateOnly || !dateOnly[4]) {
+            throw valueError(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH[:MM]).`, '22007');
+        }
+        [, yyyy, mo, dd, rawTz] = dateOnly;
+        hh = '00';
+        mi = '00';
+        ss = '00';
+        fraction = '';
     }
 
-    // Manually validate components to prevent Date constructor silent rollover
-    const year = parseInt(match[1], 10);
-    const month = parseInt(match[2], 10);
-    const day = parseInt(match[3], 10);
-    const hour = parseInt(match[4], 10);
-    const minute = parseInt(match[5], 10);
-    const second = parseInt(match[6], 10);
-    const fraction = match[7] || '';
-    const normalizedTz = parseTimezoneOffset(match[8], 'TIMESTAMPTZ', str);
-
-    if (month < 1 || month > 12) {
-        throw valueError(`Invalid month ${month} in TIMESTAMPTZ '${str}'.`, '22008');
-    }
-    const maxDay = getDaysInMonth(year, month);
-    if (day < 1 || day > maxDay) {
-        throw valueError(`Invalid day ${day} for month ${month} in TIMESTAMPTZ '${str}'.`, '22008');
-    }
-    if (hour < 0 || hour > 23) {
-        throw valueError(`Invalid hour ${hour} in TIMESTAMPTZ '${str}'.`, '22008');
-    }
-    if (minute < 0 || minute > 59) {
-        throw valueError(`Invalid minute ${minute} in TIMESTAMPTZ '${str}'.`, '22008');
-    }
-    if (second < 0 || second > 59) {
-        throw valueError(`Invalid second ${second} in TIMESTAMPTZ '${str}'.`, '22008');
-    }
+    const normalizedTz = parseTimezoneOffset(rawTz, 'TIMESTAMPTZ', str);
+    validateDateTimeComponents(
+        parseInt(yyyy, 10),
+        parseInt(mo, 10),
+        parseInt(dd, 10),
+        parseInt(hh, 10),
+        parseInt(mi, 10),
+        parseInt(ss, 10),
+        'TIMESTAMPTZ',
+        str
+    );
 
     const msFraction = fraction ? `.${fraction.slice(0, 3).padEnd(3, '0')}` : '';
-    const isoString = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${msFraction}${normalizedTz}`;
+    const isoString = `${yyyy}-${mo}-${dd}T${hh}:${mi}:${ss}${msFraction}${normalizedTz}`;
 
     // Parse to convert to UTC (now safe after validation and offset normalization)
     const date = new Date(isoString);
@@ -848,28 +867,40 @@ export function validateAndCastValue(value, colDef) {
         }
         return floatVal;
     } else if (columnType === 'VARCHAR' || columnType === 'CHAR' || columnType === 'TEXT') {
-        if (valueType !== 'STRING' && valueType !== 'NULL') {
+        let strVal = value;
+        let effectiveType = valueType;
+        if (
+            valueType !== 'STRING' &&
+            valueType !== 'NULL' &&
+            (isInteger(value) || isNumeric(value) || typeof value === 'boolean' || isTemporal(value))
+        ) {
+            // PostgreSQL allows assignment coercion from scalar/temporal values into character columns
+            strVal = String(value);
+            effectiveType = 'STRING';
+        }
+        if (effectiveType !== 'STRING' && effectiveType !== 'NULL') {
             throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
         }
 
-        if (valueType === 'STRING') {
+        if (effectiveType === 'STRING') {
             // Check character limits
             const maxLength = colDef.maxLength;
             if (maxLength) {
-                if (value.length > maxLength) {
+                if (strVal.length > maxLength) {
                     throw valueError(`Value too long for type ${columnType}(${maxLength})`, '22001');
                 }
 
                 // For CHAR, pad with spaces to the exact length
-                if (columnType === 'CHAR' && value.length < maxLength) {
-                    value = value.padEnd(maxLength, ' ');
+                if (columnType === 'CHAR' && strVal.length < maxLength) {
+                    strVal = strVal.padEnd(maxLength, ' ');
                 }
             }
 
             // Enforce 16KB limit on the final (potentially padded) value
-            if (Buffer.byteLength(value, 'utf8') > MAX_STRING_LENGTH) {
+            if (Buffer.byteLength(strVal, 'utf8') > MAX_STRING_LENGTH) {
                 throw valueError(`String value exceeds maximum size of 16KB`, '22001');
             }
+            return strVal;
         }
     } else if (columnType === 'DATE') {
         if (valueType === 'NULL') {
@@ -898,6 +929,8 @@ export function validateAndCastValue(value, colDef) {
             return value;
         } else if (isTimestampTZ(value)) {
             return parseTimestamp(value.value);
+        } else if (isDate(value)) {
+            return new TimestampValue(`${value.value}T00:00:00`);
         } else if (valueType === 'STRING') {
             return parseTimestamp(value);
         } else {
@@ -910,6 +943,8 @@ export function validateAndCastValue(value, colDef) {
             return value;
         } else if (isTimestamp(value)) {
             return parseTimestampTZ(`${value.value}Z`);
+        } else if (isDate(value)) {
+            return parseTimestampTZ(`${value.value}T00:00:00Z`);
         } else if (valueType === 'STRING') {
             return parseTimestampTZ(value);
         } else {

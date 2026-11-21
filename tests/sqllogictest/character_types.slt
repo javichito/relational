@@ -15,12 +15,26 @@ SELECT name FROM t1
 ----
 hello
 
-# TEXT type rejects non-string values
+# TEXT accepts scalar assignment coercion per PostgreSQL, while VARCHAR(n) still enforces max length
 statement ok
 DROP TABLE IF EXISTS t1
 
 statement ok
 CREATE TABLE t1 (id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 123)
+
+query IT
+SELECT id, name FROM t1
+----
+1	123
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+CREATE TABLE t1 (id INTEGER, code VARCHAR(2))
 
 statement error
 INSERT INTO t1 VALUES (1, 123)

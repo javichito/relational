@@ -130,7 +130,7 @@ export function validateColumnDefaults(columns, catalog, tables, session = null)
         assertStaticDefaultAst(col.defaultExpr);
 
         const boundDefault = binder.expressionBinder.bindExpression(col.defaultExpr, emptyCtx, null, col.dataType);
-        if (!TypeSystem.isCompatible(col.dataType, boundDefault.dataType)) {
+        if (!TypeSystem.isAssignable(col.dataType, boundDefault.dataType)) {
             throw new ValidationError(
                 `Column "${col.name}" is of type ${col.dataType} but default expression is of type ${boundDefault.dataType}`,
                 '42804'
@@ -146,8 +146,9 @@ export function validateColumnDefaults(columns, catalog, tables, session = null)
         }
 
         try {
-            // Check type, format, range, and length compatibility (NOT NULL is enforced at INSERT/UPDATE time per PostgreSQL)
-            validateAndCastValue(sampleVal, { ...col, notNull: false });
+            // Validate type, format, and numeric range eagerly while deferring NOT NULL and
+            // character length limits to INSERT/UPDATE evaluation, matching PostgreSQL DDL behavior.
+            validateAndCastValue(sampleVal, { ...col, notNull: false, maxLength: null });
         } catch (err) {
             throw new ValidationError(err.message, err.sqlState || '42804');
         }
