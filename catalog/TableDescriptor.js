@@ -9,18 +9,28 @@ export class TableDescriptor {
     /**
      * @param {string} name - Table name
      * @param {ColumnDescriptor[]} columns - Column definitions
-     * @param {string|null} primaryKey - Primary key column name
+     * @param {string|string[]|null} primaryKey - Primary key column name (or column list)
      * @param {string} [schema='public'] - Schema name
      * @param {number|null} [oid=null] - Persistent object identifier
      * @param {boolean} [isVirtual=false] - Whether this is a built-in virtual system table
      * @param {Object} [options={}] - Optional constraint metadata
+     * @param {string[]|null} [options.primaryKeyColumns=null] - Ordered primary key column names
      * @param {string|null} [options.primaryKeyConstraintName=null] - Explicit PRIMARY KEY constraint name
      * @param {Array<{name: string, columns: string[], refSchema: string, refTable: string, refColumns: string[], onDelete: string, onUpdate: string}>} [options.foreignKeys=[]] - Foreign key constraints
      */
     constructor(name, columns, primaryKey = null, schema = 'public', oid = null, isVirtual = false, options = {}) {
         this.name = name;
         this.columns = columns;
-        this.primaryKey = primaryKey;
+        if (Array.isArray(options.primaryKeyColumns)) {
+            this.primaryKeyColumns = [...options.primaryKeyColumns];
+        } else if (Array.isArray(primaryKey)) {
+            this.primaryKeyColumns = [...primaryKey];
+        } else if (typeof primaryKey === 'string' && primaryKey.length > 0) {
+            this.primaryKeyColumns = [primaryKey];
+        } else {
+            this.primaryKeyColumns = columns.filter(c => c.primaryKey).map(c => c.name);
+        }
+        this.primaryKey = this.primaryKeyColumns.length === 1 ? this.primaryKeyColumns[0] : null;
         this.schema = schema;
         this.oid = oid;
         this.isVirtual = isVirtual;
@@ -49,7 +59,23 @@ export class TableDescriptor {
     }
 
     /**
-     * Get primary key column descriptor.
+     * Get primary key column names in declared order (`[]`, `[col]`, or `[col1, col2, ...]`).
+     * @returns {string[]}
+     */
+    getPrimaryKeyColumns() {
+        return [...this.primaryKeyColumns];
+    }
+
+    /**
+     * Get primary key column descriptors in declared order.
+     * @returns {ColumnDescriptor[]}
+     */
+    getPKColumns() {
+        return this.primaryKeyColumns.map(name => this.getColumn(name)).filter(Boolean);
+    }
+
+    /**
+     * Get primary key column descriptor for single-column primary keys.
      * @returns {ColumnDescriptor|null}
      */
     getPKColumn() {
@@ -74,12 +100,14 @@ export class TableDescriptor {
 
     /**
      * Serialize for manifest storage.
+     * @returns {Object}
      */
     toJSON() {
         return {
             name: this.name,
             columns: this.columns.map(c => c.toJSON()),
             primaryKey: this.primaryKey,
+            ...(this.primaryKeyColumns.length > 0 && { primaryKeyColumns: [...this.primaryKeyColumns] }),
             schema: this.schema,
             oid: this.oid,
             ...(this.primaryKeyConstraintName && { primaryKeyConstraintName: this.primaryKeyConstraintName }),
@@ -89,19 +117,24 @@ export class TableDescriptor {
 
     /**
      * Deserialize from manifest storage.
+     * Supports legacy manifests that only recorded scalar `primaryKey`.
      * @param {Object} json
      * @returns {TableDescriptor}
      */
     static fromJSON(json) {
         const columns = json.columns.map(c => ColumnDescriptor.fromJSON(c));
+        const primaryKeyColumns = Array.isArray(json.primaryKeyColumns)
+            ? json.primaryKeyColumns
+            : (json.primaryKey ? [json.primaryKey] : columns.filter(c => c.primaryKey).map(c => c.name));
         return new TableDescriptor(
             json.name,
             columns,
-            json.primaryKey,
+            json.primaryKey ?? (primaryKeyColumns.length === 1 ? primaryKeyColumns[0] : null),
             json.schema ?? 'public',
             json.oid ?? null,
             false,
             {
+                primaryKeyColumns,
                 primaryKeyConstraintName: json.primaryKeyConstraintName ?? null,
                 foreignKeys: json.foreignKeys ?? []
             }

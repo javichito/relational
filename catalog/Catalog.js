@@ -210,7 +210,11 @@ export class Catalog {
                 }
                 const columns = edit.columns.map(c => ColumnDescriptor.fromJSON(c));
                 const oid = edit.oid ?? this._allocateOid();
-                const table = new TableDescriptor(edit.name, columns, edit.primaryKey, schemaName, oid, false, {
+                const primaryKeyColumns = Array.isArray(edit.primaryKeyColumns)
+                    ? edit.primaryKeyColumns
+                    : (edit.primaryKey ? [edit.primaryKey] : columns.filter(c => c.primaryKey).map(c => c.name));
+                const table = new TableDescriptor(edit.name, columns, edit.primaryKey ?? null, schemaName, oid, false, {
+                    primaryKeyColumns,
                     primaryKeyConstraintName: edit.primaryKeyConstraintName ?? null,
                     foreignKeys: edit.foreignKeys ?? []
                 });
@@ -382,6 +386,7 @@ export class Catalog {
                     oid: schema.oid
                 });
                 for (const table of schema.tables.values()) {
+                    const pkCols = table.getPrimaryKeyColumns();
                     edits.push({
                         type: 'CREATE_TABLE',
                         schema: schema.name,
@@ -389,6 +394,7 @@ export class Catalog {
                         oid: table.oid,
                         columns: table.columns.map(c => c.toJSON()),
                         primaryKey: table.primaryKey,
+                        ...(pkCols.length > 0 && { primaryKeyColumns: pkCols }),
                         ...(table.primaryKeyConstraintName && { primaryKeyConstraintName: table.primaryKeyConstraintName }),
                         ...(table.foreignKeys.length > 0 && { foreignKeys: table.foreignKeys })
                     });
@@ -670,8 +676,10 @@ export class Catalog {
         }
 
         const columns = cols.map(c => new ColumnDescriptor(c));
-        const pkCol = columns.find(c => c.primaryKey);
-        const primaryKey = pkCol?.name ?? null;
+        const primaryKeyColumns = Array.isArray(options.primaryKeyColumns) && options.primaryKeyColumns.length > 0
+            ? [...options.primaryKeyColumns]
+            : columns.filter(c => c.primaryKey).map(c => c.name);
+        const primaryKey = primaryKeyColumns.length === 1 ? primaryKeyColumns[0] : null;
         const oid = this._allocateOid();
         const primaryKeyConstraintName = options.primaryKeyConstraintName ?? null;
         const foreignKeys = Array.isArray(options.foreignKeys) ? options.foreignKeys : [];
@@ -683,6 +691,7 @@ export class Catalog {
             oid,
             columns: columns.map(c => c.toJSON()),
             primaryKey,
+            ...(primaryKeyColumns.length > 0 && { primaryKeyColumns }),
             ...(primaryKeyConstraintName && { primaryKeyConstraintName }),
             ...(foreignKeys.length > 0 && { foreignKeys })
         };
@@ -971,6 +980,7 @@ export class Catalog {
                 maxLength: c.maxLength
             })),
             primaryKey: table.primaryKey,
+            primaryKeyColumns: table.getPrimaryKeyColumns(),
             primaryKeyConstraintName: table.primaryKeyConstraintName,
             foreignKeys: table.foreignKeys,
             indexes: [...table.indexes.values()].map(i => ({

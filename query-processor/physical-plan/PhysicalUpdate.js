@@ -1,6 +1,6 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
-import { encodePrimaryKey, fromStorageRow, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
+import { compareValues, encodeCompositePrimaryKey, fromStorageRow, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
 import { evaluateColumnDefault } from '../../execution-engine/DefaultUtils.js';
@@ -104,8 +104,16 @@ export class PhysicalUpdate extends PhysicalNode {
 
     async *execute(ctx) {
         const table = ctx.tables.get(`${this.schema}.${this.tableName}`);
-        const pkColName = table?.primaryKey;
-        const pkColIndex = pkColName ? table.columns.findIndex(c => c.name === pkColName) : -1;
+        const pkColNames = table
+            ? (typeof table.getPrimaryKeyColumns === 'function'
+                ? table.getPrimaryKeyColumns()
+                : (table.primaryKey ? [table.primaryKey] : []))
+            : [];
+        const pkColIndices = pkColNames.map(name => table.columns.findIndex(c => c.name === name));
+        const pkColDefs = pkColIndices.map(idx => table.columns[idx]);
+        const pkColIndexSet = new Set(pkColIndices.filter(idx => idx >= 0));
+        const hasPk = pkColIndices.length > 0 && pkColIndices.every(idx => idx >= 0);
+        const pkLabel = pkColNames.join(', ');
         const qualifiedKey = `${this.schema}.${this.tableName}`;
         const targetAlias = ctx.fromClause?.left?.alias;
 
@@ -242,21 +250,21 @@ export class PhysicalUpdate extends PhysicalNode {
                         }
                     }
 
-                    if (colIndex === pkColIndex && newRow[colIndex] !== newValue) {
-                        pkWasUpdated = true;
-                    }
-
                     try {
                         newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
                     } catch (err) {
                         handleUpdateTransactionError(ctx.session);
                         throw new ValidationError(err.message, err.sqlState);
                     }
+
+                    if (pkColIndexSet.has(colIndex) && compareValues(effectiveRow[colIndex], newRow[colIndex]) !== 0) {
+                        pkWasUpdated = true;
+                    }
                 }
 
                 for (let i = 0; i < table.columns.length; i++) {
                     const colDef = table.columns[i];
-                    if (colDef.notNull && (newRow[i] === null || newRow[i] === undefined)) {
+                    if ((colDef.notNull || colDef.primaryKey) && (newRow[i] === null || newRow[i] === undefined)) {
                         handleUpdateTransactionError(ctx.session);
                         throw new ValidationError(`NULL value not allowed for column ${colDef.name}`, '23502');
                     }
@@ -266,15 +274,18 @@ export class PhysicalUpdate extends PhysicalNode {
                 let newEncodedPk = encodedPk;
                 let newKey = key;
 
-                if (pkWasUpdated && pkColIndex >= 0) {
-                    const pkValue = newRow[pkColIndex];
-                    if (pkValue === null || pkValue === undefined) {
-                        handleUpdateTransactionError(ctx.session);
-                        throw new ValidationError(`NULL value not allowed for primary key column ${table.primaryKey}`, '23502');
+                if (pkWasUpdated && hasPk) {
+                    const pkValues = [];
+                    for (let i = 0; i < pkColIndices.length; i++) {
+                        const pkValue = newRow[pkColIndices[i]];
+                        if (pkValue === null || pkValue === undefined) {
+                            handleUpdateTransactionError(ctx.session);
+                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                        }
+                        pkValues.push(pkValue);
                     }
 
-                    const pkDataType = table.columns[pkColIndex].dataType;
-                    newEncodedPk = encodePrimaryKey(pkValue, pkDataType);
+                    newEncodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
                     newKey = buildRowKey(this.tableName, newEncodedPk, this.schema);
                 }
 
@@ -288,7 +299,7 @@ export class PhysicalUpdate extends PhysicalNode {
                     encodedPk,
                     newEncodedPk,
                     pkWasUpdated,
-                    pkColName,
+                    pkColName: pkLabel,
                     baseTxId: effectiveBaseTxId,
                     yieldedRow
                 });

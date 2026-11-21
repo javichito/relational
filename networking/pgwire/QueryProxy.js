@@ -19,6 +19,7 @@ const SQLSTATE_PATTERNS = [
     { pattern: /NULL value not allowed|Missing value for NOT NULL|violates not-null constraint/i, code: '23502' },
     { pattern: /there is no unique constraint matching given keys|there is no primary key for referenced table|number of referencing and referenced columns for foreign key/i, code: '42830' },
     { pattern: /Multiple primary keys for table/i, code: '42P16' },
+    { pattern: /Duplicate column .+ in primary key/i, code: '42701' },
     { pattern: /cannot drop .+ because other objects depend on it|is not empty and cascade is false/i, code: '2BP01' },
     { pattern: /Table .+ (?:doesn't|does not) exist|Referenced table .+ does not exist|Unknown table:/i, code: '42P01' },
     { pattern: /Table .+ already exists|Relation .+ already exists/i, code: '42P07' },

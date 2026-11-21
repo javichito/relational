@@ -1,0 +1,819 @@
+# Composite PRIMARY KEY (col1, col2, ...) and Composite PhysicalPkScan Point/Prefix/Range Scans
+
+# ============================================================================
+# 1. TATP Schema (subscriber, access_info, special_facility, call_forwarding + idx_cf)
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS call_forwarding
+
+statement ok
+DROP TABLE IF EXISTS special_facility
+
+statement ok
+DROP TABLE IF EXISTS access_info
+
+statement ok
+DROP TABLE IF EXISTS subscriber
+
+statement ok
+CREATE TABLE subscriber (
+    s_id INTEGER NOT NULL PRIMARY KEY,
+    sub_nbr VARCHAR(15) NOT NULL UNIQUE,
+    bit_1 SMALLINT,
+    bit_2 SMALLINT,
+    msc_location INTEGER,
+    vlr_location INTEGER
+)
+
+statement ok
+CREATE TABLE access_info (
+    s_id INTEGER NOT NULL,
+    ai_type SMALLINT NOT NULL,
+    data1 SMALLINT,
+    data2 SMALLINT,
+    data3 VARCHAR(3),
+    data4 VARCHAR(5),
+    PRIMARY KEY (s_id, ai_type),
+    FOREIGN KEY (s_id) REFERENCES subscriber (s_id)
+)
+
+statement ok
+CREATE TABLE special_facility (
+    s_id INTEGER NOT NULL,
+    sf_type SMALLINT NOT NULL,
+    is_active SMALLINT NOT NULL,
+    error_cntrl SMALLINT,
+    data_a SMALLINT,
+    data_b VARCHAR(5),
+    CONSTRAINT pk_special_facility PRIMARY KEY (s_id, sf_type),
+    FOREIGN KEY (s_id) REFERENCES subscriber (s_id)
+)
+
+statement ok
+CREATE TABLE call_forwarding (
+    s_id INTEGER NOT NULL,
+    sf_type SMALLINT NOT NULL,
+    start_time SMALLINT NOT NULL,
+    end_time SMALLINT,
+    numberx VARCHAR(15),
+    PRIMARY KEY (s_id, sf_type, start_time),
+    FOREIGN KEY (s_id, sf_type) REFERENCES special_facility (s_id, sf_type)
+)
+
+statement ok
+CREATE INDEX idx_cf ON call_forwarding (s_id, sf_type, start_time)
+
+query TTTT
+SHOW CONSTRAINTS FROM access_info
+----
+access_info_pkey	access_info	PRIMARY_KEY	s_id, ai_type
+access_info_s_id_fkey	access_info	FOREIGN_KEY	s_id
+
+query TTTT
+SHOW CONSTRAINTS FROM special_facility
+----
+pk_special_facility	special_facility	PRIMARY_KEY	s_id, sf_type
+special_facility_is_active_not_null	special_facility	NOT_NULL	is_active
+special_facility_s_id_fkey	special_facility	FOREIGN_KEY	s_id
+
+query TTTT
+SHOW CONSTRAINTS FROM call_forwarding
+----
+call_forwarding_pkey	call_forwarding	PRIMARY_KEY	s_id, sf_type, start_time
+call_forwarding_s_id_sf_type_fkey	call_forwarding	FOREIGN_KEY	s_id, sf_type
+
+query TTTTT
+DESCRIBE access_info
+----
+s_id	INTEGER	YES	PRIMARY_KEY, FOREIGN_KEY	NULL
+ai_type	SMALLINT	YES	PRIMARY_KEY	NULL
+data1	SMALLINT	NO	NULL	NULL
+data2	SMALLINT	NO	NULL	NULL
+data3	VARCHAR(3)	NO	NULL	NULL
+data4	VARCHAR(5)	NO	NULL	NULL
+
+statement ok
+INSERT INTO subscriber VALUES (1, '000000000000001', 1, 0, 100, 200), (2, '000000000000002', 0, 1, 101, 201)
+
+statement ok
+INSERT INTO access_info VALUES (1, 1, 10, 20, 'AAA', '11111'), (1, 2, 11, 21, 'AAB', '22222'), (2, 1, 30, 40, 'BBB', '33333')
+
+statement ok
+INSERT INTO special_facility VALUES (1, 1, 1, 0, 5, 'SF1'), (1, 2, 0, 1, 6, 'SF2'), (2, 1, 1, 0, 7, 'SF3')
+
+statement ok
+INSERT INTO call_forwarding VALUES (1, 1, 0, 8, '555-0001'), (1, 1, 8, 16, '555-0002'), (1, 1, 16, 24, '555-0003'), (1, 2, 8, 12, '555-0004'), (2, 1, 0, 24, '555-0005')
+
+# Duplicate composite PK rejected (23505)
+statement error
+INSERT INTO access_info VALUES (1, 1, 99, 99, 'DUP', '99999')
+
+# NULL in any composite PK column rejected (23502)
+statement error
+INSERT INTO access_info VALUES (NULL, 3, 1, 2, 'X', 'Y')
+
+statement error
+INSERT INTO access_info VALUES (1, NULL, 1, 2, 'X', 'Y')
+
+# Composite FK violation rejected (23503)
+statement error
+INSERT INTO call_forwarding VALUES (1, 99, 0, 8, '555-9999')
+
+# Prefix PK scan on special_facility (WHERE s_id = 1)
+query T
+EXPLAIN SELECT sf_type, data_b FROM special_facility WHERE s_id = 1
+----
+Project (cost=0.36)
+  PkScan [special_facility (s_id, sf_type)] (cost=0.36)
+
+query IT
+SELECT sf_type, data_b FROM special_facility WHERE s_id = 1
+----
+1	SF1
+2	SF2
+
+# 3-column composite PK prefix + trailing range scan on call_forwarding (beats secondary idx_cf)
+query T
+EXPLAIN SELECT start_time, numberx FROM call_forwarding WHERE s_id = 1 AND sf_type = 1 AND start_time >= 8 AND start_time <= 16
+----
+Project (cost=0.01)
+  PkScan [call_forwarding (s_id, sf_type, start_time)] (cost=0.01)
+
+query IT
+SELECT start_time, numberx FROM call_forwarding WHERE s_id = 1 AND sf_type = 1 AND start_time >= 8 AND start_time <= 16
+----
+8	555-0002
+16	555-0003
+
+# Cleanup TATP tables in FK drop order
+statement ok
+DROP TABLE call_forwarding
+
+statement ok
+DROP TABLE special_facility
+
+statement ok
+DROP TABLE access_info
+
+statement ok
+DROP TABLE subscriber
+
+# ============================================================================
+# 2. TPC-C Schema (warehouse, item, stock, district, customer, oorder, new_order, order_line)
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS order_line
+
+statement ok
+DROP TABLE IF EXISTS new_order
+
+statement ok
+DROP TABLE IF EXISTS oorder
+
+statement ok
+DROP TABLE IF EXISTS customer
+
+statement ok
+DROP TABLE IF EXISTS district
+
+statement ok
+DROP TABLE IF EXISTS stock
+
+statement ok
+DROP TABLE IF EXISTS item
+
+statement ok
+DROP TABLE IF EXISTS warehouse
+
+statement ok
+CREATE TABLE warehouse (
+    w_id INT NOT NULL,
+    w_ytd DECIMAL(12, 2) NOT NULL,
+    w_tax DECIMAL(4, 4) NOT NULL,
+    w_name VARCHAR(10) NOT NULL,
+    w_street_1 VARCHAR(20) NOT NULL,
+    w_street_2 VARCHAR(20) NOT NULL,
+    w_city VARCHAR(20) NOT NULL,
+    w_state CHAR(2) NOT NULL,
+    w_zip CHAR(9) NOT NULL,
+    PRIMARY KEY (w_id)
+)
+
+statement ok
+CREATE TABLE item (
+    i_id INT NOT NULL,
+    i_name VARCHAR(24) NOT NULL,
+    i_price DECIMAL(5, 2) NOT NULL,
+    i_data VARCHAR(50) NOT NULL,
+    i_im_id INT NOT NULL,
+    PRIMARY KEY (i_id)
+)
+
+statement ok
+CREATE TABLE stock (
+    s_w_id INT NOT NULL,
+    s_i_id INT NOT NULL,
+    s_quantity INT NOT NULL,
+    s_ytd DECIMAL(8, 2) NOT NULL,
+    s_order_cnt INT NOT NULL,
+    s_remote_cnt INT NOT NULL,
+    s_data VARCHAR(50) NOT NULL,
+    PRIMARY KEY (s_w_id, s_i_id),
+    FOREIGN KEY (s_w_id) REFERENCES warehouse (w_id),
+    FOREIGN KEY (s_i_id) REFERENCES item (i_id)
+)
+
+statement ok
+CREATE TABLE district (
+    d_w_id INT NOT NULL,
+    d_id INT NOT NULL,
+    d_ytd DECIMAL(12, 2) NOT NULL,
+    d_tax DECIMAL(4, 4) NOT NULL,
+    d_next_o_id INT NOT NULL,
+    d_name VARCHAR(10) NOT NULL,
+    PRIMARY KEY (d_w_id, d_id),
+    FOREIGN KEY (d_w_id) REFERENCES warehouse (w_id)
+)
+
+statement ok
+CREATE TABLE customer (
+    c_w_id INT NOT NULL,
+    c_d_id INT NOT NULL,
+    c_id INT NOT NULL,
+    c_discount DECIMAL(4, 4) NOT NULL,
+    c_credit CHAR(2) NOT NULL,
+    c_last VARCHAR(16) NOT NULL,
+    c_first VARCHAR(16) NOT NULL,
+    c_balance DECIMAL(12, 2) NOT NULL,
+    c_since TIMESTAMP NOT NULL,
+    PRIMARY KEY (c_w_id, c_d_id, c_id),
+    FOREIGN KEY (c_w_id, c_d_id) REFERENCES district (d_w_id, d_id)
+)
+
+statement ok
+CREATE TABLE oorder (
+    o_w_id INT NOT NULL,
+    o_d_id INT NOT NULL,
+    o_id INT NOT NULL,
+    o_c_id INT NOT NULL,
+    o_carrier_id INT,
+    o_ol_cnt INT NOT NULL,
+    o_all_local INT NOT NULL,
+    o_entry_d TIMESTAMP NOT NULL,
+    PRIMARY KEY (o_w_id, o_d_id, o_id),
+    UNIQUE (o_w_id, o_d_id, o_c_id, o_id),
+    FOREIGN KEY (o_w_id, o_d_id, o_c_id) REFERENCES customer (c_w_id, c_d_id, c_id)
+)
+
+statement ok
+CREATE TABLE new_order (
+    no_w_id INT NOT NULL,
+    no_d_id INT NOT NULL,
+    no_o_id INT NOT NULL,
+    PRIMARY KEY (no_w_id, no_d_id, no_o_id),
+    FOREIGN KEY (no_w_id, no_d_id, no_o_id) REFERENCES oorder (o_w_id, o_d_id, o_id)
+)
+
+statement ok
+CREATE TABLE order_line (
+    ol_w_id INT NOT NULL,
+    ol_d_id INT NOT NULL,
+    ol_o_id INT NOT NULL,
+    ol_number INT NOT NULL,
+    ol_i_id INT NOT NULL,
+    ol_delivery_d TIMESTAMP,
+    ol_amount DECIMAL(6, 2) NOT NULL,
+    ol_supply_w_id INT NOT NULL,
+    ol_quantity DECIMAL(6, 2) NOT NULL,
+    ol_dist_info CHAR(24) NOT NULL,
+    PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number),
+    FOREIGN KEY (ol_w_id, ol_d_id, ol_o_id) REFERENCES oorder (o_w_id, o_d_id, o_id),
+    FOREIGN KEY (ol_supply_w_id, ol_i_id) REFERENCES stock (s_w_id, s_i_id)
+)
+
+query TTTT
+SHOW CONSTRAINTS FROM order_line
+----
+order_line_ol_amount_not_null	order_line	NOT_NULL	ol_amount
+order_line_ol_dist_info_not_null	order_line	NOT_NULL	ol_dist_info
+order_line_ol_i_id_not_null	order_line	NOT_NULL	ol_i_id
+order_line_ol_quantity_not_null	order_line	NOT_NULL	ol_quantity
+order_line_ol_supply_w_id_not_null	order_line	NOT_NULL	ol_supply_w_id
+order_line_ol_supply_w_id_ol_i_id_fkey	order_line	FOREIGN_KEY	ol_supply_w_id, ol_i_id
+order_line_ol_w_id_ol_d_id_ol_o_id_fkey	order_line	FOREIGN_KEY	ol_w_id, ol_d_id, ol_o_id
+order_line_pkey	order_line	PRIMARY_KEY	ol_w_id, ol_d_id, ol_o_id, ol_number
+
+# Seed TPC-C rows
+statement ok
+INSERT INTO warehouse VALUES (1, 300000.00, 0.0500, 'W1', 'S1', 'S2', 'NYC', 'NY', '100010000'), (2, 300000.00, 0.0600, 'W2', 'S1', 'S2', 'LA', 'CA', '900010000')
+
+statement ok
+INSERT INTO item VALUES (1, 'Item1', 10.00, 'd1', 1), (5, 'Item5', 50.00, 'd5', 5), (10, 'Item10', 99.99, 'd10', 10)
+
+statement ok
+INSERT INTO stock VALUES (1, 1, 50, 0.00, 0, 0, 'sd1'), (1, 5, 75, 0.00, 0, 0, 'sd5'), (1, 10, 20, 0.00, 0, 0, 'sd10'), (2, 5, 88, 0.00, 0, 0, 'sd25')
+
+statement ok
+INSERT INTO district VALUES (1, 1, 30000.00, 0.0500, 30, 'D11'), (1, 2, 30000.00, 0.0500, 30, 'D12'), (2, 1, 30000.00, 0.0600, 30, 'D21')
+
+statement ok
+INSERT INTO customer VALUES (1, 1, 1, 0.1000, 'GC', 'SMITH', 'ALICE', -10.00, '2026-01-01T00:00:00'), (1, 2, 1, 0.0500, 'GC', 'JONES', 'BOB', -20.00, '2026-01-01T00:00:00')
+
+statement ok
+INSERT INTO oorder VALUES (1, 2, 5, 1, NULL, 1, 1, '2026-01-02T10:00:00'), (1, 2, 10, 1, NULL, 2, 1, '2026-01-02T10:01:00'), (1, 2, 15, 1, NULL, 1, 1, '2026-01-02T10:02:00'), (1, 2, 20, 1, NULL, 1, 1, '2026-01-02T10:03:00'), (1, 1, 12, 1, NULL, 1, 1, '2026-01-02T10:04:00')
+
+statement ok
+INSERT INTO new_order VALUES (1, 2, 20), (1, 2, 10), (1, 2, 15), (1, 2, 5), (1, 1, 12)
+
+statement ok
+INSERT INTO order_line VALUES (1, 2, 5, 1, 1, NULL, 10.00, 1, 1.00, 'dist5'), (1, 2, 10, 1, 1, NULL, 10.00, 1, 1.00, 'dist10a'), (1, 2, 10, 2, 5, NULL, 50.00, 1, 1.00, 'dist10b'), (1, 2, 15, 1, 5, NULL, 50.00, 1, 2.00, 'dist15'), (1, 2, 20, 1, 10, NULL, 99.99, 1, 1.00, 'dist20'), (1, 1, 12, 1, 1, NULL, 10.00, 1, 1.00, 'dist12')
+
+# Full composite PK lookup with REVERSED WHERE predicate order -> PkScan with NO Filter
+query T
+EXPLAIN SELECT s_quantity, s_data FROM stock WHERE s_i_id = 5 AND s_w_id = 1
+----
+Project (cost=0.25)
+  PkScan [stock (s_w_id, s_i_id)] (cost=0.25)
+
+query IT
+SELECT s_quantity, s_data FROM stock WHERE s_i_id = 5 AND s_w_id = 1
+----
+75	sd5
+
+# Composite PK lookup + residual non-PK predicate -> Filter over PkScan
+query T
+EXPLAIN SELECT s_quantity FROM stock WHERE s_i_id = 5 AND s_w_id = 1 AND s_quantity > 50
+----
+Project (cost=0.25)
+  Filter (cost=0.25)
+    PkScan [stock (s_w_id, s_i_id)] (cost=0.25)
+
+query I
+SELECT s_quantity FROM stock WHERE s_i_id = 5 AND s_w_id = 1 AND s_quantity > 50
+----
+75
+
+# TPC-C Delivery pattern: sort elimination when leading PK columns are pinned by equality!
+query T
+EXPLAIN SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 1
+----
+Limit (cost=0.06)
+  Project (cost=0.06)
+    PkScan [new_order (no_w_id, no_d_id, no_o_id)] (cost=0.06)
+
+query I
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 1
+----
+5
+
+# Multi-column sort elimination after 1 leading equality column (WHERE no_w_id = 1 ORDER BY no_d_id ASC, no_o_id ASC)
+query T
+EXPLAIN SELECT no_d_id, no_o_id FROM new_order WHERE no_w_id = 1 ORDER BY no_d_id ASC, no_o_id ASC
+----
+Project (cost=0.61)
+  PkScan [new_order (no_w_id, no_d_id, no_o_id)] (cost=0.61)
+
+query II
+SELECT no_d_id, no_o_id FROM new_order WHERE no_w_id = 1 ORDER BY no_d_id ASC, no_o_id ASC
+----
+1	12
+2	5
+2	10
+2	15
+2	20
+
+# ORDER BY DESC preserves Sort above PkScan
+query T
+EXPLAIN SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 1
+----
+Limit (cost=0.06)
+  Sort (cost=0.06)
+    Project (cost=0.06)
+      PkScan [new_order (no_w_id, no_d_id, no_o_id)] (cost=0.06)
+
+query I
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 1
+----
+20
+
+# 4-column composite PK prefix + trailing range scan on order_line: ol_w_id = 1 AND ol_d_id = 2 AND ol_o_id >= 10 AND ol_o_id < 20
+query T
+EXPLAIN SELECT ol_o_id, ol_number, ol_i_id FROM order_line WHERE ol_w_id = 1 AND ol_d_id = 2 AND ol_o_id >= 10 AND ol_o_id < 20
+----
+Project (cost=0.01)
+  PkScan [order_line (ol_w_id, ol_d_id, ol_o_id, ol_number)] (cost=0.01)
+
+query III
+SELECT ol_o_id, ol_number, ol_i_id FROM order_line WHERE ol_w_id = 1 AND ol_d_id = 2 AND ol_o_id >= 10 AND ol_o_id < 20
+----
+10	1	1
+10	2	5
+15	1	5
+
+# Strict lower + inclusive upper on 3rd column of 4-col PK: ol_o_id > 10 AND ol_o_id <= 20
+query III
+SELECT ol_o_id, ol_number, ol_i_id FROM order_line WHERE ol_w_id = 1 AND ol_d_id = 2 AND ol_o_id > 10 AND ol_o_id <= 20
+----
+15	1	5
+20	1	10
+
+# Exact 3-col prefix + range on 4th (final) PK column: ol_number > 1
+query III
+SELECT ol_o_id, ol_number, ol_i_id FROM order_line WHERE ol_w_id = 1 AND ol_d_id = 2 AND ol_o_id = 10 AND ol_number > 1
+----
+10	2	5
+
+# Cleanup TPC-C tables
+statement ok
+DROP TABLE order_line
+
+statement ok
+DROP TABLE new_order
+
+statement ok
+DROP TABLE oorder
+
+statement ok
+DROP TABLE customer
+
+statement ok
+DROP TABLE district
+
+statement ok
+DROP TABLE stock
+
+statement ok
+DROP TABLE item
+
+statement ok
+DROP TABLE warehouse
+
+# ============================================================================
+# 3. Variable-Length String Composite PK Prefix Isolation & Reordered PK Columns
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS str_cpk
+
+statement ok
+CREATE TABLE str_cpk (
+    k1 VARCHAR(16) NOT NULL,
+    k2 INT NOT NULL,
+    payload TEXT,
+    PRIMARY KEY (k1, k2)
+)
+
+statement ok
+INSERT INTO str_cpk VALUES ('', 1, 'empty1'), ('a', 1, 'a1'), ('a', 2, 'a2'), ('a0', 1, 'a01'), ('ab', 1, 'ab1'), ('b', 0, 'b0')
+
+# Prefix scan on k1 = 'a' must return ONLY ('a', 1) and ('a', 2) — NOT ('a0', 1) or ('ab', 1)
+query T
+EXPLAIN SELECT k1, k2, payload FROM str_cpk WHERE k1 = 'a' ORDER BY k2 ASC
+----
+Project (cost=0.73)
+  PkScan [str_cpk (k1, k2)] (cost=0.73)
+
+query TIT
+SELECT k1, k2, payload FROM str_cpk WHERE k1 = 'a' ORDER BY k2 ASC
+----
+a	1	a1
+a	2	a2
+
+# Empty string prefix scan must return ONLY ('', 1)
+query TIT
+SELECT k1, k2, payload FROM str_cpk WHERE k1 = ''
+----
+(empty)	1	empty1
+
+# Strict lower bound k1 > 'a' includes 'a0', 'ab', 'b' and excludes 'a'
+query TIT
+SELECT k1, k2, payload FROM str_cpk WHERE k1 > 'a' ORDER BY k1 ASC, k2 ASC
+----
+a0	1	a01
+ab	1	ab1
+b	0	b0
+
+# Inclusive upper bound k1 <= 'a' includes '' and 'a' and excludes 'a0', 'ab'
+query TIT
+SELECT k1, k2, payload FROM str_cpk WHERE k1 <= 'a' ORDER BY k1 ASC, k2 ASC
+----
+(empty)	1	empty1
+a	1	a1
+a	2	a2
+
+# Composite PK with trailing string column: range on final string column
+statement ok
+DROP TABLE IF EXISTS trailing_str_cpk
+
+statement ok
+CREATE TABLE trailing_str_cpk (
+    grp INT NOT NULL,
+    code TEXT NOT NULL,
+    val INT,
+    PRIMARY KEY (grp, code)
+)
+
+statement ok
+INSERT INTO trailing_str_cpk VALUES (1, '', 0), (1, 'a', 1), (1, 'a0', 2), (1, 'ab', 3), (1, 'b', 4), (2, 'a', 99)
+
+query TI
+SELECT code, val FROM trailing_str_cpk WHERE grp = 1 AND code > 'a' AND code <= 'ab'
+----
+a0	2
+ab	3
+
+query TI
+SELECT code, val FROM trailing_str_cpk WHERE grp = 1 AND code >= 'a' AND code < 'b'
+----
+a	1
+a0	2
+ab	3
+
+# Reordered PK columns: PRIMARY KEY (b, a) when columns declared (a, b)
+statement ok
+DROP TABLE IF EXISTS reordered_cpk
+
+statement ok
+CREATE TABLE reordered_cpk (
+    a INT NOT NULL,
+    b INT NOT NULL,
+    label TEXT,
+    PRIMARY KEY (b, a)
+)
+
+statement ok
+INSERT INTO reordered_cpk VALUES (20, 1, 'b1a20'), (10, 1, 'b1a10'), (5, 2, 'b2a5')
+
+query T
+EXPLAIN SELECT a, label FROM reordered_cpk WHERE b = 1 ORDER BY a ASC
+----
+Project (cost=0.36)
+  PkScan [reordered_cpk (b, a)] (cost=0.36)
+
+query IT
+SELECT a, label FROM reordered_cpk WHERE b = 1 ORDER BY a ASC
+----
+10	b1a10
+20	b1a20
+
+statement ok
+DROP TABLE str_cpk
+
+statement ok
+DROP TABLE trailing_str_cpk
+
+statement ok
+DROP TABLE reordered_cpk
+
+# ============================================================================
+# 4. Composite PK UPDATE (Modify 1 of 2 PK Cols, Conflict, Swap, Secondary Index)
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS cpk_upd
+
+statement ok
+CREATE TABLE cpk_upd (
+    k1 INT NOT NULL,
+    k2 INT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (k1, k2)
+)
+
+statement ok
+CREATE INDEX idx_cpk_upd_tag ON cpk_upd (tag)
+
+statement ok
+INSERT INTO cpk_upd VALUES (1, 10, 'alpha'), (1, 20, 'beta'), (2, 10, 'gamma')
+
+# Update 1 of 2 composite PK columns
+statement ok
+UPDATE cpk_upd SET k2 = 15 WHERE k1 = 1 AND k2 = 10
+
+query IIT
+SELECT k1, k2, tag FROM cpk_upd WHERE k1 = 1 ORDER BY k2 ASC
+----
+1	15	alpha
+1	20	beta
+
+# Secondary index lookup reflects the moved composite PK cleanly
+query IIT
+SELECT k1, k2, tag FROM cpk_upd WHERE tag = 'alpha'
+----
+1	15	alpha
+
+# Updating 1 PK column to collide with existing composite PK fails (23505)
+statement error
+UPDATE cpk_upd SET k2 = 20 WHERE k1 = 1 AND k2 = 15
+
+# Updating 1 PK column to NULL fails (23502)
+statement error
+UPDATE cpk_upd SET k2 = NULL WHERE k1 = 1 AND k2 = 15
+
+# Simultaneous in-statement composite PK swap succeeds cleanly
+statement ok
+UPDATE cpk_upd SET k2 = 35 - k2 WHERE k1 = 1
+
+query IIT
+SELECT k1, k2, tag FROM cpk_upd WHERE k1 = 1 ORDER BY k2 ASC
+----
+1	15	beta
+1	20	alpha
+
+statement ok
+DROP TABLE cpk_upd
+
+# ============================================================================
+# 5. Composite FOREIGN KEY Actions: Permuted Order, Omitted refCols, ON DELETE/UPDATE CASCADE
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS cfk_grandchild
+
+statement ok
+DROP TABLE IF EXISTS cfk_child
+
+statement ok
+DROP TABLE IF EXISTS cfk_parent
+
+statement ok
+CREATE TABLE cfk_parent (
+    p1 INT NOT NULL,
+    p2 INT NOT NULL,
+    title TEXT,
+    PRIMARY KEY (p1, p2)
+)
+
+# Child references composite PK with ON DELETE CASCADE ON UPDATE CASCADE (omitted refColumns defaults to parent PK)
+statement ok
+CREATE TABLE cfk_child (
+    c1 INT NOT NULL,
+    c2 INT NOT NULL,
+    seq INT NOT NULL,
+    note TEXT,
+    PRIMARY KEY (c1, c2, seq),
+    FOREIGN KEY (c1, c2) REFERENCES cfk_parent ON DELETE CASCADE ON UPDATE CASCADE
+)
+
+# Grandchild references cfk_parent with permuted column order (p2, p1)
+statement ok
+CREATE TABLE cfk_grandchild (
+    gid INT PRIMARY KEY,
+    gp2 INT,
+    gp1 INT,
+    FOREIGN KEY (gp2, gp1) REFERENCES cfk_parent (p2, p1) ON DELETE SET NULL ON UPDATE CASCADE
+)
+
+statement ok
+INSERT INTO cfk_parent VALUES (1, 100, 'P1'), (2, 200, 'P2')
+
+statement ok
+INSERT INTO cfk_child VALUES (1, 100, 1, 'C1a'), (1, 100, 2, 'C1b'), (2, 200, 1, 'C2a')
+
+statement ok
+INSERT INTO cfk_grandchild VALUES (10, 100, 1), (20, 200, 2)
+
+# Permuted FK rejects non-existent reversed pair (p1=100, p2=1 does not exist)
+statement error
+INSERT INTO cfk_grandchild VALUES (30, 1, 100)
+
+# MATCH SIMPLE: partial NULL in composite FK is allowed
+statement ok
+INSERT INTO cfk_grandchild VALUES (30, 100, NULL)
+
+# ON UPDATE CASCADE updates composite PK in cfk_child AND permuted FK in cfk_grandchild
+statement ok
+UPDATE cfk_parent SET p2 = 150 WHERE p1 = 1 AND p2 = 100
+
+query IIIT
+SELECT c1, c2, seq, note FROM cfk_child WHERE c1 = 1 ORDER BY c2 ASC, seq ASC
+----
+1	150	1	C1a
+1	150	2	C1b
+
+query III
+SELECT gid, gp2, gp1 FROM cfk_grandchild ORDER BY gid ASC
+----
+10	150	1
+20	200	2
+30	100	NULL
+
+# ON DELETE CASCADE deletes child rows via composite PK prefix scan; ON DELETE SET NULL nulls grandchild FK
+statement ok
+DELETE FROM cfk_parent WHERE p1 = 1 AND p2 = 150
+
+query IIIT
+SELECT c1, c2, seq, note FROM cfk_child ORDER BY c1 ASC, c2 ASC, seq ASC
+----
+2	200	1	C2a
+
+query III
+SELECT gid, gp2, gp1 FROM cfk_grandchild ORDER BY gid ASC
+----
+10	NULL	NULL
+20	200	2
+30	100	NULL
+
+statement ok
+DROP TABLE cfk_grandchild
+
+statement ok
+DROP TABLE cfk_child
+
+statement ok
+DROP TABLE cfk_parent
+
+# ============================================================================
+# 6. MVCC Read-Your-Own-Writes (INSERT / UPDATE / DELETE / SELECT) on Composite PK
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS cpk_mvcc
+
+statement ok
+CREATE TABLE cpk_mvcc (
+    tenant INT NOT NULL,
+    item_id INT NOT NULL,
+    qty INT NOT NULL,
+    PRIMARY KEY (tenant, item_id)
+)
+
+statement ok
+INSERT INTO cpk_mvcc VALUES (1, 10, 100), (1, 20, 200), (1, 30, 300), (2, 10, 999)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO cpk_mvcc VALUES (1, 15, 150)
+
+statement ok
+UPDATE cpk_mvcc SET qty = 222 WHERE tenant = 1 AND item_id = 20
+
+statement ok
+DELETE FROM cpk_mvcc WHERE tenant = 1 AND item_id = 30
+
+# Exact point lookups see RYOW insert, update, delete
+query I
+SELECT qty FROM cpk_mvcc WHERE tenant = 1 AND item_id = 15
+----
+150
+
+query I
+SELECT qty FROM cpk_mvcc WHERE tenant = 1 AND item_id = 20
+----
+222
+
+query I
+SELECT qty FROM cpk_mvcc WHERE tenant = 1 AND item_id = 30
+----
+
+# Prefix scan merges LSM + overlay in strict composite PK order
+query III
+SELECT tenant, item_id, qty FROM cpk_mvcc WHERE tenant = 1 ORDER BY item_id ASC
+----
+1	10	100
+1	15	150
+1	20	222
+
+statement ok
+ROLLBACK
+
+# After ROLLBACK, original committed state is intact
+query III
+SELECT tenant, item_id, qty FROM cpk_mvcc WHERE tenant = 1 ORDER BY item_id ASC
+----
+1	10	100
+1	20	200
+1	30	300
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE cpk_mvcc SET item_id = 25, qty = 250 WHERE tenant = 1 AND item_id = 20
+
+statement ok
+COMMIT
+
+query III
+SELECT tenant, item_id, qty FROM cpk_mvcc WHERE tenant = 1 ORDER BY item_id ASC
+----
+1	10	100
+1	25	250
+1	30	300
+
+# Invalid composite PK DDL cases
+statement error
+CREATE TABLE bad_cpk_dup (a INT, b INT, PRIMARY KEY (a, a))
+
+statement error
+CREATE TABLE bad_cpk_missing (a INT, b INT, PRIMARY KEY (a, nope))
+
+statement error
+CREATE TABLE bad_cpk_multi (a INT PRIMARY KEY, b INT, PRIMARY KEY (a, b))
+
+statement ok
+DROP TABLE cpk_mvcc

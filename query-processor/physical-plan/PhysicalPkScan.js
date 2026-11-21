@@ -1,7 +1,10 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { coerceLimitOffsetValue, resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
 import {
-    encodePrimaryKey,
+    COMPOSITE_PK_SEP,
+    COMPOSITE_PK_SEP_NEXT,
+    encodeCompositePrimaryKey,
+    encodeCompositePrimaryKeyPrefix,
     fromStorageRow,
     isDecimal,
     validateAndCastValue
@@ -143,24 +146,33 @@ function coercePkBound(rawVal, pkColDef, boundKind, inclusive = true) {
 }
 
 /**
- * Physical operator for O(1) primary key point lookups (`WHERE pk = val`)
- * and ordered primary key range scans (`WHERE pk >= lo AND pk < hi`) directly
- * against the primary LSM-tree without requiring a secondary index.
+ * Physical operator for O(1) single/composite primary key point lookups
+ * (`WHERE pk1 = v1 AND pk2 = v2`) and ordered primary key prefix/range scans
+ * (`WHERE pk1 = v1 AND pk2 >= lo AND pk2 < hi`) directly against the primary LSM-tree
+ * without requiring a secondary index.
  */
 export class PhysicalPkScan extends PhysicalNode {
     /**
      * @param {string} tableName - Target table name
      * @param {string|null} alias - Optional table alias
      * @param {Object} tableDescriptor - Catalog table descriptor
-     * @param {Object} pkColDef - Primary key column descriptor (`{ name, dataType, ... }`)
-     * @param {{ exactMatch: boolean, value?: *, startValue?: *, endValue?: *, startInclusive?: boolean, endInclusive?: boolean }} scanBounds
+     * @param {Object|Array<Object>} pkColDefs - Ordered primary key column descriptor(s)
+     * @param {Object} scanBounds - Exact or prefix/range bound specification
+     * @param {boolean} scanBounds.exactMatch - True only when all PK columns have equality bounds
+     * @param {Array<*>|null} [scanBounds.values] - Full equality values for exactMatch
+     * @param {Array<*>} [scanBounds.startValues] - Leading lower-bound values (length 0..N)
+     * @param {Array<*>} [scanBounds.endValues] - Leading upper-bound values (length 0..N)
+     * @param {number} [scanBounds.eqCount] - Number of leading equality-bound columns (0..N)
+     * @param {boolean} [scanBounds.startInclusive=true] - Inclusivity of trailing lower bound
+     * @param {boolean} [scanBounds.endInclusive=true] - Inclusivity of trailing upper bound
      */
-    constructor(tableName, alias, tableDescriptor, pkColDef, scanBounds) {
+    constructor(tableName, alias, tableDescriptor, pkColDefs, scanBounds) {
         super('PhysicalPkScan', []);
         this.tableName = tableName;
         this.alias = alias;
         this.tableDescriptor = tableDescriptor;
-        this.pkColDef = pkColDef;
+        this.pkColDefs = Array.isArray(pkColDefs) ? pkColDefs : [pkColDefs];
+        this.pkColDef = this.pkColDefs[0] ?? null;
         this.scanBounds = scanBounds;
     }
 
@@ -172,11 +184,12 @@ export class PhysicalPkScan extends PhysicalNode {
         const display = this.alias && this.alias !== this.tableName
             ? `${this.tableName} AS ${this.alias}`
             : this.tableName;
-        return `PkScan [${display} (${this.pkColDef.name})]`;
+        const cols = this.pkColDefs.map(c => c.name).join(', ');
+        return `PkScan [${display} (${cols})]`;
     }
 
     /**
-     * Execute point lookup or ordered key-range scan over the primary LSM-tree.
+     * Execute point lookup or ordered key-prefix / key-range scan over the primary LSM-tree.
      * @param {Object} ctx - Execution context
      * @yields {Array} Storage row hydrated with `_meta: { key, txId }`
      */
@@ -207,31 +220,47 @@ export class PhysicalPkScan extends PhysicalNode {
         }
 
         const schemaName = this.tableDescriptor?.schema ?? 'public';
-        const pkDataType = this.pkColDef.dataType;
+        const totalPkCols = this.pkColDefs.length;
         const readTs = ctx.readTs ?? Infinity;
         const tx = ctx.session?.transaction || null;
         const writeOverlay = tx?.writeOverlay;
         const ssiManager = ctx.ssiManager || ctx.txManager?.ssiManager || tx?.ssiManager || null;
         const ssiTxId = (tx && tx.isolationLevel === 'serializable' && ssiManager) ? tx.txId : null;
 
-        // Mode A: O(1) Exact Primary Key Point Lookup
+        // Mode A: O(1) Full Primary Key Point Lookup (single or composite)
         if (this.scanBounds.exactMatch) {
-            const rawBound = this.scanBounds.value !== undefined
-                ? this.scanBounds.value
-                : this.scanBounds.startValue;
-            const resolvedVal = resolveBound(rawBound, ctx.params);
-            if (resolvedVal === null) {
+            let rawValues;
+            if (Array.isArray(this.scanBounds.values)) {
+                rawValues = this.scanBounds.values;
+            } else if (Array.isArray(this.scanBounds.startValues)) {
+                rawValues = this.scanBounds.startValues;
+            } else {
+                const single = this.scanBounds.value !== undefined
+                    ? this.scanBounds.value
+                    : this.scanBounds.startValue;
+                rawValues = [single];
+            }
+
+            if (rawValues.length !== totalPkCols) {
                 return;
             }
 
-            const coerced = coercePkBound(resolvedVal, this.pkColDef, 'EQ', true);
-            if (coerced.impossible) {
-                return;
+            const coercedValues = [];
+            for (let i = 0; i < totalPkCols; i++) {
+                const resolvedVal = resolveBound(rawValues[i], ctx.params);
+                if (resolvedVal === null) {
+                    return;
+                }
+                const coerced = coercePkBound(resolvedVal, this.pkColDefs[i], 'EQ', true);
+                if (coerced.impossible) {
+                    return;
+                }
+                coercedValues.push(coerced.value);
             }
 
             let encodedPk;
             try {
-                encodedPk = encodePrimaryKey(coerced.value, pkDataType);
+                encodedPk = encodeCompositePrimaryKey(coercedValues, this.pkColDefs);
             } catch {
                 return;
             }
@@ -265,65 +294,105 @@ export class PhysicalPkScan extends PhysicalNode {
             return;
         }
 
-        // Mode B: Ordered Primary Key Range Scan
-        const hasStart = this.scanBounds.startValue !== null && this.scanBounds.startValue !== undefined;
-        const hasEnd = this.scanBounds.endValue !== null && this.scanBounds.endValue !== undefined;
+        // Mode B: Ordered Primary Key Prefix / Range Scan
+        const rawStartValues = Array.isArray(this.scanBounds.startValues)
+            ? this.scanBounds.startValues
+            : (this.scanBounds.startValue !== null && this.scanBounds.startValue !== undefined
+                ? [this.scanBounds.startValue]
+                : []);
+        const rawEndValues = Array.isArray(this.scanBounds.endValues)
+            ? this.scanBounds.endValues
+            : (this.scanBounds.endValue !== null && this.scanBounds.endValue !== undefined
+                ? [this.scanBounds.endValue]
+                : []);
+        const eqCount = this.scanBounds.eqCount ?? 0;
 
-        const resolvedStart = hasStart ? resolveBound(this.scanBounds.startValue, ctx.params) : null;
-        if (hasStart && resolvedStart === null) {
-            return;
+        const coercedStartValues = [];
+        let effectiveStartInclusive = true;
+        for (let i = 0; i < rawStartValues.length; i++) {
+            const resolvedVal = resolveBound(rawStartValues[i], ctx.params);
+            if (resolvedVal === null) {
+                return;
+            }
+            const isPrefixEq = i < eqCount;
+            const coerced = coercePkBound(
+                resolvedVal,
+                this.pkColDefs[i],
+                isPrefixEq ? 'EQ' : 'LOWER',
+                isPrefixEq ? true : (this.scanBounds.startInclusive !== false)
+            );
+            if (coerced.impossible) {
+                return;
+            }
+            coercedStartValues.push(coerced.value);
+            if (!isPrefixEq) {
+                effectiveStartInclusive = coerced.inclusive;
+            }
         }
-        const resolvedEnd = hasEnd ? resolveBound(this.scanBounds.endValue, ctx.params) : null;
-        if (hasEnd && resolvedEnd === null) {
-            return;
+
+        const coercedEndValues = [];
+        let effectiveEndInclusive = true;
+        for (let i = 0; i < rawEndValues.length; i++) {
+            const resolvedVal = resolveBound(rawEndValues[i], ctx.params);
+            if (resolvedVal === null) {
+                return;
+            }
+            const isPrefixEq = i < eqCount;
+            const coerced = coercePkBound(
+                resolvedVal,
+                this.pkColDefs[i],
+                isPrefixEq ? 'EQ' : 'UPPER',
+                isPrefixEq ? true : (this.scanBounds.endInclusive !== false)
+            );
+            if (coerced.impossible) {
+                return;
+            }
+            coercedEndValues.push(coerced.value);
+            if (!isPrefixEq) {
+                effectiveEndInclusive = coerced.inclusive;
+            }
         }
+
+        // After k < totalPkCols encoded components sits '-' (inclusive lower / strict upper) and stepping
+        // to '.' (strict lower / inclusive upper) excludes all longer string prefixes and trailing components.
+        // After k === totalPkCols components, MVCC versions sit at '\x00<invTs>', bounded above by '\x01'.
+        const sepFor = (count) => (count < totalPkCols ? COMPOSITE_PK_SEP : '');
+        const sepNextFor = (count) => (count < totalPkCols ? COMPOSITE_PK_SEP_NEXT : MVCC_RANGE_END_SUFFIX);
 
         const { startKey: tableStartKey, endKey: tableEndKey } = buildRowScanRange(this.tableName, schemaName);
         let startKey = tableStartKey;
         let endKey = tableEndKey;
 
-        if (hasStart) {
-            const coercedStart = coercePkBound(
-                resolvedStart,
-                this.pkColDef,
-                'LOWER',
-                this.scanBounds.startInclusive !== false
-            );
-            if (coercedStart.impossible) {
-                return;
+        try {
+            if (coercedStartValues.length > 0) {
+                const startEncoded = encodeCompositePrimaryKeyPrefix(
+                    coercedStartValues,
+                    this.pkColDefs,
+                    totalPkCols
+                );
+                const startSuffix = effectiveStartInclusive
+                    ? sepFor(coercedStartValues.length)
+                    : sepNextFor(coercedStartValues.length);
+                startKey = buildRowKey(this.tableName, `${startEncoded}${startSuffix}`, schemaName);
             }
-            const startRowKey = buildRowKey(
-                this.tableName,
-                encodePrimaryKey(coercedStart.value, pkDataType),
-                schemaName
-            );
-            startKey = coercedStart.inclusive
-                ? startRowKey
-                : `${startRowKey}${MVCC_RANGE_END_SUFFIX}`;
+
+            if (coercedEndValues.length > 0) {
+                const endEncoded = encodeCompositePrimaryKeyPrefix(
+                    coercedEndValues,
+                    this.pkColDefs,
+                    totalPkCols
+                );
+                const endSuffix = effectiveEndInclusive
+                    ? sepNextFor(coercedEndValues.length)
+                    : sepFor(coercedEndValues.length);
+                endKey = buildRowKey(this.tableName, `${endEncoded}${endSuffix}`, schemaName);
+            }
+        } catch {
+            return;
         }
 
-        if (hasEnd) {
-            const coercedEnd = coercePkBound(
-                resolvedEnd,
-                this.pkColDef,
-                'UPPER',
-                this.scanBounds.endInclusive !== false
-            );
-            if (coercedEnd.impossible) {
-                return;
-            }
-            const endRowKey = buildRowKey(
-                this.tableName,
-                encodePrimaryKey(coercedEnd.value, pkDataType),
-                schemaName
-            );
-            endKey = coercedEnd.inclusive
-                ? `${endRowKey}${MVCC_RANGE_END_SUFFIX}`
-                : endRowKey;
-        }
-
-        if (ssiTxId !== null) {
-            ssiManager.recordTableScan(ssiTxId, `${schemaName}.${this.tableName}`);
+        if (ssiTxId !== null && startKey < endKey) {
+            ssiManager.recordIndexRange(ssiTxId, `pk:${schemaName}.${this.tableName}`, startKey, endKey);
         }
 
         if (startKey >= endKey) {
