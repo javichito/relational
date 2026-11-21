@@ -13,9 +13,10 @@ export class SchemaDescriptor {
      * @param {number|null} [oid=null] - Persistent object identifier
      * @param {boolean} [isVirtual=false] - Whether this is a built-in virtual system schema
      */
-    constructor(name, tables = new Map(), oid = null, isVirtual = false) {
+    constructor(name, tables = new Map(), oid = null, isVirtual = false, views = new Map()) {
         this.name = name;
         this.tables = tables;
+        this.views = views;
         this.oid = oid;
         this.isVirtual = isVirtual;
     }

@@ -229,20 +229,34 @@ export class PhysicalDelete extends PhysicalNode {
                     tx.writeOverlay = stagedOverlay;
                 } catch (err) {
                     if (ctx.session?.transaction) {
-                        if (tx.snapshot && tx.txManager) {
-                            tx.txManager.releaseSnapshot(tx.snapshot);
-                            tx.snapshot = null;
-                        }
-                        if (tx.lockManager) {
-                            tx.lockManager.releaseAll(tx.txId);
-                        }
-                        if (!tx.committed && tx.ssiRegistered && tx.ssiManager) {
-                            tx.ssiManager.abortTransaction(tx.txId);
-                            tx.ssiRegistered = false;
-                        }
-                        if (ctx.session.trackFailedTransaction) {
+                        const hasSavepoints = Array.isArray(tx.savepoints) && tx.savepoints.length > 0;
+                        if (ctx.session.trackFailedTransaction || hasSavepoints) {
+                            if (!hasSavepoints) {
+                                if (tx.snapshot && tx.txManager) {
+                                    tx.txManager.releaseSnapshot(tx.snapshot);
+                                    tx.snapshot = null;
+                                }
+                                if (tx.lockManager) {
+                                    tx.lockManager.releaseAll(tx.txId);
+                                }
+                                if (!tx.committed && tx.ssiRegistered && tx.ssiManager) {
+                                    tx.ssiManager.abortTransaction(tx.txId);
+                                    tx.ssiRegistered = false;
+                                }
+                            }
                             tx.failed = true;
                         } else {
+                            if (tx.snapshot && tx.txManager) {
+                                tx.txManager.releaseSnapshot(tx.snapshot);
+                                tx.snapshot = null;
+                            }
+                            if (tx.lockManager) {
+                                tx.lockManager.releaseAll(tx.txId);
+                            }
+                            if (!tx.committed && tx.ssiRegistered && tx.ssiManager) {
+                                tx.ssiManager.abortTransaction(tx.txId);
+                                tx.ssiRegistered = false;
+                            }
                             if (tx.preTxGucs) {
                                 const gucs = GucRegistry.ensureSession(ctx.session);
                                 gucs.restore(tx.preTxGucs);

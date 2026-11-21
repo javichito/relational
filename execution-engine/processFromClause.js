@@ -16,6 +16,17 @@ const processFromClause = async (node, tables, lsm, indexAccess = null, readTs =
     const fromNode = node.from || node;
     const type = fromNode.type;
 
+    if (type === 'BoundDerivedTable') {
+        const tableDesc = fromNode.tableDescriptor;
+        const schemaName = tableDesc?.schema ?? '__derived__';
+        const tableName = fromNode.alias;
+        const tableAlias = fromNode.alias;
+        return {
+            columns: tableDesc.columns.map((c, idx) => ({ ...c, schemaName, tableName, tableAlias, relativeIndex: idx })),
+            iterator: (async function* () {})()
+        };
+    }
+
     if (type === 'TABLE_REFERENCE' || type === 'BoundTable') {
         const tableName = fromNode.tableName || fromNode.table;
         const tableAlias = fromNode.alias;

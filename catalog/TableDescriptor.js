@@ -46,6 +46,12 @@ export class TableDescriptor {
                 onUpdate: fk.onUpdate ?? 'NO ACTION'
             }))
             : [];
+        this.checkConstraints = Array.isArray(options.checkConstraints)
+            ? options.checkConstraints.map(cc => ({
+                name: cc.name,
+                expression: cc.expression
+            }))
+            : [];
         this.indexes = new Map();
     }
 
@@ -111,7 +117,8 @@ export class TableDescriptor {
             schema: this.schema,
             oid: this.oid,
             ...(this.primaryKeyConstraintName && { primaryKeyConstraintName: this.primaryKeyConstraintName }),
-            ...(this.foreignKeys.length > 0 && { foreignKeys: this.foreignKeys })
+            ...(this.foreignKeys.length > 0 && { foreignKeys: this.foreignKeys }),
+            ...(this.checkConstraints.length > 0 && { checkConstraints: this.checkConstraints })
         };
     }
 
@@ -136,7 +143,8 @@ export class TableDescriptor {
             {
                 primaryKeyColumns,
                 primaryKeyConstraintName: json.primaryKeyConstraintName ?? null,
-                foreignKeys: json.foreignKeys ?? []
+                foreignKeys: json.foreignKeys ?? [],
+                checkConstraints: json.checkConstraints ?? []
             }
         );
     }

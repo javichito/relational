@@ -1,0 +1,505 @@
+# ==============================================================================
+# Milestone 3 PR A: !=, Quoted/Keyword Identifiers, Derived Tables, Views,
+#                   CHECK Constraints, and Savepoints
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. != operator
+# ------------------------------------------------------------------------------
+
+query B
+SELECT 1 != 2;
+----
+true
+
+query B
+SELECT 5 != 5;
+----
+false
+
+query B
+SELECT 'abc' != 'def';
+----
+true
+
+query B
+SELECT 1 != NULL;
+----
+NULL
+
+statement ok
+CREATE TABLE neq_t (id INTEGER PRIMARY KEY, label TEXT);
+
+statement ok
+INSERT INTO neq_t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+query IT rowsort
+SELECT id, label FROM neq_t WHERE id != 2 AND label != 'c';
+----
+1 a
+
+# ------------------------------------------------------------------------------
+# 2. Double-quoted identifiers and unreserved keyword identifiers
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE "QuotedTbl" ("Id" INTEGER PRIMARY KEY, "key" TEXT, "text" INTEGER, "check" BOOLEAN);
+
+statement ok
+INSERT INTO "QuotedTbl" ("Id", "key", "text", "check") VALUES (1, 'k1', 10, true), (2, 'k2', 20, false);
+
+query ITIB rowsort
+SELECT "Id", "key", "text", "check" FROM "QuotedTbl" ORDER BY "Id";
+----
+1 k1 10 true
+2 k2 20 false
+
+query II
+SELECT q."Id", q."text" FROM "QuotedTbl" AS q WHERE q."key" != 'k1';
+----
+2 20
+
+# Unreserved keywords as unquoted column/table/alias names
+statement ok
+CREATE TABLE action (id INTEGER PRIMARY KEY, key TEXT, text TEXT, view INTEGER, value INTEGER);
+
+statement ok
+INSERT INTO action (id, key, text, view, value) VALUES (1, 'alpha', 'hello', 7, 42);
+
+query ITTII
+SELECT action.id, action.key, action.text, action.view, action.value FROM action;
+----
+1 alpha hello 7 42
+
+query I
+SELECT value AS "My_Value" FROM action;
+----
+42
+
+query I
+SELECT value v FROM action;
+----
+42
+
+# Escaped double quote inside quoted identifier
+statement ok
+CREATE TABLE "a""b" ("c""d" INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO "a""b" ("c""d") VALUES (99);
+
+query I
+SELECT "c""d" FROM "a""b";
+----
+99
+
+statement error
+SELECT "" FROM action;
+
+statement error
+SELECT "unterminated FROM action;
+
+# ------------------------------------------------------------------------------
+# 3. Derived tables in FROM
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE emp (id INTEGER PRIMARY KEY, dept TEXT, salary INTEGER);
+
+statement ok
+INSERT INTO emp VALUES (1, 'eng', 100), (2, 'eng', 150), (3, 'sales', 80), (4, 'sales', 120);
+
+query TI rowsort
+SELECT d.dept, d.avg_sal
+FROM (SELECT dept, AVG(salary) AS avg_sal FROM emp GROUP BY dept) AS d
+WHERE d.avg_sal > 100;
+----
+eng 125
+
+# Derived table without AS keyword and with positional column aliases
+query TI rowsort
+SELECT sub.department, sub.total_pay
+FROM (SELECT dept, SUM(salary) FROM emp GROUP BY dept) sub (department, total_pay)
+ORDER BY sub.total_pay DESC;
+----
+eng 250
+sales 200
+
+# Join between base table and derived table
+query ITI rowsort
+SELECT e.id, e.dept, s.max_sal
+FROM emp e
+JOIN (SELECT dept, MAX(salary) AS max_sal FROM emp GROUP BY dept) AS s
+  ON e.dept = s.dept AND e.salary = s.max_sal;
+----
+2 eng 150
+4 sales 120
+
+# Derived table with UNION
+query I rowsort
+SELECT u.n FROM (SELECT 10 AS n UNION SELECT 20 AS n UNION SELECT 30 AS n) AS u WHERE u.n != 20;
+----
+10
+30
+
+# Nested derived tables
+query I
+SELECT outer_sub.x
+FROM (SELECT inner_sub.v + 1 AS x FROM (SELECT salary AS v FROM emp WHERE id = 1) AS inner_sub) AS outer_sub;
+----
+101
+
+# Missing alias on derived table is a syntax error
+statement error
+SELECT * FROM (SELECT 1);
+
+# ------------------------------------------------------------------------------
+# 4. Views (CREATE [OR REPLACE] VIEW, DROP VIEW, Catalog introspection)
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE VIEW high_earners AS SELECT id, dept, salary FROM emp WHERE salary >= 120;
+
+query ITI rowsort
+SELECT id, dept, salary FROM high_earners ORDER BY id;
+----
+2 eng 150
+4 sales 120
+
+# View with explicit column aliases
+statement ok
+CREATE VIEW dept_totals (department, headcount, payroll) AS
+SELECT dept, COUNT(*), SUM(salary) FROM emp GROUP BY dept;
+
+query TII rowsort
+SELECT department, headcount, payroll FROM dept_totals ORDER BY department;
+----
+eng 2 250
+sales 2 200
+
+# View over another view + join with base table
+statement ok
+CREATE VIEW eng_high AS SELECT id, salary FROM high_earners WHERE dept = 'eng';
+
+query II
+SELECT e.id, eh.salary FROM emp e JOIN eng_high eh ON e.id = eh.id;
+----
+2 150
+
+# CREATE VIEW IF NOT EXISTS
+statement ok
+CREATE VIEW IF NOT EXISTS eng_high AS SELECT 1 AS x;
+
+# CREATE OR REPLACE VIEW updates the view definition
+statement ok
+CREATE OR REPLACE VIEW eng_high AS SELECT id, salary FROM emp WHERE dept = 'eng';
+
+query II rowsort
+SELECT id, salary FROM eng_high ORDER BY id;
+----
+1 100
+2 150
+
+# Duplicate view without OR REPLACE fails
+statement error
+CREATE VIEW eng_high AS SELECT 1 AS x;
+
+# Catalog introspection: pg_class (relkind = 'v') and information_schema.tables
+query TT
+SELECT relname, relkind FROM pg_catalog.pg_class WHERE relname = 'high_earners';
+----
+high_earners v
+
+query TT
+SELECT table_name, table_type FROM information_schema.tables WHERE table_name = 'high_earners';
+----
+high_earners VIEW
+
+query TT rowsort
+SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'dept_totals';
+----
+department NO
+headcount NO
+payroll NO
+
+# DML on a view is rejected
+statement error
+INSERT INTO high_earners VALUES (99, 'eng', 200);
+
+statement error
+UPDATE high_earners SET salary = 0;
+
+statement error
+DELETE FROM high_earners;
+
+# Schema-qualified views
+statement ok
+CREATE SCHEMA vschema;
+
+statement ok
+CREATE VIEW vschema.v1 AS SELECT id FROM emp WHERE id = 1;
+
+query I
+SELECT id FROM vschema.v1;
+----
+1
+
+statement ok
+DROP VIEW vschema.v1;
+
+statement ok
+DROP VIEW IF EXISTS vschema.v1;
+
+# DROP VIEW on a non-existent view or on a table fails
+statement error
+DROP VIEW no_such_view;
+
+statement error
+DROP VIEW emp;
+
+statement ok
+DROP VIEW eng_high;
+
+statement ok
+DROP VIEW dept_totals;
+
+statement ok
+DROP VIEW high_earners;
+
+statement ok
+DROP SCHEMA vschema;
+
+# ------------------------------------------------------------------------------
+# 5. CHECK constraints (column-level & table-level)
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE products (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    price INTEGER CHECK (price > 0),
+    discount INTEGER DEFAULT 0 CONSTRAINT chk_discount CHECK (discount >= 0),
+    min_qty INTEGER,
+    max_qty INTEGER,
+    CONSTRAINT chk_qty_range CHECK (min_qty <= max_qty),
+    CHECK (discount < price)
+);
+
+# Valid inserts (including NULLs which satisfy CHECK per SQL 3VL)
+statement ok
+INSERT INTO products (id, name, price, discount, min_qty, max_qty) VALUES (1, 'Widget', 100, 10, 1, 10);
+
+statement ok
+INSERT INTO products (id, name, price, discount, min_qty, max_qty) VALUES (2, 'Nullable', NULL, 0, NULL, 5);
+
+# Violating column-level CHECK (price > 0)
+statement error
+INSERT INTO products (id, name, price, discount, min_qty, max_qty) VALUES (3, 'Free', 0, 0, 1, 2);
+
+# Violating named column-level CHECK (discount >= 0)
+statement error
+INSERT INTO products (id, name, price, discount, min_qty, max_qty) VALUES (4, 'NegDisc', 50, -5, 1, 2);
+
+# Violating table-level CHECK (min_qty <= max_qty)
+statement error
+INSERT INTO products (id, name, price, discount, min_qty, max_qty) VALUES (5, 'BadRange', 50, 5, 10, 2);
+
+# Violating unnamed table-level CHECK (discount < price)
+statement error
+INSERT INTO products (id, name, price, discount, min_qty, max_qty) VALUES (6, 'TooCheap', 10, 10, 1, 2);
+
+# Valid UPDATE
+statement ok
+UPDATE products SET price = 200, discount = 25 WHERE id = 1;
+
+# Violating CHECK on UPDATE
+statement error
+UPDATE products SET price = -1 WHERE id = 1;
+
+statement error
+UPDATE products SET discount = 250 WHERE id = 1;
+
+query IIII
+SELECT id, price, discount, min_qty FROM products WHERE id = 1;
+----
+1 200 25 1
+
+# Invalid CHECK expressions rejected at CREATE TABLE time
+statement error
+CREATE TABLE bad_chk_col (a INTEGER CHECK (nonexistent > 0));
+
+statement error
+CREATE TABLE bad_chk_agg (a INTEGER CHECK (COUNT(a) > 0));
+
+statement error
+CREATE TABLE bad_chk_sub (a INTEGER CHECK (a IN (SELECT id FROM emp)));
+
+statement error
+CREATE TABLE bad_chk_type (a INTEGER CHECK (a + 1));
+
+# ------------------------------------------------------------------------------
+# 6. SAVEPOINT, ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE sp_log (id INTEGER PRIMARY KEY, val TEXT);
+
+# Outside a transaction: all three fail
+statement error
+SAVEPOINT s_outside;
+
+statement error
+ROLLBACK TO SAVEPOINT s_outside;
+
+statement error
+RELEASE SAVEPOINT s_outside;
+
+# Basic savepoint rollback and commit
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO sp_log VALUES (1, 'before_sp1');
+
+statement ok
+SAVEPOINT sp1;
+
+statement ok
+INSERT INTO sp_log VALUES (2, 'after_sp1');
+
+statement ok
+ROLLBACK TO SAVEPOINT sp1;
+
+statement ok
+INSERT INTO sp_log VALUES (3, 'after_rollback_sp1');
+
+statement ok
+COMMIT;
+
+query IT rowsort
+SELECT id, val FROM sp_log ORDER BY id;
+----
+1 before_sp1
+3 after_rollback_sp1
+
+# Nested savepoints, repeatable rollback to same savepoint, and RELEASE
+statement ok
+BEGIN;
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+INSERT INTO sp_log VALUES (10, 'in_s1');
+
+statement ok
+SAVEPOINT s2;
+
+statement ok
+INSERT INTO sp_log VALUES (11, 'in_s2');
+
+statement ok
+ROLLBACK WORK TO s2;
+
+# s2 is still active after ROLLBACK TO s2; insert again then rollback to s1
+statement ok
+INSERT INTO sp_log VALUES (12, 'in_s2_again');
+
+statement ok
+ROLLBACK TRANSACTION TO SAVEPOINT s1;
+
+# s1 is still active; insert row 13 and RELEASE s1
+statement ok
+INSERT INTO sp_log VALUES (13, 'kept');
+
+statement ok
+RELEASE SAVEPOINT s1;
+
+statement ok
+COMMIT;
+
+query IT rowsort
+SELECT id, val FROM sp_log WHERE id >= 10 ORDER BY id;
+----
+13 kept
+
+# Error recovery inside transaction via ROLLBACK TO SAVEPOINT
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO sp_log VALUES (20, 'before_err');
+
+statement ok
+SAVEPOINT before_boom;
+
+statement error
+SELECT 1 / 0;
+
+statement ok
+ROLLBACK TO SAVEPOINT before_boom;
+
+statement ok
+INSERT INTO sp_log VALUES (21, 'recovered');
+
+statement ok
+COMMIT;
+
+query IT rowsort
+SELECT id, val FROM sp_log WHERE id >= 20 ORDER BY id;
+----
+20 before_err
+21 recovered
+
+# Shadowed savepoint names (most recent is restored)
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO sp_log VALUES (30, 'base');
+
+statement ok
+SAVEPOINT dup;
+
+statement ok
+INSERT INTO sp_log VALUES (31, 'first_dup');
+
+statement ok
+SAVEPOINT dup;
+
+statement ok
+INSERT INTO sp_log VALUES (32, 'second_dup');
+
+statement ok
+ROLLBACK TO SAVEPOINT dup;
+
+statement ok
+COMMIT;
+
+query IT rowsort
+SELECT id, val FROM sp_log WHERE id >= 30 ORDER BY id;
+----
+30 base
+31 first_dup
+
+# Cleanup
+statement ok
+DROP TABLE sp_log;
+
+statement ok
+DROP TABLE products;
+
+statement ok
+DROP TABLE emp;
+
+statement ok
+DROP TABLE "a""b";
+
+statement ok
+DROP TABLE action;
+
+statement ok
+DROP TABLE "QuotedTbl";
+
+statement ok
+DROP TABLE neq_t;

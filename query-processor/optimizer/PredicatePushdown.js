@@ -3,10 +3,12 @@ import { LogicalFilter, LogicalJoin } from '../planner/LogicalPlan.js';
 const SCAN_NODE_TYPES = new Set([
     'LogicalScan',
     'LogicalVirtualScan',
+    'LogicalDerivedScan',
     'PhysicalSeqScan',
     'PhysicalIndexScan',
     'PhysicalPkScan',
-    'PhysicalVirtualScan'
+    'PhysicalVirtualScan',
+    'PhysicalDerivedScan'
 ]);
 
 /**

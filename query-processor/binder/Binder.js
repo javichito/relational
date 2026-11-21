@@ -1,5 +1,7 @@
 
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
+import parseSql from '../../parser/index.js';
+import { TableDescriptor, ColumnDescriptor } from '../../catalog/index.js';
 import { BindingContext } from './BindingContext.js';
 import { ExpressionBinder } from './ExpressionBinder.js';
 import * as TypeSystem from './TypeSystem.js';
@@ -30,6 +32,7 @@ export class Binder {
             }
         }
         this.expressionBinder = new ExpressionBinder(this);
+        this._viewExpansionStack = new Set();
     }
 
     /**
@@ -104,6 +107,9 @@ export class Binder {
         if (schemaName) {
             const table = this.catalog.resolveTable(schemaName, tableName);
             if (!table) {
+                if (typeof this.catalog.resolveView === 'function' && this.catalog.resolveView(schemaName, tableName)) {
+                    throw new ValidationError(`cannot modify view "${schemaName}.${tableName}"`, '55000');
+                }
                 throw new ValidationError(`Table ${schemaName}.${tableName} doesn't exist`, '42P01');
             }
             return { schema: schemaName, table };
@@ -114,9 +120,111 @@ export class Binder {
             : [...this.searchPath, 'pg_catalog'];
         const resolved = this.catalog.resolveTableBySearchPath(tableName, effectiveSearchPath);
         if (!resolved) {
+            if (typeof this.catalog.resolveViewBySearchPath === 'function' && this.catalog.resolveViewBySearchPath(tableName, effectiveSearchPath)) {
+                throw new ValidationError(`cannot modify view "${tableName}"`, '55000');
+            }
             throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
         }
         return resolved;
+    }
+
+    /**
+     * Resolve a table or view by explicit schema name or by iterating the search path.
+     * @param {string|null} schemaName - Explicit schema name, or null for search path resolution.
+     * @param {string} relationName - Table or view name to resolve.
+     * @returns {{ kind: 'table'|'view', schema: string, table?: import('../../catalog/TableDescriptor.js').TableDescriptor, view?: import('../../catalog/ViewDescriptor.js').ViewDescriptor }}
+     */
+    resolveRelation(schemaName, relationName) {
+        if (schemaName) {
+            const table = this.catalog.resolveTable(schemaName, relationName);
+            if (table) return { kind: 'table', schema: schemaName, table };
+            const view = typeof this.catalog.resolveView === 'function'
+                ? this.catalog.resolveView(schemaName, relationName)
+                : null;
+            if (view) return { kind: 'view', schema: schemaName, view };
+            throw new ValidationError(`Table ${schemaName}.${relationName} doesn't exist`, '42P01');
+        }
+
+        const effectiveSearchPath = this.searchPath.includes('pg_catalog')
+            ? this.searchPath
+            : [...this.searchPath, 'pg_catalog'];
+        for (const s of effectiveSearchPath) {
+            const table = this.catalog.resolveTable(s, relationName);
+            if (table) return { kind: 'table', schema: s, table };
+            const view = typeof this.catalog.resolveView === 'function'
+                ? this.catalog.resolveView(s, relationName)
+                : null;
+            if (view) return { kind: 'view', schema: s, view };
+        }
+        throw new ValidationError(`Table ${relationName} doesn't exist`, '42P01');
+    }
+
+    /**
+     * Derives output column descriptors for a bound SELECT or SET_OPERATION,
+     * applying optional positional column aliases.
+     * @param {Object} boundQuery - BoundSelect or BoundSetOperation node
+     * @param {string[]|null} [columnAliases=null] - Optional column alias list
+     * @returns {ColumnDescriptor[]}
+     */
+    deriveQueryOutputColumns(boundQuery, columnAliases = null) {
+        let items = [];
+        if (boundQuery.type === 'BoundSelect') {
+            items = boundQuery.selectList || [];
+        } else if (boundQuery.type === 'BoundSetOperation') {
+            items = this._getSetOperationColumns(boundQuery);
+        }
+
+        if (columnAliases && columnAliases.length > items.length) {
+            throw new ValidationError(
+                `Too many column names specified (${columnAliases.length}) for query with ${items.length} columns`,
+                '42601'
+            );
+        }
+
+        return items.map((item, idx) => {
+            let name;
+            if (columnAliases && idx < columnAliases.length) {
+                name = columnAliases[idx];
+            } else if (item.alias) {
+                name = typeof item.alias === 'object' ? item.alias.value : item.alias;
+            } else {
+                const expr = item.boundExpression || item.expression;
+                if (expr?.type === 'BoundColumn') {
+                    name = expr.column;
+                } else if (expr?.type === 'BoundFunction') {
+                    name = (expr.name || `col_${idx}`).toLowerCase();
+                } else {
+                    name = `?column?`;
+                }
+            }
+            const rawType = item.boundExpression?.dataType || item.dataType || 'TEXT';
+            const dataType = (rawType === 'UNKNOWN' || rawType === 'NULL' || rawType === 'ANY') ? 'TEXT' : rawType;
+            return new ColumnDescriptor({ name, dataType });
+        });
+    }
+
+    /**
+     * Binds a derived table (`FROM (SELECT ...) [AS] alias [(cols)]`) or expanded view
+     * into a BoundDerivedTable node and registers its synthetic TableDescriptor in `context`.
+     * @param {Object} subqueryAst - Raw SELECT_STATEMENT or SET_OPERATION AST
+     * @param {string} alias - Table alias for the derived relation
+     * @param {string[]|null} columnAliases - Optional positional column aliases
+     * @param {BindingContext} context - Enclosing query binding context
+     * @returns {Object} BoundDerivedTable node
+     */
+    bindDerivedTable(subqueryAst, alias, columnAliases, context) {
+        const boundSubquery = this.bind(subqueryAst);
+        const colDescriptors = this.deriveQueryOutputColumns(boundSubquery, columnAliases);
+        const derivedTableDesc = new TableDescriptor(alias, colDescriptors, null, '__derived__', null, true);
+        derivedTableDesc.isDerived = true;
+        context.registerTable(alias, derivedTableDesc, '__derived__');
+        return {
+            type: 'BoundDerivedTable',
+            subquery: boundSubquery,
+            alias,
+            columnAliases: columnAliases || null,
+            tableDescriptor: derivedTableDesc
+        };
     }
 
     bind(ast) {
@@ -153,6 +261,12 @@ export class Binder {
             case 'CREATE_TABLE_EXPRESSION':
                 if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
                     throw new ValidationError(`Cannot create table in system schema ${ast.schemaName}`, '42501');
+                }
+                return ast;
+            case 'CREATE_VIEW_STATEMENT':
+            case 'DROP_VIEW_STATEMENT':
+                if (ast.schemaName === 'pg_catalog' || ast.schemaName === 'information_schema') {
+                    throw new ValidationError(`Cannot modify system schema ${ast.schemaName}`, '42501');
                 }
                 return ast;
             case 'DROP_INDEX_STATEMENT':
@@ -661,8 +775,27 @@ export class Binder {
             return this.bindFrom(node.from, context);
         }
 
+        if (node.type === 'DERIVED_TABLE') {
+            return this.bindDerivedTable(node.subquery, node.alias, node.columnAliases || null, context);
+        }
+
         if (node.type === 'TABLE_REFERENCE') {
-            const { schema, table } = this.resolveTable(node.schemaName || null, node.tableName);
+            const rel = this.resolveRelation(node.schemaName || null, node.tableName);
+            if (rel.kind === 'view') {
+                const viewKey = `${rel.schema}.${rel.view.name}`;
+                if (this._viewExpansionStack.has(viewKey)) {
+                    throw new ValidationError(`infinite recursion detected in rules for relation "${rel.view.name}"`, '42P17');
+                }
+                this._viewExpansionStack.add(viewKey);
+                try {
+                    const viewQueryAst = parseSql(rel.view.querySql);
+                    const alias = node.alias || rel.view.name;
+                    return this.bindDerivedTable(viewQueryAst, alias, rel.view.columnAliases || null, context);
+                } finally {
+                    this._viewExpansionStack.delete(viewKey);
+                }
+            }
+            const { schema, table } = rel;
             context.registerTable(node.alias || node.tableName, table, schema);
             return {
                 type: 'BoundTable',

@@ -25,6 +25,7 @@ import { parseLockTimeoutMs } from './LockManager.js';
 import { createEmptyWriteSummary } from './SsiManager.js';
 import { ForeignKeyManager, validateAndResolveForeignKeys } from './ForeignKeyManager.js';
 import { evaluateColumnDefault, validateColumnDefaults } from './DefaultUtils.js';
+import { validateCheckConstraints, enforceCheckConstraints } from './CheckConstraintUtils.js';
 
 export { ValidationError, DivisionByZeroError };
 
@@ -123,6 +124,76 @@ export function releaseTransactionSnapshot(tx) {
         tx.ssiManager.abortTransaction(tx.txId);
         tx.ssiRegistered = false;
     }
+}
+
+/**
+ * Transitions an active transaction into aborted (`failed = true`) state.
+ * Preserves the MVCC snapshot, locks, and SSI tracking when savepoints exist so a subsequent
+ * `ROLLBACK TO SAVEPOINT` can recover cleanly; otherwise releases them immediately so waiters unblock.
+ * @param {Object|null|undefined} tx - Active transaction descriptor
+ */
+export function markTransactionAborted(tx) {
+    if (!tx) {
+        return;
+    }
+    if (!tx.savepoints || tx.savepoints.length === 0) {
+        releaseTransactionSnapshot(tx);
+    }
+    tx.failed = true;
+}
+
+/**
+ * Deep-clones a transaction's write overlay Map so savepoint snapshots are isolated
+ * from subsequent writes and repeatable rollbacks to the same savepoint.
+ * @param {Map<string, Object>} overlay - Active writeOverlay Map
+ * @returns {Map<string, Object>}
+ */
+function cloneWriteOverlay(overlay) {
+    const copy = new Map();
+    if (!overlay) return copy;
+    for (const [k, entry] of overlay.entries()) {
+        copy.set(k, {
+            ...entry,
+            row: Array.isArray(entry.row) ? [...entry.row] : entry.row,
+            baseRow: Array.isArray(entry.baseRow) ? [...entry.baseRow] : entry.baseRow
+        });
+    }
+    return copy;
+}
+
+/**
+ * Restores a transaction's write overlay, locks, and GUCs to the most recent savepoint
+ * named `name`, preserving that savepoint on the stack and clearing `tx.failed`.
+ * @param {Object} session - Active client session
+ * @param {GucRegistry} gucs - Session GUC registry
+ * @param {string} name - Savepoint name
+ */
+function rollbackToSavepoint(session, gucs, name) {
+    const tx = session.transaction;
+    const savepoints = tx.savepoints || [];
+    let idx = -1;
+    for (let i = savepoints.length - 1; i >= 0; i--) {
+        if (savepoints[i].name === name) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx === -1) {
+        throw new ValidationError(`savepoint "${name}" does not exist`, '3B001');
+    }
+    const sp = savepoints[idx];
+    // Per SQL standard, ROLLBACK TO SAVEPOINT keeps the target savepoint active and discards newer ones
+    tx.savepoints.length = idx + 1;
+    tx.writeOverlay = cloneWriteOverlay(sp.writeOverlay);
+    tx.localGucs = new Map(sp.localGucs);
+    if (sp.gucSnapshot && gucs) {
+        gucs.restore(sp.gucSnapshot);
+        session.searchPath = gucs.getSearchPathArray();
+    }
+    if (tx.lockManager) {
+        tx.lockManager.restoreHeldLocks(tx.txId, sp.heldLocks);
+    }
+    tx.failed = false;
 }
 
 /**
@@ -352,7 +423,11 @@ export function describeSql(ast, session = null, paramTypes = []) {
     }
 
     if (session?.transaction?.failed) {
-        if (ast.type !== 'ROLLBACK_TRANSACTION' && ast.type !== 'COMMIT_TRANSACTION') {
+        if (
+            ast.type !== 'ROLLBACK_TRANSACTION' &&
+            ast.type !== 'COMMIT_TRANSACTION' &&
+            ast.type !== 'ROLLBACK_TO_SAVEPOINT_STATEMENT'
+        ) {
             throw new ValidationError(
                 'current transaction is aborted, commands ignored until end of transaction block',
                 '25P02'
@@ -537,10 +612,14 @@ export default async (ast, session = null, params = null, paramTypes = []) => {
     }
 
     // Once a transaction has failed, PostgreSQL rejects everything except COMMIT/ROLLBACK
-    // until the client explicitly ends the transaction block.
+    // and ROLLBACK TO SAVEPOINT until the client ends or recovers the transaction block.
     if (session?.transaction?.failed) {
         if (ast.type === 'ROLLBACK_TRANSACTION') {
             rollbackTransactionState(session, gucs);
+            return `{"status":"ok"}\0`;
+        }
+        if (ast.type === 'ROLLBACK_TO_SAVEPOINT_STATEMENT') {
+            rollbackToSavepoint(session, gucs, ast.name);
             return `{"status":"ok"}\0`;
         }
         if (ast.type === 'COMMIT_TRANSACTION') {
@@ -558,10 +637,8 @@ export default async (ast, session = null, params = null, paramTypes = []) => {
         return await executeStatement(ast, session, gucs, searchPath, params, paramTypes);
     } catch (err) {
         if (session?.transaction && ast.type !== 'COMMIT_TRANSACTION' && ast.type !== 'ROLLBACK_TRANSACTION') {
-            if (session.trackFailedTransaction) {
-                // Aborted transactions cannot run further reads, so unpin GC snapshot immediately
-                releaseTransactionSnapshot(session.transaction);
-                session.transaction.failed = true;
+            if (session.trackFailedTransaction || (session.transaction.savepoints && session.transaction.savepoints.length > 0)) {
+                markTransactionAborted(session.transaction);
             } else {
                 // Legacy TCP JSON clients do not send ROLLBACK after an error, so auto-abort immediately
                 rollbackTransactionState(session, gucs);
@@ -580,6 +657,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         'DROP_SCHEMA_STATEMENT',
         'CREATE_TABLE_EXPRESSION',
         'DROP_TABLE_EXPRESSION',
+        'CREATE_VIEW_STATEMENT',
+        'DROP_VIEW_STATEMENT',
         'CREATE_INDEX_STATEMENT',
         'DROP_INDEX_STATEMENT',
         'CHECKPOINT_STATEMENT'
@@ -872,6 +951,46 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
         rollbackTransactionState(session, gucs);
         return `{"status":"ok"}\0`;
+    } else if (ast.type === 'SAVEPOINT_STATEMENT') {
+        if (!session || !session.transaction) {
+            throw new ValidationError('SAVEPOINT can only be used in transaction blocks', '25P01');
+        }
+        const tx = session.transaction;
+        if (!Array.isArray(tx.savepoints)) {
+            tx.savepoints = [];
+        }
+        tx.savepoints.push({
+            name: ast.name,
+            writeOverlay: cloneWriteOverlay(tx.writeOverlay),
+            heldLocks: tx.lockManager ? tx.lockManager.snapshotHeldLocks(tx.txId) : new Map(),
+            gucSnapshot: gucs.snapshot(),
+            localGucs: new Map(tx.localGucs)
+        });
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'ROLLBACK_TO_SAVEPOINT_STATEMENT') {
+        if (!session || !session.transaction) {
+            throw new ValidationError('ROLLBACK TO SAVEPOINT can only be used in transaction blocks', '25P01');
+        }
+        rollbackToSavepoint(session, gucs, ast.name);
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'RELEASE_SAVEPOINT_STATEMENT') {
+        if (!session || !session.transaction) {
+            throw new ValidationError('RELEASE SAVEPOINT can only be used in transaction blocks', '25P01');
+        }
+        const tx = session.transaction;
+        const savepoints = tx.savepoints || [];
+        let idx = -1;
+        for (let i = savepoints.length - 1; i >= 0; i--) {
+            if (savepoints[i].name === ast.name) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx === -1) {
+            throw new ValidationError(`savepoint "${ast.name}" does not exist`, '3B001');
+        }
+        tx.savepoints.length = idx;
+        return `{"status":"ok"}\0`;
     } else if (ast.type === 'CHECKPOINT_STATEMENT') {
         await catalog.flushStats();
         await lsm.checkpoint();
@@ -902,7 +1021,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
             }
-            if (schema.tables.size > 0 && !ast.cascade) {
+            if ((schema.tables.size > 0 || schema.views.size > 0) && !ast.cascade) {
                 throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`, '2BP01');
             }
 
@@ -950,6 +1069,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             }
             const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
             validateColumnDefaults(columns, catalog, tables, session);
+            const checkConstraints = ast.checkConstraints || [];
+            validateCheckConstraints(checkConstraints, ast.tableName, targetSchema, columns, catalog);
             const uniqueConstraints = ast.uniqueConstraints || [];
             for (const uq of uniqueConstraints) {
                 if (catalog.hasIndex(uq.name, targetSchema)) {
@@ -971,7 +1092,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             const createdTable = await catalog.createTable(targetSchema, ast.tableName, columns, {
                 primaryKeyColumns: ast.primaryKeyColumns ?? null,
                 primaryKeyConstraintName: ast.primaryKeyConstraintName ?? null,
-                foreignKeys: resolvedForeignKeys
+                foreignKeys: resolvedForeignKeys,
+                checkConstraints
             });
 
             // Automatically create backing unique secondary indexes for column/table-level UNIQUE constraints
@@ -997,6 +1119,55 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 txManager.publishCommitTs(commitTs);
             }
 
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'CREATE_VIEW_STATEMENT') {
+        return await commitMutex.runExclusive(async () => {
+            let targetSchema = ast.schemaName;
+            if (!targetSchema) {
+                targetSchema = searchPath.find(s => !s.startsWith('rel_') && s !== 'pg_catalog' && s !== 'information_schema' && catalog.getSchema(s));
+                if (!targetSchema) {
+                    throw new ValidationError('No schema has been selected to create in', '3F000');
+                }
+            }
+            assertWritableSchema(targetSchema);
+            if (!catalog.getSchema(targetSchema)) {
+                throw new ValidationError(`Schema ${targetSchema} doesn't exist`, '3F000');
+            }
+            const viewBinder = new Binder(catalog, searchPath);
+            const boundQuery = viewBinder.bind(ast.query);
+            const colDescriptors = viewBinder.deriveQueryOutputColumns(boundQuery, ast.columnAliases || null);
+            await catalog.createView(
+                targetSchema,
+                ast.viewName,
+                ast.querySql,
+                colDescriptors,
+                ast.columnAliases || null,
+                ast.orReplace,
+                ast.ifNotExists
+            );
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'DROP_VIEW_STATEMENT') {
+        return await commitMutex.runExclusive(async () => {
+            let schemaName = ast.schemaName;
+            if (!schemaName) {
+                const resolvedView = catalog.resolveViewBySearchPath(ast.viewName, searchPath);
+                if (resolvedView) {
+                    schemaName = resolvedView.schema;
+                } else {
+                    const resolvedTable = catalog.resolveTableBySearchPath(ast.viewName, searchPath);
+                    if (resolvedTable) {
+                        throw new ValidationError(`"${ast.viewName}" is not a view`, '42809');
+                    }
+                    if (ast.ifExists) {
+                        return `{"status":"ok"}\0`;
+                    }
+                    throw new ValidationError(`View ${ast.viewName} doesn't exist`, '42P01');
+                }
+            }
+            assertWritableSchema(schemaName);
+            await catalog.dropView(ast.viewName, ast.ifExists, schemaName);
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
@@ -1122,6 +1293,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
                 }
             }
+
+            enforceCheckConstraints(table, row, tables, session, catalog);
         });
 
         const lockTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));

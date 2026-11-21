@@ -116,6 +116,7 @@ export class TransactionManager {
             hasExecutedStatement: false,
             preTxGucs: null,
             localGucs: new Map(),
+            savepoints: [],
             failed: false,
             committed: false,
             ssiRegistered: false,

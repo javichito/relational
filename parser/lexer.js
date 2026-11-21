@@ -142,6 +142,43 @@ export default class Lexer {
         return new Token(TOKEN_TYPES.STRING, value);
     }
 
+    /**
+     * Lexes a SQL double-quoted delimited identifier (`"..."`), supporting `""` escapes.
+     * Stores lowercase `value` for catalog lookups and exact-case `rawValue` for SELECT aliases.
+     * @returns {Token}
+     */
+    quotedIdentifier() {
+        let rawValue = '';
+        this.advance(); // Consume opening "
+        while (this.currentChar) {
+            if (this.currentChar === '"') {
+                if (this.input[this.position + 1] === '"') {
+                    rawValue += '"';
+                    this.advance();
+                    this.advance();
+                } else {
+                    break;
+                }
+            } else {
+                rawValue += this.currentChar;
+                this.advance();
+            }
+        }
+        if (this.currentChar === '"') {
+            this.advance(); // Consume closing "
+        } else {
+            const err = new Error(`Lexer error: Unterminated quoted identifier at position ${this.position}`);
+            err.sqlState = '42601';
+            throw err;
+        }
+        if (rawValue.length === 0) {
+            const err = new Error('Lexer error: Zero-length delimited identifier at ""');
+            err.sqlState = '42601';
+            throw err;
+        }
+        return new Token(TOKEN_TYPES.IDENTIFIER, rawValue.toLowerCase(), { rawValue, quoted: true });
+    }
+
     keywordOrBooleanOrIdentifier() {
         let value = '';
 
@@ -283,6 +320,11 @@ export default class Lexer {
             'CAST',
             'COALESCE',
             'NULLIF',
+            'VIEW',
+            'REPLACE',
+            'CHECK',
+            'SAVEPOINT',
+            'RELEASE',
         ]);
 
         if (keywordSet.has(upperValue)) {
@@ -302,6 +344,11 @@ export default class Lexer {
     }
 
     getNextToken() {
+        const token = this._readNextToken();
+        return token;
+    }
+
+    _readNextToken() {
         while (this.position < this.input.length) {
             this.skipWhitespace();
             this.currentChar = this.input[this.position];
@@ -310,103 +357,116 @@ export default class Lexer {
                 break;
             }
 
+            const startPos = this.position;
+            const finish = (tok) => {
+                tok.start = startPos;
+                tok.end = this.position;
+                return tok;
+            };
+
             if (/\d/.test(this.currentChar)) {
-                return this.number();
+                return finish(this.number());
             }
 
             if (this.currentChar === '+') {
                 this.advance();
-                return new Token(TOKEN_TYPES.PLUS, '+');
+                return finish(new Token(TOKEN_TYPES.PLUS, '+'));
             }
 
             if (this.currentChar === '-') {
                 this.advance();
-                return new Token(TOKEN_TYPES.MINUS, '-');
+                return finish(new Token(TOKEN_TYPES.MINUS, '-'));
             }
 
             if (this.currentChar === '*') {
                 this.advance();
-                return new Token(TOKEN_TYPES.ASTERISK, '*');
+                return finish(new Token(TOKEN_TYPES.ASTERISK, '*'));
             }
 
             if (this.currentChar === '/') {
                 this.advance();
-                return new Token(TOKEN_TYPES.SLASH, '/');
+                return finish(new Token(TOKEN_TYPES.SLASH, '/'));
             }
 
             if (this.currentChar === '"') {
-                return this.string();
+                return finish(this.quotedIdentifier());
             }
 
             if (this.currentChar === "'") {
-                return this.string();
+                return finish(this.string());
             }
 
             if (/fFtT/.test(this.currentChar)) {
-                return this.boolean();
+                return finish(this.boolean());
             }
 
             if (/[a-zA-Z0-9_]/.test(this.currentChar)) {
-                return this.keywordOrBooleanOrIdentifier();
+                return finish(this.keywordOrBooleanOrIdentifier());
             }
 
             if (this.currentChar === '(') {
                 this.advance();
-                return new Token(TOKEN_TYPES.PARENTHESIS_OPEN, '(');
+                return finish(new Token(TOKEN_TYPES.PARENTHESIS_OPEN, '('));
             }
 
             if (this.currentChar === ')') {
                 this.advance();
-                return new Token(TOKEN_TYPES.PARENTHESIS_CLOSE, ')');
+                return finish(new Token(TOKEN_TYPES.PARENTHESIS_CLOSE, ')'));
             }
 
             if (this.currentChar === ',') {
                 this.advance();
-                return new Token(TOKEN_TYPES.COMMA, ',');
+                return finish(new Token(TOKEN_TYPES.COMMA, ','));
             }
 
             if (this.currentChar === ';') {
                 this.advance();
-                return new Token(TOKEN_TYPES.SEMICOLON, ';');
+                return finish(new Token(TOKEN_TYPES.SEMICOLON, ';'));
             }
 
             if (this.currentChar === '<') {
                 if (this.input[this.position + 1] === '>') {
                     this.advance();
                     this.advance();
-                    return new Token(TOKEN_TYPES.NOT_EQUAL, '<>');
+                    return finish(new Token(TOKEN_TYPES.NOT_EQUAL, '<>'));
                 } else if (this.input[this.position + 1] === '=') {
                     this.advance();
                     this.advance();
-                    return new Token(TOKEN_TYPES.LESS_THAN_OR_EQUAL, '<=');
+                    return finish(new Token(TOKEN_TYPES.LESS_THAN_OR_EQUAL, '<='));
                 }
                 this.advance();
-                return new Token(TOKEN_TYPES.LESS_THAN, '<');
+                return finish(new Token(TOKEN_TYPES.LESS_THAN, '<'));
             }
 
             if (this.currentChar === '>') {
                 if (this.input[this.position + 1] === '=') {
                     this.advance();
                     this.advance();
-                    return new Token(TOKEN_TYPES.GREATER_THAN_OR_EQUAL, '>=');
+                    return finish(new Token(TOKEN_TYPES.GREATER_THAN_OR_EQUAL, '>='));
                 }
                 this.advance();
-                return new Token(TOKEN_TYPES.MORE_THAN, '>');
+                return finish(new Token(TOKEN_TYPES.MORE_THAN, '>'));
             }
 
             if (this.currentChar === '=') {
                 this.advance();
-                return new Token(TOKEN_TYPES.EQUAL, '=');
+                return finish(new Token(TOKEN_TYPES.EQUAL, '='));
             }
 
             if (this.currentChar === '~') {
                 if (this.input[this.position + 1] === '*') {
                     this.advance();
                     this.advance();
-                    return new Token(TOKEN_TYPES.REGEX_IMATCH, '~*');
+                    return finish(new Token(TOKEN_TYPES.REGEX_IMATCH, '~*'));
                 }
                 this.advance();
-                return new Token(TOKEN_TYPES.REGEX_MATCH, '~');
+                return finish(new Token(TOKEN_TYPES.REGEX_MATCH, '~'));
+            }
+
+            if (this.currentChar === '!' && this.input[this.position + 1] === '=') {
+                this.advance();
+                this.advance();
+                return finish(new Token(TOKEN_TYPES.NOT_EQUAL, '<>'));
             }
 
             if (this.currentChar === '!' && this.input[this.position + 1] === '~') {
@@ -414,18 +474,18 @@ export default class Lexer {
                     this.advance();
                     this.advance();
                     this.advance();
-                    return new Token(TOKEN_TYPES.REGEX_NOT_IMATCH, '!~*');
+                    return finish(new Token(TOKEN_TYPES.REGEX_NOT_IMATCH, '!~*'));
                 }
                 this.advance();
                 this.advance();
-                return new Token(TOKEN_TYPES.REGEX_NOT_MATCH, '!~');
+                return finish(new Token(TOKEN_TYPES.REGEX_NOT_MATCH, '!~'));
             }
 
             if (this.currentChar === ':') {
                 if (this.input[this.position + 1] === ':') {
                     this.advance();
                     this.advance();
-                    return new Token(TOKEN_TYPES.DOUBLE_COLON, '::');
+                    return finish(new Token(TOKEN_TYPES.DOUBLE_COLON, '::'));
                 }
                 throw new Error(`Lexer error: Unexpected character ':' at position ${this.position}`);
             }
@@ -446,17 +506,20 @@ export default class Lexer {
                     err.sqlState = '42P02';
                     throw err;
                 }
-                return new Token(TOKEN_TYPES.PARAMETER, idx);
+                return finish(new Token(TOKEN_TYPES.PARAMETER, idx));
             }
 
             if (this.currentChar === '.') {
                 this.advance();
-                return new Token(TOKEN_TYPES.DOT, '.');
+                return finish(new Token(TOKEN_TYPES.DOT, '.'));
             }
 
             throw new Error(`Lexer error: Unexpected character '${this.currentChar}' at position ${this.position}`)
         }
 
-        return new Token(TOKEN_TYPES.EOF, null);
+        const eof = new Token(TOKEN_TYPES.EOF, null);
+        eof.start = this.position;
+        eof.end = this.position;
+        return eof;
     }
 }
