@@ -14,8 +14,22 @@ const RANDOM_PAGE_COST = 1.5;
 const CPU_TUPLE_COST = 0.01;
 const CPU_INDEX_TUPLE_COST = 0.005;
 const CPU_OPERATOR_COST = 0.0025;
+// Hash-table allocation startup cost keeps tiny joins on NestedLoopJoin while
+// allowing O(N + M) HashJoin to dominate once cross-product pairs grow past ~1,000.
+const HASH_BUILD_STARTUP = 10.0;
+const HASH_BUILD_PER_ROW = 0.05;
+const HASH_PROBE_PER_ROW = 0.02;
 
-export { SEQ_PAGE_COST, RANDOM_PAGE_COST, CPU_TUPLE_COST, CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST };
+export {
+    SEQ_PAGE_COST,
+    RANDOM_PAGE_COST,
+    CPU_TUPLE_COST,
+    CPU_INDEX_TUPLE_COST,
+    CPU_OPERATOR_COST,
+    HASH_BUILD_STARTUP,
+    HASH_BUILD_PER_ROW,
+    HASH_PROBE_PER_ROW
+};
 
 /**
  * Estimate the total cost of a sequential table scan.
@@ -92,6 +106,20 @@ export function estimateNLJCost(leftRows, rightRows) {
 }
 
 /**
+ * Estimate cost of a hash join (startup allocation + O(N + M) build and probe).
+ *
+ * @param {number} leftRows - Estimated rows from left input
+ * @param {number} rightRows - Estimated rows from right input
+ * @param {boolean} [swapBuildSide=false] - True when building hash table on left instead of right
+ * @returns {number}
+ */
+export function estimateHashJoinCost(leftRows, rightRows, swapBuildSide = false) {
+    const buildRows = swapBuildSide ? leftRows : rightRows;
+    const probeRows = swapBuildSide ? rightRows : leftRows;
+    return HASH_BUILD_STARTUP + (buildRows * HASH_BUILD_PER_ROW) + (probeRows * HASH_PROBE_PER_ROW);
+}
+
+/**
  * Recursively annotate a physical plan tree with estimated costs.
  * Each node receives an `estimatedCost` property representing the
  * cumulative cost of that node and all its descendants.
@@ -141,19 +169,25 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             break;
         }
         case 'PhysicalFilter': {
-            const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
+            const inputRows = estimateInputRows(physicalNode.children[0], catalog);
             ownCost = estimateFilterCost(inputRows);
             break;
         }
         case 'PhysicalSort': {
-            const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
+            const inputRows = estimateInputRows(physicalNode.children[0], catalog);
             ownCost = estimateSortCost(inputRows);
             break;
         }
         case 'PhysicalNestedLoopJoin': {
-            const leftRows = _estimateInputRows(physicalNode.children[0], catalog);
-            const rightRows = _estimateInputRows(physicalNode.children[1], catalog);
+            const leftRows = estimateInputRows(physicalNode.children[0], catalog);
+            const rightRows = estimateInputRows(physicalNode.children[1], catalog);
             ownCost = estimateNLJCost(leftRows, rightRows);
+            break;
+        }
+        case 'PhysicalHashJoin': {
+            const leftRows = estimateInputRows(physicalNode.children[0], catalog);
+            const rightRows = estimateInputRows(physicalNode.children[1], catalog);
+            ownCost = estimateHashJoinCost(leftRows, rightRows, physicalNode.swapBuildSide);
             break;
         }
         case 'PhysicalProject':
@@ -162,7 +196,7 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
         case 'PhysicalLockRows':
         case 'PhysicalUpdate':
         case 'PhysicalDelete': {
-            const inputRows = _estimateInputRows(physicalNode.children[0], catalog);
+            const inputRows = estimateInputRows(physicalNode.children[0], catalog);
             ownCost = inputRows * CPU_OPERATOR_COST;
             break;
         }
@@ -174,14 +208,14 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
 }
 
 /**
- * Rough row-count estimate for a physical node, used during cost annotation.
+ * Rough row-count estimate for a physical node, used during join selection and cost annotation.
  *
  * @param {Object} node - Physical plan node
  * @param {Object} catalog - Catalog instance
  * @returns {number}
  */
-function _estimateInputRows(node, catalog) {
-    if (!node) return 0;
+export function estimateInputRows(node, catalog) {
+    if (!node || !catalog) return 0;
     if (node.type === 'PhysicalSeqScan' || node.type === 'PhysicalIndexScan') {
         const schemaName = node.tableDescriptor?.schema ?? 'public';
         return catalog.getRowCount(`${schemaName}.${node.tableName}`);
@@ -199,11 +233,11 @@ function _estimateInputRows(node, catalog) {
     }
     // Filters reduce rows; conservative 33% passthrough
     if (node.type === 'PhysicalFilter') {
-        return _estimateInputRows(node.children[0], catalog) * 0.33;
+        return estimateInputRows(node.children[0], catalog) * 0.33;
     }
     // Pass-through nodes
     if (node.children && node.children.length > 0) {
-        return _estimateInputRows(node.children[0], catalog);
+        return estimateInputRows(node.children[0], catalog);
     }
     return 0;
 }

@@ -192,6 +192,7 @@ export default class Lexer {
             'LEFT',
             'RIGHT',
             'FULL',
+            'CROSS',
             'OUTER',
             'ON',
             'USING',

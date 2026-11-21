@@ -1,0 +1,417 @@
+# Cost-Based PhysicalHashJoin and Cross-Join Equi-Predicate Promotion
+
+# Setup 50-row tables with unique keys, duplicate keys (k=5), unmatched keys, and NULL keys
+statement ok
+DROP TABLE IF EXISTS hj_a
+
+statement ok
+DROP TABLE IF EXISTS hj_b
+
+statement ok
+CREATE TABLE hj_a (id INTEGER PRIMARY KEY, k INTEGER, val INTEGER)
+
+statement ok
+CREATE TABLE hj_b (id INTEGER PRIMARY KEY, k INTEGER, min_val INTEGER)
+
+statement ok
+INSERT INTO hj_a VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (4, 4, 40), (5, 5, 50), (6, 6, 60), (7, 7, 70), (8, 8, 80), (9, 9, 90), (10, 10, 100), (11, 11, 110), (12, 12, 120), (13, 13, 130), (14, 14, 140), (15, 15, 150), (16, 16, 160), (17, 17, 170), (18, 18, 180), (19, 19, 190), (20, 20, 200), (21, 21, 210), (22, 22, 220), (23, 23, 230), (24, 24, 240), (25, 25, 250)
+
+statement ok
+INSERT INTO hj_a VALUES (26, 26, 260), (27, 27, 270), (28, 28, 280), (29, 29, 290), (30, 30, 300), (31, 31, 310), (32, 32, 320), (33, 33, 330), (34, 34, 340), (35, 35, 350), (36, 36, 360), (37, 37, 370), (38, 38, 380), (39, 39, 390), (40, 40, 400), (41, 101, 410), (42, 102, 420), (43, 103, 430), (44, 104, 440), (45, 105, 450), (46, 5, 51), (47, 5, 52), (48, 5, 53), (49, NULL, 490), (50, NULL, 500)
+
+statement ok
+INSERT INTO hj_b VALUES (1, 1, 5), (2, 2, 15), (3, 3, 25), (4, 4, 35), (5, 5, 45), (6, 6, 55), (7, 7, 65), (8, 8, 75), (9, 9, 85), (10, 10, 200), (11, 11, 105), (12, 12, 115), (13, 13, 125), (14, 14, 135), (15, 15, 145), (16, 16, 155), (17, 17, 165), (18, 18, 175), (19, 19, 185), (20, 20, 195), (21, 21, 205), (22, 22, 215), (23, 23, 225), (24, 24, 235), (25, 25, 245)
+
+statement ok
+INSERT INTO hj_b VALUES (26, 26, 255), (27, 27, 265), (28, 28, 275), (29, 29, 285), (30, 30, 295), (31, 31, 305), (32, 32, 315), (33, 33, 325), (34, 34, 335), (35, 35, 345), (36, 36, 355), (37, 37, 365), (38, 38, 375), (39, 39, 385), (40, 40, 395), (41, 201, 405), (42, 202, 415), (43, 203, 425), (44, 204, 435), (45, 205, 445), (46, 5, 46), (47, 5, 47), (48, 5, 48), (49, NULL, 485), (50, NULL, 495)
+
+statement ok
+ANALYZE hj_a
+
+statement ok
+ANALYZE hj_b
+
+# 1. EXPLAIN verifies HashJoin for INNER, LEFT, RIGHT, and FULL joins
+
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a INNER JOIN hj_b ON hj_a.k = hj_b.k
+----
+Project (cost=114.63)
+  HashJoin (INNER) (cost=114.50)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a LEFT JOIN hj_b ON hj_a.k = hj_b.k
+----
+Project (cost=114.63)
+  HashJoin (LEFT) (cost=114.50)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a RIGHT JOIN hj_b ON hj_a.k = hj_b.k
+----
+Project (cost=114.63)
+  HashJoin (RIGHT) (cost=114.50)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a FULL JOIN hj_b ON hj_a.k = hj_b.k
+----
+Project (cost=114.63)
+  HashJoin (FULL) (cost=114.50)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+# 2. INNER / LEFT / RIGHT / FULL row counts, duplicate Cartesian product, and SQL NULL key semantics
+
+# 39 unique matches + 4x4 duplicate matches on k=5 = 55; NULL keys excluded
+query I
+SELECT COUNT(*) FROM hj_a INNER JOIN hj_b ON hj_a.k = hj_b.k
+----
+55
+
+query I
+SELECT COUNT(*) FROM hj_a INNER JOIN hj_b ON hj_a.k = hj_b.k WHERE hj_a.k = 5
+----
+16
+
+query II
+SELECT hj_a.id, hj_b.id FROM hj_a INNER JOIN hj_b ON hj_a.k = hj_b.k WHERE hj_a.k IS NULL
+----
+
+# LEFT join: 55 matched + 5 unmatched keys (41..45) + 2 NULL-key rows (49..50) = 62
+query I
+SELECT COUNT(*) FROM hj_a LEFT JOIN hj_b ON hj_a.k = hj_b.k
+----
+62
+
+query II
+SELECT hj_a.id, hj_b.id FROM hj_a LEFT JOIN hj_b ON hj_a.k = hj_b.k WHERE hj_b.id IS NULL ORDER BY hj_a.id ASC
+----
+41	NULL
+42	NULL
+43	NULL
+44	NULL
+45	NULL
+49	NULL
+50	NULL
+
+# RIGHT join: 55 matched + 5 unmatched keys (41..45) + 2 NULL-key rows (49..50) = 62
+query I
+SELECT COUNT(*) FROM hj_a RIGHT JOIN hj_b ON hj_a.k = hj_b.k
+----
+62
+
+query II
+SELECT hj_a.id, hj_b.id FROM hj_a RIGHT JOIN hj_b ON hj_a.k = hj_b.k WHERE hj_a.id IS NULL ORDER BY hj_b.id ASC
+----
+NULL	41
+NULL	42
+NULL	43
+NULL	44
+NULL	45
+NULL	49
+NULL	50
+
+# FULL join: 55 matched + 7 left unmatched + 7 right unmatched = 69 (NULLs never match each other)
+query I
+SELECT COUNT(*) FROM hj_a FULL JOIN hj_b ON hj_a.k = hj_b.k
+----
+69
+
+query II
+SELECT hj_a.id, hj_b.id FROM hj_a FULL JOIN hj_b ON hj_a.k = hj_b.k WHERE hj_a.k IS NULL AND hj_b.k IS NULL ORDER BY hj_a.id ASC, hj_b.id ASC
+----
+49	NULL
+50	NULL
+NULL	49
+NULL	50
+
+# 3. Equi-join with residual non-equi predicate (hj_a.val > hj_b.min_val fails for id=10: 100 > 200 is false)
+
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a INNER JOIN hj_b ON hj_a.k = hj_b.k AND hj_a.val > hj_b.min_val
+----
+Project (cost=114.63)
+  HashJoin (INNER) (cost=114.50)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+query I
+SELECT COUNT(*) FROM hj_a INNER JOIN hj_b ON hj_a.k = hj_b.k AND hj_a.val > hj_b.min_val
+----
+54
+
+query II
+SELECT hj_a.id, hj_b.id FROM hj_a LEFT JOIN hj_b ON hj_a.k = hj_b.k AND hj_a.val > hj_b.min_val WHERE hj_a.id = 10
+----
+10	NULL
+
+query II
+SELECT hj_a.id, hj_b.id FROM hj_a FULL JOIN hj_b ON hj_a.k = hj_b.k AND hj_a.val > hj_b.min_val WHERE hj_a.id = 10 OR hj_b.id = 10 ORDER BY hj_a.id ASC, hj_b.id ASC
+----
+10	NULL
+NULL	10
+
+# 4. Multi-column equi-join keys (including partial NULLs that must not match)
+
+statement ok
+DROP TABLE IF EXISTS hj_mc_a
+
+statement ok
+DROP TABLE IF EXISTS hj_mc_b
+
+statement ok
+CREATE TABLE hj_mc_a (id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, tag TEXT)
+
+statement ok
+CREATE TABLE hj_mc_b (id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, label TEXT)
+
+statement ok
+INSERT INTO hj_mc_a VALUES (1, 1, 10, 'a1'), (2, 1, 20, 'a2'), (3, 2, 10, 'a3'), (4, 2, NULL, 'a4_null'), (5, NULL, 10, 'a5_null'), (6, 6, 60, 'a6'), (7, 7, 70, 'a7'), (8, 8, 80, 'a8'), (9, 9, 90, 'a9'), (10, 10, 100, 'a10'), (11, 11, 110, 'a11'), (12, 12, 120, 'a12'), (13, 13, 130, 'a13'), (14, 14, 140, 'a14'), (15, 15, 150, 'a15'), (16, 16, 160, 'a16'), (17, 17, 170, 'a17'), (18, 18, 180, 'a18'), (19, 19, 190, 'a19'), (20, 20, 200, 'a20'), (21, 21, 210, 'a21'), (22, 22, 220, 'a22'), (23, 23, 230, 'a23'), (24, 24, 240, 'a24'), (25, 25, 250, 'a25')
+
+statement ok
+INSERT INTO hj_mc_a VALUES (26, 26, 260, 'a26'), (27, 27, 270, 'a27'), (28, 28, 280, 'a28'), (29, 29, 290, 'a29'), (30, 30, 300, 'a30'), (31, 31, 310, 'a31'), (32, 32, 320, 'a32'), (33, 33, 330, 'a33'), (34, 34, 340, 'a34'), (35, 35, 350, 'a35'), (36, 36, 360, 'a36'), (37, 37, 370, 'a37'), (38, 38, 380, 'a38'), (39, 39, 390, 'a39'), (40, 40, 400, 'a40'), (41, 41, 410, 'a41'), (42, 42, 420, 'a42'), (43, 43, 430, 'a43'), (44, 44, 440, 'a44'), (45, 45, 450, 'a45'), (46, 46, 460, 'a46'), (47, 47, 470, 'a47'), (48, 48, 480, 'a48'), (49, 49, 490, 'a49'), (50, 50, 500, 'a50')
+
+statement ok
+INSERT INTO hj_mc_b VALUES (1, 1, 10, 'b1'), (2, 1, 99, 'b2_diff_k2'), (3, 2, 10, 'b3'), (4, 2, NULL, 'b4_null'), (5, NULL, 10, 'b5_null'), (6, 6, 60, 'b6'), (7, 7, 70, 'b7'), (8, 8, 80, 'b8'), (9, 9, 90, 'b9'), (10, 10, 100, 'b10'), (11, 11, 110, 'b11'), (12, 12, 120, 'b12'), (13, 13, 130, 'b13'), (14, 14, 140, 'b14'), (15, 15, 150, 'b15'), (16, 16, 160, 'b16'), (17, 17, 170, 'b17'), (18, 18, 180, 'b18'), (19, 19, 190, 'b19'), (20, 20, 200, 'b20'), (21, 21, 210, 'b21'), (22, 22, 220, 'b22'), (23, 23, 230, 'b23'), (24, 24, 240, 'b24'), (25, 25, 250, 'b25')
+
+statement ok
+INSERT INTO hj_mc_b VALUES (26, 26, 260, 'b26'), (27, 27, 270, 'b27'), (28, 28, 280, 'b28'), (29, 29, 290, 'b29'), (30, 30, 300, 'b30'), (31, 31, 310, 'b31'), (32, 32, 320, 'b32'), (33, 33, 330, 'b33'), (34, 34, 340, 'b34'), (35, 35, 350, 'b35'), (36, 36, 360, 'b36'), (37, 37, 370, 'b37'), (38, 38, 380, 'b38'), (39, 39, 390, 'b39'), (40, 40, 400, 'b40'), (41, 41, 410, 'b41'), (42, 42, 420, 'b42'), (43, 43, 430, 'b43'), (44, 44, 440, 'b44'), (45, 45, 450, 'b45'), (46, 46, 460, 'b46'), (47, 47, 470, 'b47'), (48, 48, 480, 'b48'), (49, 49, 490, 'b49'), (50, 50, 500, 'b50')
+
+statement ok
+ANALYZE hj_mc_a
+
+statement ok
+ANALYZE hj_mc_b
+
+query T
+EXPLAIN SELECT hj_mc_a.id, hj_mc_b.label FROM hj_mc_a INNER JOIN hj_mc_b ON hj_mc_a.k1 = hj_mc_b.k1 AND hj_mc_a.k2 = hj_mc_b.k2
+----
+Project (cost=114.63)
+  HashJoin (INNER) (cost=114.50)
+    SeqScan [hj_mc_a] (cost=50.50)
+    SeqScan [hj_mc_b] (cost=50.50)
+
+# 50 rows minus id=2 (k2 mismatch), id=4 (k2 NULL), id=5 (k1 NULL) = 47 matches
+query I
+SELECT COUNT(*) FROM hj_mc_a INNER JOIN hj_mc_b ON hj_mc_a.k1 = hj_mc_b.k1 AND hj_mc_a.k2 = hj_mc_b.k2
+----
+47
+
+query ITT
+SELECT hj_mc_a.id, hj_mc_a.tag, hj_mc_b.label FROM hj_mc_a LEFT JOIN hj_mc_b ON hj_mc_a.k1 = hj_mc_b.k1 AND hj_mc_a.k2 = hj_mc_b.k2 WHERE hj_mc_a.id <= 5 ORDER BY hj_mc_a.id ASC
+----
+1	a1	b1
+2	a2	NULL
+3	a3	b3
+4	a4_null	NULL
+5	a5_null	NULL
+
+# 5. Cross-type numeric equi-joins (INTEGER = BIGINT and INTEGER = NUMERIC)
+
+statement ok
+DROP TABLE IF EXISTS hj_num_i
+
+statement ok
+DROP TABLE IF EXISTS hj_num_b
+
+statement ok
+DROP TABLE IF EXISTS hj_num_d
+
+statement ok
+CREATE TABLE hj_num_i (id INTEGER PRIMARY KEY, k INTEGER)
+
+statement ok
+CREATE TABLE hj_num_b (id INTEGER PRIMARY KEY, k BIGINT)
+
+statement ok
+CREATE TABLE hj_num_d (id INTEGER PRIMARY KEY, k NUMERIC)
+
+statement ok
+INSERT INTO hj_num_i VALUES (1, 0), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (15, 15), (16, 16), (17, 17), (18, 18), (19, 19), (20, 20), (21, 21), (22, 22), (23, 23), (24, 24), (25, 25), (26, 26), (27, 27), (28, 28), (29, 29), (30, 30), (31, 31), (32, 32), (33, 33), (34, 34), (35, 35), (36, 36), (37, 37), (38, 38), (39, 39), (40, 40)
+
+statement ok
+INSERT INTO hj_num_b VALUES (1, 0), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (15, 15), (16, 16), (17, 17), (18, 18), (19, 19), (20, 20), (21, 21), (22, 22), (23, 23), (24, 24), (25, 25), (26, 26), (27, 27), (28, 28), (29, 29), (30, 30), (31, 31), (32, 32), (33, 33), (34, 34), (35, 35), (36, 36), (37, 37), (38, 38), (39, 39), (40, 40)
+
+statement ok
+INSERT INTO hj_num_d VALUES (1, 0.00), (2, 2.00), (3, 3.00), (4, 4.00), (5, 5.00), (6, 6.00), (7, 7.00), (8, 8.00), (9, 9.00), (10, 10.00), (11, 11.00), (12, 12.00), (13, 13.00), (14, 14.00), (15, 15.00), (16, 16.00), (17, 17.00), (18, 18.00), (19, 19.00), (20, 20.00), (21, 21.00), (22, 22.00), (23, 23.00), (24, 24.00), (25, 25.00), (26, 26.00), (27, 27.00), (28, 28.00), (29, 29.00), (30, 30.00), (31, 31.00), (32, 32.00), (33, 33.00), (34, 34.00), (35, 35.00), (36, 36.00), (37, 37.00), (38, 38.00), (39, 39.00), (40, 40.00)
+
+statement ok
+ANALYZE hj_num_i
+
+statement ok
+ANALYZE hj_num_b
+
+statement ok
+ANALYZE hj_num_d
+
+query T
+EXPLAIN SELECT hj_num_i.id, hj_num_b.k FROM hj_num_i INNER JOIN hj_num_b ON hj_num_i.k = hj_num_b.k
+----
+Project (cost=93.70)
+  HashJoin (INNER) (cost=93.60)
+    SeqScan [hj_num_i] (cost=40.40)
+    SeqScan [hj_num_b] (cost=40.40)
+
+query I
+SELECT COUNT(*) FROM hj_num_i INNER JOIN hj_num_b ON hj_num_i.k = hj_num_b.k
+----
+40
+
+query T
+EXPLAIN SELECT hj_num_i.id, hj_num_d.k FROM hj_num_i INNER JOIN hj_num_d ON hj_num_i.k = hj_num_d.k
+----
+Project (cost=93.70)
+  HashJoin (INNER) (cost=93.60)
+    SeqScan [hj_num_i] (cost=40.40)
+    SeqScan [hj_num_d] (cost=40.40)
+
+query I
+SELECT COUNT(*) FROM hj_num_i INNER JOIN hj_num_d ON hj_num_i.k = hj_num_d.k
+----
+40
+
+# 6. CROSS JOIN equi-predicate promotion to HashJoin (INNER)
+
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a CROSS JOIN hj_b WHERE hj_a.k = hj_b.k
+----
+Project (cost=114.63)
+  HashJoin (INNER) (cost=114.50)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+query I
+SELECT COUNT(*) FROM hj_a CROSS JOIN hj_b WHERE hj_a.k = hj_b.k
+----
+55
+
+# Multi-column CROSS JOIN promotion
+query T
+EXPLAIN SELECT hj_mc_a.id, hj_mc_b.label FROM hj_mc_a CROSS JOIN hj_mc_b WHERE hj_mc_a.k1 = hj_mc_b.k1 AND hj_mc_a.k2 = hj_mc_b.k2
+----
+Project (cost=114.63)
+  HashJoin (INNER) (cost=114.50)
+    SeqScan [hj_mc_a] (cost=50.50)
+    SeqScan [hj_mc_b] (cost=50.50)
+
+query I
+SELECT COUNT(*) FROM hj_mc_a CROSS JOIN hj_mc_b WHERE hj_mc_a.k1 = hj_mc_b.k1 AND hj_mc_a.k2 = hj_mc_b.k2
+----
+47
+
+# Non-equi joins still choose NestedLoopJoin
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a INNER JOIN hj_b ON hj_a.k < hj_b.k
+----
+Project (cost=127.13)
+  NestedLoopJoin (INNER) (cost=127.00)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+query T
+EXPLAIN SELECT hj_a.id, hj_b.id FROM hj_a CROSS JOIN hj_b
+----
+Project (cost=127.13)
+  NestedLoopJoin (CROSS) (cost=127.00)
+    SeqScan [hj_a] (cost=50.50)
+    SeqScan [hj_b] (cost=50.50)
+
+# 7. Empty left table and empty right table across INNER, LEFT, RIGHT, FULL
+
+statement ok
+DROP TABLE IF EXISTS hj_empty
+
+statement ok
+CREATE TABLE hj_empty (id INTEGER PRIMARY KEY, k INTEGER)
+
+statement ok
+ANALYZE hj_empty
+
+query II
+SELECT hj_empty.id, hj_a.id FROM hj_empty INNER JOIN hj_a ON hj_empty.k = hj_a.k
+----
+
+query II
+SELECT hj_empty.id, hj_a.id FROM hj_empty LEFT JOIN hj_a ON hj_empty.k = hj_a.k
+----
+
+query I
+SELECT COUNT(*) FROM hj_empty RIGHT JOIN hj_a ON hj_empty.k = hj_a.k
+----
+50
+
+query I
+SELECT COUNT(*) FROM hj_empty FULL JOIN hj_a ON hj_empty.k = hj_a.k
+----
+50
+
+query II
+SELECT hj_a.id, hj_empty.id FROM hj_a INNER JOIN hj_empty ON hj_a.k = hj_empty.k
+----
+
+query I
+SELECT COUNT(*) FROM hj_a LEFT JOIN hj_empty ON hj_a.k = hj_empty.k
+----
+50
+
+query II
+SELECT hj_a.id, hj_empty.id FROM hj_a RIGHT JOIN hj_empty ON hj_a.k = hj_empty.k
+----
+
+query I
+SELECT COUNT(*) FROM hj_a FULL JOIN hj_empty ON hj_a.k = hj_empty.k
+----
+50
+
+# 8. work_mem GUC configuration
+
+statement ok
+SET work_mem = '64kB'
+
+query T
+SHOW work_mem
+----
+64kB
+
+query I
+SELECT COUNT(*) FROM hj_a INNER JOIN hj_b ON hj_a.k = hj_b.k
+----
+55
+
+statement ok
+SET work_mem = DEFAULT
+
+query T
+SHOW work_mem
+----
+4MB
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS hj_a
+
+statement ok
+DROP TABLE IF EXISTS hj_b
+
+statement ok
+DROP TABLE IF EXISTS hj_mc_a
+
+statement ok
+DROP TABLE IF EXISTS hj_mc_b
+
+statement ok
+DROP TABLE IF EXISTS hj_num_i
+
+statement ok
+DROP TABLE IF EXISTS hj_num_b
+
+statement ok
+DROP TABLE IF EXISTS hj_num_d
+
+statement ok
+DROP TABLE IF EXISTS hj_empty

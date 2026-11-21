@@ -52,6 +52,76 @@ function validateBoolean(raw, paramName) {
     throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
 }
 
+export const DEFAULT_WORK_MEM_BYTES = 4 * 1024 * 1024;
+
+const WORK_MEM_UNIT_MULTIPLIERS = Object.freeze({
+    b: 1,
+    kb: 1024,
+    mb: 1024 * 1024,
+    gb: 1024 * 1024 * 1024,
+    tb: 1024 * 1024 * 1024 * 1024
+});
+
+/**
+ * Parses a `work_mem` GUC value into positive integer bytes.
+ * Accepts numeric byte counts, plain integer strings (bytes), or unit-suffixed
+ * strings (`B`, `kB`, `MB`, `GB`, `TB`, case-insensitive).
+ * Falls back to 4 MB when unset or unparseable.
+ * @param {string|number|null|undefined} raw - Raw GUC or configuration value
+ * @returns {number} Work memory budget in bytes
+ */
+export function parseWorkMemBytes(raw) {
+    if (raw === null || raw === undefined) {
+        return DEFAULT_WORK_MEM_BYTES;
+    }
+    if (typeof raw === 'number') {
+        return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_WORK_MEM_BYTES;
+    }
+    const str = String(raw).trim().toLowerCase();
+    if (!str) {
+        return DEFAULT_WORK_MEM_BYTES;
+    }
+    const match = str.match(/^(\d+)\s*(b|kb|mb|gb|tb)?$/);
+    if (!match) {
+        return DEFAULT_WORK_MEM_BYTES;
+    }
+    const value = Number(match[1]);
+    const unit = match[2] || 'b';
+    const bytes = value * WORK_MEM_UNIT_MULTIPLIERS[unit];
+    return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : DEFAULT_WORK_MEM_BYTES;
+}
+
+/**
+ * Validates and normalizes a positive memory-size GUC value (such as `work_mem`).
+ * Supports plain integers (bytes) or values with units: B, kB, MB, GB, TB.
+ * @param {string|number} raw - Input value
+ * @param {string} paramName - Parameter name for error messages
+ * @returns {string} Canonical unit-formatted memory size string
+ */
+function validateWorkMem(raw, paramName) {
+    const str = String(raw).trim().toLowerCase();
+    const match = str.match(/^(\d+)\s*(b|kb|mb|gb|tb)?$/);
+    if (!match) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
+    }
+    const num = Number(match[1]);
+    const unit = match[2] || 'b';
+    const bytes = num * WORK_MEM_UNIT_MULTIPLIERS[unit];
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
+    }
+    if (bytes % WORK_MEM_UNIT_MULTIPLIERS.gb === 0) {
+        return `${bytes / WORK_MEM_UNIT_MULTIPLIERS.gb}GB`;
+    }
+    if (bytes % WORK_MEM_UNIT_MULTIPLIERS.mb === 0) {
+        return `${bytes / WORK_MEM_UNIT_MULTIPLIERS.mb}MB`;
+    }
+    if (bytes % WORK_MEM_UNIT_MULTIPLIERS.kb === 0) {
+        return `${bytes / WORK_MEM_UNIT_MULTIPLIERS.kb}kB`;
+    }
+    return `${bytes}B`;
+}
+
 /**
  * Validates and normalizes a non-negative millisecond timeout GUC value.
  * Supports plain integers (ms) or values with units: ms, s, min, h, d.
@@ -405,6 +475,14 @@ export const GUC_DEFINITIONS = Object.freeze({
         readOnly: false,
         description: "Sets the current transaction's isolation level.",
         validate: (raw) => validateEnum(raw, ISOLATION_LEVELS, 'transaction_isolation')
+    },
+    work_mem: {
+        name: 'work_mem',
+        type: 'integer',
+        defaultValue: '4MB',
+        readOnly: false,
+        description: 'Sets the maximum memory to be used for query workspaces (such as hash joins) before spilling to disk.',
+        validate: (raw) => validateWorkMem(raw, 'work_mem')
     }
 });
 

@@ -351,7 +351,7 @@ export default class Parser {
 
         let from = this.parseFromTable();
 
-        while (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['INNER', 'LEFT', 'RIGHT', 'FULL', 'JOIN'].includes(this.currentToken.value)) {
+        while (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'JOIN'].includes(this.currentToken.value)) {
             from = this.parseJoinClause(from);
         }
 
@@ -369,7 +369,7 @@ export default class Parser {
         } else {
             joinType = this.currentToken.value;
             this.eat(TOKEN_TYPES.KEYWORD);
-            if (this.currentToken.value === 'OUTER') {
+            if (joinType !== 'CROSS' && this.currentToken.value === 'OUTER') {
                 this.eat(TOKEN_TYPES.KEYWORD);
             }
         }
@@ -377,6 +377,16 @@ export default class Parser {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT JOIN
 
         const right = this.parseFromTable();
+        if (joinType === 'CROSS') {
+            return {
+                type: 'JOIN_CLAUSE',
+                joinType: 'CROSS',
+                left,
+                right,
+                condition: null
+            };
+        }
+
         let condition = null;
 
         if (this.currentToken.value === 'ON') {
@@ -2272,7 +2282,7 @@ export default class Parser {
             this.eat(TOKEN_TYPES.NUMBER);
             if (
                 this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
-                /^(ms|s|min|h|d)$/i.test(String(this.currentToken.value))
+                /^(ms|s|min|h|d|b|kb|mb|gb|tb)$/i.test(String(this.currentToken.value))
             ) {
                 const unit = this.currentToken.value;
                 this.eat(TOKEN_TYPES.IDENTIFIER);
