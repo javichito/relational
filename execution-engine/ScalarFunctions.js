@@ -525,6 +525,16 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
 
     switch (functionName) {
         // ==================== String Functions ====================
+        case 'ASCII': {
+            if (args.length !== 1) {
+                throw new ValidationError(`ASCII takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            const str = valueToString(args[0]);
+            return { handled: true, value: str.length === 0 ? 0 : str.codePointAt(0) };
+        }
         case 'CONCAT': {
             if (args.length < 1) {
                 throw new ValidationError('CONCAT requires at least 1 argument', '42883');

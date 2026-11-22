@@ -16,10 +16,12 @@ export class Binder {
      * @param {import('../../catalog/Catalog.js').Catalog} catalog - The database catalog.
      * @param {string[]} [searchPath=['public']] - Schema search path for unqualified table resolution.
      * @param {(string|null|undefined)[]} [paramTypes=[]] - Optional 0-indexed client-specified SQL type names for $1..$N.
+     * @param {Map<string, Object>|null} [viewOverlay=null] - Optional uncommitted view DDL overlay for the active transaction.
      */
-    constructor(catalog, searchPath = ['public'], paramTypes = []) {
+    constructor(catalog, searchPath = ['public'], paramTypes = [], viewOverlay = null) {
         this.catalog = catalog;
         this.searchPath = Array.isArray(searchPath) ? searchPath : ['public'];
+        this.viewOverlay = viewOverlay instanceof Map ? viewOverlay : null;
         this.inferredParamTypes = new Map();
         this.paramNodes = new Map();
         this.maxParamIndex = Array.isArray(paramTypes) ? paramTypes.length : 0;
@@ -33,6 +35,26 @@ export class Binder {
         }
         this.expressionBinder = new ExpressionBinder(this);
         this._viewExpansionStack = new Set();
+    }
+
+    /**
+     * Resolves a view in `schemaName`, consulting transaction-local `viewOverlay`
+     * (staged uncommitted CREATE/DROP VIEW operations) before the committed catalog.
+     * @param {string} schemaName - Schema name
+     * @param {string} relationName - View name
+     * @returns {import('../../catalog/ViewDescriptor.js').ViewDescriptor|null}
+     */
+    _resolveViewInSchema(schemaName, relationName) {
+        if (this.viewOverlay) {
+            const key = `${schemaName}.${relationName}`;
+            if (this.viewOverlay.has(key)) {
+                const entry = this.viewOverlay.get(key);
+                return entry.op === 'create' ? entry.view : null;
+            }
+        }
+        return typeof this.catalog.resolveView === 'function'
+            ? this.catalog.resolveView(schemaName, relationName)
+            : null;
     }
 
     /**
@@ -107,7 +129,7 @@ export class Binder {
         if (schemaName) {
             const table = this.catalog.resolveTable(schemaName, tableName);
             if (!table) {
-                if (typeof this.catalog.resolveView === 'function' && this.catalog.resolveView(schemaName, tableName)) {
+                if (this._resolveViewInSchema(schemaName, tableName)) {
                     throw new ValidationError(`cannot modify view "${schemaName}.${tableName}"`, '55000');
                 }
                 throw new ValidationError(`Table ${schemaName}.${tableName} doesn't exist`, '42P01');
@@ -120,7 +142,7 @@ export class Binder {
             : [...this.searchPath, 'pg_catalog'];
         const resolved = this.catalog.resolveTableBySearchPath(tableName, effectiveSearchPath);
         if (!resolved) {
-            if (typeof this.catalog.resolveViewBySearchPath === 'function' && this.catalog.resolveViewBySearchPath(tableName, effectiveSearchPath)) {
+            if (effectiveSearchPath.some(s => this._resolveViewInSchema(s, tableName))) {
                 throw new ValidationError(`cannot modify view "${tableName}"`, '55000');
             }
             throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
@@ -138,9 +160,7 @@ export class Binder {
         if (schemaName) {
             const table = this.catalog.resolveTable(schemaName, relationName);
             if (table) return { kind: 'table', schema: schemaName, table };
-            const view = typeof this.catalog.resolveView === 'function'
-                ? this.catalog.resolveView(schemaName, relationName)
-                : null;
+            const view = this._resolveViewInSchema(schemaName, relationName);
             if (view) return { kind: 'view', schema: schemaName, view };
             throw new ValidationError(`Table ${schemaName}.${relationName} doesn't exist`, '42P01');
         }
@@ -151,12 +171,36 @@ export class Binder {
         for (const s of effectiveSearchPath) {
             const table = this.catalog.resolveTable(s, relationName);
             if (table) return { kind: 'table', schema: s, table };
-            const view = typeof this.catalog.resolveView === 'function'
-                ? this.catalog.resolveView(s, relationName)
-                : null;
+            const view = this._resolveViewInSchema(s, relationName);
             if (view) return { kind: 'view', schema: s, view };
         }
         throw new ValidationError(`Table ${relationName} doesn't exist`, '42P01');
+    }
+
+    /**
+     * Binds a GROUP BY expression, resolving bare FROM column references first
+     * and falling back to SELECT output aliases only when the column does not exist (`42703`).
+     * @param {Object} expr - GROUP BY item AST node
+     * @param {BindingContext} context - FROM binding scope
+     * @param {Map<string, Object>} selectAliases - Output alias to bound expression map
+     * @returns {Object} Bound expression
+     */
+    _bindGroupByExpression(expr, context, selectAliases) {
+        if (expr && expr.type === 'IDENTIFIER') {
+            try {
+                return this.expressionBinder.bindExpression(expr, context);
+            } catch (err) {
+                if (err.sqlState === '42703' && selectAliases && selectAliases.has(expr.value.toLowerCase())) {
+                    const aliased = selectAliases.get(expr.value.toLowerCase());
+                    if (this.expressionBinder.hasAggregates(aliased)) {
+                        throw new ValidationError('Aggregate functions are not allowed in GROUP BY', '42803');
+                    }
+                    return aliased;
+                }
+                throw err;
+            }
+        }
+        return this.expressionBinder.bindExpression(expr, context);
     }
 
     /**
@@ -380,7 +424,7 @@ export class Binder {
         let boundGroupBy = null;
         if (ast.groupBy) {
             boundGroupBy = ast.groupBy.groupByExpressions.map(expr =>
-                this.expressionBinder.bindExpression(expr, context)
+                this._bindGroupByExpression(expr, context, selectAliases)
             );
         }
 
@@ -503,11 +547,11 @@ export class Binder {
             }
         }
 
-        // 5. Bind GROUP BY
+        // 5. Bind GROUP BY (supports FROM columns and fallback to SELECT output aliases)
         let boundGroupBy = null;
         if (node.groupBy) {
             boundGroupBy = node.groupBy.groupByExpressions.map(expr =>
-                this.expressionBinder.bindExpression(expr, context)
+                this._bindGroupByExpression(expr, context, selectAliases)
             );
         }
 

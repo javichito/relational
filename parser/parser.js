@@ -1130,8 +1130,20 @@ export default class Parser {
             }
 
             if (this.currentToken.type === TOKEN_TYPES.STRING) {
-                const value = this.currentToken.value;
+                let value = this.currentToken.value;
                 this.eat(TOKEN_TYPES.STRING);
+                if (
+                    typeName === 'INTERVAL' &&
+                    /^\s*[+-]?\d+(?:\.\d+)?\s*$/.test(value) &&
+                    this.currentToken &&
+                    (this.currentToken.type === TOKEN_TYPES.KEYWORD || this.currentToken.type === TOKEN_TYPES.IDENTIFIER)
+                ) {
+                    const unitUpper = String(this.currentToken.value).toUpperCase();
+                    if (/^(YEARS?|MONTHS?|DAYS?|HOURS?|MINUTES?|MINS?|SECONDS?|SECS?)$/.test(unitUpper)) {
+                        this.eat(this.currentToken.type);
+                        value = `${value.trim()} ${unitUpper.toLowerCase()}`;
+                    }
+                }
                 return { type: 'TYPED_LITERAL', value, dataType: typeName };
             }
             // If no string follows, treat as identifier (for column references)
@@ -1606,13 +1618,36 @@ export default class Parser {
 
         const { schemaName, tableName } = this.parseQualifiedTableName();
 
-        // Parse indexed columns: (col1, col2, ...)
+        const consumeIndexColumn = () => {
+            const colName = this.consumeIdentifier().value;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
+                this.eat(TOKEN_TYPES.KEYWORD);
+            }
+            if (
+                this.currentToken &&
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD || this.currentToken.type === TOKEN_TYPES.IDENTIFIER) &&
+                String(this.currentToken.value).toUpperCase() === 'NULLS'
+            ) {
+                this.eat(this.currentToken.type);
+                const dirToken = this.currentToken;
+                const dirUpper = dirToken && (dirToken.type === TOKEN_TYPES.KEYWORD || dirToken.type === TOKEN_TYPES.IDENTIFIER)
+                    ? String(dirToken.value).toUpperCase()
+                    : '';
+                if (dirUpper !== 'FIRST' && dirUpper !== 'LAST') {
+                    throw new Error(`Parser error: Expected FIRST or LAST after NULLS, got ${dirToken ? dirToken.value : 'EOF'}`);
+                }
+                this.eat(dirToken.type);
+            }
+            return colName;
+        };
+
+        // Parse indexed columns: (col1 [ASC|DESC] [NULLS FIRST|LAST], col2, ...)
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
         const columns = [];
-        columns.push(this.consumeIdentifier().value);
+        columns.push(consumeIndexColumn());
         while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
-            columns.push(this.consumeIdentifier().value);
+            columns.push(consumeIndexColumn());
         }
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
 

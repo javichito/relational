@@ -29,6 +29,7 @@ import {
     combineConjuncts
 } from './PredicatePushdown.js';
 import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
+import { getTemporalType } from '../../execution-engine/ValueUtils.js';
 import * as TypeSystem from '../binder/TypeSystem.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
@@ -702,17 +703,31 @@ export class Optimizer {
      *
      * @param {*} value - Literal value from predicate
      * @param {Object} colDef - Column definition with dataType
+     * @param {Object|null} [valueNode=null] - Original bound literal/parameter AST node
      * @returns {boolean}
      */
-    _isValueIndexableForColumn(value, colDef) {
+    _isValueIndexableForColumn(value, colDef, valueNode = null) {
         if (value === null || value === undefined) return false;
 
         if (typeof value === 'object' && value.type === 'BoundParameter') {
             if (!value.dataType || value.dataType === 'UNKNOWN') return true;
+            if (TypeSystem.isTemporal(colDef?.dataType)) {
+                return colDef.dataType.toUpperCase() === value.dataType.toUpperCase();
+            }
             return TypeSystem.isCompatible(colDef?.dataType || 'TEXT', value.dataType);
         }
 
         const dataType = (colDef?.dataType || 'TEXT').toUpperCase();
+        if (TypeSystem.isTemporal(dataType)) {
+            const runtimeTemporalType = getTemporalType(value);
+            if (runtimeTemporalType && runtimeTemporalType !== dataType) {
+                return false;
+            }
+            const nodeType = valueNode?.dataType ? valueNode.dataType.toUpperCase() : null;
+            if (nodeType && TypeSystem.isTemporal(nodeType) && nodeType !== dataType) {
+                return false;
+            }
+        }
         switch (dataType) {
             case 'SMALLINT':
                 if (typeof value === 'bigint') return value >= -32768n && value <= 32767n;
@@ -767,7 +782,7 @@ export class Optimizer {
             );
             if (!colDef) break;
 
-            const eqPred = matching.find(p => p.operator === 'EQ' && this._isValueIndexableForColumn(p.value, colDef));
+            const eqPred = matching.find(p => p.operator === 'EQ' && this._isValueIndexableForColumn(p.value, colDef, p.valueNode));
             if (eqPred) {
                 startValues.push(eqPred.value);
                 endValues.push(eqPred.value);
@@ -779,8 +794,8 @@ export class Optimizer {
                 continue;
             }
 
-            const gtPred = matching.find(p => (p.operator === 'GT' || p.operator === 'GTE') && this._isValueIndexableForColumn(p.value, colDef));
-            const ltPred = matching.find(p => (p.operator === 'LT' || p.operator === 'LTE') && this._isValueIndexableForColumn(p.value, colDef));
+            const gtPred = matching.find(p => (p.operator === 'GT' || p.operator === 'GTE') && this._isValueIndexableForColumn(p.value, colDef, p.valueNode));
+            const ltPred = matching.find(p => (p.operator === 'LT' || p.operator === 'LTE') && this._isValueIndexableForColumn(p.value, colDef, p.valueNode));
 
             if (gtPred || ltPred) {
                 exactMatch = false;

@@ -128,7 +128,7 @@ const TIMESTAMP_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\
 const TIMESTAMPTZ_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|z|[+-]\d{2}(?::\d{2})?))$/;
 
 // PostgreSQL-style interval: '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'
-const INTERVAL_PARTS_REGEX = /(-?\d+)\s*(years?|months?|days?|hours?|minutes?|seconds?|mins?|secs?)/gi;
+const INTERVAL_PARTS_REGEX = /([+-]?\d+(?:\.\d+)?)\s*(years?|months?|mons?|days?|hours?|minutes?|seconds?|mins?|secs?)/gi;
 
 /**
  * Validates and normalizes a timezone suffix (`Z`, `+HH`, or `+HH:MM`) to ISO 8601 (`Z` or `±HH:MM`).
@@ -176,26 +176,31 @@ function valueError(message, sqlState) {
 }
 
 /**
- * Validates a date string and returns the number of days in the month.
+ * Validates a date string and returns the number of days in the month (UTC-safe).
  */
 function getDaysInMonth(year, month) {
-    return new Date(year, month, 0).getDate();
+    const d = new Date(0);
+    d.setUTCFullYear(year, month, 0);
+    return d.getUTCDate();
 }
 
 /**
  * Parses and validates an ISO 8601 date string.
+ * Accepts optional trailing timezone offsets (e.g. `'1994-01-01 +01'` emitted by pgjdbc `setDate`),
+ * validating offset bounds and discarding the zone component for DATE storage.
  * @param {string} str - Date string in YYYY-MM-DD format.
  * @returns {DateValue} Parsed date value.
  * @throws {Error} If the date is invalid.
  */
 export const parseDate = (str) => {
-    const match = DATE_REGEX.exec(str);
+    const match = DATE_ONLY_TIMESTAMP_REGEX.exec(str);
     if (!match) {
         throw valueError(`Invalid DATE format: '${str}'. Expected YYYY-MM-DD.`, '22007');
     }
     const year = parseInt(match[1], 10);
     const month = parseInt(match[2], 10);
     const day = parseInt(match[3], 10);
+    const tzSuffix = match[4] || null;
 
     if (month < 1 || month > 12) {
         throw valueError(`Invalid month ${month} in DATE '${str}'.`, '22008');
@@ -204,7 +209,10 @@ export const parseDate = (str) => {
     if (day < 1 || day > maxDay) {
         throw valueError(`Invalid day ${day} for month ${month} in DATE '${str}'.`, '22008');
     }
-    return new DateValue(str);
+    if (tzSuffix) {
+        parseTimezoneOffset(tzSuffix, 'DATE', str);
+    }
+    return new DateValue(`${match[1]}-${match[2]}-${match[3]}`);
 };
 
 /**
@@ -403,9 +411,31 @@ export function getCurrentTimestamp(now = new Date()) {
     return new TimestampValue(`${y}-${m}-${d}T${hh}:${mm}:${ss}.${ms}000`);
 }
 
+const ISO_DURATION_REGEX = /^([+-])?p(?:([+-]?\d+)y)?(?:([+-]?\d+)m)?(?:([+-]?\d+)d)?(?:t(?:([+-]?\d+)h)?(?:([+-]?\d+)m)?(?:([+-]?\d+(?:\.\d+)?)s)?)?$/;
+
 /**
- * Parses a PostgreSQL-style interval string.
- * @param {string} str - Interval string like '1 day 2 hours'.
+ * Formats calendar and clock interval components into canonical ISO 8601 duration form.
+ * @param {{ years?: number, months?: number, days?: number, hours?: number, minutes?: number, seconds?: number }} parts
+ * @returns {string}
+ */
+function formatIsoInterval({ years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0 }) {
+    const roundedSec = Math.abs(seconds) < 1e-9 ? 0 : Number(seconds.toFixed(6));
+    let iso = 'P';
+    if (years) iso += `${years}Y`;
+    if (months) iso += `${months}M`;
+    if (days) iso += `${days}D`;
+    if (hours || minutes || roundedSec) {
+        iso += 'T';
+        if (hours) iso += `${hours}H`;
+        if (minutes) iso += `${minutes}M`;
+        if (roundedSec) iso += `${roundedSec}S`;
+    }
+    return iso === 'P' ? 'PT0S' : iso;
+}
+
+/**
+ * Parses a PostgreSQL-style or ISO 8601 duration interval string.
+ * @param {string} str - Interval string like '1 day 2 hours', '3 month', or 'P1Y-2M'.
  * @returns {IntervalValue} Parsed interval value.
  * @throws {Error} If the interval is invalid.
  */
@@ -415,18 +445,28 @@ export const parseInterval = (str) => {
         throw valueError(`Invalid INTERVAL: empty string.`, '22007');
     }
 
-    // Check if it's already ISO 8601 duration format (P[n]Y[n]M[n]D[T[n]H[n]M[n]S])
-    if (normalized.startsWith('p')) {
-        // Validate ISO 8601 duration structure
-        const isoDurationRegex = /^p(?:(\d+)y)?(?:(\d+)m)?(?:(\d+)d)?(?:t(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?)?$/;
-        if (!isoDurationRegex.test(normalized)) {
+    // Check if it's already ISO 8601 duration format ([+-]P[n]Y[n]M[n]D[T[n]H[n]M[n]S])
+    if (normalized.startsWith('p') || normalized.startsWith('-p') || normalized.startsWith('+p')) {
+        const isoMatch = ISO_DURATION_REGEX.exec(normalized);
+        if (!isoMatch) {
             throw valueError(`Invalid ISO 8601 duration format: '${str}'.`, '22007');
         }
-        // Ensure at least one component is present (not just "P" or "PT")
-        if (normalized === 'p' || normalized === 'pt') {
+        const bare = normalized.replace(/^[+-]/, '');
+        if (bare === 'p' || bare === 'pt') {
             throw valueError(`Invalid INTERVAL: '${str}' has no duration components.`, '22007');
         }
-        return new IntervalValue(str.toUpperCase());
+        if (isoMatch[1] === '-') {
+            return new IntervalValue(formatIsoInterval({
+                years: isoMatch[2] ? -parseInt(isoMatch[2], 10) : 0,
+                months: isoMatch[3] ? -parseInt(isoMatch[3], 10) : 0,
+                days: isoMatch[4] ? -parseInt(isoMatch[4], 10) : 0,
+                hours: isoMatch[5] ? -parseInt(isoMatch[5], 10) : 0,
+                minutes: isoMatch[6] ? -parseInt(isoMatch[6], 10) : 0,
+                seconds: isoMatch[7] ? -parseFloat(isoMatch[7]) : 0
+            }));
+        }
+        const cleanIso = (isoMatch[1] === '+' ? str.trim().slice(1) : str.trim()).toUpperCase();
+        return new IntervalValue(cleanIso);
     }
 
     // Parse PostgreSQL-style interval
@@ -438,36 +478,263 @@ export const parseInterval = (str) => {
     INTERVAL_PARTS_REGEX.lastIndex = 0;
     while ((match = INTERVAL_PARTS_REGEX.exec(normalized)) !== null) {
         matched = true;
-        const value = parseInt(match[1], 10);
         const unit = match[2].toLowerCase();
+        const intVal = parseInt(match[1], 10);
 
-        if (unit.startsWith('year')) years += value;
-        else if (unit.startsWith('month')) months += value;
-        else if (unit.startsWith('day')) days += value;
-        else if (unit.startsWith('hour')) hours += value;
-        else if (unit.startsWith('min')) minutes += value;
-        else if (unit.startsWith('sec')) seconds += value;
+        if (unit.startsWith('year')) years += intVal;
+        else if (unit.startsWith('mon')) months += intVal;
+        else if (unit.startsWith('day')) days += intVal;
+        else if (unit.startsWith('hour')) hours += intVal;
+        else if (unit.startsWith('min')) minutes += intVal;
+        else if (unit.startsWith('sec')) seconds += parseFloat(match[1]);
     }
 
     if (!matched) {
         throw valueError(`Invalid INTERVAL format: '${str}'.`, '22007');
     }
 
-    // Convert to ISO 8601 duration format for storage
-    let iso = 'P';
-    if (years) iso += `${years}Y`;
-    if (months) iso += `${months}M`;
-    if (days) iso += `${days}D`;
-    if (hours || minutes || seconds) {
-        iso += 'T';
-        if (hours) iso += `${hours}H`;
-        if (minutes) iso += `${minutes}M`;
-        if (seconds) iso += `${seconds}S`;
-    }
-    if (iso === 'P') iso = 'PT0S'; // Zero interval
-
-    return new IntervalValue(iso);
+    return new IntervalValue(formatIsoInterval({ years, months, days, hours, minutes, seconds }));
 };
+
+/**
+ * Extracts `{ years, months, days, hours, minutes, seconds }` from an `IntervalValue`.
+ * Supports both canonical ISO 8601 durations and `AGE()` human-readable interval output.
+ * @param {IntervalValue} intervalVal
+ * @returns {{ years: number, months: number, days: number, hours: number, minutes: number, seconds: number }}
+ */
+function decomposeInterval(intervalVal) {
+    const raw = intervalVal.value.trim();
+    const lower = raw.toLowerCase();
+    if (lower.startsWith('p') || lower.startsWith('-p') || lower.startsWith('+p')) {
+        const m = ISO_DURATION_REGEX.exec(lower);
+        if (!m) {
+            throw valueError(`Invalid INTERVAL value: '${raw}'.`, '22007');
+        }
+        const sign = m[1] === '-' ? -1 : 1;
+        return {
+            years: sign * (m[2] ? parseInt(m[2], 10) : 0),
+            months: sign * (m[3] ? parseInt(m[3], 10) : 0),
+            days: sign * (m[4] ? parseInt(m[4], 10) : 0),
+            hours: sign * (m[5] ? parseInt(m[5], 10) : 0),
+            minutes: sign * (m[6] ? parseInt(m[6], 10) : 0),
+            seconds: sign * (m[7] ? parseFloat(m[7]) : 0)
+        };
+    }
+
+    let years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0;
+    INTERVAL_PARTS_REGEX.lastIndex = 0;
+    let m;
+    while ((m = INTERVAL_PARTS_REGEX.exec(lower)) !== null) {
+        const unit = m[2].toLowerCase();
+        if (unit.startsWith('year')) years += parseInt(m[1], 10);
+        else if (unit.startsWith('mon')) months += parseInt(m[1], 10);
+        else if (unit.startsWith('day')) days += parseInt(m[1], 10);
+        else if (unit.startsWith('hour')) hours += parseInt(m[1], 10);
+        else if (unit.startsWith('min')) minutes += parseInt(m[1], 10);
+        else if (unit.startsWith('sec')) seconds += parseFloat(m[1]);
+    }
+    const hmsMatch = /(?:^|\s)([+-])?(\d{2,}):(\d{2}):(\d{2}(?:\.\d+)?)(?:\s|$)/.exec(lower);
+    if (hmsMatch) {
+        const s = hmsMatch[1] === '-' ? -1 : 1;
+        hours += s * parseInt(hmsMatch[2], 10);
+        minutes += s * parseInt(hmsMatch[3], 10);
+        seconds += s * parseFloat(hmsMatch[4]);
+    }
+    return { years, months, days, hours, minutes, seconds };
+}
+
+/**
+ * Extracts calendar/clock fields from a DATE, TIMESTAMP, or TIMESTAMPTZ runtime wrapper.
+ * @param {DateValue|TimestampValue|TimestampTZValue} val
+ * @returns {{ year: number, month: number, day: number, hour: number, minute: number, second: number, micros: number }}
+ */
+function extractDateTimeParts(val) {
+    if (isDate(val)) {
+        const m = DATE_REGEX.exec(val.value);
+        if (!m) throw valueError(`Invalid DATE value: '${val.value}'`, '22007');
+        return {
+            year: parseInt(m[1], 10),
+            month: parseInt(m[2], 10),
+            day: parseInt(m[3], 10),
+            hour: 0,
+            minute: 0,
+            second: 0,
+            micros: 0
+        };
+    }
+    const regex = isTimestampTZ(val) ? TIMESTAMPTZ_REGEX : TIMESTAMP_REGEX;
+    const m = regex.exec(val.value);
+    if (!m) throw valueError(`Invalid timestamp value: '${val.value}'`, '22007');
+    const frac = m[7] ? m[7].slice(0, 6).padEnd(6, '0') : '000000';
+    return {
+        year: parseInt(m[1], 10),
+        month: parseInt(m[2], 10),
+        day: parseInt(m[3], 10),
+        hour: parseInt(m[4], 10),
+        minute: parseInt(m[5], 10),
+        second: parseInt(m[6], 10),
+        micros: parseInt(frac, 10)
+    };
+}
+
+/**
+ * Converts calendar/clock fields of a DATE/TIMESTAMP/TIMESTAMPTZ to UTC microseconds since epoch.
+ * @param {DateValue|TimestampValue|TimestampTZValue} val
+ * @returns {bigint}
+ */
+function dateTimeToUtcMicros(val) {
+    const p = extractDateTimeParts(val);
+    const d = new Date(0);
+    d.setUTCFullYear(p.year, p.month - 1, p.day);
+    d.setUTCHours(p.hour, p.minute, p.second, 0);
+    return BigInt(d.getTime()) * 1000n + BigInt(p.micros);
+}
+
+/**
+ * Adds or subtracts an `IntervalValue` from a `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIME`, or `INTERVAL`.
+ * Applies PostgreSQL calendar month-end clamping before pure-UTC day/time microsecond arithmetic.
+ * @param {DateValue|TimestampValue|TimestampTZValue|TimeValue|IntervalValue} temporalVal - Base temporal value
+ * @param {IntervalValue} intervalVal - Interval delta
+ * @param {number} [sign=1] - `1` for addition, `-1` for subtraction
+ * @returns {TimestampValue|TimestampTZValue|TimeValue|IntervalValue}
+ */
+export function addIntervalToTemporal(temporalVal, intervalVal, sign = 1) {
+    const iv = decomposeInterval(intervalVal);
+    const y = iv.years * sign;
+    const mo = iv.months * sign;
+    const d = iv.days * sign;
+    const h = iv.hours * sign;
+    const mi = iv.minutes * sign;
+    const s = iv.seconds * sign;
+
+    if (isInterval(temporalVal)) {
+        const base = decomposeInterval(temporalVal);
+        return new IntervalValue(formatIsoInterval({
+            years: base.years + y,
+            months: base.months + mo,
+            days: base.days + d,
+            hours: base.hours + h,
+            minutes: base.minutes + mi,
+            seconds: base.seconds + s
+        }));
+    }
+
+    if (isTime(temporalVal)) {
+        const m = TIME_REGEX.exec(temporalVal.value);
+        if (!m) throw valueError(`Invalid TIME value: '${temporalVal.value}'`, '22007');
+        const baseMicros =
+            ((BigInt(parseInt(m[1], 10)) * 60n + BigInt(parseInt(m[2], 10))) * 60n + BigInt(parseInt(m[3], 10))) * 1000000n +
+            BigInt(m[4] ? parseInt(m[4].slice(0, 6).padEnd(6, '0'), 10) : 0);
+        const deltaMicros =
+            BigInt(h) * 3600000000n +
+            BigInt(mi) * 60000000n +
+            BigInt(Math.round(s * 1000000));
+        const DAY_MICROS = 86400000000n;
+        const wrapped = ((baseMicros + deltaMicros) % DAY_MICROS + DAY_MICROS) % DAY_MICROS;
+        const totalSec = Number(wrapped / 1000000n);
+        const remMicros = Number(wrapped % 1000000n);
+        const outH = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+        const outM = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+        const outS = String(totalSec % 60).padStart(2, '0');
+        const frac = remMicros !== 0 ? `.${String(remMicros).padStart(6, '0')}` : '';
+        return new TimeValue(`${outH}:${outM}:${outS}${frac}`);
+    }
+
+    const p = extractDateTimeParts(temporalVal);
+    const totalMonths = p.year * 12 + (p.month - 1) + (y * 12 + mo);
+    const newYear = Math.floor(totalMonths / 12);
+    const newMonth = totalMonths - newYear * 12 + 1;
+    const newDay = Math.min(p.day, getDaysInMonth(newYear, newMonth));
+
+    const baseDate = new Date(0);
+    baseDate.setUTCFullYear(newYear, newMonth - 1, newDay);
+    baseDate.setUTCHours(p.hour, p.minute, p.second, 0);
+
+    const deltaMicros =
+        (BigInt(d) * 86400n + BigInt(h) * 3600n + BigInt(mi) * 60n) * 1000000n +
+        BigInt(Math.round(s * 1000000));
+    const finalMicros = BigInt(baseDate.getTime()) * 1000n + BigInt(p.micros) + deltaMicros;
+    const remMicros = Number(((finalMicros % 1000n) + 1000n) % 1000n);
+    const finalMs = Number((finalMicros - BigInt(remMicros)) / 1000n);
+
+    const outDate = new Date(finalMs);
+    const outYear = String(outDate.getUTCFullYear()).padStart(4, '0');
+    const outMonth = String(outDate.getUTCMonth() + 1).padStart(2, '0');
+    const outDay = String(outDate.getUTCDate()).padStart(2, '0');
+    const outH = String(outDate.getUTCHours()).padStart(2, '0');
+    const outM = String(outDate.getUTCMinutes()).padStart(2, '0');
+    const outS = String(outDate.getUTCSeconds()).padStart(2, '0');
+    const outMicros = outDate.getUTCMilliseconds() * 1000 + remMicros;
+
+    if (isTimestampTZ(temporalVal)) {
+        const msPart = String(Math.floor(outMicros / 1000)).padStart(3, '0');
+        return new TimestampTZValue(`${outYear}-${outMonth}-${outDay}T${outH}:${outM}:${outS}.${msPart}Z`);
+    }
+
+    const frac = outMicros !== 0 ? `.${String(outMicros).padStart(6, '0')}` : '';
+    return new TimestampValue(`${outYear}-${outMonth}-${outDay}T${outH}:${outM}:${outS}${frac}`);
+}
+
+/**
+ * Adds an integer number of days to a `DateValue` using UTC calendar arithmetic.
+ * @param {DateValue} dateVal - Base date
+ * @param {number} days - Whole days to add (may be negative)
+ * @returns {DateValue}
+ */
+export function addDaysToDate(dateVal, days) {
+    if (!Number.isFinite(days)) {
+        throw valueError('Invalid day offset for DATE arithmetic', '22008');
+    }
+    const p = extractDateTimeParts(dateVal);
+    const d = new Date(0);
+    d.setUTCFullYear(p.year, p.month - 1, p.day + Math.trunc(days));
+    d.setUTCHours(0, 0, 0, 0);
+    const y = String(d.getUTCFullYear()).padStart(4, '0');
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    return new DateValue(`${y}-${m}-${day}`);
+}
+
+/**
+ * Computes the signed difference in whole days between two `DateValue` instances (`d1 - d2`).
+ * @param {DateValue} d1
+ * @param {DateValue} d2
+ * @returns {number}
+ */
+export function diffDatesInDays(d1, d2) {
+    const p1 = extractDateTimeParts(d1);
+    const p2 = extractDateTimeParts(d2);
+    const t1 = new Date(0);
+    t1.setUTCFullYear(p1.year, p1.month - 1, p1.day);
+    t1.setUTCHours(0, 0, 0, 0);
+    const t2 = new Date(0);
+    t2.setUTCFullYear(p2.year, p2.month - 1, p2.day);
+    t2.setUTCHours(0, 0, 0, 0);
+    return Math.round((t1.getTime() - t2.getTime()) / 86400000);
+}
+
+/**
+ * Computes the difference `ts1 - ts2` between two timestamp values as an `IntervalValue`.
+ * @param {TimestampValue|TimestampTZValue} ts1
+ * @param {TimestampValue|TimestampTZValue} ts2
+ * @returns {IntervalValue}
+ */
+export function diffTimestampsToInterval(ts1, ts2) {
+    const diffMicros = dateTimeToUtcMicros(ts1) - dateTimeToUtcMicros(ts2);
+    const DAY_MICROS = 86400000000n;
+    const HOUR_MICROS = 3600000000n;
+    const MIN_MICROS = 60000000n;
+
+    const days = Number(diffMicros / DAY_MICROS);
+    let rem = diffMicros % DAY_MICROS;
+    const hours = Number(rem / HOUR_MICROS);
+    rem %= HOUR_MICROS;
+    const minutes = Number(rem / MIN_MICROS);
+    rem %= MIN_MICROS;
+    const seconds = Number(rem) / 1000000;
+
+    return new IntervalValue(formatIsoInterval({ days, hours, minutes, seconds }));
+}
 
 // ============================================================================
 // Existing Numeric Type Helpers
@@ -684,6 +951,9 @@ export const compareValues = (a, b) => {
                 if (dotIdx === -1) return `${stripped}.000000`;
                 const frac = stripped.slice(dotIdx + 1).slice(0, 6).padEnd(6, '0');
                 return `${stripped.slice(0, dotIdx)}.${frac}`;
+            }
+            if (isDate(val)) {
+                return `${s}T00:00:00.000000`;
             }
             if (isTime(val)) {
                 return s.includes('.') ? s : `${s}.000000`;
@@ -1229,8 +1499,16 @@ function encodeDoublePK(value) {
     return 'd' + buf.toString('hex');
 }
 
-/** Temporal types: canonical ISO 8601 UTF-8 hex with 't' prefix. */
-function encodeTemporalPK(value, normalizedType) {
+/**
+ * Normalizes a temporal value (`DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`) to a canonical
+ * fixed-precision ISO 8601 string for byte-order-preserving PK and secondary-index encoding.
+ * Ensures equivalent values with and without `.000000` fractional seconds encode identically.
+ * @param {*} value - Runtime temporal wrapper or string representation
+ * @param {string} dataType - Target column SQL type
+ * @returns {string} Canonical string ready for UTF-8 hex key encoding
+ */
+export function encodeTemporalKeyString(value, dataType) {
+    const normalizedType = (dataType || 'TEXT').toUpperCase();
     let str;
     if (typeof value === 'string') {
         try {
@@ -1244,6 +1522,25 @@ function encodeTemporalPK(value, normalizedType) {
     } else {
         str = String(value);
     }
+
+    if (normalizedType === 'TIMESTAMP' || normalizedType === 'TIMESTAMPTZ') {
+        const stripped = str.endsWith('Z') ? str.slice(0, -1) : str;
+        const dotIdx = stripped.indexOf('.');
+        if (dotIdx === -1) {
+            return `${stripped}.000000`;
+        }
+        const frac = stripped.slice(dotIdx + 1).slice(0, 6).padEnd(6, '0');
+        return `${stripped.slice(0, dotIdx)}.${frac}`;
+    }
+    if (normalizedType === 'TIME' && !str.includes('.')) {
+        return `${str}.000000`;
+    }
+    return str;
+}
+
+/** Temporal types: canonical ISO 8601 UTF-8 hex with 't' prefix. */
+function encodeTemporalPK(value, normalizedType) {
+    const str = encodeTemporalKeyString(value, normalizedType);
     const bytes = Buffer.from(str, 'utf8');
     if (bytes.length > MAX_PK_LENGTH) {
         throw new Error(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);

@@ -14,6 +14,7 @@ import {
 } from '../catalog/Statistics.js';
 
 import { SystemTables } from '../catalog/SystemTables.js';
+import { ViewDescriptor } from '../catalog/ViewDescriptor.js';
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
 import { randomUUID } from 'crypto';
@@ -163,7 +164,59 @@ function cloneWriteOverlay(overlay) {
 }
 
 /**
- * Restores a transaction's write overlay, locks, and GUCs to the most recent savepoint
+ * Clones a transaction's `viewOverlay` Map so savepoint snapshots remain isolated
+ * from subsequent view DDL mutations and repeatable rollbacks.
+ * @param {Map<string, Object>|null|undefined} overlay - Active viewOverlay Map
+ * @returns {Map<string, Object>}
+ */
+function cloneViewOverlay(overlay) {
+    const copy = new Map();
+    if (!overlay) return copy;
+    for (const [k, entry] of overlay.entries()) {
+        copy.set(k, { ...entry });
+    }
+    return copy;
+}
+
+/**
+ * Resolves a view in `schemaName`, checking uncommitted transaction `viewOverlay` before `catalog`.
+ * @param {import('../catalog/Catalog.js').Catalog} catalog
+ * @param {Map<string, Object>|null|undefined} viewOverlay
+ * @param {string} schemaName
+ * @param {string} viewName
+ * @returns {import('../catalog/ViewDescriptor.js').ViewDescriptor|null}
+ */
+function resolveEffectiveView(catalog, viewOverlay, schemaName, viewName) {
+    if (viewOverlay) {
+        const key = `${schemaName}.${viewName}`;
+        if (viewOverlay.has(key)) {
+            const entry = viewOverlay.get(key);
+            return entry.op === 'create' ? entry.view : null;
+        }
+    }
+    return catalog.resolveView(schemaName, viewName);
+}
+
+/**
+ * Resolves a view along `searchPath`, checking uncommitted transaction `viewOverlay` before `catalog`.
+ * @param {import('../catalog/Catalog.js').Catalog} catalog
+ * @param {Map<string, Object>|null|undefined} viewOverlay
+ * @param {string} viewName
+ * @param {string[]} searchPath
+ * @returns {{ schema: string, view: import('../catalog/ViewDescriptor.js').ViewDescriptor }|null}
+ */
+function resolveEffectiveViewBySearchPath(catalog, viewOverlay, viewName, searchPath) {
+    for (const schemaName of searchPath) {
+        const view = resolveEffectiveView(catalog, viewOverlay, schemaName, viewName);
+        if (view) {
+            return { schema: schemaName, view };
+        }
+    }
+    return null;
+}
+
+/**
+ * Restores a transaction's write overlay, view overlay, locks, and GUCs to the most recent savepoint
  * named `name`, preserving that savepoint on the stack and clearing `tx.failed`.
  * @param {Object} session - Active client session
  * @param {GucRegistry} gucs - Session GUC registry
@@ -186,6 +239,7 @@ function rollbackToSavepoint(session, gucs, name) {
     // Per SQL standard, ROLLBACK TO SAVEPOINT keeps the target savepoint active and discards newer ones
     tx.savepoints.length = idx + 1;
     tx.writeOverlay = cloneWriteOverlay(sp.writeOverlay);
+    tx.viewOverlay = cloneViewOverlay(sp.viewOverlay);
     tx.localGucs = new Map(sp.localGucs);
     if (sp.gucSnapshot && gucs) {
         gucs.restore(sp.gucSnapshot);
@@ -347,6 +401,15 @@ function collectBoundFromColumns(fromNode) {
             tableAlias
         }));
     }
+    if (fromNode.type === 'BoundDerivedTable') {
+        const tableName = fromNode.alias;
+        return (fromNode.tableDescriptor?.columns || []).map(col => ({
+            ...col,
+            schemaName: '__derived__',
+            tableName,
+            tableAlias: tableName
+        }));
+    }
     if (fromNode.type === 'BoundJoin') {
         return [
             ...collectBoundFromColumns(fromNode.left),
@@ -454,7 +517,7 @@ export function describeSql(ast, session = null, paramTypes = []) {
     }
 
     const { catalog, tables } = db;
-    const binder = new Binder(catalog, searchPath, paramTypes);
+    const binder = new Binder(catalog, searchPath, paramTypes, session?.transaction?.viewOverlay || null);
     const boundNode = binder.bind(ast);
     const inferredParamTypes = binder.getInferredParamTypes();
 
@@ -672,8 +735,6 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         'DROP_SCHEMA_STATEMENT',
         'CREATE_TABLE_EXPRESSION',
         'DROP_TABLE_EXPRESSION',
-        'CREATE_VIEW_STATEMENT',
-        'DROP_VIEW_STATEMENT',
         'CREATE_INDEX_STATEMENT',
         'DROP_INDEX_STATEMENT',
         'CHECKPOINT_STATEMENT'
@@ -728,7 +789,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         : (Array.isArray(params)
             ? params.map(p => (isParameterDescriptor(p) && p.dataType ? p.dataType : null))
             : []);
-    const binder = new Binder(catalog, searchPath, effectiveParamTypes);
+    const binder = new Binder(catalog, searchPath, effectiveParamTypes, session?.transaction?.viewOverlay || null);
     const boundNode = binder.bind(ast);
 
     if (ast.type === 'BEGIN_TRANSACTION') {
@@ -741,6 +802,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             tx.lockManager = lockManager;
             tx.ssiManager = ssiManager;
             tx.preTxGucs = gucs.snapshot();
+            tx.viewOverlay = new Map();
             session.transaction = tx;
             gucs.set('transaction_isolation', isolationLevel);
         }
@@ -844,6 +906,42 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     });
                 }
 
+                // Phase 1.3: Validate uncommitted view DDL against latest committed catalog before WAL writes
+                const viewOverlay = tx.viewOverlay;
+                const hasViewOverlayWrites = Boolean(viewOverlay && viewOverlay.size > 0);
+                if (hasViewOverlayWrites) {
+                    for (const entry of viewOverlay.values()) {
+                        const schema = catalog.getSchema(entry.schemaName);
+                        if (!schema) {
+                            throw new ValidationError(`Schema ${entry.schemaName} doesn't exist`, '3F000');
+                        }
+                        if (entry.op === 'create') {
+                            if (schema.tables.has(entry.viewName)) {
+                                throw new ValidationError(
+                                    `Relation "${entry.viewName}" already exists as a table in schema ${entry.schemaName}`,
+                                    entry.orReplace ? '42809' : '42P07'
+                                );
+                            }
+                            const committedView = catalog.resolveView(entry.schemaName, entry.viewName);
+                            if (entry.replacesDrop) {
+                                if (!committedView && !entry.dropIfExists) {
+                                    throw new ValidationError(`View ${entry.viewName} doesn't exist`, '42P01');
+                                }
+                            } else if (committedView && !entry.orReplace && !entry.ifNotExists) {
+                                throw new ValidationError(`View ${entry.viewName} already exists in schema ${entry.schemaName}`, '42P07');
+                            }
+                        } else if (entry.op === 'drop') {
+                            if (schema.tables.has(entry.viewName)) {
+                                throw new ValidationError(`"${entry.viewName}" is not a view`, '42809');
+                            }
+                            const committedView = catalog.resolveView(entry.schemaName, entry.viewName);
+                            if (!committedView && !entry.ifExists) {
+                                throw new ValidationError(`View ${entry.viewName} doesn't exist`, '42P01');
+                            }
+                        }
+                    }
+                }
+
                 // Phase 1.5: SSI dangerous-structure check BEFORE allocating commitTs or writing WAL
                 let ssiWriteSummary = null;
                 let ssiValidatedEdges = null;
@@ -935,6 +1033,26 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     }
                 }
 
+                if (hasViewOverlayWrites) {
+                    for (const entry of viewOverlay.values()) {
+                        if (entry.op === 'create') {
+                            // eslint-disable-next-line no-await-in-loop -- sequential MANIFEST appends under commitMutex
+                            await catalog.createView(
+                                entry.schemaName,
+                                entry.viewName,
+                                entry.view.querySql,
+                                entry.view.columns,
+                                entry.view.columnAliases,
+                                Boolean(entry.orReplace || entry.replacesDrop),
+                                Boolean(entry.ifNotExists)
+                            );
+                        } else if (entry.op === 'drop') {
+                            // eslint-disable-next-line no-await-in-loop -- sequential MANIFEST appends under commitMutex
+                            await catalog.dropView(entry.viewName, Boolean(entry.ifExists), entry.schemaName);
+                        }
+                    }
+                }
+
                 if (trackSsi) {
                     const finalCommitTs = publishedCommitTs !== null ? publishedCommitTs : txManager.lastCommittedTs;
                     ssiManager.finalizeCommit(tx.txId, ssiWriteSummary, finalCommitTs, ssiValidatedEdges);
@@ -977,6 +1095,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         tx.savepoints.push({
             name: ast.name,
             writeOverlay: cloneWriteOverlay(tx.writeOverlay),
+            viewOverlay: cloneViewOverlay(tx.viewOverlay),
             heldLocks: tx.lockManager ? tx.lockManager.snapshotHeldLocks(tx.txId) : new Map(),
             gucSnapshot: gucs.snapshot(),
             localGucs: new Map(tx.localGucs)
@@ -1137,7 +1256,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'CREATE_VIEW_STATEMENT') {
-        return await commitMutex.runExclusive(async () => {
+        const tx = session?.transaction || null;
+        const validateAndPrepareCreateView = (viewOverlay) => {
             let targetSchema = ast.schemaName;
             if (!targetSchema) {
                 targetSchema = searchPath.find(s => !s.startsWith('rel_') && s !== 'pg_catalog' && s !== 'information_schema' && catalog.getSchema(s));
@@ -1146,28 +1266,82 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
             }
             assertWritableSchema(targetSchema);
-            if (!catalog.getSchema(targetSchema)) {
+            const schema = catalog.getSchema(targetSchema);
+            if (!schema) {
                 throw new ValidationError(`Schema ${targetSchema} doesn't exist`, '3F000');
             }
-            const viewBinder = new Binder(catalog, searchPath);
+            if (schema.tables.has(ast.viewName)) {
+                throw new ValidationError(
+                    `Relation "${ast.viewName}" already exists as a table in schema ${targetSchema}`,
+                    ast.orReplace ? '42809' : '42P07'
+                );
+            }
+            const existingView = resolveEffectiveView(catalog, viewOverlay, targetSchema, ast.viewName);
+            if (existingView) {
+                if (ast.ifNotExists) {
+                    return { skip: true, targetSchema };
+                }
+                if (!ast.orReplace) {
+                    throw new ValidationError(`View ${ast.viewName} already exists in schema ${targetSchema}`, '42P07');
+                }
+            }
+            const viewBinder = new Binder(catalog, searchPath, [], viewOverlay);
             const boundQuery = viewBinder.bind(ast.query);
             const colDescriptors = viewBinder.deriveQueryOutputColumns(boundQuery, ast.columnAliases || null);
-            await catalog.createView(
-                targetSchema,
+            return { skip: false, targetSchema, existingView, colDescriptors };
+        };
+
+        if (tx) {
+            const viewOverlay = tx.viewOverlay instanceof Map ? tx.viewOverlay : (tx.viewOverlay = new Map());
+            const prep = validateAndPrepareCreateView(viewOverlay);
+            if (prep.skip) {
+                return `{"status":"ok"}\0`;
+            }
+            const key = `${prep.targetSchema}.${ast.viewName}`;
+            const prevEntry = viewOverlay.get(key);
+            const replacesDrop = prevEntry?.op === 'drop' || Boolean(prevEntry?.replacesDrop);
+            const dropIfExists = prevEntry?.op === 'drop' ? Boolean(prevEntry.ifExists) : Boolean(prevEntry?.dropIfExists);
+            const view = new ViewDescriptor(
                 ast.viewName,
                 ast.querySql,
-                colDescriptors,
-                ast.columnAliases || null,
-                ast.orReplace,
-                ast.ifNotExists
+                prep.colDescriptors,
+                prep.targetSchema,
+                prep.existingView?.oid ?? null,
+                ast.columnAliases || null
             );
+            viewOverlay.set(key, {
+                op: 'create',
+                schemaName: prep.targetSchema,
+                viewName: ast.viewName,
+                view,
+                orReplace: Boolean(ast.orReplace),
+                ifNotExists: Boolean(ast.ifNotExists),
+                replacesDrop,
+                dropIfExists
+            });
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const prep = validateAndPrepareCreateView(null);
+            if (!prep.skip) {
+                await catalog.createView(
+                    prep.targetSchema,
+                    ast.viewName,
+                    ast.querySql,
+                    prep.colDescriptors,
+                    ast.columnAliases || null,
+                    ast.orReplace,
+                    ast.ifNotExists
+                );
+            }
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'DROP_VIEW_STATEMENT') {
-        return await commitMutex.runExclusive(async () => {
+        const resolveDropTarget = (viewOverlay) => {
             let schemaName = ast.schemaName;
             if (!schemaName) {
-                const resolvedView = catalog.resolveViewBySearchPath(ast.viewName, searchPath);
+                const resolvedView = resolveEffectiveViewBySearchPath(catalog, viewOverlay, ast.viewName, searchPath);
                 if (resolvedView) {
                     schemaName = resolvedView.schema;
                 } else {
@@ -1176,13 +1350,52 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         throw new ValidationError(`"${ast.viewName}" is not a view`, '42809');
                     }
                     if (ast.ifExists) {
-                        return `{"status":"ok"}\0`;
+                        return { skip: true, schemaName: null };
                     }
                     throw new ValidationError(`View ${ast.viewName} doesn't exist`, '42P01');
                 }
             }
             assertWritableSchema(schemaName);
-            await catalog.dropView(ast.viewName, ast.ifExists, schemaName);
+            return { skip: false, schemaName };
+        };
+
+        const tx = session?.transaction || null;
+        if (tx) {
+            const viewOverlay = tx.viewOverlay instanceof Map ? tx.viewOverlay : (tx.viewOverlay = new Map());
+            const { skip, schemaName } = resolveDropTarget(viewOverlay);
+            if (skip) {
+                return `{"status":"ok"}\0`;
+            }
+            const schema = catalog.getSchema(schemaName);
+            if (schema && schema.tables.has(ast.viewName)) {
+                throw new ValidationError(`"${ast.viewName}" is not a view`, '42809');
+            }
+            const existingView = resolveEffectiveView(catalog, viewOverlay, schemaName, ast.viewName);
+            if (!existingView) {
+                if (ast.ifExists) {
+                    return `{"status":"ok"}\0`;
+                }
+                throw new ValidationError(`View ${ast.viewName} doesn't exist`, '42P01');
+            }
+            const key = `${schemaName}.${ast.viewName}`;
+            if (!catalog.resolveView(schemaName, ast.viewName)) {
+                viewOverlay.delete(key);
+            } else {
+                viewOverlay.set(key, {
+                    op: 'drop',
+                    schemaName,
+                    viewName: ast.viewName,
+                    ifExists: Boolean(ast.ifExists)
+                });
+            }
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const { skip, schemaName } = resolveDropTarget(null);
+            if (!skip) {
+                await catalog.dropView(ast.viewName, ast.ifExists, schemaName);
+            }
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {

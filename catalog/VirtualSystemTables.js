@@ -327,6 +327,146 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'passwd', dataType: 'TEXT' },
                     { name: 'valuntil', dataType: 'TEXT' }
                 ]
+            },
+            {
+                name: 'pg_stat_archiver',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_archiver'],
+                columns: [
+                    { name: 'archived_count', dataType: 'BIGINT', notNull: true },
+                    { name: 'last_archived_wal', dataType: 'TEXT' },
+                    { name: 'last_archived_time', dataType: 'TIMESTAMPTZ' },
+                    { name: 'failed_count', dataType: 'BIGINT', notNull: true },
+                    { name: 'last_failed_wal', dataType: 'TEXT' },
+                    { name: 'last_failed_time', dataType: 'TIMESTAMPTZ' },
+                    { name: 'stats_reset', dataType: 'TIMESTAMPTZ' }
+                ]
+            },
+            {
+                name: 'pg_stat_bgwriter',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_bgwriter'],
+                columns: [
+                    { name: 'checkpoints_timed', dataType: 'BIGINT', notNull: true },
+                    { name: 'checkpoints_req', dataType: 'BIGINT', notNull: true },
+                    { name: 'checkpoint_write_time', dataType: 'DOUBLE PRECISION', notNull: true },
+                    { name: 'checkpoint_sync_time', dataType: 'DOUBLE PRECISION', notNull: true },
+                    { name: 'buffers_checkpoint', dataType: 'BIGINT', notNull: true },
+                    { name: 'buffers_clean', dataType: 'BIGINT', notNull: true },
+                    { name: 'maxwritten_clean', dataType: 'BIGINT', notNull: true },
+                    { name: 'buffers_backend', dataType: 'BIGINT', notNull: true },
+                    { name: 'buffers_backend_fsync', dataType: 'BIGINT', notNull: true },
+                    { name: 'buffers_alloc', dataType: 'BIGINT', notNull: true },
+                    { name: 'stats_reset', dataType: 'TIMESTAMPTZ' }
+                ]
+            },
+            {
+                name: 'pg_stat_database',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_database'],
+                columns: [
+                    { name: 'datid', dataType: 'INTEGER', notNull: true },
+                    { name: 'datname', dataType: 'TEXT', notNull: true },
+                    { name: 'numbackends', dataType: 'INTEGER', notNull: true },
+                    { name: 'xact_commit', dataType: 'BIGINT', notNull: true },
+                    { name: 'xact_rollback', dataType: 'BIGINT', notNull: true },
+                    { name: 'blks_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'blks_hit', dataType: 'BIGINT', notNull: true },
+                    { name: 'tup_returned', dataType: 'BIGINT', notNull: true },
+                    { name: 'tup_fetched', dataType: 'BIGINT', notNull: true },
+                    { name: 'tup_inserted', dataType: 'BIGINT', notNull: true },
+                    { name: 'tup_updated', dataType: 'BIGINT', notNull: true },
+                    { name: 'tup_deleted', dataType: 'BIGINT', notNull: true },
+                    { name: 'conflicts', dataType: 'BIGINT', notNull: true },
+                    { name: 'temp_files', dataType: 'BIGINT', notNull: true },
+                    { name: 'temp_bytes', dataType: 'BIGINT', notNull: true },
+                    { name: 'deadlocks', dataType: 'BIGINT', notNull: true },
+                    { name: 'blk_read_time', dataType: 'DOUBLE PRECISION', notNull: true },
+                    { name: 'blk_write_time', dataType: 'DOUBLE PRECISION', notNull: true },
+                    { name: 'stats_reset', dataType: 'TIMESTAMPTZ' }
+                ]
+            },
+            {
+                name: 'pg_stat_database_conflicts',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_database_conflicts'],
+                columns: [
+                    { name: 'datid', dataType: 'INTEGER', notNull: true },
+                    { name: 'datname', dataType: 'TEXT', notNull: true },
+                    { name: 'confl_tablespace', dataType: 'BIGINT', notNull: true },
+                    { name: 'confl_lock', dataType: 'BIGINT', notNull: true },
+                    { name: 'confl_snapshot', dataType: 'BIGINT', notNull: true },
+                    { name: 'confl_bufferpin', dataType: 'BIGINT', notNull: true },
+                    { name: 'confl_deadlock', dataType: 'BIGINT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_stat_user_tables',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_user_tables'],
+                columns: [
+                    { name: 'relid', dataType: 'INTEGER', notNull: true },
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'relname', dataType: 'TEXT', notNull: true },
+                    { name: 'seq_scan', dataType: 'BIGINT', notNull: true },
+                    { name: 'seq_tup_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'idx_scan', dataType: 'BIGINT', notNull: true },
+                    { name: 'idx_tup_fetch', dataType: 'BIGINT', notNull: true },
+                    { name: 'n_tup_ins', dataType: 'BIGINT', notNull: true },
+                    { name: 'n_tup_upd', dataType: 'BIGINT', notNull: true },
+                    { name: 'n_tup_del', dataType: 'BIGINT', notNull: true },
+                    { name: 'n_tup_hot_upd', dataType: 'BIGINT', notNull: true },
+                    { name: 'n_live_tup', dataType: 'BIGINT', notNull: true },
+                    { name: 'n_dead_tup', dataType: 'BIGINT', notNull: true },
+                    { name: 'n_mod_since_analyze', dataType: 'BIGINT', notNull: true },
+                    { name: 'last_vacuum', dataType: 'TIMESTAMPTZ' },
+                    { name: 'last_autovacuum', dataType: 'TIMESTAMPTZ' },
+                    { name: 'last_analyze', dataType: 'TIMESTAMPTZ' },
+                    { name: 'last_autoanalyze', dataType: 'TIMESTAMPTZ' },
+                    { name: 'vacuum_count', dataType: 'BIGINT', notNull: true },
+                    { name: 'autovacuum_count', dataType: 'BIGINT', notNull: true },
+                    { name: 'analyze_count', dataType: 'BIGINT', notNull: true },
+                    { name: 'autoanalyze_count', dataType: 'BIGINT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_statio_user_tables',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_statio_user_tables'],
+                columns: [
+                    { name: 'relid', dataType: 'INTEGER', notNull: true },
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'relname', dataType: 'TEXT', notNull: true },
+                    { name: 'heap_blks_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'heap_blks_hit', dataType: 'BIGINT', notNull: true },
+                    { name: 'idx_blks_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'idx_blks_hit', dataType: 'BIGINT', notNull: true },
+                    { name: 'toast_blks_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'toast_blks_hit', dataType: 'BIGINT', notNull: true },
+                    { name: 'tidx_blks_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'tidx_blks_hit', dataType: 'BIGINT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_stat_user_indexes',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_user_indexes'],
+                columns: [
+                    { name: 'relid', dataType: 'INTEGER', notNull: true },
+                    { name: 'indexrelid', dataType: 'INTEGER', notNull: true },
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'relname', dataType: 'TEXT', notNull: true },
+                    { name: 'indexrelname', dataType: 'TEXT', notNull: true },
+                    { name: 'idx_scan', dataType: 'BIGINT', notNull: true },
+                    { name: 'idx_tup_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'idx_tup_fetch', dataType: 'BIGINT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_statio_user_indexes',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_statio_user_indexes'],
+                columns: [
+                    { name: 'relid', dataType: 'INTEGER', notNull: true },
+                    { name: 'indexrelid', dataType: 'INTEGER', notNull: true },
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'relname', dataType: 'TEXT', notNull: true },
+                    { name: 'indexrelname', dataType: 'TEXT', notNull: true },
+                    { name: 'idx_blks_read', dataType: 'BIGINT', notNull: true },
+                    { name: 'idx_blks_hit', dataType: 'BIGINT', notNull: true }
+                ]
             }
         ]
     },
@@ -765,6 +905,106 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
             if (hints.usename !== undefined && hints.usename !== 'postgres') return;
             if (hints.usesysid !== undefined && hints.usesysid !== POSTGRES_ROLE_OID) return;
             yield ['postgres', POSTGRES_ROLE_OID, true, true, true, true, '********', null];
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_archiver': {
+            yield [0n, null, null, 0n, null, null, null];
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_bgwriter': {
+            yield [0n, 0n, 0, 0, 0n, 0n, 0n, 0n, 0n, 0n, null];
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_database':
+        case 'pg_catalog.pg_stat_database_conflicts': {
+            const dbNames = typeof catalog.listDatabases === 'function'
+                ? catalog.listDatabases()
+                : ['relational'];
+            for (let i = 0; i < dbNames.length; i++) {
+                const datname = dbNames[i];
+                const datid = DATABASE_OID_BASE + i;
+                if (hints.datid !== undefined && datid !== hints.datid) continue;
+                if (hints.datname !== undefined && datname !== hints.datname) continue;
+                if (key === 'pg_catalog.pg_stat_database') {
+                    yield [datid, datname, 1, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0, 0, null];
+                } else {
+                    yield [datid, datname, 0n, 0n, 0n, 0n, 0n];
+                }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_user_tables':
+        case 'pg_catalog.pg_statio_user_tables': {
+            let schemasIter = catalog.schemas.values();
+            if (hints.schemaname !== undefined) {
+                const s = catalog.getSchema(hints.schemaname);
+                schemasIter = s ? [s] : [];
+            }
+            for (const s of schemasIter) {
+                if (s.isVirtual) continue;
+                const tablesIter = hints.relname !== undefined
+                    ? (s.tables.has(hints.relname) ? [s.tables.get(hints.relname)] : [])
+                    : s.tables.values();
+                for (const t of tablesIter) {
+                    if (t.isVirtual) continue;
+                    if (hints.relid !== undefined && t.oid !== hints.relid) continue;
+                    if (key === 'pg_catalog.pg_stat_user_tables') {
+                        const liveTup = BigInt(catalog.getRowCount(`${s.name}.${t.name}`) || 0);
+                        yield [
+                            t.oid, s.name, t.name,
+                            0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n,
+                            liveTup, 0n, 0n,
+                            null, null, null, null,
+                            0n, 0n, 0n, 0n
+                        ];
+                    } else {
+                        yield [t.oid, s.name, t.name, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n];
+                    }
+                }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_user_indexes':
+        case 'pg_catalog.pg_statio_user_indexes': {
+            let schemasIter = catalog.schemas.values();
+            if (hints.schemaname !== undefined) {
+                const s = catalog.getSchema(hints.schemaname);
+                schemasIter = s ? [s] : [];
+            }
+            for (const s of schemasIter) {
+                if (s.isVirtual) continue;
+                const tablesIter = hints.relname !== undefined
+                    ? (s.tables.has(hints.relname) ? [s.tables.get(hints.relname)] : [])
+                    : s.tables.values();
+                for (const t of tablesIter) {
+                    if (t.isVirtual) continue;
+                    if (hints.relid !== undefined && t.oid !== hints.relid) continue;
+
+                    const emitIndexRow = (indexrelid, indexrelname) => {
+                        if (hints.indexrelid !== undefined && indexrelid !== hints.indexrelid) return null;
+                        if (hints.indexrelname !== undefined && indexrelname !== hints.indexrelname) return null;
+                        return key === 'pg_catalog.pg_stat_user_indexes'
+                            ? [t.oid, indexrelid, s.name, t.name, indexrelname, 0n, 0n, 0n]
+                            : [t.oid, indexrelid, s.name, t.name, indexrelname, 0n, 0n];
+                    };
+
+                    const pkCols = _getTablePkColumns(t);
+                    const pkName = _getPkIndexName(t);
+                    if (pkCols.length > 0 && !t.indexes.has(pkName)) {
+                        const row = emitIndexRow(getSyntheticPkIndexOid(t.oid), pkName);
+                        if (row) yield row;
+                    }
+                    for (const idx of t.indexes.values()) {
+                        const row = emitIndexRow(idx.oid, idx.name);
+                        if (row) yield row;
+                    }
+                }
+            }
             return;
         }
 

@@ -19,9 +19,12 @@ export const isText = (type) => TypeCategories.STRING.includes(type?.toUpperCase
 export const isTemporal = (type) => TypeCategories.TEMPORAL.includes(type?.toUpperCase());
 export const isBoolean = (type) => TypeCategories.BOOLEAN.includes(type?.toUpperCase());
 
+const DATE_TIMESTAMP_TYPES = new Set(['DATE', 'TIMESTAMP', 'TIMESTAMPTZ']);
+const INTEGER_DAY_OFFSET_TYPES = new Set(['INTEGER', 'INT', 'SMALLINT', 'BIGINT']);
+
 /**
  * Checks whether two temporal SQL type names can be directly compared (identical type,
- * or TIMESTAMP vs TIMESTAMPTZ per PostgreSQL semantics).
+ * or any pair across DATE, TIMESTAMP, and TIMESTAMPTZ per PostgreSQL widening semantics).
  * @param {string} leftType
  * @param {string} rightType
  * @returns {boolean}
@@ -32,7 +35,52 @@ export function isComparableTemporalPair(leftType, rightType) {
     const r = rightType.toUpperCase();
     if (!isTemporal(l) || !isTemporal(r)) return false;
     if (l === r) return true;
-    return (l === 'TIMESTAMP' && r === 'TIMESTAMPTZ') || (l === 'TIMESTAMPTZ' && r === 'TIMESTAMP');
+    return DATE_TIMESTAMP_TYPES.has(l) && DATE_TIMESTAMP_TYPES.has(r);
+}
+
+/**
+ * Resolves the result SQL data type for temporal addition or subtraction.
+ * Returns `null` when the operand types do not form a valid temporal `+`/`-` combination.
+ * @param {string} operator - Binary operator (`+`, `-`, `PLUS`, `MINUS`)
+ * @param {string|null|undefined} leftType - Left operand SQL type
+ * @param {string|null|undefined} rightType - Right operand SQL type
+ * @returns {string|null} Resulting SQL type, or `null` if invalid
+ */
+export function resolveTemporalArithmeticType(operator, leftType, rightType) {
+    const isPlus = operator === '+' || operator === 'PLUS';
+    const isMinus = operator === '-' || operator === 'MINUS';
+    if (!isPlus && !isMinus) return null;
+
+    const l = leftType ? leftType.toUpperCase() : 'UNKNOWN';
+    const r = rightType ? rightType.toUpperCase() : 'UNKNOWN';
+    const lUnknown = l === 'NULL' || l === 'UNKNOWN';
+    const rUnknown = r === 'NULL' || r === 'UNKNOWN';
+
+    if (lUnknown && rUnknown) return 'UNKNOWN';
+    if (lUnknown) {
+        if (r === 'INTERVAL') return 'UNKNOWN';
+        if (r === 'DATE' && isPlus) return 'DATE';
+        return isTemporal(r) ? r : null;
+    }
+    if (rUnknown) {
+        if (l === 'DATE') return 'UNKNOWN';
+        return isTemporal(l) ? l : null;
+    }
+
+    if (l === 'INTERVAL' && r === 'INTERVAL') return 'INTERVAL';
+    if (isPlus && l === 'INTERVAL' && ['DATE', 'TIMESTAMP', 'TIMESTAMPTZ', 'TIME'].includes(r)) {
+        return r === 'DATE' ? 'TIMESTAMP' : r;
+    }
+    if (['DATE', 'TIMESTAMP', 'TIMESTAMPTZ', 'TIME'].includes(l) && r === 'INTERVAL') {
+        return l === 'DATE' ? 'TIMESTAMP' : l;
+    }
+    if (l === 'DATE' && INTEGER_DAY_OFFSET_TYPES.has(r)) return 'DATE';
+    if (isPlus && INTEGER_DAY_OFFSET_TYPES.has(l) && r === 'DATE') return 'DATE';
+    if (isMinus && l === 'DATE' && r === 'DATE') return 'INTEGER';
+    if (isMinus && ['TIMESTAMP', 'TIMESTAMPTZ'].includes(l) && ['TIMESTAMP', 'TIMESTAMPTZ'].includes(r)) {
+        return 'INTERVAL';
+    }
+    return null;
 }
 
 /**
@@ -125,7 +173,7 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
     ].includes(name)) {
         return 'TEXT';
     }
-    if (['POSITION', 'STRPOS', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH'].includes(name)) {
+    if (['ASCII', 'POSITION', 'STRPOS', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH'].includes(name)) {
         return 'INTEGER';
     }
 
