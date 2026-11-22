@@ -7,9 +7,11 @@ import { defaultGucRegistry } from "./GucRegistry.js";
 import {
     Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
+    addIntervalToTemporal, addDaysToDate, diffDatesInDays, diffTimestampsToInterval,
     getCurrentDate, getCurrentTime, getCurrentTimestamp, serializeKeyValue,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
 } from "./ValueUtils.js";
+import * as TypeSystem from "../query-processor/binder/TypeSystem.js";
 import { resolveParameterValue } from "./ParameterUtils.js";
 import {
     evaluateScalarFunction,
@@ -349,11 +351,14 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const columnName = expression.column;
         const tableName = expression.table || expression.tableAlias || expression.tableName;
 
-        // Find matching column in tableColumns
+        // Match the active scope identifier (alias when aliased, else tableName) so an inner
+        // aliased self-join (e.g. FROM t1 AS x) never shadows an unaliased outer table (t1.col).
+        const normalizedTable = tableName ? tableName.toLowerCase() : null;
+        const normalizedSchema = expression.schema ? expression.schema.toLowerCase() : null;
         const columnIndex = tableColumns.findIndex(col =>
             col.name.toLowerCase() === columnName.toLowerCase() &&
-            (tableName ? (col.tableAlias === tableName || col.tableName === tableName) : true) &&
-            (expression.schema ? col.schemaName === expression.schema : true)
+            (normalizedTable ? ((col.tableAlias || col.tableName)?.toLowerCase() === normalizedTable) : true) &&
+            (normalizedSchema ? (col.schemaName?.toLowerCase() === normalizedSchema) : true)
         );
 
         if (columnIndex === -1) {
@@ -525,6 +530,52 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             'OR',
         ].includes(expression.operator);
 
+        const isPlusOp = expression.operator === '+' || expression.operator === TOKEN_TYPES.PLUS;
+        const isMinusOp = expression.operator === '-' || expression.operator === TOKEN_TYPES.MINUS;
+
+        if ((isPlusOp || isMinusOp) && (isTemporal(left) || isTemporal(right))) {
+            if (left === null || right === null) {
+                return null;
+            }
+            if (isPlusOp) {
+                if ((isDate(left) || isTime(left) || isTimestamp(left) || isTimestampTZ(left)) && isInterval(right)) {
+                    return addIntervalToTemporal(left, right, 1);
+                }
+                if (isInterval(left) && (isDate(right) || isTime(right) || isTimestamp(right) || isTimestampTZ(right))) {
+                    return addIntervalToTemporal(right, left, 1);
+                }
+                if (isInterval(left) && isInterval(right)) {
+                    return addIntervalToTemporal(left, right, 1);
+                }
+                if (isDate(left) && isNumeric(right)) {
+                    return addDaysToDate(left, Number(right));
+                }
+                if (isNumeric(left) && isDate(right)) {
+                    return addDaysToDate(right, Number(left));
+                }
+            } else {
+                if ((isDate(left) || isTime(left) || isTimestamp(left) || isTimestampTZ(left)) && isInterval(right)) {
+                    return addIntervalToTemporal(left, right, -1);
+                }
+                if (isInterval(left) && isInterval(right)) {
+                    return addIntervalToTemporal(left, right, -1);
+                }
+                if (isDate(left) && isNumeric(right)) {
+                    return addDaysToDate(left, -Number(right));
+                }
+                if (isDate(left) && isDate(right)) {
+                    return diffDatesInDays(left, right);
+                }
+                if ((isTimestamp(left) || isTimestampTZ(left)) && (isTimestamp(right) || isTimestampTZ(right))) {
+                    return diffTimestampsToInterval(left, right);
+                }
+            }
+            throw new ValidationError(
+                `Invalid operand types for ${expression.operator}: ${getTemporalType(left) || typeof left} and ${getTemporalType(right) || typeof right}`,
+                '42804'
+            );
+        }
+
         if (isNumericOperation) {
             if ((!isNumeric(left) && left !== null) || (!isNumeric(right) && right !== null)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers.`);
@@ -535,15 +586,12 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             const bothBoolean = (typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null);
             const bothString = (typeof left === 'string' || left === null) && (typeof right === 'string' || right === null);
 
-            // For temporal types, enforce compatible comparison (same type or TIMESTAMP <-> TIMESTAMPTZ)
+            // For temporal types, enforce compatible comparison (same type or DATE/TIMESTAMP/TIMESTAMPTZ)
             const leftTemporalType = getTemporalType(left);
             const rightTemporalType = getTemporalType(right);
             const bothTemporal = (leftTemporalType !== null || left === null) && (rightTemporalType !== null || right === null);
-            const compatibleTimestampPair =
-                (leftTemporalType === 'TIMESTAMP' && rightTemporalType === 'TIMESTAMPTZ') ||
-                (leftTemporalType === 'TIMESTAMPTZ' && rightTemporalType === 'TIMESTAMP');
 
-            if (bothTemporal && leftTemporalType !== null && rightTemporalType !== null && leftTemporalType !== rightTemporalType && !compatibleTimestampPair) {
+            if (bothTemporal && leftTemporalType !== null && rightTemporalType !== null && !TypeSystem.isComparableTemporalPair(leftTemporalType, rightTemporalType)) {
                 throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
             }
 
@@ -564,10 +612,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 if (leftIsNumeric && rightIsNumeric) {
                     // Numeric comparison (Number, BigInt, Decimal)
                 } else if (leftTemporalType !== null && rightTemporalType !== null) {
-                    const compatibleTimestampPair =
-                        (leftTemporalType === 'TIMESTAMP' && rightTemporalType === 'TIMESTAMPTZ') ||
-                        (leftTemporalType === 'TIMESTAMPTZ' && rightTemporalType === 'TIMESTAMP');
-                    if (leftTemporalType !== rightTemporalType && !compatibleTimestampPair) {
+                    if (!TypeSystem.isComparableTemporalPair(leftTemporalType, rightTemporalType)) {
                         throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
                     }
                 } else if (typeof left !== typeof right) {
@@ -955,7 +1000,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
 
     if (expression.type === 'BoundSubqueryExists') {
         const outerRow = buildKeyedOuterRow(row, tableColumns);
-        const rows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
+        const rows = await subqueryExecutor(expression.subquery, outerRow, tableColumns, { limitOne: true });
         return rows.length > 0;
     }
 
@@ -1118,6 +1163,34 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     }
 
     if (expression.type === 'BoundBinaryExpression' || expression.type === 'BINARY_EXPRESSION') {
+        if (expression.operator === 'AND') {
+            const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+            if (typeof left !== 'boolean' && left !== null) {
+                throw new ValidationError(`Invalid operand type for AND: ${typeof left}. Must be boolean.`);
+            }
+            if (left === false) return false;
+            const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+            if (typeof right !== 'boolean' && right !== null) {
+                throw new ValidationError(`Invalid operand type for AND: ${typeof right}. Must be boolean.`);
+            }
+            if (right === false) return false;
+            if (left === null || right === null) return null;
+            return left && right;
+        }
+        if (expression.operator === 'OR') {
+            const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+            if (typeof left !== 'boolean' && left !== null) {
+                throw new ValidationError(`Invalid operand type for OR: ${typeof left}. Must be boolean.`);
+            }
+            if (left === true) return true;
+            const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+            if (typeof right !== 'boolean' && right !== null) {
+                throw new ValidationError(`Invalid operand type for OR: ${typeof right}. Must be boolean.`);
+            }
+            if (right === true) return true;
+            if (left === null || right === null) return null;
+            return left || right;
+        }
         const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         // Reconstruct a temporary node with literal values so the sync evaluator can compute the result

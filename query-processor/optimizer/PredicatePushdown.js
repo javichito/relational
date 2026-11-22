@@ -11,6 +11,12 @@ const SCAN_NODE_TYPES = new Set([
     'PhysicalDerivedScan'
 ]);
 
+const VOLATILE_FUNCTIONS = new Set([
+    'RANDOM', 'NEXTVAL', 'SETVAL', 'CURRVAL', 'SLEEP', 'PG_SLEEP',
+    'CLOCK_TIMESTAMP', 'TIMEOFDAY', 'NOW', 'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME'
+]);
+const SYMMETRIC_COMPARISON_OPS = new Set(['=', 'EQUAL', '<>', '!=']);
+
 /**
  * Combines a non-empty array of bound predicates with left-associative AND nodes.
  * Returns null if the list is empty.
@@ -31,6 +37,278 @@ export function combineConjuncts(conjuncts) {
         };
     }
     return combined;
+}
+
+/**
+ * Combines a non-empty array of bound predicates with left-associative OR nodes.
+ * Returns null if the list is empty.
+ *
+ * @param {Array<Object>} disjuncts - Bound boolean expressions
+ * @returns {Object|null}
+ */
+export function combineDisjuncts(disjuncts) {
+    if (!disjuncts || disjuncts.length === 0) return null;
+    let combined = disjuncts[0];
+    for (let i = 1; i < disjuncts.length; i++) {
+        combined = {
+            type: 'BoundBinaryExpression',
+            operator: 'OR',
+            left: combined,
+            right: disjuncts[i],
+            dataType: 'BOOLEAN'
+        };
+    }
+    return combined;
+}
+
+/**
+ * Checks whether a bound expression invokes a volatile/side-effecting function
+ * or contains an unrecognized/subquery node that must not be reordered out of OR branches.
+ *
+ * @param {Object|null} expr - Bound expression node
+ * @returns {boolean}
+ */
+function containsVolatileFunction(expr) {
+    if (!expr || typeof expr !== 'object') return false;
+    switch (expr.type) {
+        case 'BoundColumn':
+        case 'BoundLiteral':
+        case 'BoundStar':
+        case 'BoundParameter':
+            return false;
+        case 'BoundBinaryExpression':
+            return containsVolatileFunction(expr.left) || containsVolatileFunction(expr.right);
+        case 'BoundUnaryExpression':
+            return containsVolatileFunction(expr.operand || expr.right);
+        case 'BoundInListExpression':
+            return containsVolatileFunction(expr.left) || (expr.values || []).some(v => containsVolatileFunction(v));
+        case 'BoundFunction':
+        case 'BoundFunctionCall': {
+            const fnName = (expr.name || expr.functionName || '').toUpperCase();
+            if (VOLATILE_FUNCTIONS.has(fnName)) return true;
+            return (expr.args || expr.arguments || []).some(arg => containsVolatileFunction(arg));
+        }
+        case 'BoundCastExpression':
+            return containsVolatileFunction(expr.expression);
+        case 'BoundCoalesceExpression':
+            return (expr.arguments || []).some(arg => containsVolatileFunction(arg));
+        case 'BoundNullIfExpression':
+            return containsVolatileFunction(expr.left) || containsVolatileFunction(expr.right);
+        case 'BoundCaseExpression':
+            return containsVolatileFunction(expr.baseExpression) ||
+                (expr.cases || []).some(c => containsVolatileFunction(c.condition) || containsVolatileFunction(c.result)) ||
+                containsVolatileFunction(expr.elseResult);
+        case 'BoundBetweenExpression':
+            return containsVolatileFunction(expr.left) ||
+                containsVolatileFunction(expr.lowerBound) ||
+                containsVolatileFunction(expr.upperBound);
+        case 'BoundIsNullExpression':
+            return containsVolatileFunction(expr.left);
+        case 'BoundLikeExpression':
+            return containsVolatileFunction(expr.left || expr.expression) ||
+                containsVolatileFunction(expr.right || expr.pattern);
+        default:
+            // Conservative bailout on subqueries or unknown nodes preserves short-circuit / evaluation count semantics.
+            return true;
+    }
+}
+
+/**
+ * Checks structural equivalence of two bound predicates, allowing commutative operand swaps
+ * for symmetric equality/inequality operators so `a = b` and `b = a` match across OR branches.
+ *
+ * @param {Object|null} a - First bound expression
+ * @param {Object|null} b - Second bound expression
+ * @returns {boolean}
+ */
+function arePredicatesEquivalent(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.type !== b.type) return false;
+
+    switch (a.type) {
+        case 'BoundStar':
+            return true;
+        case 'BoundColumn':
+            return a.column?.toLowerCase() === b.column?.toLowerCase() &&
+                a.table?.toLowerCase() === b.table?.toLowerCase() &&
+                (a.schema?.toLowerCase() ?? null) === (b.schema?.toLowerCase() ?? null) &&
+                (a.outerLevel || 0) === (b.outerLevel || 0);
+        case 'BoundLiteral': {
+            if (a.dataType !== b.dataType) return false;
+            if (a.value === b.value) return true;
+            if (
+                a.value !== null && b.value !== null &&
+                typeof a.value === 'object' && typeof b.value === 'object' &&
+                a.value.constructor === b.value.constructor
+            ) {
+                return String(a.value) === String(b.value);
+            }
+            return false;
+        }
+        case 'BoundParameter':
+            return a.index === b.index;
+        case 'BoundBinaryExpression': {
+            if (a.operator !== b.operator) return false;
+            if (arePredicatesEquivalent(a.left, b.left) && arePredicatesEquivalent(a.right, b.right)) {
+                return true;
+            }
+            return SYMMETRIC_COMPARISON_OPS.has(a.operator) &&
+                arePredicatesEquivalent(a.left, b.right) &&
+                arePredicatesEquivalent(a.right, b.left);
+        }
+        case 'BoundUnaryExpression':
+            return a.operator === b.operator &&
+                arePredicatesEquivalent(a.operand || a.right, b.operand || b.right);
+        case 'BoundFunction':
+        case 'BoundFunctionCall': {
+            const aArgs = a.args || a.arguments || [];
+            const bArgs = b.args || b.arguments || [];
+            return (a.name || a.functionName)?.toUpperCase() === (b.name || b.functionName)?.toUpperCase() &&
+                Boolean(a.distinct) === Boolean(b.distinct) &&
+                aArgs.length === bArgs.length &&
+                aArgs.every((arg, i) => arePredicatesEquivalent(arg, bArgs[i]));
+        }
+        case 'BoundCastExpression':
+            return a.targetType?.dataType === b.targetType?.dataType &&
+                a.targetType?.maxLength === b.targetType?.maxLength &&
+                a.targetType?.precision === b.targetType?.precision &&
+                a.targetType?.scale === b.targetType?.scale &&
+                arePredicatesEquivalent(a.expression, b.expression);
+        case 'BoundCoalesceExpression': {
+            const aArgs = a.arguments || [];
+            const bArgs = b.arguments || [];
+            return aArgs.length === bArgs.length &&
+                aArgs.every((arg, i) => arePredicatesEquivalent(arg, bArgs[i]));
+        }
+        case 'BoundNullIfExpression':
+            return arePredicatesEquivalent(a.left, b.left) &&
+                arePredicatesEquivalent(a.right, b.right);
+        case 'BoundBetweenExpression':
+            return Boolean(a.negated) === Boolean(b.negated) &&
+                arePredicatesEquivalent(a.left, b.left) &&
+                arePredicatesEquivalent(a.lowerBound, b.lowerBound) &&
+                arePredicatesEquivalent(a.upperBound, b.upperBound);
+        case 'BoundIsNullExpression':
+            return Boolean(a.isNot) === Boolean(b.isNot) &&
+                arePredicatesEquivalent(a.left, b.left);
+        case 'BoundInListExpression': {
+            const aVals = a.values || [];
+            const bVals = b.values || [];
+            return Boolean(a.negated) === Boolean(b.negated) &&
+                arePredicatesEquivalent(a.left, b.left) &&
+                aVals.length === bVals.length &&
+                aVals.every((v, i) => arePredicatesEquivalent(v, bVals[i]));
+        }
+        case 'BoundCaseExpression': {
+            const aCases = a.cases || [];
+            const bCases = b.cases || [];
+            return arePredicatesEquivalent(a.baseExpression, b.baseExpression) &&
+                aCases.length === bCases.length &&
+                aCases.every((c, i) =>
+                    arePredicatesEquivalent(c.condition, bCases[i].condition) &&
+                    arePredicatesEquivalent(c.result, bCases[i].result)
+                ) &&
+                arePredicatesEquivalent(a.elseResult, b.elseResult);
+        }
+        case 'BoundLikeExpression':
+            return arePredicatesEquivalent(a.left || a.expression, b.left || b.expression) &&
+                arePredicatesEquivalent(a.right || a.pattern, b.right || b.pattern);
+        default:
+            return false;
+    }
+}
+
+/**
+ * Recursively flattens a disjunction tree (`OR`) into its branch expressions.
+ *
+ * @param {Object} expr - Bound expression node
+ * @param {Array<Object>} [out=[]] - Accumulator
+ * @returns {Array<Object>}
+ */
+function splitOrDisjuncts(expr, out = []) {
+    if (expr && expr.type === 'BoundBinaryExpression' && expr.operator === 'OR') {
+        splitOrDisjuncts(expr.left, out);
+        splitOrDisjuncts(expr.right, out);
+    } else if (expr) {
+        out.push(expr);
+    }
+    return out;
+}
+
+/**
+ * Returns true if a conjunct can be safely hoisted out of every branch of an OR disjunction
+ * without changing side effects, correlation scope, or evaluation error semantics.
+ *
+ * @param {Object} expr - Candidate bound conjunct
+ * @returns {boolean}
+ */
+function isFactorableConjunct(expr) {
+    if (!expr || containsVolatileFunction(expr)) return false;
+    const { hasSubquery, hasOuterRef, unpushable } = analyzeBoundExpression(expr);
+    return !hasSubquery && !hasOuterRef && !unpushable;
+}
+
+/**
+ * Splits conjunctive (`AND`) predicates while factoring common conjuncts out of `OR` disjunctions.
+ *
+ * @param {Object} expr - Bound predicate expression
+ * @param {Array<Object>} [out=[]] - Accumulator
+ * @returns {Array<Object>}
+ */
+function splitConjunctsWithFactoring(expr, out = []) {
+    if (!expr) return out;
+    if (expr.type === 'BoundBinaryExpression' && expr.operator === 'AND') {
+        splitConjunctsWithFactoring(expr.left, out);
+        splitConjunctsWithFactoring(expr.right, out);
+    } else if (expr.type === 'BoundBinaryExpression' && expr.operator === 'OR') {
+        out.push(...factorCommonConjunctsFromOr(expr));
+    } else {
+        out.push(expr);
+    }
+    return out;
+}
+
+/**
+ * Factors deterministic conjuncts that appear in every branch of an `OR` disjunction
+ * out into top-level conjunctive predicates (`(C AND A) OR (C AND B) -> C AND (A OR B)`),
+ * allowing single-table filters and equi-join keys (such as TPC-H Q19) to be pushed down
+ * and planned as HashJoins.
+ *
+ * @param {Object} orExpr - Bound `OR` expression
+ * @returns {Array<Object>} Array of factored top-level conjuncts (ending with residual OR if needed)
+ */
+export function factorCommonConjunctsFromOr(orExpr) {
+    const branches = splitOrDisjuncts(orExpr);
+    if (branches.length < 2 || branches.length > 128) {
+        return [orExpr];
+    }
+
+    const branchConjuncts = branches.map(b => splitConjunctsWithFactoring(b));
+    const common = [];
+
+    for (const cand of branchConjuncts[0]) {
+        if (!isFactorableConjunct(cand)) continue;
+        if (common.some(c => arePredicatesEquivalent(c, cand))) continue;
+        if (branchConjuncts.slice(1).every(conjs => conjs.some(c => arePredicatesEquivalent(c, cand)))) {
+            common.push(cand);
+        }
+    }
+
+    if (common.length === 0) {
+        return [orExpr];
+    }
+
+    const residualBranches = [];
+    for (const conjs of branchConjuncts) {
+        const remaining = conjs.filter(c => !common.some(cm => arePredicatesEquivalent(cm, c)));
+        // SQL 3VL absorption (P OR (P AND Q) <=> P) holds for all truth values including UNKNOWN.
+        if (remaining.length === 0) {
+            return common;
+        }
+        residualBranches.push(combineConjuncts(remaining));
+    }
+
+    return [...common, combineDisjuncts(residualBranches)];
 }
 
 /**
@@ -404,12 +682,7 @@ export class PredicatePushdown {
     }
 
     _splitRecursive(expr, predicates) {
-        if (expr && expr.type === 'BoundBinaryExpression' && expr.operator === 'AND') {
-            this._splitRecursive(expr.left, predicates);
-            this._splitRecursive(expr.right, predicates);
-        } else {
-            predicates.push(expr);
-        }
+        splitConjunctsWithFactoring(expr, predicates);
     }
 
     /**

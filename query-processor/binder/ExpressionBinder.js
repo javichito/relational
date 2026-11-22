@@ -22,6 +22,24 @@ export class ExpressionBinder {
     }
 
     /**
+     * Coerces an untyped SQL string literal to match a sibling temporal operand type,
+     * following PostgreSQL unknown-literal rules without coercing typed text columns.
+     * @param {Object} node - Bound operand expression node
+     * @param {string|null|undefined} targetType - Sibling temporal SQL type
+     */
+    _coerceUntypedStringLiteral(node, targetType) {
+        if (
+            node &&
+            node.type === 'BoundLiteral' &&
+            node.dataType === 'STRING' &&
+            targetType &&
+            TypeSystem.isTemporal(targetType)
+        ) {
+            node.dataType = targetType.toUpperCase();
+        }
+    }
+
+    /**
      * Bind an AST expression to a bound representation.
      * @param {Object} expr - AST expression node.
      * @param {import('./BindingContext.js').BindingContext} context - Scope context.
@@ -148,6 +166,13 @@ export class ExpressionBinder {
                 const boundVal = this.bindExpression(v, context, aliases, leftHint);
                 return boundVal;
             });
+            const operands = [left, ...values];
+            const firstTemporal = operands.find(o => TypeSystem.isTemporal(o.dataType));
+            if (firstTemporal) {
+                for (const o of operands) {
+                    this._coerceUntypedStringLiteral(o, firstTemporal.dataType);
+                }
+            }
             if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
                 const firstConcrete = values.find(v => this._isConcreteType(v.dataType));
                 if (firstConcrete) {
@@ -158,7 +183,10 @@ export class ExpressionBinder {
                 if (boundVal.type === 'BoundParameter' && !this._isConcreteType(boundVal.dataType) && this._isConcreteType(left.dataType)) {
                     this.binder.inferParameterType(boundVal.index, left.dataType);
                 }
-                if (!TypeSystem.isCompatible(left.dataType, boundVal.dataType)) {
+                if (
+                    !TypeSystem.isCompatible(left.dataType, boundVal.dataType) &&
+                    !TypeSystem.isComparableTemporalPair(left.dataType, boundVal.dataType)
+                ) {
                     throw new ValidationError(`IN list type mismatch: ${left.dataType} and ${boundVal.dataType}`, '42804');
                 }
             }
@@ -216,6 +244,9 @@ export class ExpressionBinder {
         const left = this.bindExpression(expr.left, context, aliases, operandHint);
         const right = this.bindExpression(expr.right, context, aliases, operandHint);
 
+        const isAdditiveOp = ['+', '-', 'PLUS', 'MINUS'].includes(expr.operator);
+        const hasTemporalOperand = TypeSystem.isTemporal(left.dataType) || TypeSystem.isTemporal(right.dataType);
+
         // Propagate concrete operand types to unconstrained sibling parameters
         if (isConcatOp) {
             if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
@@ -225,10 +256,28 @@ export class ExpressionBinder {
                 this.binder.inferParameterType(right.index, 'TEXT');
             }
         } else if (comparisonOps.includes(expr.operator)) {
+            if (TypeSystem.isTemporal(left.dataType)) {
+                this._coerceUntypedStringLiteral(right, left.dataType);
+            } else if (TypeSystem.isTemporal(right.dataType)) {
+                this._coerceUntypedStringLiteral(left, right.dataType);
+            }
             if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(right.dataType)) {
                 this.binder.inferParameterType(left.index, right.dataType);
             } else if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType) && this._isConcreteType(left.dataType)) {
                 this.binder.inferParameterType(right.index, left.dataType);
+            }
+        } else if (isAdditiveOp && hasTemporalOperand) {
+            if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
+                if (expectedType && TypeSystem.isTemporal(expectedType)) {
+                    this.binder.inferParameterType(left.index, expectedType);
+                }
+            }
+            if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType)) {
+                if (left.dataType?.toUpperCase() === 'DATE' && expectedType?.toUpperCase() === 'DATE') {
+                    this.binder.inferParameterType(right.index, 'INTEGER');
+                } else if (TypeSystem.isTemporal(left.dataType)) {
+                    this.binder.inferParameterType(right.index, 'INTERVAL');
+                }
             }
         } else if (numericOps.includes(expr.operator)) {
             const numericFallback = TypeSystem.isNumeric(expectedType) ? expectedType : 'NUMERIC';
@@ -252,6 +301,12 @@ export class ExpressionBinder {
                 throw new ValidationError(`Invalid operand type for ${expr.operator}: ${right.dataType}. Must be BOOLEAN.`, '42804');
             }
             dataType = 'BOOLEAN';
+        } else if (isAdditiveOp && (TypeSystem.isTemporal(left.dataType) || TypeSystem.isTemporal(right.dataType))) {
+            const temporalResultType = TypeSystem.resolveTemporalArithmeticType(expr.operator, left.dataType, right.dataType);
+            if (!temporalResultType) {
+                throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}`, '42804');
+            }
+            dataType = temporalResultType;
         } else if (numericOps.includes(expr.operator)) {
             if (!TypeSystem.isNumeric(left.dataType) || !TypeSystem.isNumeric(right.dataType)) {
                 if ((left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') &&
@@ -329,7 +384,7 @@ export class ExpressionBinder {
             } else if (['ROUND', 'TRUNC', 'TRUNCATE'].includes(funcName)) {
                 argHint = idx === 0 ? 'NUMERIC' : 'INTEGER';
             } else if ([
-                'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH', 'UPPER', 'LOWER',
+                'ASCII', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH', 'UPPER', 'LOWER',
                 'MD5', 'TRIM', 'BTRIM', 'LTRIM', 'RTRIM', 'REPLACE', 'POSITION', 'STRPOS',
                 'REVERSE', 'INITCAP', 'PG_GET_SERIAL_SEQUENCE', 'NEXTVAL', 'CURRVAL'
             ].includes(funcName)) {
@@ -451,6 +506,12 @@ export class ExpressionBinder {
         const upperBound = this.bindExpression(expr.upperBound, context, aliases, leftHint);
 
         const operands = [left, lowerBound, upperBound];
+        const firstTemporal = operands.find(o => TypeSystem.isTemporal(o.dataType));
+        if (firstTemporal) {
+            for (const o of operands) {
+                this._coerceUntypedStringLiteral(o, firstTemporal.dataType);
+            }
+        }
         const firstConcrete = operands.find(o => this._isConcreteType(o.dataType));
         if (firstConcrete) {
             for (const o of operands) {

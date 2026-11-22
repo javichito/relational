@@ -74,8 +74,11 @@ export default class Lexer {
         }
 
         // Handle decimal point for NUMERIC types
-        if (this.currentChar === '.' && /\d/.test(this.input[this.position + 1])) {
+        if (this.currentChar === '.' && this.input[this.position + 1] && /\d/.test(this.input[this.position + 1])) {
             hasDecimal = true;
+            if (value === '') {
+                value = '0';
+            }
             value += this.currentChar;
             this.advance();
             while (this.currentChar && /\d/.test(this.currentChar)) {
@@ -523,6 +526,9 @@ export default class Lexer {
             }
 
             if (this.currentChar === '.') {
+                if (this.input[this.position + 1] && /\d/.test(this.input[this.position + 1])) {
+                    return finish(this.number());
+                }
                 this.advance();
                 return finish(new Token(TOKEN_TYPES.DOT, '.'));
             }

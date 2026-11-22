@@ -6,10 +6,7 @@ import {
     isDecimal,
     fromStorageValue,
     toStorageValue,
-    parseDate,
-    parseTime,
-    parseTimestamp,
-    parseTimestampTZ
+    encodeTemporalKeyString
 } from '../../execution-engine/ValueUtils.js';
 
 // ASCII ordering invariants for lexicographically sortable index keys:
@@ -232,19 +229,7 @@ export class SecondaryIndex {
             case 'TIMESTAMP':
             case 'TIMESTAMPTZ':
             case 'TIME': {
-                let str;
-                if (typeof val === 'string') {
-                    try {
-                        if (normalizedType === 'DATE') str = parseDate(val).toString();
-                        else if (normalizedType === 'TIME') str = parseTime(val).toString();
-                        else if (normalizedType === 'TIMESTAMP') str = parseTimestamp(val).toString();
-                        else str = parseTimestampTZ(val).toString();
-                    } catch {
-                        str = val;
-                    }
-                } else {
-                    str = String(val);
-                }
+                const str = encodeTemporalKeyString(val, normalizedType);
                 const bytes = Buffer.from(str, 'utf8');
                 return 't' + bytes.toString('hex');
             }

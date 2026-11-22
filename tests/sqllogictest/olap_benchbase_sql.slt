@@ -1,0 +1,862 @@
+# OLAP/HTAP SQL completeness, transactional views, and pg_stat_* views (#212)
+
+# ============================================================================
+# 1. Schema & table setup with CREATE INDEX ... ASC/DESC [NULLS FIRST|LAST]
+# ============================================================================
+
+statement ok
+CREATE SCHEMA olap_s1
+
+statement ok
+CREATE TABLE olap_s1.orders (
+    o_orderkey INTEGER PRIMARY KEY,
+    o_orderdate DATE NOT NULL,
+    o_ts TIMESTAMP,
+    o_total NUMERIC(12, 2),
+    o_state CHAR(2)
+)
+
+statement ok
+CREATE INDEX idx_olap_orders_date_desc ON olap_s1.orders (o_orderdate DESC)
+
+statement ok
+CREATE UNIQUE INDEX idx_olap_orders_ts_asc ON olap_s1.orders (o_ts ASC NULLS LAST)
+
+statement ok
+CREATE INDEX idx_olap_orders_multi ON olap_s1.orders (o_state ASC NULLS FIRST, o_orderdate DESC NULLS LAST)
+
+statement error
+CREATE INDEX idx_olap_orders_bad ON olap_s1.orders (o_orderdate DESC NULLS MIDDLE)
+
+statement ok
+INSERT INTO olap_s1.orders VALUES
+    (1, '1994-01-01 +01', '1994-01-01 00:00:00', 100.00, 'CA'),
+    (2, DATE '1995-03-15', '1995-03-15 12:30:00', 200.50, 'NY'),
+    (3, '1998-09-02', '1998-09-02 00:00:00', 300.00, 'TX'),
+    (4, '1998-09-03', '1998-09-03 08:15:00', 400.00, '')
+
+query IT
+SELECT o_orderkey, o_orderdate FROM olap_s1.orders WHERE o_orderdate = DATE '1994-01-01' ORDER BY o_orderkey
+----
+1	1994-01-01
+
+# ============================================================================
+# 2. Leading-dot decimal literals
+# ============================================================================
+
+query R
+SELECT .005
+----
+0.005
+
+query R
+SELECT 1000 * .005
+----
+5
+
+query R
+SELECT -.25 + 1.00
+----
+0.75
+
+query R
+SELECT .5e2
+----
+50
+
+# ============================================================================
+# 3. ANSI INTERVAL 'n' UNIT & Temporal Arithmetic
+# ============================================================================
+
+query T
+SELECT INTERVAL '3' MONTH
+----
+P3M
+
+query T
+SELECT INTERVAL '90' DAY
+----
+P90D
+
+query T
+SELECT INTERVAL '1' YEAR
+----
+P1Y
+
+query T
+SELECT INTERVAL '-2' MONTH
+----
+P-2M
+
+query T
+SELECT INTERVAL '1.5' SECOND
+----
+PT1.5S
+
+# TPC-H Q1 style: DATE - INTERVAL '90' DAY
+query T
+SELECT DATE '1998-12-01' - INTERVAL '90' DAY
+----
+1998-09-02T00:00:00
+
+# TPC-H Q4/Q5 style: DATE + INTERVAL '3' MONTH & month-end clamping
+query T
+SELECT DATE '1994-01-01' + INTERVAL '1' YEAR
+----
+1995-01-01T00:00:00
+
+query T
+SELECT DATE '2024-01-31' + INTERVAL '1' MONTH
+----
+2024-02-29T00:00:00
+
+query T
+SELECT DATE '2023-01-31' + INTERVAL '1' MONTH
+----
+2023-02-28T00:00:00
+
+# Commutative INTERVAL + DATE
+query T
+SELECT INTERVAL '3' MONTH + DATE '1994-01-01'
+----
+1994-04-01T00:00:00
+
+# TIMESTAMP / TIMESTAMPTZ / TIME / INTERVAL arithmetic
+query T
+SELECT TIMESTAMP '2024-06-15 10:30:00' + INTERVAL '2' HOUR
+----
+2024-06-15T12:30:00
+
+query T
+SELECT TIMESTAMPTZ '2024-06-15T23:00:00Z' + INTERVAL '2' HOUR
+----
+2024-06-16T01:00:00.000Z
+
+query T
+SELECT TIME '23:30:00' + INTERVAL '1' HOUR
+----
+00:30:00
+
+query T
+SELECT TIME '00:15:00' - INTERVAL '1' HOUR
+----
+23:15:00
+
+query T
+SELECT INTERVAL '1' YEAR + INTERVAL '3' MONTH
+----
+P1Y3M
+
+query T
+SELECT INTERVAL '5' DAY - INTERVAL '2' DAY
+----
+P3D
+
+# DATE +/- INTEGER & DATE - DATE & TIMESTAMP - TIMESTAMP
+query T
+SELECT DATE '1998-12-01' + 7
+----
+1998-12-08
+
+query T
+SELECT 7 + DATE '1998-12-01'
+----
+1998-12-08
+
+query T
+SELECT DATE '1998-12-01' - 1
+----
+1998-11-30
+
+query I
+SELECT DATE '1998-12-10' - DATE '1998-12-01'
+----
+9
+
+query T
+SELECT TIMESTAMP '2024-01-05 12:00:00' - TIMESTAMP '2024-01-01 06:00:00'
+----
+P4DT6H
+
+# NULL propagation
+query T
+SELECT DATE '2024-01-01' + CAST(NULL AS INTERVAL)
+----
+NULL
+
+# Invalid temporal multiplication still fails
+statement error
+SELECT DATE '2024-01-01' * 2
+
+# ============================================================================
+# 4. DATE <-> TIMESTAMP / TIMESTAMPTZ Comparisons & Untyped String Coercion
+# ============================================================================
+
+query B
+SELECT DATE '1998-09-02' = TIMESTAMP '1998-09-02 00:00:00'
+----
+true
+
+query B
+SELECT DATE '1998-09-02' < TIMESTAMP '1998-09-02 00:00:01'
+----
+true
+
+query B
+SELECT DATE '1995-01-01' = TIMESTAMPTZ '1995-01-01T00:00:00Z'
+----
+true
+
+# DATE vs TIME remains rejected
+statement error
+SELECT DATE '2024-01-15' > TIME '10:00:00'
+
+# TPC-H Q1 predicate against DATE column
+query I
+SELECT o_orderkey FROM olap_s1.orders WHERE o_orderdate <= DATE '1998-12-01' - INTERVAL '90' DAY ORDER BY o_orderkey
+----
+1
+2
+3
+
+# Untyped string literals in comparisons, BETWEEN, and IN against temporal columns
+query I
+SELECT o_orderkey FROM olap_s1.orders WHERE o_ts >= '1995-03-15 12:30:00.000000' ORDER BY o_orderkey
+----
+2
+3
+4
+
+query I
+SELECT o_orderkey FROM olap_s1.orders WHERE o_orderdate BETWEEN '1994-01-01' AND '1996-01-01' ORDER BY o_orderkey
+----
+1
+2
+
+query I
+SELECT o_orderkey FROM olap_s1.orders WHERE o_orderdate IN ('1994-01-01', '1998-09-02') ORDER BY o_orderkey
+----
+1
+3
+
+# Typed text columns must NOT implicitly coerce to temporal
+statement error
+SELECT o_orderkey FROM olap_s1.orders WHERE o_state = DATE '2024-01-01'
+
+# ============================================================================
+# 5. Scalar ASCII() function
+# ============================================================================
+
+query I
+SELECT ASCII('A')
+----
+65
+
+query I
+SELECT ASCII('abc')
+----
+97
+
+query I
+SELECT ASCII('')
+----
+0
+
+query I
+SELECT ASCII(NULL)
+----
+NULL
+
+query II rowsort
+SELECT o_orderkey, ASCII(SUBSTRING(o_state FROM 1 FOR 1)) FROM olap_s1.orders WHERE o_orderkey IN (1, 2, 4)
+----
+1	67
+2	78
+4	32
+
+statement error
+SELECT ASCII('a', 'b')
+
+# ============================================================================
+# 6. GROUP BY resolving SELECT output aliases
+# ============================================================================
+
+query IR
+SELECT EXTRACT(YEAR FROM o_orderdate)::INTEGER AS l_year, SUM(o_total) AS tot
+FROM olap_s1.orders
+GROUP BY l_year
+ORDER BY l_year
+----
+1994	100
+1995	200.5
+1998	700
+
+# Subquery GROUP BY alias resolution
+query IR
+SELECT y, total_amt FROM (
+    SELECT EXTRACT(YEAR FROM o_orderdate)::INTEGER AS y, SUM(o_total) AS total_amt
+    FROM olap_s1.orders
+    GROUP BY y
+) sub ORDER BY y
+----
+1994	100
+1995	200.5
+1998	700
+
+# Base table column takes precedence over output alias with the same name
+query II
+SELECT o_orderkey + 10 AS o_orderkey, COUNT(*) FROM olap_s1.orders WHERE o_orderkey <= 2 GROUP BY o_orderkey ORDER BY o_orderkey
+----
+11	1
+12	1
+
+# Reject aggregate alias in GROUP BY (SQLSTATE 42803)
+statement error
+SELECT SUM(o_total) AS agg_tot FROM olap_s1.orders GROUP BY agg_tot
+
+# ============================================================================
+# 7. ACID Transactional CREATE VIEW / DROP VIEW (Q15, ROLLBACK, SAVEPOINT)
+# ============================================================================
+
+# Q15 create -> select -> drop inside a single transaction
+statement ok
+BEGIN
+
+statement ok
+CREATE VIEW olap_s1.revenue_tmp (st, rev) AS
+SELECT o_state, SUM(o_total) FROM olap_s1.orders GROUP BY o_state
+
+query TR
+SELECT st, rev FROM olap_s1.revenue_tmp WHERE rev >= 300 AND TRIM(st) <> '' ORDER BY st
+----
+TX	300
+
+statement ok
+DROP VIEW olap_s1.revenue_tmp
+
+statement ok
+COMMIT
+
+# Dropped view is gone after COMMIT
+statement error
+SELECT * FROM olap_s1.revenue_tmp
+
+# ROLLBACK discards uncommitted CREATE VIEW
+statement ok
+BEGIN
+
+statement ok
+CREATE VIEW olap_s1.rolled_back_v AS SELECT o_orderkey FROM olap_s1.orders
+
+query I
+SELECT COUNT(*) FROM olap_s1.rolled_back_v
+----
+4
+
+statement ok
+ROLLBACK
+
+statement error
+SELECT * FROM olap_s1.rolled_back_v
+
+# SAVEPOINT + ROLLBACK TO SAVEPOINT restores uncommitted view state
+statement ok
+BEGIN
+
+statement ok
+CREATE VIEW olap_s1.sp_view AS SELECT o_orderkey FROM olap_s1.orders WHERE o_orderkey <= 2
+
+statement ok
+SAVEPOINT sp_before_drop
+
+statement ok
+DROP VIEW olap_s1.sp_view
+
+statement error
+SELECT * FROM olap_s1.sp_view
+
+statement ok
+ROLLBACK TO SAVEPOINT sp_before_drop
+
+statement ok
+COMMIT
+
+query I rowsort
+SELECT o_orderkey FROM olap_s1.sp_view
+----
+1
+2
+
+# DROP VIEW + CREATE VIEW (same name, without OR REPLACE) in one tx commits cleanly
+statement ok
+BEGIN
+
+statement ok
+DROP VIEW olap_s1.sp_view
+
+statement ok
+CREATE VIEW olap_s1.sp_view AS SELECT o_orderkey FROM olap_s1.orders WHERE o_orderkey = 3
+
+statement ok
+COMMIT
+
+query I
+SELECT o_orderkey FROM olap_s1.sp_view
+----
+3
+
+statement ok
+DROP VIEW olap_s1.sp_view
+
+# ============================================================================
+# 8. pg_stat_* and pg_statio_* virtual views (PostgresCollector)
+# ============================================================================
+
+query II
+SELECT archived_count, failed_count FROM pg_stat_archiver
+----
+0	0
+
+query II
+SELECT checkpoints_timed, checkpoints_req FROM pg_stat_bgwriter
+----
+0	0
+
+query TII
+SELECT datname, xact_commit, conflicts FROM pg_stat_database WHERE datname = 'relational'
+----
+relational	0	0
+
+query TII
+SELECT datname, confl_lock, confl_deadlock FROM pg_stat_database_conflicts WHERE datname = 'relational'
+----
+relational	0	0
+
+query TTI
+SELECT schemaname, relname, n_live_tup FROM pg_stat_user_tables WHERE schemaname = 'olap_s1' AND relname = 'orders'
+----
+olap_s1	orders	4
+
+query TTII
+SELECT schemaname, relname, heap_blks_read, idx_blks_hit FROM pg_statio_user_tables WHERE schemaname = 'olap_s1' AND relname = 'orders'
+----
+olap_s1	orders	0	0
+
+query TTTI
+SELECT schemaname, relname, indexrelname, idx_scan FROM pg_stat_user_indexes WHERE schemaname = 'olap_s1' AND relname = 'orders' ORDER BY indexrelname
+----
+olap_s1	orders	idx_olap_orders_date_desc	0
+olap_s1	orders	idx_olap_orders_multi	0
+olap_s1	orders	idx_olap_orders_ts_asc	0
+olap_s1	orders	orders_pkey	0
+
+query TTTII
+SELECT schemaname, relname, indexrelname, idx_blks_read, idx_blks_hit FROM pg_statio_user_indexes WHERE schemaname = 'olap_s1' AND relname = 'orders' AND indexrelname = 'orders_pkey'
+----
+olap_s1	orders	orders_pkey	0	0
+
+# ============================================================================
+# 9. Subquery execution correctness: short-circuit, indexed EXISTS, volatile non-caching, 2-level correlation
+# ============================================================================
+
+statement ok
+CREATE TABLE olap_s1.custs (
+    c_id INTEGER PRIMARY KEY,
+    c_phone VARCHAR(16),
+    c_bal NUMERIC(10, 2)
+)
+
+statement ok
+CREATE TABLE olap_s1.cust_orders (
+    o_id INTEGER PRIMARY KEY,
+    o_cid INTEGER,
+    o_amt INTEGER
+)
+
+statement ok
+CREATE INDEX idx_olap_co_cid ON olap_s1.cust_orders (o_cid)
+
+statement ok
+INSERT INTO olap_s1.custs VALUES
+    (1, '13-111', 500.00),
+    (2, '13-222', 900.00),
+    (3, '13-333', 100.00),
+    (4, '99-444', 800.00),
+    (5, '13-555', NULL),
+    (6, '13-666', 750.00)
+
+statement ok
+INSERT INTO olap_s1.cust_orders VALUES
+    (10, 1, 50),
+    (11, 1, 75),
+    (12, 4, 20),
+    (13, NULL, 99)
+
+# Q22 pattern: uncorrelated scalar AVG subquery + AND short-circuit + indexed NOT EXISTS
+query TI
+SELECT SUBSTRING(c_phone FROM 1 FOR 2) AS cc, COUNT(*)
+FROM olap_s1.custs
+WHERE SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31')
+  AND c_bal > (SELECT AVG(c_bal) FROM olap_s1.custs WHERE c_bal > 0 AND SUBSTRING(c_phone FROM 1 FOR 2) IN ('13', '31'))
+  AND NOT EXISTS (SELECT * FROM olap_s1.cust_orders WHERE o_cid = c_id)
+GROUP BY cc
+ORDER BY cc
+----
+13	2
+
+# Short-circuit AND & OR must skip RHS scalar subquery when outcome is already decided (no 1/(c_id-1) div-by-zero on c_id=1)
+query I
+SELECT c_id FROM olap_s1.custs
+WHERE c_id <= 3 AND (c_id = 1 OR (SELECT 1 / (c_id - 1)) = 1)
+ORDER BY c_id
+----
+1
+2
+
+# Volatile NEXTVAL subquery must NOT be memoized across outer rows
+statement ok
+CREATE TABLE olap_s1.seq_src (
+    s_next SERIAL PRIMARY KEY
+)
+
+statement ok
+CREATE TABLE olap_s1.three_rows (k INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO olap_s1.three_rows VALUES (1), (2), (3)
+
+query II
+SELECT k, (SELECT nextval('olap_s1.seq_src_s_next_seq')) FROM olap_s1.three_rows ORDER BY k
+----
+1	1
+2	2
+3	3
+
+# Nested 2-level correlated subquery (outerLevel === 2) must still resolve innermost correlation cleanly
+query I
+SELECT c.c_id FROM olap_s1.custs c
+WHERE EXISTS (
+    SELECT 1 FROM olap_s1.three_rows tr
+    WHERE EXISTS (
+        SELECT 1 FROM olap_s1.cust_orders co
+        WHERE co.o_cid = c.c_id AND co.o_amt > tr.k * 60
+    )
+)
+ORDER BY c.c_id
+----
+1
+
+# Unaliased outer table with aliased inner self-join (FROM tbl AS x WHERE ... tbl.col ...)
+query I
+SELECT k FROM olap_s1.three_rows
+WHERE EXISTS (SELECT 1 FROM olap_s1.three_rows AS x WHERE x.k < three_rows.k)
+ORDER BY k
+----
+2
+3
+
+query II
+SELECT k, (SELECT COUNT(*) FROM olap_s1.three_rows AS x WHERE x.k < three_rows.k)
+FROM olap_s1.three_rows
+ORDER BY k
+----
+1	0
+2	1
+3	2
+
+query II
+SELECT k, (SELECT MAX(x.k + three_rows.k) FROM olap_s1.three_rows AS x WHERE x.k <= three_rows.k)
+FROM olap_s1.three_rows
+ORDER BY k
+----
+1	2
+2	4
+3	6
+
+# ============================================================================
+# 10. OR common-conjunct factoring in PredicatePushdown (TPC-H Q19 pattern)
+# ============================================================================
+
+statement ok
+CREATE TABLE olap_s1.q19_part (
+    p_partkey INTEGER PRIMARY KEY,
+    p_brand VARCHAR(10),
+    p_size INTEGER,
+    p_container VARCHAR(10)
+)
+
+statement ok
+CREATE TABLE olap_s1.q19_lineitem (
+    l_orderkey INTEGER PRIMARY KEY,
+    l_partkey INTEGER,
+    l_quantity DECIMAL(10, 2),
+    l_extendedprice DECIMAL(10, 2),
+    l_discount DECIMAL(4, 2),
+    l_shipinstruct VARCHAR(25),
+    l_shipmode VARCHAR(10)
+)
+
+statement ok
+INSERT INTO olap_s1.q19_part VALUES
+    (1, 'Brand#12', 3, 'SM BOX'),
+    (2, 'Brand#23', 8, 'MED PKG'),
+    (3, 'Brand#34', 14, 'LG PACK'),
+    (4, 'Brand#12', NULL, 'SM CASE')
+
+statement ok
+INSERT INTO olap_s1.q19_lineitem VALUES
+    (101, 1, 5.00, 100.00, 0.10, 'DELIVER IN PERSON', 'AIR'),
+    (102, 2, 15.00, 200.00, 0.25, 'DELIVER IN PERSON', 'AIR REG'),
+    (103, 3, 25.00, 400.00, 0.05, 'DELIVER IN PERSON', 'AIR'),
+    (104, 1, 5.00, 999.00, 0.00, 'NONE', 'AIR'),
+    (105, 1, 5.00, 999.00, 0.00, 'DELIVER IN PERSON', 'TRUCK'),
+    (106, 4, 5.00, 999.00, 0.00, 'DELIVER IN PERSON', 'AIR'),
+    (107, 1, NULL, 999.00, 0.00, 'DELIVER IN PERSON', 'AIR'),
+    (108, 1, 5.00, 999.00, 0.00, 'DELIVER IN PERSON', NULL)
+
+# Pad tables past HashJoin threshold to verify physical plan uses HashJoin + pushed Filter
+statement ok
+INSERT INTO olap_s1.q19_part VALUES
+    (5, 'Brand#99', 99, 'JUMBO'), (6, 'Brand#99', 99, 'JUMBO'), (7, 'Brand#99', 99, 'JUMBO'), (8, 'Brand#99', 99, 'JUMBO'),
+    (9, 'Brand#99', 99, 'JUMBO'), (10, 'Brand#99', 99, 'JUMBO'), (11, 'Brand#99', 99, 'JUMBO'), (12, 'Brand#99', 99, 'JUMBO'),
+    (13, 'Brand#99', 99, 'JUMBO'), (14, 'Brand#99', 99, 'JUMBO'), (15, 'Brand#99', 99, 'JUMBO'), (16, 'Brand#99', 99, 'JUMBO'),
+    (17, 'Brand#99', 99, 'JUMBO'), (18, 'Brand#99', 99, 'JUMBO'), (19, 'Brand#99', 99, 'JUMBO'), (20, 'Brand#99', 99, 'JUMBO'),
+    (21, 'Brand#99', 99, 'JUMBO'), (22, 'Brand#99', 99, 'JUMBO'), (23, 'Brand#99', 99, 'JUMBO'), (24, 'Brand#99', 99, 'JUMBO')
+
+statement ok
+INSERT INTO olap_s1.q19_part VALUES
+    (25, 'Brand#99', 99, 'JUMBO'), (26, 'Brand#99', 99, 'JUMBO'), (27, 'Brand#99', 99, 'JUMBO'), (28, 'Brand#99', 99, 'JUMBO'),
+    (29, 'Brand#99', 99, 'JUMBO'), (30, 'Brand#99', 99, 'JUMBO'), (31, 'Brand#99', 99, 'JUMBO'), (32, 'Brand#99', 99, 'JUMBO'),
+    (33, 'Brand#99', 99, 'JUMBO'), (34, 'Brand#99', 99, 'JUMBO'), (35, 'Brand#99', 99, 'JUMBO'), (36, 'Brand#99', 99, 'JUMBO'),
+    (37, 'Brand#99', 99, 'JUMBO'), (38, 'Brand#99', 99, 'JUMBO'), (39, 'Brand#99', 99, 'JUMBO'), (40, 'Brand#99', 99, 'JUMBO'),
+    (41, 'Brand#99', 99, 'JUMBO'), (42, 'Brand#99', 99, 'JUMBO'), (43, 'Brand#99', 99, 'JUMBO'), (44, 'Brand#99', 99, 'JUMBO')
+
+statement ok
+INSERT INTO olap_s1.q19_part VALUES
+    (45, 'Brand#99', 99, 'JUMBO'), (46, 'Brand#99', 99, 'JUMBO'), (47, 'Brand#99', 99, 'JUMBO'), (48, 'Brand#99', 99, 'JUMBO'),
+    (49, 'Brand#99', 99, 'JUMBO'), (50, 'Brand#99', 99, 'JUMBO'), (51, 'Brand#99', 99, 'JUMBO'), (52, 'Brand#99', 99, 'JUMBO'),
+    (53, 'Brand#99', 99, 'JUMBO'), (54, 'Brand#99', 99, 'JUMBO'), (55, 'Brand#99', 99, 'JUMBO'), (56, 'Brand#99', 99, 'JUMBO'),
+    (57, 'Brand#99', 99, 'JUMBO'), (58, 'Brand#99', 99, 'JUMBO'), (59, 'Brand#99', 99, 'JUMBO'), (60, 'Brand#99', 99, 'JUMBO'),
+    (61, 'Brand#99', 99, 'JUMBO'), (62, 'Brand#99', 99, 'JUMBO'), (63, 'Brand#99', 99, 'JUMBO'), (64, 'Brand#99', 99, 'JUMBO')
+
+statement ok
+INSERT INTO olap_s1.q19_part VALUES
+    (65, 'Brand#99', 99, 'JUMBO'), (66, 'Brand#99', 99, 'JUMBO'), (67, 'Brand#99', 99, 'JUMBO'), (68, 'Brand#99', 99, 'JUMBO'),
+    (69, 'Brand#99', 99, 'JUMBO'), (70, 'Brand#99', 99, 'JUMBO'), (71, 'Brand#99', 99, 'JUMBO'), (72, 'Brand#99', 99, 'JUMBO'),
+    (73, 'Brand#99', 99, 'JUMBO'), (74, 'Brand#99', 99, 'JUMBO'), (75, 'Brand#99', 99, 'JUMBO'), (76, 'Brand#99', 99, 'JUMBO'),
+    (77, 'Brand#99', 99, 'JUMBO'), (78, 'Brand#99', 99, 'JUMBO'), (79, 'Brand#99', 99, 'JUMBO'), (80, 'Brand#99', 99, 'JUMBO')
+
+statement ok
+INSERT INTO olap_s1.q19_lineitem VALUES
+    (109, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (110, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (111, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (112, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (113, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (114, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (115, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (116, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (117, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (118, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (119, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (120, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (121, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (122, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (123, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (124, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (125, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (126, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (127, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (128, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (129, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (130, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (131, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (132, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (133, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK')
+
+statement ok
+INSERT INTO olap_s1.q19_lineitem VALUES
+    (134, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (135, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (136, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (137, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (138, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (139, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (140, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (141, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (142, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (143, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (144, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (145, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (146, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (147, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (148, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (149, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (150, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (151, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (152, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (153, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (154, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (155, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (156, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (157, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (158, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK')
+
+statement ok
+INSERT INTO olap_s1.q19_lineitem VALUES
+    (159, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (160, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (161, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (162, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (163, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (164, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (165, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (166, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (167, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (168, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (169, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (170, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (171, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (172, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (173, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (174, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (175, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (176, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (177, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (178, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (179, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (180, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (181, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (182, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (183, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK')
+
+statement ok
+INSERT INTO olap_s1.q19_lineitem VALUES
+    (184, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (185, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (186, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (187, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (188, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (189, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (190, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (191, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (192, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (193, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (194, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (195, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (196, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (197, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (198, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'), (199, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK'),
+    (200, 5, 1.00, 10.00, 0.00, 'NONE', 'TRUCK')
+
+statement ok
+ANALYZE olap_s1.q19_part
+
+statement ok
+ANALYZE olap_s1.q19_lineitem
+
+query R
+SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue
+FROM olap_s1.q19_lineitem, olap_s1.q19_part
+WHERE
+    (
+        p_partkey = l_partkey
+        AND p_brand = 'Brand#12'
+        AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')
+        AND l_quantity >= 1
+        AND l_quantity <= 1 + 10
+        AND p_size BETWEEN 1 AND 5
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON'
+    )
+    OR
+    (
+        p_partkey = l_partkey
+        AND p_brand = 'Brand#23'
+        AND p_container IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')
+        AND l_quantity >= 10
+        AND l_quantity <= 10 + 10
+        AND p_size BETWEEN 1 AND 10
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON'
+    )
+    OR
+    (
+        p_partkey = l_partkey
+        AND p_brand = 'Brand#34'
+        AND p_container IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
+        AND l_quantity >= 20
+        AND l_quantity <= 20 + 10
+        AND p_size BETWEEN 1 AND 15
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON'
+    )
+----
+620
+
+query T
+EXPLAIN SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue
+FROM olap_s1.q19_lineitem, olap_s1.q19_part
+WHERE
+    (
+        p_partkey = l_partkey
+        AND p_brand = 'Brand#12'
+        AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')
+        AND l_quantity >= 1
+        AND l_quantity <= 1 + 10
+        AND p_size BETWEEN 1 AND 5
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON'
+    )
+    OR
+    (
+        p_partkey = l_partkey
+        AND p_brand = 'Brand#23'
+        AND p_container IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')
+        AND l_quantity >= 10
+        AND l_quantity <= 10 + 10
+        AND p_size BETWEEN 1 AND 10
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON'
+    )
+    OR
+    (
+        p_partkey = l_partkey
+        AND p_brand = 'Brand#34'
+        AND p_container IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
+        AND l_quantity >= 20
+        AND l_quantity <= 20 + 10
+        AND p_size BETWEEN 1 AND 15
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON'
+    )
+----
+Project (cost=195.47)
+  Aggregate (cost=195.38)
+    HashJoin (INNER) (cost=195.30)
+      Filter (cost=101.25)
+        SeqScan [q19_lineitem] (cost=101.00)
+      SeqScan [q19_part] (cost=80.80)
+
+# Commuted join equality factoring: p_partkey = l_partkey OR l_partkey = p_partkey
+query I
+SELECT l_orderkey
+FROM olap_s1.q19_lineitem, olap_s1.q19_part
+WHERE (p_partkey = l_partkey AND l_orderkey = 101 AND p_size = 3)
+   OR (l_partkey = p_partkey AND l_orderkey = 102 AND p_size = 8)
+ORDER BY l_orderkey
+----
+101
+102
+
+query T
+EXPLAIN SELECT l_orderkey
+FROM olap_s1.q19_lineitem, olap_s1.q19_part
+WHERE (p_partkey = l_partkey AND p_size = 3)
+   OR (l_partkey = p_partkey AND p_size = 8)
+----
+Project (cost=<slt:ignore>
+  HashJoin (INNER) (cost=<slt:ignore>
+    SeqScan [q19_lineitem] (cost=<slt:ignore>
+    Filter (cost=<slt:ignore>
+      SeqScan [q19_part] (cost=<slt:ignore>
+
+# Absorption law with NULLs (P OR (P AND Q) <=> P)
+statement ok
+CREATE TABLE olap_s1.absorb_t (id INTEGER PRIMARY KEY, k INTEGER)
+
+statement ok
+INSERT INTO olap_s1.absorb_t VALUES (1, 1), (2, 2), (3, NULL)
+
+query I
+SELECT id FROM olap_s1.absorb_t WHERE (k = 1) OR (k = 1 AND k = 2) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM olap_s1.absorb_t WHERE ((k = 1) OR (k = 1 AND k = 2)) OR id = 99 ORDER BY id
+----
+1
+
+# Volatile nextval() predicates must NOT be factored out of OR branches
+statement ok
+CREATE TABLE olap_s1.vol_seq_t (id SERIAL PRIMARY KEY)
+
+statement ok
+CREATE TABLE olap_s1.vol_one (k INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO olap_s1.vol_one VALUES (2)
+
+query I
+SELECT k FROM olap_s1.vol_one
+WHERE (nextval('olap_s1.vol_seq_t_id_seq') > 0 AND k = 1)
+   OR (nextval('olap_s1.vol_seq_t_id_seq') > 0 AND k = 2)
+----
+2
+
+query I
+SELECT nextval('olap_s1.vol_seq_t_id_seq')
+----
+3
+
+# Cleanup
+statement ok
+DROP SCHEMA olap_s1 CASCADE

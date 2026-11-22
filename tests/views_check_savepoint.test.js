@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import parseSql from '../parser/index.js';
-import executeSql, { getDatabaseManager } from '../execution-engine/index.js';
+import executeSql, { describeSql, getDatabaseManager } from '../execution-engine/index.js';
 import { DEFAULT_DATABASE } from '../execution-engine/DatabaseManager.js';
 import { Catalog } from '../catalog/Catalog.js';
 import { PgWireServer } from '../networking/pgwire/PgWireServer.js';
@@ -382,6 +382,121 @@ describe('Milestone 3 PR A: Quoted Identifiers, Views, CHECK, Savepoints, Multi-
                     'BEGIN', 'SAVEPOINT', 'ROLLBACK', 'RELEASE', 'COMMIT'
                 ]);
                 expect(spMsgs.find(m => m.type === 'Z').status).toBe('I');
+            } finally {
+                socket.destroy();
+                await new Promise((resolve) => server.server.close(resolve));
+            }
+        });
+    });
+
+    describe('5. ACID Transactional Views (viewOverlay) & Extended Query Describe', () => {
+        /**
+         * Builds a pipelined PgWire Extended Query sequence (Parse + Describe + Bind + Execute + Sync).
+         * @param {string} sql
+         * @returns {Buffer}
+         */
+        function buildExtendedQueryFlow(sql) {
+            const frame = (type, bodyBuf) => {
+                const hdr = Buffer.alloc(5);
+                hdr.write(type, 0, 1, 'ascii');
+                hdr.writeInt32BE(4 + bodyBuf.length, 1);
+                return Buffer.concat([hdr, bodyBuf]);
+            };
+            const parseBody = Buffer.concat([Buffer.from('\0', 'utf8'), Buffer.from(`${sql}\0`, 'utf8'), Buffer.from([0, 0])]);
+            const describeBody = Buffer.from('S\0', 'utf8');
+            const bindBody = Buffer.concat([Buffer.from('\0\0', 'utf8'), Buffer.from([0, 0, 0, 0, 0, 0])]);
+            const execBody = Buffer.concat([Buffer.from('\0', 'utf8'), Buffer.from([0, 0, 0, 0])]);
+            return Buffer.concat([
+                frame('P', parseBody),
+                frame('D', describeBody),
+                frame('B', bindBody),
+                frame('E', execBody),
+                frame('S', Buffer.alloc(0))
+            ]);
+        }
+
+        test('isolates uncommitted views per session, supports describeSql on BoundDerivedTable, and detects commit conflicts', async () => {
+            const admin = { transaction: null };
+            await runSql('DROP VIEW IF EXISTS tx_iso_v;', admin);
+            await runSql('DROP VIEW IF EXISTS conflict_v;', admin);
+            await runSql('DROP TABLE IF EXISTS tx_view_base;', admin);
+            await runSql('CREATE TABLE tx_view_base (id INTEGER PRIMARY KEY, amt NUMERIC(10, 2));', admin);
+            await runSql('INSERT INTO tx_view_base VALUES (1, 25.50), (2, 74.50);', admin);
+
+            const sA = { transaction: null, trackFailedTransaction: true };
+            const sB = { transaction: null, trackFailedTransaction: true };
+
+            await runSql('BEGIN;', sA);
+            await runSql('BEGIN;', sB);
+
+            // Session A creates uncommitted view
+            await runSql('CREATE VIEW tx_iso_v (vid, total) AS SELECT id, amt * 2 FROM tx_view_base;', sA);
+
+            // Session A sees accurate Describe metadata via BoundDerivedTable
+            const desc = describeSql(parseSql('SELECT vid, total FROM tx_iso_v WHERE vid = 1;'), sA);
+            expect(desc.resultColumns.map(c => ({ name: c.name, dataType: c.dataType }))).toEqual([
+                { name: 'vid', dataType: 'INTEGER' },
+                { name: 'total', dataType: 'NUMERIC' }
+            ]);
+            const resA = await runSql('SELECT vid, total FROM tx_iso_v ORDER BY vid;', sA);
+            expect(resA.rows).toEqual([[1, '51'], [2, '149']]);
+
+            // Session B cannot see Session A's uncommitted view
+            await expect(runSql('SELECT * FROM tx_iso_v;', sB)).rejects.toMatchObject({ sqlState: '42P01' });
+
+            // Session B recovers or uses its own clean tx to create+drop the same view name without interfering with Session A
+            const sB2 = { transaction: null, trackFailedTransaction: true };
+            await runSql('ROLLBACK;', sB);
+            await runSql('BEGIN;', sB2);
+            await runSql('CREATE VIEW tx_iso_v (x) AS SELECT 99;', sB2);
+            const resB2 = await runSql('SELECT x FROM tx_iso_v;', sB2);
+            expect(resB2.rows).toEqual([[99]]);
+            await runSql('DROP VIEW tx_iso_v;', sB2);
+            await runSql('COMMIT;', sB2);
+
+            // Session A drops its own transient view and commits cleanly
+            await runSql('DROP VIEW tx_iso_v;', sA);
+            await runSql('COMMIT;', sA);
+
+            await expect(runSql('SELECT * FROM tx_iso_v;', admin)).rejects.toMatchObject({ sqlState: '42P01' });
+
+            // Concurrent creation of the same view without dropping triggers commit-time 42P07 on the second committer
+            const c1 = { transaction: null, trackFailedTransaction: true };
+            const c2 = { transaction: null, trackFailedTransaction: true };
+            await runSql('BEGIN;', c1);
+            await runSql('BEGIN;', c2);
+            await runSql('CREATE VIEW conflict_v AS SELECT id FROM tx_view_base;', c1);
+            await runSql('CREATE VIEW conflict_v AS SELECT id FROM tx_view_base;', c2);
+            await runSql('COMMIT;', c1);
+            await expect(runSql('COMMIT;', c2)).rejects.toMatchObject({ sqlState: '42P07' });
+
+            await runSql('DROP VIEW conflict_v;', admin);
+            await runSql('DROP TABLE tx_view_base;', admin);
+        });
+
+        test('executes PgWire Extended Query Describe/Execute against uncommitted views inside a transaction', async () => {
+            const server = new PgWireServer(0);
+            await new Promise((resolve) => {
+                server.start();
+                server.server.once('listening', resolve);
+            });
+            const port = server.server.address().port;
+            const socket = net.createConnection({ host: '127.0.0.1', port });
+            await new Promise((resolve) => socket.once('connect', resolve));
+
+            try {
+                await sendAndCollect(socket, buildStartupMessage());
+                await sendAndCollect(socket, buildSimpleQuery('BEGIN; CREATE VIEW pg_ext_v (k, v) AS SELECT 7, 42;'));
+
+                const extMsgs = await sendAndCollect(socket, buildExtendedQueryFlow('SELECT k, v FROM pg_ext_v'));
+                expect(extMsgs.find(m => m.type === 'T')?.columnNames).toEqual(['k', 'v']);
+                expect(extMsgs.filter(m => m.type === 'D').map(d => d.values)).toEqual([['7', '42']]);
+                expect(extMsgs.find(m => m.type === 'E')).toBeUndefined();
+                expect(extMsgs.find(m => m.type === 'Z')?.status).toBe('T');
+
+                const endMsgs = await sendAndCollect(socket, buildSimpleQuery('DROP VIEW pg_ext_v; COMMIT;'));
+                expect(endMsgs.filter(m => m.type === 'C').map(c => c.tag)).toEqual(['DROP VIEW', 'COMMIT']);
+                expect(endMsgs.find(m => m.type === 'Z')?.status).toBe('I');
             } finally {
                 socket.destroy();
                 await new Promise((resolve) => server.server.close(resolve));

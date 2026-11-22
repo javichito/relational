@@ -2,6 +2,7 @@ import { TOKEN_TYPES } from "../parser/index.js";
 import ValidationError from "./errors/ValidationError.js";
 import findTable from "./findTable.js";
 import { normalizeTypeName, isNumericType, isTemporalType, isTextType } from "./TypeUtils.js";
+import * as TypeSystem from "../query-processor/binder/TypeSystem.js";
 
 const getExpressionDataType = (expression, tableColumns, fromClause, selectExpressions = [], tables) => {
 
@@ -122,6 +123,10 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         ].includes(expression.operator);
 
         if (isNumericOperation) {
+            if (isTemporalType(leftType) || isTemporalType(rightType)) {
+                const temporalResult = TypeSystem.resolveTemporalArithmeticType(expression.operator, leftType, rightType);
+                if (temporalResult) return temporalResult;
+            }
             if ((!isNumericType(leftType) && leftType !== 'NULL') || (!isNumericType(rightType) && rightType !== 'NULL')) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers.`);
             }
@@ -139,11 +144,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             const rightIsTemporal = isTemporalType(rightType) || rightType === 'NULL';
             const bothTemporal = leftIsTemporal && rightIsTemporal;
 
-            // Enforce compatible temporal comparison (same type or TIMESTAMP <-> TIMESTAMPTZ)
-            const isTimestampPair =
-                (leftType === 'TIMESTAMP' && rightType === 'TIMESTAMPTZ') ||
-                (leftType === 'TIMESTAMPTZ' && rightType === 'TIMESTAMP');
-            if (bothTemporal && leftType !== 'NULL' && rightType !== 'NULL' && leftType !== rightType && !isTimestampPair) {
+            if (bothTemporal && leftType !== 'NULL' && rightType !== 'NULL' && !TypeSystem.isComparableTemporalPair(leftType, rightType)) {
                 throw new ValidationError(`Cannot compare ${leftType} with ${rightType}. Temporal types must match.`);
             }
 
@@ -159,7 +160,12 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         } else if (isEqualityOperation) {
             const normLeftType = normalizeTypeName(leftType);
             const normRightType = normalizeTypeName(rightType);
-            if (normLeftType !== 'NULL' && normRightType !== 'NULL' && normLeftType !== normRightType) {
+            if (
+                normLeftType !== 'NULL' &&
+                normRightType !== 'NULL' &&
+                normLeftType !== normRightType &&
+                !TypeSystem.isComparableTemporalPair(leftType, rightType)
+            ) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be of the same type.`);
             }
             return 'BOOLEAN';
@@ -195,7 +201,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         if (['NEXTVAL', 'CURRVAL', 'SETVAL'].includes(fnName)) return 'BIGINT';
         if (['ROUND', 'CEIL', 'CEILING', 'FLOOR', 'TRUNC', 'TRUNCATE'].includes(fnName)) return 'NUMERIC';
         if (['POWER', 'POW', 'SQRT', 'RANDOM', 'LN', 'LOG'].includes(fnName)) return 'DOUBLE PRECISION';
-        if (['SIGN', 'POSITION', 'STRPOS', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH'].includes(fnName)) return 'INTEGER';
+        if (['SIGN', 'ASCII', 'POSITION', 'STRPOS', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH'].includes(fnName)) return 'INTEGER';
         if (fnName === 'GREATEST' || fnName === 'LEAST') {
             return expression.arguments?.[0]
                 ? getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables)
