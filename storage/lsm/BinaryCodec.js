@@ -19,9 +19,37 @@ const TYPE_TIME = 0x0A;
 const TYPE_TIMESTAMP = 0x0B;
 const TYPE_TIMESTAMPTZ = 0x0C;
 const TYPE_INTERVAL = 0x0D;
+const TYPE_BLOB_REF = 0x0E;
 
 // Security limits - generous but bounded
 const MAX_RECURSION_DEPTH = 50;
+
+/**
+ * Compact pointer to an out-of-line value stored inside an immutable `.blob` file.
+ */
+export class BlobRef {
+    /**
+     * @param {number} blobId - Numeric `.blob` file identifier
+     * @param {number} offset - Byte offset of the record within the `.blob` file
+     * @param {number} recordLen - Physical stored record byte length (13-byte header + payload)
+     * @param {number} rawLen - Uncompressed encoded value length in bytes
+     */
+    constructor(blobId, offset, recordLen, rawLen) {
+        this.blobId = blobId;
+        this.offset = offset;
+        this.recordLen = recordLen;
+        this.rawLen = rawLen;
+    }
+}
+
+/**
+ * Check whether a value is a WiscKey/TOAST out-of-line `BlobRef` pointer.
+ * @param {*} value
+ * @returns {boolean}
+ */
+export function isBlobRef(value) {
+    return value instanceof BlobRef;
+}
 
 /**
  * Encodes a JavaScript value into a binary Buffer.
@@ -95,6 +123,17 @@ export function encode(value) {
         buf.writeUInt8(TYPE_DECIMAL, 0);
         buf.writeUInt32BE(strBuf.length, 1);
         strBuf.copy(buf, 5);
+        return buf;
+    }
+
+    // BlobRef pointer (must check before generic object)
+    if (isBlobRef(value)) {
+        const buf = Buffer.alloc(21);
+        buf.writeUInt8(TYPE_BLOB_REF, 0);
+        buf.writeUInt32BE(value.blobId, 1);
+        buf.writeBigUInt64BE(BigInt(value.offset), 5);
+        buf.writeUInt32BE(value.recordLen, 13);
+        buf.writeUInt32BE(value.rawLen, 17);
         return buf;
     }
 
@@ -319,6 +358,17 @@ function decodeAt(buffer, offset, bufLen, depth) {
             }
             const str = buffer.subarray(offset + 4, offset + 4 + len).toString();
             return { value: new IntervalValue(str), bytesRead: 1 + 4 + len };
+        }
+
+        case TYPE_BLOB_REF: {
+            if (offset + 20 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading BlobRef');
+            }
+            const blobId = buffer.readUInt32BE(offset);
+            const blobOffset = Number(buffer.readBigUInt64BE(offset + 4));
+            const recordLen = buffer.readUInt32BE(offset + 12);
+            const rawLen = buffer.readUInt32BE(offset + 16);
+            return { value: new BlobRef(blobId, blobOffset, recordLen, rawLen), bytesRead: 21 };
         }
 
         case TYPE_OBJECT: {

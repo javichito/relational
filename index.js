@@ -46,14 +46,16 @@ function createLegacyTcpServer({ parseSql, executeSql, ValidationError, Division
         }
 
         socket.on('data', async (data) => {
-            message += data.toString().trim();
-            console.log(`Received from client ${client}: ${message}`);
+            message += data.toString();
 
             if (message.endsWith("\0")) {
+                const queryStr = message.slice(0, message.length - 1).trim();
+                const preview = queryStr.length > 512 ? `${queryStr.slice(0, 512)}... (${queryStr.length} chars)` : queryStr;
+                console.log(`Received from client ${client}: ${preview}`);
                 let response = null;
 
                 try {
-                    const ast = parseSql(message.slice(0, message.length - 1));
+                    const ast = parseSql(queryStr);
 
                     if (!socket.session) {
                         socket.session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
@@ -72,8 +74,9 @@ function createLegacyTcpServer({ parseSql, executeSql, ValidationError, Division
                     response = `${JSON.stringify({ status: 'error', error_type: errorType, message: e.message })}\0`;
                 }
 
+                const respPreview = response.length > 512 ? `${response.slice(0, 512)}... (${response.length} chars)` : response;
                 const flushed = socket.write(response, 'utf8', () => {
-                    console.log(`Response <${response}> sent through socket`);
+                    console.log(`Response <${respPreview}> sent through socket`);
                 });
                 console.log(`Written data is flushed: ${flushed}`);
                 message = '';

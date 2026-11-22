@@ -344,7 +344,7 @@ export class ProtocolHandler {
 
                         const type = String.fromCharCode(this.buffer[0]);
                         const length = this.buffer.readUInt32BE(1);
-                        if (length < 4 || length > 16 * 1024 * 1024) {
+                        if (length < 4 || length > 32 * 1024 * 1024) {
                             console.error('PGWire: Client specified invalid message length.');
                             this.socket.end();
                             return;

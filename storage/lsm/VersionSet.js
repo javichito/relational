@@ -66,8 +66,11 @@ export class VersionSet {
         this.manifestPath = path.join(directory, MANIFEST_FILENAME);
         this.compactThreshold = options.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
         this.nextSstId = 1;
+        this.nextBlobId = 1;
         /** @type {Set<number>} */
         this.liveIds = new Set();
+        /** @type {Set<number>} */
+        this.liveBlobIds = new Set();
         this.hasManifest = false;
         this.editCount = 0;
         /** @type {fs.FileHandle|null} */
@@ -96,7 +99,9 @@ export class VersionSet {
 
         this._handle = await fs.open(this.manifestPath, 'a+');
         this.liveIds.clear();
+        this.liveBlobIds.clear();
         this.nextSstId = 1;
+        this.nextBlobId = 1;
         this.editCount = 0;
         this.hasManifest = false;
 
@@ -160,19 +165,54 @@ export class VersionSet {
     }
 
     /**
-     * Adopt pre-existing `.sst` files from a legacy directory that had no `LSM_MANIFEST`.
-     * @param {number[]} ids - Live SSTable IDs discovered on disk
+     * Allocate the next monotonically increasing numeric `.blob` file ID.
+     * @returns {number}
      */
-    async adoptLegacyFiles(ids) {
+    allocateBlobId() {
+        const id = this.nextBlobId;
+        this.nextBlobId += 1;
+        return id;
+    }
+
+    /**
+     * Advance `nextBlobId` past the given ID so existing `.blob` files are never overwritten.
+     * @param {number} id
+     */
+    advanceNextBlobId(id) {
+        if (Number.isSafeInteger(id) && id >= this.nextBlobId) {
+            this.nextBlobId = id + 1;
+        }
+    }
+
+    /**
+     * Return all live `.blob` IDs sorted numerically descending (newest first).
+     * @returns {number[]}
+     */
+    getLiveBlobIdsSortedDesc() {
+        return [...this.liveBlobIds].sort((a, b) => b - a);
+    }
+
+    /**
+     * Adopt pre-existing `.sst` (and optional `.blob`) files from a legacy directory that had no `LSM_MANIFEST`.
+     * @param {number[]} ids - Live SSTable IDs discovered on disk
+     * @param {number[]} [blobIds=[]] - Live `.blob` file IDs discovered on disk
+     */
+    async adoptLegacyFiles(ids, blobIds = []) {
         await this._mutex.runExclusive(async () => {
             for (const id of ids) {
                 this.liveIds.add(id);
                 this.advanceNextId(id);
             }
+            for (const blobId of blobIds) {
+                this.liveBlobIds.add(blobId);
+                this.advanceNextBlobId(blobId);
+            }
             const edit = {
                 type: 'SNAPSHOT',
                 nextSstId: this.nextSstId,
-                files: this.getLiveIdsSortedDesc()
+                nextBlobId: this.nextBlobId,
+                files: this.getLiveIdsSortedDesc(),
+                blobs: this.getLiveBlobIdsSortedDesc()
             };
             await this._appendUnlocked(edit);
             this.hasManifest = true;
@@ -180,18 +220,26 @@ export class VersionSet {
     }
 
     /**
-     * Durably record a newly flushed SSTable in `LSM_MANIFEST`.
-     * Must be called after the SSTable is atomically renamed and before it is published.
+     * Durably record a newly flushed SSTable (and optional `.blob` file) in `LSM_MANIFEST`.
+     * Must be called after the SSTable and BlobFile are atomically renamed and before they are published.
      * @param {number} id - Newly flushed SSTable ID
+     * @param {number|null} [blobId=null] - Newly created `.blob` file ID, if any
      */
-    async recordAdd(id) {
+    async recordAdd(id, blobId = null) {
         await this._mutex.runExclusive(async () => {
             this.liveIds.add(id);
             this.advanceNextId(id);
+            const hasBlob = Number.isSafeInteger(blobId) && blobId > 0;
+            if (hasBlob) {
+                this.liveBlobIds.add(blobId);
+                this.advanceNextBlobId(blobId);
+            }
             const edit = {
                 type: 'ADD',
                 id,
-                nextSstId: this.nextSstId
+                nextSstId: this.nextSstId,
+                nextBlobId: this.nextBlobId,
+                ...(hasBlob ? { blobId } : {})
             };
             await this._appendUnlocked(edit);
             this.hasManifest = true;
@@ -200,12 +248,14 @@ export class VersionSet {
     }
 
     /**
-     * Durably record a compaction edit (added + deleted SSTables) in `LSM_MANIFEST`.
-     * Must be called before unlinking any replaced SSTables.
+     * Durably record a compaction edit (added + deleted SSTables and `.blob` files) in `LSM_MANIFEST`.
+     * Must be called before retiring or unlinking any replaced files.
      * @param {number[]} addedIds - Newly produced SSTable IDs
      * @param {number[]} deletedIds - Replaced SSTable IDs
+     * @param {number[]} [addedBlobIds=[]] - Newly produced `.blob` IDs
+     * @param {number[]} [deletedBlobIds=[]] - Retired `.blob` IDs with zero live references
      */
-    async recordCompaction(addedIds, deletedIds) {
+    async recordCompaction(addedIds, deletedIds, addedBlobIds = [], deletedBlobIds = []) {
         await this._mutex.runExclusive(async () => {
             for (const id of deletedIds) {
                 this.liveIds.delete(id);
@@ -215,11 +265,22 @@ export class VersionSet {
                 this.liveIds.add(id);
                 this.advanceNextId(id);
             }
+            for (const blobId of deletedBlobIds) {
+                this.liveBlobIds.delete(blobId);
+                this.advanceNextBlobId(blobId);
+            }
+            for (const blobId of addedBlobIds) {
+                this.liveBlobIds.add(blobId);
+                this.advanceNextBlobId(blobId);
+            }
             const edit = {
                 type: 'COMPACT',
                 added: addedIds,
                 deleted: deletedIds,
-                nextSstId: this.nextSstId
+                addedBlobs: addedBlobIds,
+                deletedBlobs: deletedBlobIds,
+                nextSstId: this.nextSstId,
+                nextBlobId: this.nextBlobId
             };
             await this._appendUnlocked(edit);
             this.hasManifest = true;
@@ -255,6 +316,7 @@ export class VersionSet {
         switch (edit.type) {
             case 'SNAPSHOT': {
                 this.liveIds.clear();
+                this.liveBlobIds.clear();
                 if (Array.isArray(edit.files)) {
                     for (const id of edit.files) {
                         if (Number.isSafeInteger(id) && id > 0) {
@@ -263,8 +325,19 @@ export class VersionSet {
                         }
                     }
                 }
+                if (Array.isArray(edit.blobs)) {
+                    for (const blobId of edit.blobs) {
+                        if (Number.isSafeInteger(blobId) && blobId > 0) {
+                            this.liveBlobIds.add(blobId);
+                            this.advanceNextBlobId(blobId);
+                        }
+                    }
+                }
                 if (Number.isSafeInteger(edit.nextSstId) && edit.nextSstId > this.nextSstId) {
                     this.nextSstId = edit.nextSstId;
+                }
+                if (Number.isSafeInteger(edit.nextBlobId) && edit.nextBlobId > this.nextBlobId) {
+                    this.nextBlobId = edit.nextBlobId;
                 }
                 break;
             }
@@ -274,8 +347,15 @@ export class VersionSet {
                     this.liveIds.add(edit.id);
                     this.advanceNextId(edit.id);
                 }
+                if (Number.isSafeInteger(edit.blobId) && edit.blobId > 0) {
+                    this.liveBlobIds.add(edit.blobId);
+                    this.advanceNextBlobId(edit.blobId);
+                }
                 if (Number.isSafeInteger(edit.nextSstId) && edit.nextSstId > this.nextSstId) {
                     this.nextSstId = edit.nextSstId;
+                }
+                if (Number.isSafeInteger(edit.nextBlobId) && edit.nextBlobId > this.nextBlobId) {
+                    this.nextBlobId = edit.nextBlobId;
                 }
                 break;
             }
@@ -296,8 +376,27 @@ export class VersionSet {
                         }
                     }
                 }
+                if (Array.isArray(edit.deletedBlobs)) {
+                    for (const blobId of edit.deletedBlobs) {
+                        if (Number.isSafeInteger(blobId) && blobId > 0) {
+                            this.liveBlobIds.delete(blobId);
+                            this.advanceNextBlobId(blobId);
+                        }
+                    }
+                }
+                if (Array.isArray(edit.addedBlobs)) {
+                    for (const blobId of edit.addedBlobs) {
+                        if (Number.isSafeInteger(blobId) && blobId > 0) {
+                            this.liveBlobIds.add(blobId);
+                            this.advanceNextBlobId(blobId);
+                        }
+                    }
+                }
                 if (Number.isSafeInteger(edit.nextSstId) && edit.nextSstId > this.nextSstId) {
                     this.nextSstId = edit.nextSstId;
+                }
+                if (Number.isSafeInteger(edit.nextBlobId) && edit.nextBlobId > this.nextBlobId) {
+                    this.nextBlobId = edit.nextBlobId;
                 }
                 break;
             }
@@ -337,7 +436,9 @@ export class VersionSet {
         const snapshot = {
             type: 'SNAPSHOT',
             nextSstId: this.nextSstId,
-            files: this.getLiveIdsSortedDesc()
+            nextBlobId: this.nextBlobId,
+            files: this.getLiveIdsSortedDesc(),
+            blobs: this.getLiveBlobIdsSortedDesc()
         };
         const payload = Buffer.from(JSON.stringify(snapshot) + '\n', 'utf8');
 

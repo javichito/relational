@@ -17,7 +17,7 @@ PostgreSQL-compatible data types supported by this database.
 
 | Type | Description |
 |------|-------------|
-| `TEXT` | Variable-length string (up to 16KB) |
+| `TEXT` | Variable-length string (up to 16MB, out-of-line blob storage) |
 | `VARCHAR(n)` / `CHARACTER VARYING(n)` | Variable-length string with limit |
 | `CHAR(n)` / `CHARACTER(n)` / `BPCHAR(n)` | Fixed-length, blank-padded |
 

@@ -159,12 +159,12 @@ SELECT code FROM t1
 ----
 AB 
 
-# Length specifier exceeding 16KB is rejected
+# Length specifier exceeding 10MB (PostgreSQL 10485760 cap) is rejected
 statement ok
 DROP TABLE IF EXISTS t1
 
 statement error
-CREATE TABLE t1 (id INTEGER, data VARCHAR(20000))
+CREATE TABLE t1 (id INTEGER, data VARCHAR(20000000))
 
 # TEXT with NULL value
 statement ok

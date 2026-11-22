@@ -7,14 +7,24 @@ import { SSTableBuilder } from './SSTableBuilder.js';
 import { SSTable } from './SSTable.js';
 import { Merger } from './Merger.js';
 import { VersionSet, formatSstFilename, parseSstId } from './VersionSet.js';
+import {
+    BlobFile,
+    BlobStore,
+    BLOB_HEADER_SIZE,
+    formatBlobFilename,
+    parseBlobId,
+    isBlobRef
+} from './BlobFile.js';
 import { decodeVersionedKey, isMvccTombstone, buildVersionScanRange } from './mvccUtils.js';
+import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 const MEMTABLE_THRESHOLD = 4 * 1024 * 1024; // 4MB flush threshold
 export const MAX_IMMUTABLE_MEMTABLES = 4;
 
 /**
  * Log-Structured Merge-Tree storage engine with double-buffered immutable memtables,
- * crash-safe LSM_MANIFEST tracking, atomic SSTable creation, and ref-counted compaction.
+ * crash-safe LSM_MANIFEST tracking, atomic SSTable creation, WiscKey/TOAST blob separation,
+ * and ref-counted compaction.
  */
 export class LSMTree {
     /**
@@ -23,6 +33,11 @@ export class LSMTree {
      * @param {boolean} [options.externalWal=false] - True when managed by UnifiedWal instead of standalone memtable.log
      * @param {number} [options.manifestCompactThreshold] - Optional edit threshold for compacting LSM_MANIFEST
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - Optional MVCC safe garbage-collection watermark provider
+     * @param {boolean} [options.enableValueSeparation=true] - Externalize large values into immutable `.blob` files
+     * @param {number} [options.minBlobSize=4096] - Minimum BinaryCodec byte length before separating values into `.blob`
+     * @param {boolean} [options.enableBlobCompression=true] - Adaptively deflate separated blob values when beneficial
+     * @param {number} [options.blobGcGarbageRatio=0.5] - Dead-byte fraction threshold triggering `.blob` rewrite GC
+     * @param {number} [options.blobGcMinDeadBytes=65536] - Minimum dead bytes before `.blob` rewrite GC triggers
      */
     constructor(directory, options = {}) {
         this.directory = directory;
@@ -31,6 +46,11 @@ export class LSMTree {
         this.externalWal = null;
         /** @type {(() => number|null)|null} */
         this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
+        this.enableValueSeparation = options.enableValueSeparation !== false;
+        this.minBlobSize = options.minBlobSize ?? DEFAULT_MIN_BLOB_SIZE;
+        this.enableBlobCompression = options.enableBlobCompression !== false;
+        this.blobGcGarbageRatio = options.blobGcGarbageRatio ?? 0.5;
+        this.blobGcMinDeadBytes = options.blobGcMinDeadBytes ?? (64 * 1024);
         this._standaloneWal = this.useExternalWal ? null : new Wal(directory);
         this.activeMemtable = this._createActiveMemtable();
         /** @type {MemTable[]} Ordered oldest (index 0) to newest (last) */
@@ -38,6 +58,9 @@ export class LSMTree {
         this._immutableWaiters = [];
         /** @type {SSTable[]} Ordered newest (index 0) to oldest (last) */
         this.sstables = [];
+        this.blobStore = new BlobStore();
+        /** @type {Map<number, number>} Tracks known live record bytes per blobId for GC fragmentation scoring. */
+        this._blobLiveBytes = new Map();
         this.versionSet = new VersionSet(directory, {
             compactThreshold: options.manifestCompactThreshold
         });
@@ -133,8 +156,59 @@ export class LSMTree {
     }
 
     /**
+     * Return current out-of-line blob storage utilization and GC candidacy metrics.
+     * @returns {{ liveBlobCount: number, totalBlobBytes: number, liveBlobBytes: number, fragmentedBlobIds: number[] }}
+     */
+    getBlobStats() {
+        const liveBlobs = this.blobStore.getAll();
+        let totalBlobBytes = 0;
+        let liveBlobBytes = 0;
+
+        for (const blob of liveBlobs) {
+            totalBlobBytes += blob.fileSize;
+            const known = this._blobLiveBytes.get(blob.id);
+            liveBlobBytes += known !== undefined ? known : Math.max(0, blob.fileSize - BLOB_HEADER_SIZE);
+        }
+
+        return {
+            liveBlobCount: liveBlobs.length,
+            totalBlobBytes,
+            liveBlobBytes,
+            fragmentedBlobIds: this._getFragmentedBlobIds()
+        };
+    }
+
+    async _resolveValue(value, blobSnapshot = null) {
+        if (isBlobRef(value)) {
+            return await this.blobStore.readValue(value, blobSnapshot);
+        }
+        return value;
+    }
+
+    _getFragmentedBlobIds(candidateBlobIds = null) {
+        const ids = candidateBlobIds ?? this.versionSet.liveBlobIds;
+        const fragmented = [];
+
+        for (const id of ids) {
+            const blobFile = this.blobStore.get(id);
+            if (!blobFile) continue;
+
+            const dataBytes = Math.max(0, blobFile.fileSize - BLOB_HEADER_SIZE);
+            const liveBytes = this._blobLiveBytes.get(id);
+            if (liveBytes === undefined || dataBytes <= 0) continue;
+
+            const deadBytes = Math.max(0, dataBytes - liveBytes);
+            if (deadBytes >= this.blobGcMinDeadBytes && (deadBytes / dataBytes) >= this.blobGcGarbageRatio) {
+                fragmented.push(id);
+            }
+        }
+
+        return fragmented.sort((a, b) => a - b);
+    }
+
+    /**
      * Open the LSM directory, replay `LSM_MANIFEST`, clean up orphaned/temp files,
-     * open live SSTables in descending numeric ID order, and replay standalone WAL if enabled.
+     * open live `.blob` and `.sst` files, and replay standalone WAL if enabled.
      */
     async open() {
         await fs.mkdir(this.directory, { recursive: true });
@@ -145,27 +219,51 @@ export class LSMTree {
 
             const dirEntries = await fs.readdir(this.directory);
             const diskSstFiles = new Map();
+            const diskBlobFiles = new Map();
 
             for (const file of dirEntries) {
-                if (file.endsWith('.sst.tmp')) {
-                    // Clean up partial SSTable artifacts left behind by an interrupted build
+                if (file.endsWith('.sst.tmp') || file.endsWith('.blob.tmp')) {
+                    // Clean up partial SSTable or BlobFile artifacts left behind by an interrupted build
                     // eslint-disable-next-line no-await-in-loop
                     await fs.unlink(path.join(this.directory, file)).catch(() => {});
                     continue;
                 }
-                const id = parseSstId(file);
-                if (id !== null) {
-                    diskSstFiles.set(id, file);
+                const sstId = parseSstId(file);
+                if (sstId !== null) {
+                    diskSstFiles.set(sstId, file);
+                    continue;
+                }
+                const blobId = parseBlobId(file);
+                if (blobId !== null) {
+                    diskBlobFiles.set(blobId, file);
                 }
             }
 
             if (this.versionSet.hasManifest) {
+                const liveBlobIds = this.versionSet.getLiveBlobIdsSortedDesc();
+                const liveBlobIdSet = new Set(liveBlobIds);
+
+                for (const blobId of liveBlobIds) {
+                    const blobFilename = diskBlobFiles.get(blobId) ?? formatBlobFilename(blobId);
+                    // eslint-disable-next-line no-await-in-loop
+                    const blob = await this.blobStore.openBlob(path.join(this.directory, blobFilename), blobId);
+                    this._blobLiveBytes.set(blobId, Math.max(0, blob.fileSize - BLOB_HEADER_SIZE));
+                }
+
+                // Unlink any `.blob` file not present in LSM_MANIFEST (orphaned flush or retired GC file)
+                for (const [blobId, blobFilename] of diskBlobFiles) {
+                    if (!liveBlobIdSet.has(blobId)) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await fs.unlink(path.join(this.directory, blobFilename)).catch(() => {});
+                    }
+                }
+
                 const liveIds = this.versionSet.getLiveIdsSortedDesc();
                 const liveIdSet = new Set(liveIds);
 
                 for (const id of liveIds) {
                     const filename = diskSstFiles.get(id) ?? formatSstFilename(id);
-                    const sst = new SSTable(path.join(this.directory, filename), id);
+                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore);
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
                     this.sstables.push(sst);
@@ -179,20 +277,29 @@ export class LSMTree {
                     }
                 }
             } else {
-                // Backward compatibility: adopt pre-existing `.sst` files sorted numerically descending
+                // Backward compatibility: adopt pre-existing `.blob` and `.sst` files sorted numerically descending
+                const sortedBlobs = [...diskBlobFiles.entries()].sort((a, b) => b[0] - a[0]);
+                const adoptedBlobIds = [];
+                for (const [blobId, blobFilename] of sortedBlobs) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const blob = await this.blobStore.openBlob(path.join(this.directory, blobFilename), blobId);
+                    this._blobLiveBytes.set(blobId, Math.max(0, blob.fileSize - BLOB_HEADER_SIZE));
+                    adoptedBlobIds.push(blobId);
+                }
+
                 const sortedEntries = [...diskSstFiles.entries()].sort((a, b) => b[0] - a[0]);
                 const adoptedIds = [];
 
                 for (const [id, filename] of sortedEntries) {
-                    const sst = new SSTable(path.join(this.directory, filename), id);
+                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore);
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
                     this.sstables.push(sst);
                     adoptedIds.push(id);
                 }
 
-                if (adoptedIds.length > 0) {
-                    await this.versionSet.adoptLegacyFiles(adoptedIds);
+                if (adoptedIds.length > 0 || adoptedBlobIds.length > 0) {
+                    await this.versionSet.adoptLegacyFiles(adoptedIds, adoptedBlobIds);
                 }
             }
 
@@ -339,6 +446,7 @@ export class LSMTree {
         }
 
         const sstableSnapshot = [...this.sstables];
+        const blobSnapshot = this.blobStore.acquireAll();
         for (const sst of sstableSnapshot) {
             sst.acquire();
         }
@@ -346,7 +454,7 @@ export class LSMTree {
         try {
             for (const sst of sstableSnapshot) {
                 // eslint-disable-next-line no-await-in-loop
-                const val = await sst.get(key);
+                const val = await sst.get(key, { resolveBlobs: true, blobSnapshot });
                 if (val !== undefined) {
                     if (val && val._type === 'DEL') return null;
                     return val;
@@ -357,6 +465,7 @@ export class LSMTree {
             for (const sst of sstableSnapshot) {
                 sst.release();
             }
+            this.blobStore.releaseAll(blobSnapshot);
         }
     }
 
@@ -411,17 +520,54 @@ export class LSMTree {
         const filename = formatSstFilename(id);
         const sstPath = path.join(this.directory, filename);
 
-        await SSTableBuilder.build(frozenMemtable.iterator(), sstPath);
+        const allocateBlobFile = () => {
+            const blobId = this.versionSet.allocateBlobId();
+            const blobPath = path.join(this.directory, formatBlobFilename(blobId));
+            return { id: blobId, filePath: blobPath };
+        };
+
+        const buildResult = (await SSTableBuilder.build(frozenMemtable.iterator(), sstPath, {
+            enableValueSeparation: this.enableValueSeparation,
+            minBlobSize: this.minBlobSize,
+            enableBlobCompression: this.enableBlobCompression,
+            allocateBlobFile
+        })) || {};
+
+        const blobId = buildResult.blobId ?? null;
+        const blobPath = buildResult.blobPath ?? null;
+        let newBlob = null;
+        let sst = null;
 
         try {
-            await this.versionSet.recordAdd(id);
+            if (blobId !== null && blobPath) {
+                newBlob = new BlobFile(blobPath, blobId);
+                await newBlob.open();
+            }
+
+            sst = new SSTable(sstPath, id, this.blobStore);
+            await sst.open();
+
+            await this.versionSet.recordAdd(id, blobId);
         } catch (err) {
+            if (sst) {
+                await sst.close().catch(() => {});
+            }
+            if (newBlob) {
+                await newBlob.close().catch(() => {});
+            }
+            if (blobPath) {
+                await fs.unlink(blobPath).catch(() => {});
+            }
             await fs.unlink(sstPath).catch(() => {});
             throw err;
         }
 
-        const sst = new SSTable(sstPath, id);
-        await sst.open();
+        // Register `.blob` handle before publishing SSTable so concurrent readers never see dangling pointers.
+        if (newBlob) {
+            this.blobStore.register(newBlob);
+            const liveBytes = buildResult.referencedBlobBytes?.[blobId] ?? Math.max(0, newBlob.fileSize - BLOB_HEADER_SIZE);
+            this._blobLiveBytes.set(blobId, liveBytes);
+        }
 
         // Publish SSTable before removing the frozen memtable so concurrent reads never see a gap
         this.sstables.unshift(sst);
@@ -495,50 +641,56 @@ export class LSMTree {
     }
 
     /**
-     * Trigger asynchronous background major compaction when L0 SSTable count reaches threshold.
+     * Trigger asynchronous background major compaction when L0 SSTable count or blob fragmentation reaches threshold.
      */
     triggerCompaction() {
-        if (this.closed || this.compacting || this.sstables.length < 5) {
+        if (this.closed || this.compacting) {
             return;
         }
-        this._startCompaction(5, true).catch((err) => {
+        const minTables = this._getFragmentedBlobIds().length > 0 ? 1 : 5;
+        if (this.sstables.length < minTables) {
+            return;
+        }
+        this._startCompaction(minTables, true).catch((err) => {
             console.error('Background compaction error:', err);
         });
     }
 
     /**
-     * Run a major compaction merging all current SSTables into a single SSTable.
+     * Run a major compaction merging all current SSTables into a single SSTable,
+     * retiring dead `.blob` files and rewriting fragmented `.blob` files when warranted.
      * If compaction is already running, awaits it and propagates any error cleanly.
-     * When an MVCC GC watermark provider is configured, allows compacting even a single SSTable
-     * so released snapshots can reclaim superseded versions and MVCC tombstones.
+     * @param {Object} [options]
+     * @param {boolean} [options.forceBlobGc=false] - Force rewriting all live `.blob` files even below fragmentation thresholds
      */
-    async compact() {
+    async compact(options = {}) {
+        const { forceBlobGc = false } = options;
         if (this.closed) {
             throw new Error('Cannot compact a closed LSMTree');
         }
         if (this._compactionPromise) {
             await this._compactionPromise;
-            if (this.sstables.length < 2) {
-                return;
-            }
         }
-        const minTables = this.getSafeGcTs ? 1 : 2;
+        const hasFragmentedBlobs = forceBlobGc || this._getFragmentedBlobIds().length > 0;
+        const minTables = (this.getSafeGcTs || hasFragmentedBlobs) ? 1 : 2;
         if (this.sstables.length < minTables) {
             return;
         }
-        await this._startCompaction(minTables, false);
+        await this._startCompaction(minTables, false, { forceBlobGc });
     }
 
-    _startCompaction(minTables, allowRetrigger) {
+    _startCompaction(minTables, allowRetrigger, options = {}) {
+        const { forceBlobGc = false } = options;
         this.compacting = true;
 
         this._compactionPromise = (async () => {
             let shouldRetrigger = false;
 
             try {
-                // Wait for any in-flight flush to finish publishing before allocating a compaction ID
-                // so every SSTable created after compaction strictly has a higher numeric ID.
-                if (this._flushLoopPromise) {
+                // Drain any in-flight flush before snapshotting SSTables and live blobs
+                // so post-compaction flushes always carry strictly higher IDs and never collide.
+                while (this._flushLoopPromise) {
+                    // eslint-disable-next-line no-await-in-loop
                     await this._flushLoopPromise;
                 }
 
@@ -549,33 +701,108 @@ export class LSMTree {
                 const tablesToCompact = [...this.sstables];
                 const files = tablesToCompact.map(t => t.filePath);
                 const deletedIds = tablesToCompact.map(t => t.id);
+                const preCompactionBlobIds = new Set(this.versionSet.liveBlobIds);
+
+                const gcBlobIds = forceBlobGc
+                    ? [...preCompactionBlobIds]
+                    : this._getFragmentedBlobIds(preCompactionBlobIds);
+                const gcBlobFiles = gcBlobIds
+                    .map((blobId) => {
+                        const blobFile = this.blobStore.get(blobId);
+                        return blobFile ? { id: blobId, filePath: blobFile.filePath } : null;
+                    })
+                    .filter(Boolean);
+
+                const compactionBlobId = (this.enableValueSeparation && gcBlobFiles.length > 0)
+                    ? this.versionSet.allocateBlobId()
+                    : null;
+                const compactionBlobPath = compactionBlobId !== null
+                    ? path.join(this.directory, formatBlobFilename(compactionBlobId))
+                    : null;
+
                 const id = this.versionSet.allocateId();
                 const filename = formatSstFilename(id);
                 const output = path.join(this.directory, filename);
                 const safeGcTs = this.getSafeGcTs ? this.getSafeGcTs() : null;
 
-                await this._runCompactionWorker(files, output, safeGcTs);
+                const workerResult = await this._runCompactionWorker({
+                    files,
+                    output,
+                    safeGcTs,
+                    enableValueSeparation: this.enableValueSeparation,
+                    minBlobSize: this.minBlobSize,
+                    enableBlobCompression: this.enableBlobCompression,
+                    gcBlobFiles,
+                    newBlobId: compactionBlobId,
+                    newBlobPath: compactionBlobPath
+                });
 
                 if (this.closed) {
                     await fs.unlink(output).catch(() => {});
+                    if (workerResult?.blobPath) {
+                        await fs.unlink(workerResult.blobPath).catch(() => {});
+                    }
                     return;
                 }
 
-                const newSst = new SSTable(output, id);
+                let newBlob = null;
+                const newSst = new SSTable(output, id, this.blobStore);
                 try {
+                    if (workerResult?.blobId !== null && workerResult?.blobPath) {
+                        newBlob = new BlobFile(workerResult.blobPath, workerResult.blobId);
+                        await newBlob.open();
+                    }
                     await newSst.open();
                 } catch (err) {
+                    await newSst.close().catch(() => {});
+                    if (newBlob) {
+                        await newBlob.close().catch(() => {});
+                    }
                     await fs.unlink(output).catch(() => {});
+                    if (workerResult?.blobPath) {
+                        await fs.unlink(workerResult.blobPath).catch(() => {});
+                    }
                     throw err;
                 }
 
+                const referencedBlobBytes = workerResult?.referencedBlobBytes || {};
+                const addedBlobIds = workerResult?.blobId !== null && workerResult?.blobId !== undefined
+                    ? [workerResult.blobId]
+                    : [];
+                const deletedBlobIds = [];
+                for (const blobId of preCompactionBlobIds) {
+                    if (!(referencedBlobBytes[blobId] > 0)) {
+                        deletedBlobIds.push(blobId);
+                    }
+                }
+
                 try {
-                    // Persist COMPACT edit in LSM_MANIFEST before retiring or unlinking old SSTables
-                    await this.versionSet.recordCompaction([id], deletedIds);
+                    // Persist COMPACT edit in LSM_MANIFEST before retiring or unlinking old SSTables/BlobFiles
+                    await this.versionSet.recordCompaction([id], deletedIds, addedBlobIds, deletedBlobIds);
                 } catch (err) {
                     await newSst.close().catch(() => {});
+                    if (newBlob) {
+                        await newBlob.close().catch(() => {});
+                    }
                     await fs.unlink(output).catch(() => {});
+                    if (workerResult?.blobPath) {
+                        await fs.unlink(workerResult.blobPath).catch(() => {});
+                    }
                     throw err;
+                }
+
+                if (newBlob) {
+                    this.blobStore.register(newBlob);
+                }
+
+                for (const deletedBlobId of deletedBlobIds) {
+                    this._blobLiveBytes.delete(deletedBlobId);
+                }
+                for (const [blobIdStr, liveBytes] of Object.entries(referencedBlobBytes)) {
+                    const numericBlobId = Number(blobIdStr);
+                    if (Number.isSafeInteger(numericBlobId) && numericBlobId > 0) {
+                        this._blobLiveBytes.set(numericBlobId, liveBytes);
+                    }
                 }
 
                 const compactedSet = new Set(tablesToCompact);
@@ -583,7 +810,7 @@ export class LSMTree {
                 this.sstables.push(newSst);
                 this.sstables.sort((a, b) => b.id - a.id);
 
-                // Retire old SSTables via ref-counting so active readers never hit EBADF
+                // Retire old SSTables and unreferenced BlobFiles via ref-counting so active readers never hit EBADF
                 const immediateCleanups = [];
                 for (const oldSst of tablesToCompact) {
                     const deletionPromise = oldSst.markForDeletion();
@@ -597,11 +824,16 @@ export class LSMTree {
                         });
                     }
                 }
+                if (deletedBlobIds.length > 0) {
+                    immediateCleanups.push(this.blobStore.retireBlobs(deletedBlobIds));
+                }
                 if (immediateCleanups.length > 0) {
                     await Promise.all(immediateCleanups);
                 }
 
-                shouldRetrigger = allowRetrigger && !this.closed && this.sstables.length >= 5;
+                shouldRetrigger = allowRetrigger && !this.closed && (
+                    this.sstables.length >= 5 || this._getFragmentedBlobIds().length > 0
+                );
             } finally {
                 this.compacting = false;
                 this.activeWorker = null;
@@ -616,7 +848,7 @@ export class LSMTree {
         return this._compactionPromise;
     }
 
-    async _runCompactionWorker(files, output, safeGcTs = null) {
+    async _runCompactionWorker(taskPayload) {
         let Worker;
         try {
             ({ Worker } = await import('worker_threads'));
@@ -639,7 +871,7 @@ export class LSMTree {
             this.activeWorker = worker;
             let settled = false;
 
-            const finish = (err) => {
+            const finish = (err, result = null) => {
                 if (settled) return;
                 settled = true;
                 if (this.activeWorker === worker) {
@@ -649,14 +881,14 @@ export class LSMTree {
                     if (err) {
                         reject(err);
                     } else {
-                        resolve();
+                        resolve(result);
                     }
                 });
             };
 
             worker.on('message', (msg) => {
                 if (msg && msg.status === 'done') {
-                    finish(null);
+                    finish(null, msg);
                 } else {
                     finish(new Error(msg?.error || 'Compaction worker failed'));
                 }
@@ -674,7 +906,7 @@ export class LSMTree {
                 }
             });
 
-            worker.postMessage({ files, output, safeGcTs });
+            worker.postMessage(taskPayload);
         });
     }
 
@@ -684,14 +916,19 @@ export class LSMTree {
      * Used by DROP TABLE/SCHEMA cleanup and as the substrate for MVCC versioned scans.
      * @param {string|null} [startKey]
      * @param {string|null} [endKey]
+     * @param {Object} [options]
+     * @param {boolean} [options.resolveBlobs=true] - Dereference out-of-line BlobRefs into values
      * @yields {{ key: string, value: any }}
      */
-    async *scanRaw(startKey, endKey) {
-        // Snapshot all storage layers and acquire SSTable refs synchronously before any await
+    async *scanRaw(startKey, endKey, options = {}) {
+        const { resolveBlobs = true } = options;
+
+        // Snapshot all storage layers and acquire SSTable/BlobFile refs synchronously before any await
         // so concurrent flushes or compactions cannot cause visibility gaps or EBADF.
         const activeSnapshot = this.activeMemtable;
         const immutableSnapshot = [...this.immutableMemtables];
         const sstableSnapshot = [...this.sstables];
+        const blobSnapshot = resolveBlobs ? this.blobStore.acquireAll() : null;
 
         for (const sst of sstableSnapshot) {
             sst.acquire();
@@ -718,7 +955,7 @@ export class LSMTree {
             for (const sst of sstableSnapshot) {
                 iterators.push({
                     id: priority++,
-                    iter: sst.iterator(startKey, endKey),
+                    iter: sst.iterator(startKey, endKey, { resolveBlobs, blobSnapshot }),
                     next: null
                 });
             }
@@ -734,6 +971,7 @@ export class LSMTree {
             for (const sst of sstableSnapshot) {
                 sst.release();
             }
+            this.blobStore.releaseAll(blobSnapshot);
         }
     }
 
@@ -751,6 +989,8 @@ export class LSMTree {
     /**
      * MVCC point-lookup for `logicalKey` visible at `readTs`.
      * Scans only the tight range `[logicalKey, logicalKey + "\x01")` so lookup stays O(log N) per level.
+     * Defers BlobRef dereferencing until the single winning visible version is selected so
+     * shadowed MVCC history incurs zero blob reads.
      * Returns `{ value, txId }` for the newest version with `txId <= readTs`, or `null` if absent
      * or if the newest visible version is an MVCC tombstone.
      * @param {string} logicalKey - Unversioned logical key
@@ -759,33 +999,40 @@ export class LSMTree {
      */
     async getVersionedWithMeta(logicalKey, readTs = Infinity) {
         const { startKey, endKey } = buildVersionScanRange(logicalKey);
+        const blobSnapshot = this.blobStore.acquireAll();
         let legacyEntry = null;
 
-        for await (const entry of this.scanRaw(startKey, endKey)) {
-            const { logicalKey: entryLogicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
-            if (entryLogicalKey !== logicalKey) {
-                continue;
+        try {
+            for await (const entry of this.scanRaw(startKey, endKey, { resolveBlobs: false })) {
+                const { logicalKey: entryLogicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
+                if (entryLogicalKey !== logicalKey) {
+                    continue;
+                }
+
+                if (!isVersioned) {
+                    // Legacy unversioned entries carry txId = 0 and sort ahead of versioned entries;
+                    // retain as fallback until we verify no newer visible version shadows it.
+                    if (0 <= readTs) {
+                        legacyEntry = { value: entry.value, txId: 0 };
+                    }
+                } else if (txId <= readTs) {
+                    // Versioned keys sort strictly newest-first, so the first visible match is authoritative
+                    if (isMvccTombstone(entry.value)) {
+                        return null;
+                    }
+                    const resolvedValue = await this._resolveValue(entry.value, blobSnapshot);
+                    return { value: resolvedValue, txId };
+                }
             }
 
-            if (!isVersioned) {
-                // Legacy unversioned entries carry txId = 0 and sort ahead of versioned entries;
-                // retain as fallback until we verify no newer visible version shadows it.
-                if (0 <= readTs) {
-                    legacyEntry = { value: entry.value, txId: 0 };
-                }
-            } else if (txId <= readTs) {
-                // Versioned keys sort strictly newest-first, so the first visible match is authoritative
-                if (isMvccTombstone(entry.value)) {
-                    return null;
-                }
-                return { value: entry.value, txId };
+            if (legacyEntry && !isMvccTombstone(legacyEntry.value)) {
+                const resolvedValue = await this._resolveValue(legacyEntry.value, blobSnapshot);
+                return { value: resolvedValue, txId: 0 };
             }
+            return null;
+        } finally {
+            this.blobStore.releaseAll(blobSnapshot);
         }
-
-        if (legacyEntry && !isMvccTombstone(legacyEntry.value)) {
-            return legacyEntry;
-        }
-        return null;
     }
 
     /**
@@ -801,6 +1048,7 @@ export class LSMTree {
 
     /**
      * Single-pass MVCC merge-scan over `[startKey, endKey)` visible at `readTs`.
+     * Defers BlobRef dereferencing until each key's winning visible version is chosen.
      * Yields `{ key: logicalKey, value, txId }` in strictly ascending `logicalKey` order
      * for each key whose newest visible version (`txId <= readTs`) is not an MVCC tombstone.
      * @param {string|null} [startKey]
@@ -809,43 +1057,49 @@ export class LSMTree {
      * @yields {{ key: string, value: any, txId: number }}
      */
     async *scanVersioned(startKey, endKey, readTs = Infinity) {
+        const blobSnapshot = this.blobStore.acquireAll();
         let currentLogicalKey = null;
         let legacyEntry = null;
         let selectedEntry = null;
 
-        const resolveCurrent = () => {
+        const resolveCurrent = async () => {
             const winner = selectedEntry ?? legacyEntry;
             if (winner && !isMvccTombstone(winner.value)) {
-                return { key: currentLogicalKey, value: winner.value, txId: winner.txId };
+                const value = await this._resolveValue(winner.value, blobSnapshot);
+                return { key: currentLogicalKey, value, txId: winner.txId };
             }
             return null;
         };
 
-        for await (const entry of this.scanRaw(startKey, endKey)) {
-            const { logicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
+        try {
+            for await (const entry of this.scanRaw(startKey, endKey, { resolveBlobs: false })) {
+                const { logicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
 
-            if (logicalKey !== currentLogicalKey) {
-                if (currentLogicalKey !== null) {
-                    const resolved = resolveCurrent();
-                    if (resolved) yield resolved;
+                if (logicalKey !== currentLogicalKey) {
+                    if (currentLogicalKey !== null) {
+                        const resolved = await resolveCurrent();
+                        if (resolved) yield resolved;
+                    }
+                    currentLogicalKey = logicalKey;
+                    legacyEntry = null;
+                    selectedEntry = null;
                 }
-                currentLogicalKey = logicalKey;
-                legacyEntry = null;
-                selectedEntry = null;
+
+                if (!isVersioned) {
+                    if (0 <= readTs) {
+                        legacyEntry = { value: entry.value, txId: 0 };
+                    }
+                } else if (selectedEntry === null && txId <= readTs) {
+                    selectedEntry = { value: entry.value, txId };
+                }
             }
 
-            if (!isVersioned) {
-                if (0 <= readTs) {
-                    legacyEntry = { value: entry.value, txId: 0 };
-                }
-            } else if (selectedEntry === null && txId <= readTs) {
-                selectedEntry = { value: entry.value, txId };
+            if (currentLogicalKey !== null) {
+                const resolved = await resolveCurrent();
+                if (resolved) yield resolved;
             }
-        }
-
-        if (currentLogicalKey !== null) {
-            const resolved = resolveCurrent();
-            if (resolved) yield resolved;
+        } finally {
+            this.blobStore.releaseAll(blobSnapshot);
         }
     }
 
@@ -892,6 +1146,9 @@ export class LSMTree {
             await entry.sst.close().catch(() => {});
         }
         this._pendingDeletions.clear();
+
+        await this.blobStore.close();
+        this._blobLiveBytes.clear();
 
         await this.versionSet.close();
     }

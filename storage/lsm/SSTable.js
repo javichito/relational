@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'path';
 import { BloomFilter } from './BloomFilter.js';
-import { decode as binaryDecode } from './BinaryCodec.js';
+import { decode as binaryDecode, isBlobRef } from './BinaryCodec.js';
 import { parseSstId } from './VersionSet.js';
 
 /**
@@ -12,10 +12,12 @@ export class SSTable {
     /**
      * @param {string} filePath - Absolute or relative path to the `.sst` file
      * @param {number|null} [id=null] - Numeric SSTable ID (inferred from filename if omitted)
+     * @param {import('./BlobFile.js').BlobStore|null} [blobStore=null] - Optional blob store for dereferencing out-of-line values
      */
-    constructor(filePath, id = null) {
+    constructor(filePath, id = null, blobStore = null) {
         this.filePath = filePath;
         this.id = id ?? parseSstId(path.basename(filePath));
+        this.blobStore = blobStore;
         /** @type {fs.FileHandle|null} */
         this.fd = null;
         this.index = [];
@@ -219,9 +221,13 @@ export class SSTable {
      * Point-lookup a key in this SSTable.
      * Returns `undefined` when absent so callers can distinguish a stored `null` value from a miss.
      * @param {string} key
+     * @param {Object} [options]
+     * @param {boolean} [options.resolveBlobs=true] - Dereference out-of-line BlobRefs into values
+     * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.blobSnapshot=null] - Pre-acquired BlobFile handles
      * @returns {Promise<any>}
      */
-    async get(key) {
+    async get(key, options = {}) {
+        const { resolveBlobs = true, blobSnapshot = null } = options;
         if (this.index.length === 0 || !this.bloom.mightContain(key)) {
             return undefined;
         }
@@ -246,14 +252,18 @@ export class SSTable {
         }
 
         const block = await this.readBlock(this.index[blockIndex].offset, this.index[blockIndex].length);
-
-        for (const entry of block) {
-            if (entry.key === key) {
-                return entry.value;
-            }
+        const match = block.find(entry => entry.key === key);
+        if (!match) {
+            return undefined;
         }
 
-        return undefined;
+        if (resolveBlobs && isBlobRef(match.value)) {
+            if (!this.blobStore) {
+                throw new Error(`Cannot resolve BlobRef in ${this.filePath} without a BlobStore`);
+            }
+            return await this.blobStore.readValue(match.value, blobSnapshot);
+        }
+        return match.value;
     }
 
     /**
@@ -307,9 +317,13 @@ export class SSTable {
      * Immediately exits without reading any blocks when `startKey` exceeds the final block's max key.
      * @param {string|null} [startKey]
      * @param {string|null} [endKey]
+     * @param {Object} [options]
+     * @param {boolean} [options.resolveBlobs=true] - Dereference out-of-line BlobRefs into values
+     * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.blobSnapshot=null] - Pre-acquired BlobFile handles
      * @yields {{ key: string, value: any }}
      */
-    async *iterator(startKey, endKey) {
+    async *iterator(startKey, endKey, options = {}) {
+        const { resolveBlobs = true, blobSnapshot = null } = options;
         if (this.index.length === 0) {
             return;
         }
@@ -344,7 +358,15 @@ export class SSTable {
             for (const entry of block) {
                 if (startKey && entry.key < startKey) continue;
                 if (endKey && entry.key >= endKey) return;
-                yield entry;
+                if (resolveBlobs && isBlobRef(entry.value)) {
+                    if (!this.blobStore) {
+                        throw new Error(`Cannot resolve BlobRef in ${this.filePath} without a BlobStore`);
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    yield { key: entry.key, value: await this.blobStore.readValue(entry.value, blobSnapshot) };
+                } else {
+                    yield entry;
+                }
             }
         }
     }
