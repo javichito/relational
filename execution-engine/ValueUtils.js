@@ -935,9 +935,9 @@ export function validateAndCastValue(value, colDef) {
                 }
             }
 
-            // Enforce 16KB limit on the final (potentially padded) value
+            // Enforce MAX_STRING_LENGTH (16MB) byte limit on the final (potentially padded) value
             if (Buffer.byteLength(strVal, 'utf8') > MAX_STRING_LENGTH) {
-                throw valueError(`String value exceeds maximum size of 16KB`, '22001');
+                throw valueError(`String value exceeds maximum size of 16MB`, '22001');
             }
             return strVal;
         }

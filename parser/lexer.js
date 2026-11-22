@@ -117,29 +117,28 @@ export default class Lexer {
     }
 
     string() {
-        let value = '';
         const quoteType = this.currentChar;
-        this.advance();// Consume the opening quote
-        while (this.currentChar) {
-            if (this.currentChar === quoteType) {
-                if (this.input[this.position + 1] === quoteType) {
-                    value += quoteType;
-                    this.advance();
-                    this.advance();
-                } else {
-                    break;
-                }
+        let start = this.position + 1;
+        let chunks = null;
+
+        while (true) {
+            const quoteIdx = this.input.indexOf(quoteType, start);
+            if (quoteIdx === -1) {
+                throw new Error("Unterminated string literal");
+            }
+            if (this.input[quoteIdx + 1] === quoteType) {
+                if (!chunks) chunks = [];
+                chunks.push(this.input.slice(start, quoteIdx + 1));
+                start = quoteIdx + 2;
             } else {
-                value += this.currentChar;
-                this.advance();
+                const value = chunks
+                    ? chunks.join('') + this.input.slice(start, quoteIdx)
+                    : this.input.slice(start, quoteIdx);
+                this.position = quoteIdx + 1;
+                this.currentChar = this.input[this.position];
+                return new Token(TOKEN_TYPES.STRING, value);
             }
         }
-        if (this.currentChar === quoteType) {
-            this.advance(); // Consume the closing quote
-        } else {
-            throw new Error("Unterminated string literal");
-        }
-        return new Token(TOKEN_TYPES.STRING, value);
     }
 
     /**

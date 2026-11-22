@@ -1,5 +1,5 @@
 import { TOKEN_TYPES } from "./token.js";
-import { MAX_STRING_LENGTH } from "../utils/constants.js";
+import { MAX_VARCHAR_LENGTH } from "../utils/constants.js";
 import ValidationError from "../execution-engine/errors/ValidationError.js";
 
 const UNRESERVED_KEYWORDS = new Set([
@@ -1768,8 +1768,8 @@ export default class Parser {
                 if (typeof maxLength !== 'number' || maxLength <= 0 || !Number.isInteger(maxLength)) {
                     throw new Error('Parser error: Length specifier must be a positive integer');
                 }
-                if (maxLength > MAX_STRING_LENGTH) {
-                    throw new Error(`Parser error: Length ${maxLength} exceeds maximum of ${MAX_STRING_LENGTH}`);
+                if (maxLength > MAX_VARCHAR_LENGTH) {
+                    throw new Error(`Parser error: Length ${maxLength} exceeds maximum of ${MAX_VARCHAR_LENGTH}`);
                 }
                 this.eat(TOKEN_TYPES.NUMBER);
 

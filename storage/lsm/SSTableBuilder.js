@@ -1,8 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'path';
 import { BloomFilter } from './BloomFilter.js';
-import { encode as binaryEncode } from './BinaryCodec.js';
+import { encode as binaryEncode, isBlobRef } from './BinaryCodec.js';
+import { BlobFileBuilder } from './BlobFile.js';
 import { fsyncDirectory } from './VersionSet.js';
+import { isMvccTombstone } from './mvccUtils.js';
+import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 /**
  * @typedef {Object} Entry
@@ -24,19 +27,61 @@ async function writeAll(fd, buf) {
     }
 }
 
+function isTombstoneValue(value) {
+    return (
+        value !== null &&
+        typeof value === 'object' &&
+        (value._type === 'DEL' || isMvccTombstone(value))
+    );
+}
+
 /**
  * Builds immutable, crash-safe SSTable files using write-to-temp, fsync, atomic rename,
  * and directory fsync so partially written `.sst` files can never appear on disk.
+ * Optionally separates large values into an immutable `.blob` file in WiscKey/TOAST style.
  */
 export class SSTableBuilder {
     /**
      * Materialize a sorted entry iterator into a durable SSTable file at `filePath`.
      * @param {Iterable<Entry>|AsyncIterable<Entry>} iterator - Sorted entries to persist
      * @param {string} filePath - Target `.sst` path
+     * @param {Object} [options]
+     * @param {boolean} [options.enableValueSeparation=false] - Externalize values >= `minBlobSize` into `.blob`
+     * @param {number} [options.minBlobSize] - Minimum BinaryCodec byte length to separate
+     * @param {boolean} [options.enableBlobCompression=true] - Compress separated values when beneficial
+     * @param {(() => { id: number, filePath: string })|null} [options.allocateBlobFile=null] - Lazy allocator invoked only when a value is externalized
+     * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.gcBlobFiles=null] - Fragmented blob files being rewritten during GC
+     * @returns {Promise<{ blobId: number|null, blobPath: string|null, blobSize: number, referencedBlobBytes: Object<number, number> }>}
      */
-    static async build(iterator, filePath) {
+    static async build(iterator, filePath, options = {}) {
+        const {
+            enableValueSeparation = false,
+            minBlobSize = DEFAULT_MIN_BLOB_SIZE,
+            enableBlobCompression = true,
+            allocateBlobFile = null,
+            gcBlobFiles = null
+        } = options;
+
         const tmpPath = `${filePath}.tmp`;
         let fd = null;
+        let blobBuilder = null;
+        let blobMeta = null;
+        const referencedBlobBytes = Object.create(null);
+
+        const ensureBlobBuilder = async () => {
+            if (blobBuilder) {
+                return blobBuilder;
+            }
+            const { id, filePath: blobPath } = allocateBlobFile();
+            const builder = new BlobFileBuilder(blobPath, id, { enableCompression: enableBlobCompression });
+            await builder.open();
+            blobBuilder = builder;
+            return blobBuilder;
+        };
+
+        const trackBlobRef = (ref) => {
+            referencedBlobBytes[ref.blobId] = (referencedBlobBytes[ref.blobId] || 0) + ref.recordLen;
+        };
 
         try {
             fd = await fs.open(tmpPath, 'w');
@@ -63,9 +108,42 @@ export class SSTableBuilder {
             for await (const entry of iterator) {
                 bloom.add(entry.key);
 
-                const entrySize = 4 + 4 + Buffer.byteLength(entry.key) + (entry.value !== undefined ? binaryEncode(entry.value).length : 0);
+                let valBuf;
+                if (entry.value === undefined) {
+                    valBuf = Buffer.alloc(0);
+                } else if (isBlobRef(entry.value)) {
+                    if (gcBlobFiles && gcBlobFiles.has(entry.value.blobId)) {
+                        const srcBlob = gcBlobFiles.get(entry.value.blobId);
+                        const rawBuf = await srcBlob.readRaw(entry.value.offset, entry.value.recordLen);
+                        if (enableValueSeparation && allocateBlobFile && rawBuf.length >= minBlobSize) {
+                            const builder = await ensureBlobBuilder();
+                            const newRef = await builder.append(rawBuf);
+                            trackBlobRef(newRef);
+                            valBuf = binaryEncode(newRef);
+                        } else {
+                            valBuf = rawBuf;
+                        }
+                    } else {
+                        trackBlobRef(entry.value);
+                        valBuf = binaryEncode(entry.value);
+                    }
+                } else if (isTombstoneValue(entry.value)) {
+                    valBuf = binaryEncode(entry.value);
+                } else {
+                    const rawBuf = binaryEncode(entry.value);
+                    if (enableValueSeparation && allocateBlobFile && rawBuf.length >= minBlobSize) {
+                        const builder = await ensureBlobBuilder();
+                        const blobRef = await builder.append(rawBuf);
+                        trackBlobRef(blobRef);
+                        valBuf = binaryEncode(blobRef);
+                    } else {
+                        valBuf = rawBuf;
+                    }
+                }
 
-                currentBlock.push(entry);
+                const entrySize = 8 + Buffer.byteLength(entry.key) + valBuf.length;
+
+                currentBlock.push({ key: entry.key, valBuf });
                 currentBlockSize += entrySize;
 
                 if (currentBlockSize >= BLOCK_SIZE) {
@@ -92,6 +170,11 @@ export class SSTableBuilder {
 
             await writeAll(fd, footer);
 
+            // Finalize `.blob` before renaming `.sst` so no published SSTable can point to an unpublished blob.
+            if (blobBuilder) {
+                blobMeta = await blobBuilder.finish();
+            }
+
             // Sync file data before rename so the published file is complete even after power loss
             await fd.sync();
             await fd.close();
@@ -99,19 +182,32 @@ export class SSTableBuilder {
 
             await fs.rename(tmpPath, filePath);
             await fsyncDirectory(path.dirname(filePath));
+
+            return {
+                blobId: blobMeta ? blobMeta.id : null,
+                blobPath: blobMeta ? blobMeta.filePath : null,
+                blobSize: blobMeta ? blobMeta.fileSize : 0,
+                referencedBlobBytes
+            };
         } catch (err) {
             if (fd) {
                 await fd.close().catch(() => {});
                 fd = null;
             }
             await fs.unlink(tmpPath).catch(() => {});
+            if (blobMeta) {
+                await fs.unlink(blobMeta.filePath).catch(() => {});
+            } else if (blobBuilder) {
+                await blobBuilder.abort().catch(() => {});
+            }
             throw err;
         }
     }
 
     /**
      * Serialize an array of sorted block entries into binary format.
-     * @param {Entry[]} entries
+     * Accepts either pre-encoded `{ key, valBuf }` entries or raw `{ key, value }` entries.
+     * @param {Array<{ key: string, value?: any, valBuf?: Buffer }>} entries
      * @returns {Buffer}
      */
     static serializeBlock(entries) {
@@ -123,10 +219,14 @@ export class SSTableBuilder {
 
         for (const entry of entries) {
             const keyBuf = Buffer.from(entry.key);
-            let valBuf = Buffer.alloc(0);
+            let valBuf;
 
-            if (entry.value !== undefined) {
+            if (Buffer.isBuffer(entry.valBuf)) {
+                valBuf = entry.valBuf;
+            } else if (entry.value !== undefined) {
                 valBuf = binaryEncode(entry.value);
+            } else {
+                valBuf = Buffer.alloc(0);
             }
 
             const meta = Buffer.alloc(8);
