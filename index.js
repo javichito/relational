@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import net from 'net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseSocketTimeoutMs, isLegacyTcpEnabled } from './utils/config.js';
+import { parseSocketTimeoutMs, isLegacyTcpEnabled, parseTlsConfig } from './utils/config.js';
 
-export { parseSocketTimeoutMs, isLegacyTcpEnabled };
+export { parseSocketTimeoutMs, isLegacyTcpEnabled, parseTlsConfig };
 
 /**
  * Checks whether this module was executed directly as the Node.js entrypoint.
@@ -154,7 +154,8 @@ async function startServerProcess() {
         user: process.env.PG_USER || undefined,
         password: process.env.PG_PASSWORD || undefined,
     };
-    const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig);
+    const pgTlsConfig = parseTlsConfig(process.env);
+    const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig, pgTlsConfig);
     pgWireServer.start();
 
     let shutdownInProgress = false;

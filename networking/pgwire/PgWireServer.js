@@ -1,4 +1,5 @@
 import net from 'net';
+import tls from 'node:tls';
 import { ProtocolHandler } from './ProtocolHandler.js';
 import { QueryProxy, isPgWireDebugEnabled } from './QueryProxy.js';
 import { Authenticator } from './Authenticator.js';
@@ -18,8 +19,9 @@ export class PgWireServer {
      * @param {string} [host='127.0.0.1'] - Bind address
      * @param {number|string} [socketTimeoutMs=0] - Idle socket timeout in ms (0 disables idle disconnects)
      * @param {{ user?: string, password?: string }} [authConfig={}] - Optional MD5 auth credentials; omit for trust mode
+     * @param {object|null} [tlsConfig=null] - Optional TLS configuration from parseTlsConfig()
      */
-    constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 0, authConfig = {}) {
+    constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 0, authConfig = {}, tlsConfig = null) {
         this.port = port;
         this.host = host;
         this.socketTimeoutMs = parseSocketTimeoutMs(socketTimeoutMs, 0);
@@ -28,6 +30,20 @@ export class PgWireServer {
         this.authenticator = (authConfig.user && authConfig.password)
             ? new Authenticator(authConfig.user, authConfig.password)
             : null;
+
+        if (tlsConfig) {
+            const minVersion = tlsConfig.minVersion || 'TLSv1.2';
+            // Validate PEM buffers upfront so misconfigured certs fail fast at startup
+            tls.createSecureContext({
+                key: tlsConfig.key,
+                cert: tlsConfig.cert,
+                ca: tlsConfig.ca,
+                minVersion
+            });
+            this.tlsConfig = { ...tlsConfig, minVersion };
+        } else {
+            this.tlsConfig = null;
+        }
     }
 
     /**
@@ -53,7 +69,7 @@ export class PgWireServer {
 
             new ProtocolHandler(socket, (query, callback, options) => {
                 QueryProxy.execute(query, session, callback, options);
-            }, session, this.authenticator);
+            }, session, this.authenticator, this.tlsConfig);
 
             socket.on('end', () => {
                 cleanupSession(session);
@@ -73,8 +89,9 @@ export class PgWireServer {
         });
 
         const mode = this.authenticator ? 'MD5' : 'trust';
+        const tlsMode = this.tlsConfig ? `, tls: ${this.tlsConfig.mode || 'prefer'}` : '';
         this.server.listen(this.port, this.host, () => {
-            console.log(`[PgWire] PostgreSQL Wire Protocol server listening on ${this.host}:${this.port} (auth: ${mode})`);
+            console.log(`[PgWire] PostgreSQL Wire Protocol server listening on ${this.host}:${this.port} (auth: ${mode}${tlsMode})`);
         });
 
         this.server.on('error', (error) => {
