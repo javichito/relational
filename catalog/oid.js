@@ -19,6 +19,7 @@ export const PK_INDEX_OID_OFFSET = 1000000000;
 export const CONSTRAINT_OID_OFFSET = 1100000000;
 export const ATTRDEF_OID_OFFSET = 1200000000;
 export const DATABASE_OID_BASE = 13400;
+export const ROLE_OID_BASE = 14000;
 
 export const WELL_KNOWN_SCHEMA_OIDS = Object.freeze({
     pg_catalog: PG_CATALOG_OID,
@@ -42,6 +43,7 @@ export const VIRTUAL_TABLE_OIDS = Object.freeze({
     'pg_catalog.pg_user': 12058,
     'pg_catalog.pg_settings': 12077,
     'pg_catalog.pg_tables': 12085,
+    'pg_catalog.pg_indexes': 12086,
     'pg_catalog.pg_stat_archiver': 12200,
     'pg_catalog.pg_stat_bgwriter': 12201,
     'pg_catalog.pg_stat_database': 12202,

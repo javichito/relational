@@ -1058,6 +1058,35 @@ export class ProtocolHandler {
      * @param {Object|null} [portal=null]
      * @param {number} [maxRows=0]
      */
+    _writeResultNotice(result) {
+        const notice = result?.notice;
+        if (!notice) return;
+
+        // Enforce client_min_messages threshold before emitting asynchronous notices on the wire
+        const severityRanks = {
+            debug5: 0,
+            debug4: 1,
+            debug3: 2,
+            debug2: 3,
+            debug1: 4,
+            log: 5,
+            info: 6,
+            notice: 6,
+            warning: 7,
+            error: 8
+        };
+        const minLevel = GucRegistry.ensureSession(this.session).get('client_min_messages') || 'notice';
+        const minRank = severityRanks[String(minLevel).toLowerCase()] ?? 6;
+        const msgRank = severityRanks[String(notice.severity || 'NOTICE').toLowerCase()] ?? 6;
+        if (msgRank >= minRank) {
+            this.socket.write(MessageBuilder.noticeResponse(
+                notice.severity || 'NOTICE',
+                notice.code || '00000',
+                notice.message || ''
+            ));
+        }
+    }
+
     sendExecuteResult(result, portal = null, maxRows = 0) {
         if (Array.isArray(result) && result.length === 0) {
             if (portal) portal.completed = true;
@@ -1100,6 +1129,7 @@ export class ProtocolHandler {
         }
 
         if (portal) portal.completed = true;
+        this._writeResultNotice(result);
         this.socket.write(MessageBuilder.commandComplete(tag));
     }
 
@@ -1170,6 +1200,7 @@ export class ProtocolHandler {
             tag = result.command || 'SUCCESS';
         }
 
+        this._writeResultNotice(result);
         this.socket.write(MessageBuilder.commandComplete(tag));
     }
 

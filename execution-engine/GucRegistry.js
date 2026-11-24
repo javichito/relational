@@ -166,6 +166,33 @@ function validateEnum(raw, allowed, paramName) {
     return normalized;
 }
 
+const CLIENT_MIN_MESSAGES_LEVELS = new Set([
+    'debug5', 'debug4', 'debug3', 'debug2', 'debug1', 'log', 'notice', 'warning', 'error'
+]);
+
+/**
+ * Validates and normalizes an integer GUC within an inclusive [min, max] range.
+ * @param {string|number} raw - Input value
+ * @param {number} min - Minimum allowed integer value
+ * @param {number} max - Maximum allowed integer value
+ * @param {string} paramName - Parameter name for error reporting
+ * @returns {string} Canonical integer string
+ */
+function validateIntRange(raw, min, max, paramName) {
+    const str = String(raw).trim();
+    if (!/^[+-]?\d+$/.test(str)) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
+    }
+    const num = Number(str);
+    if (!Number.isSafeInteger(num) || num < min || num > max) {
+        throw new ValidationError(
+            `parameter "${paramName}" value ${raw} is outside valid range ${min}..${max}`,
+            '22023'
+        );
+    }
+    return String(num);
+}
+
 /**
  * Validates and normalizes the search_path GUC value.
  * @param {string|string[]} raw - Schema list or comma-separated string
@@ -483,6 +510,30 @@ export const GUC_DEFINITIONS = Object.freeze({
         readOnly: false,
         description: 'Sets the maximum memory to be used for query workspaces (such as hash joins) before spilling to disk.',
         validate: (raw) => validateWorkMem(raw, 'work_mem')
+    },
+    client_min_messages: {
+        name: 'client_min_messages',
+        type: 'enum',
+        defaultValue: 'notice',
+        readOnly: false,
+        description: 'Sets the message levels that are sent to the client.',
+        validate: (raw) => validateEnum(raw, CLIENT_MIN_MESSAGES_LEVELS, 'client_min_messages')
+    },
+    max_parallel_workers_per_gather: {
+        name: 'max_parallel_workers_per_gather',
+        type: 'integer',
+        defaultValue: '2',
+        readOnly: false,
+        description: 'Sets the maximum number of parallel processes per executor node.',
+        validate: (raw) => validateIntRange(raw, 0, 1024, 'max_parallel_workers_per_gather')
+    },
+    max_parallel_workers: {
+        name: 'max_parallel_workers',
+        type: 'integer',
+        defaultValue: '8',
+        readOnly: false,
+        description: 'Sets the maximum number of parallel workers that can be active at one time.',
+        validate: (raw) => validateIntRange(raw, 0, 1024, 'max_parallel_workers')
     }
 });
 

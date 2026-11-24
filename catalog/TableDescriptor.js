@@ -43,7 +43,9 @@ export class TableDescriptor {
                 refTable: fk.refTable,
                 refColumns: [...fk.refColumns],
                 onDelete: fk.onDelete ?? 'NO ACTION',
-                onUpdate: fk.onUpdate ?? 'NO ACTION'
+                onUpdate: fk.onUpdate ?? 'NO ACTION',
+                ...(fk.deferrable ? { deferrable: true } : {}),
+                ...(fk.initiallyDeferred ? { initiallyDeferred: true } : {})
             }))
             : [];
         this.checkConstraints = Array.isArray(options.checkConstraints)

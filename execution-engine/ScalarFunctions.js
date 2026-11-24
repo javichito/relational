@@ -4,7 +4,8 @@ import {
     Decimal, isDecimal, isNumeric, compareValues,
     TimestampValue, TimestampTZValue, IntervalValue,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
-    parseDate, parseTime, parseTimestamp, parseTimestampTZ, getCurrentDate
+    parseDate, parseTime, parseTimestamp, parseTimestampTZ, getCurrentDate,
+    toDateFromFormat, toTimestampFromFormat
 } from './ValueUtils.js';
 
 const ASYNC_SCALAR_FUNCTIONS = new Set(['NEXTVAL', 'SETVAL', 'SLEEP', 'PG_SLEEP']);
@@ -876,6 +877,32 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             }
             if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
             return { handled: true, value: args.length === 1 ? evaluateAge(args[0]) : evaluateAge(args[0], args[1]) };
+        }
+        case 'TO_DATE': {
+            if (args.length !== 2) {
+                throw new ValidationError(`TO_DATE takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: toDateFromFormat(valueToString(args[0]), valueToString(args[1])) };
+        }
+        case 'TO_TIMESTAMP': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`TO_TIMESTAMP takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args.some(a => a === null || a === undefined)) {
+                return { handled: true, value: null };
+            }
+            if (args.length === 1) {
+                const epochSec = requireNumber(args[0], 'TO_TIMESTAMP');
+                const d = new Date(epochSec * 1000);
+                if (isNaN(d.getTime())) {
+                    throw new ValidationError(`timestamp out of range: ${epochSec}`, '22008');
+                }
+                return { handled: true, value: new TimestampTZValue(d.toISOString()) };
+            }
+            return { handled: true, value: toTimestampFromFormat(valueToString(args[0]), valueToString(args[1])) };
         }
 
         // ==================== Conditional Functions ====================

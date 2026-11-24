@@ -25,6 +25,8 @@ import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 import { parseLockTimeoutMs } from './LockManager.js';
 import { createEmptyWriteSummary } from './SsiManager.js';
 import { ForeignKeyManager, validateAndResolveForeignKeys } from './ForeignKeyManager.js';
+import { migrateTablePrimaryKey, validateExistingForeignKeyRows } from './AlterTableManager.js';
+import { resolveSelectColumnName } from './PlanExecutor.js';
 import { evaluateColumnDefault, validateColumnDefaults } from './DefaultUtils.js';
 import { validateCheckConstraints, enforceCheckConstraints } from './CheckConstraintUtils.js';
 
@@ -62,7 +64,10 @@ export function getCatalogReader(databaseName = DEFAULT_DATABASE) {
         getIndexesForTable: (tableName, schemaName) => catalog.getIndexesForTable(tableName, schemaName),
         getRowCount: (key) => catalog.getRowCount(key),
         hasDatabase: (name) => databaseManager.hasDatabase(name),
-        listDatabases: () => databaseManager.listDatabases()
+        listDatabases: () => databaseManager.listDatabases(),
+        getDatabaseMeta: (name) => databaseManager.getDatabaseMeta(name),
+        listRoles: () => databaseManager.listRoles(),
+        getRole: (name) => databaseManager.getRole(name)
     };
 }
 
@@ -241,6 +246,8 @@ function rollbackToSavepoint(session, gucs, name) {
     tx.writeOverlay = cloneWriteOverlay(sp.writeOverlay);
     tx.viewOverlay = cloneViewOverlay(sp.viewOverlay);
     tx.localGucs = new Map(sp.localGucs);
+    tx.deferredConstraints = new Map(sp.deferredConstraints || []);
+    tx.deferredAll = sp.deferredAll ?? null;
     if (sp.gucSnapshot && gucs) {
         gucs.restore(sp.gucSnapshot);
         session.searchPath = gucs.getSearchPathArray();
@@ -431,14 +438,7 @@ function collectBoundFromColumns(fromNode) {
 function describeProjectionList(selectList, fromColumns, fromClause, catalog, tables) {
     return selectList.map(se => {
         const inner = se.boundExpression || se.expression;
-        let name;
-        if (se.alias) {
-            name = typeof se.alias === 'object' ? se.alias.value : se.alias;
-        } else if (!fromClause) {
-            name = 'column';
-        } else {
-            name = inner?.attribute || inner?.name || inner?.column || inner?.value || 'column';
-        }
+        const name = resolveSelectColumnName(se, Boolean(fromClause));
 
         let dataType = 'TEXT';
         try {
@@ -506,7 +506,17 @@ export function describeSql(ast, session = null, paramTypes = []) {
         };
     }
 
-    if (['CREATE_DATABASE_STATEMENT', 'DROP_DATABASE_STATEMENT', 'USE_DATABASE_STATEMENT'].includes(ast.type)) {
+    if ([
+        'CREATE_DATABASE_STATEMENT',
+        'ALTER_DATABASE_STATEMENT',
+        'DROP_DATABASE_STATEMENT',
+        'CREATE_ROLE_STATEMENT',
+        'ALTER_ROLE_STATEMENT',
+        'DROP_ROLE_STATEMENT',
+        'GRANT_ROLE_STATEMENT',
+        'REVOKE_ROLE_STATEMENT',
+        'USE_DATABASE_STATEMENT'
+    ].includes(ast.type)) {
         return { inferredParamTypes: [], resultColumns: null };
     }
 
@@ -729,11 +739,18 @@ export default async (ast, session = null, params = null, paramTypes = []) => {
 async function executeStatement(ast, session, gucs, searchPath, params = null, paramTypes = []) {
     if (session && session.transaction && [
         'CREATE_DATABASE_STATEMENT',
+        'ALTER_DATABASE_STATEMENT',
         'DROP_DATABASE_STATEMENT',
+        'CREATE_ROLE_STATEMENT',
+        'ALTER_ROLE_STATEMENT',
+        'DROP_ROLE_STATEMENT',
+        'GRANT_ROLE_STATEMENT',
+        'REVOKE_ROLE_STATEMENT',
         'USE_DATABASE_STATEMENT',
         'CREATE_SCHEMA_STATEMENT',
         'DROP_SCHEMA_STATEMENT',
         'CREATE_TABLE_EXPRESSION',
+        'ALTER_TABLE_STATEMENT',
         'DROP_TABLE_EXPRESSION',
         'CREATE_INDEX_STATEMENT',
         'DROP_INDEX_STATEMENT',
@@ -744,8 +761,38 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         throw err;
     }
 
+    if (ast.type === 'CREATE_ROLE_STATEMENT') {
+        await databaseManager.createRole(ast.roleName, ast.options);
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'ALTER_ROLE_STATEMENT') {
+        await databaseManager.alterRole(ast.roleName, ast.options);
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'DROP_ROLE_STATEMENT') {
+        await databaseManager.dropRole(ast.roleName, ast.ifExists);
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'GRANT_ROLE_STATEMENT') {
+        await databaseManager.grantRoles(ast.roles, ast.grantees);
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'REVOKE_ROLE_STATEMENT') {
+        await databaseManager.revokeRoles(ast.roles, ast.grantees);
+        return `{"status":"ok"}\0`;
+    }
     if (ast.type === 'CREATE_DATABASE_STATEMENT') {
-        await databaseManager.createDatabase(ast.databaseName, ast.ifNotExists);
+        await databaseManager.createDatabase(ast.databaseName, ast.ifNotExists, {
+            owner: ast.owner,
+            tablespace: ast.tablespace
+        });
+        return `{"status":"ok"}\0`;
+    }
+    if (ast.type === 'ALTER_DATABASE_STATEMENT') {
+        await databaseManager.alterDatabase(ast.databaseName, {
+            ...(ast.owner !== undefined && { owner: ast.owner }),
+            ...(ast.tablespace !== undefined && { tablespace: ast.tablespace })
+        });
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'DROP_DATABASE_STATEMENT') {
@@ -809,7 +856,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'COMMIT_TRANSACTION') {
         if (!session || !session.transaction) {
-            throw new ValidationError('No active transaction', '25P01');
+            return `{"status":"ok","command":"COMMIT","notice":{"severity":"WARNING","code":"25P01","message":"there is no transaction in progress"}}\0`;
         }
 
         return await commitMutex.runExclusive(async () => {
@@ -1080,7 +1127,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         });
     } else if (ast.type === 'ROLLBACK_TRANSACTION') {
         if (!session || !session.transaction) {
-            throw new ValidationError('No active transaction', '25P01');
+            return `{"status":"ok","command":"ROLLBACK","notice":{"severity":"WARNING","code":"25P01","message":"there is no transaction in progress"}}\0`;
         }
         rollbackTransactionState(session, gucs);
         return `{"status":"ok"}\0`;
@@ -1098,7 +1145,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             viewOverlay: cloneViewOverlay(tx.viewOverlay),
             heldLocks: tx.lockManager ? tx.lockManager.snapshotHeldLocks(tx.txId) : new Map(),
             gucSnapshot: gucs.snapshot(),
-            localGucs: new Map(tx.localGucs)
+            localGucs: new Map(tx.localGucs),
+            deferredConstraints: new Map(tx.deferredConstraints || []),
+            deferredAll: tx.deferredAll ?? null
         });
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'ROLLBACK_TO_SAVEPOINT_STATEMENT') {
@@ -1398,6 +1447,84 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             }
             return `{"status":"ok"}\0`;
         });
+    } else if (ast.type === 'ALTER_TABLE_STATEMENT') {
+        return await commitMutex.runExclusive(async () => {
+            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+            if (!resolved) {
+                const displayName = ast.schemaName ? `${ast.schemaName}.${ast.tableName}` : ast.tableName;
+                throw new ValidationError(`Table ${displayName} doesn't exist`, '42P01');
+            }
+            const { schema: schemaName, table } = resolved;
+            assertWritableSchema(schemaName);
+
+            if (ast.action === 'ADD_PRIMARY_KEY') {
+                if (ast.constraintName) {
+                    const conflict =
+                        (table.foreignKeys || []).some(fk => fk.name === ast.constraintName) ||
+                        (table.checkConstraints || []).some(cc => cc.name === ast.constraintName);
+                    if (conflict) {
+                        throw new ValidationError(
+                            `constraint "${ast.constraintName}" for relation "${table.name}" already exists`,
+                            '42710'
+                        );
+                    }
+                }
+                await migrateTablePrimaryKey({
+                    catalog,
+                    lsm,
+                    indexManager,
+                    unifiedWal,
+                    txManager,
+                    schemaName,
+                    table,
+                    pkColumns: ast.columns,
+                    constraintName: ast.constraintName
+                });
+                return `{"status":"ok"}\0`;
+            }
+
+            if (ast.action === 'ADD_FOREIGN_KEY') {
+                const fkName = ast.constraint.name;
+                const duplicateName =
+                    (table.foreignKeys || []).some(fk => fk.name === fkName) ||
+                    table.primaryKeyConstraintName === fkName ||
+                    (table.checkConstraints || []).some(cc => cc.name === fkName);
+                if (duplicateName) {
+                    throw new ValidationError(
+                        `constraint "${fkName}" for relation "${table.name}" already exists`,
+                        '42710'
+                    );
+                }
+
+                const [resolvedFk] = validateAndResolveForeignKeys({
+                    catalog,
+                    targetSchema: schemaName,
+                    tableName: table.name,
+                    columns: table.columns,
+                    primaryKeyColumns: table.getPrimaryKeyColumns(),
+                    uniqueConstraints: [...table.indexes.values()].filter(i => i.unique).map(i => ({ columns: i.columns })),
+                    foreignKeys: [ast.constraint],
+                    searchPath
+                });
+
+                await validateExistingForeignKeyRows({
+                    catalog,
+                    lsm,
+                    indexManager,
+                    childSchema: schemaName,
+                    childTable: table,
+                    fk: resolvedFk,
+                    readTs: txManager.lastCommittedTs
+                });
+
+                await catalog.updateTableConstraints(schemaName, table.name, {
+                    foreignKeys: [...(table.foreignKeys || []), resolvedFk]
+                });
+                return `{"status":"ok"}\0`;
+            }
+
+            throw new ValidationError(`Unsupported ALTER TABLE action: ${ast.action}`, '0A000');
+        });
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
         return await commitMutex.runExclusive(async () => {
@@ -1686,7 +1813,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             readTs,
                             overlay: stagedOverlay,
                             ssiManager,
-                            ssiTxId
+                            ssiTxId,
+                            tx
                         });
                     }
                 }
@@ -1966,6 +2094,106 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
             return `{"status":"ok"}\0`;
         });
+    } else if (ast.type === 'SET_CONSTRAINTS_STATEMENT') {
+        const tx = session?.transaction || null;
+        if (!tx) {
+            return `{"status":"ok","command":"SET CONSTRAINTS","notice":{"severity":"WARNING","code":"25P01","message":"SET CONSTRAINTS can only be used in transaction blocks"}}\0`;
+        }
+
+        if (ast.all) {
+            if (ast.mode === 'IMMEDIATE' && tx.writeOverlay && tx.writeOverlay.size > 0) {
+                await withStatementSnapshot(txManager, session, (readTs) =>
+                    ForeignKeyManager.validateCommitOverlay({
+                        overlay: tx.writeOverlay,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        validateAll: true,
+                        readTs
+                    })
+                );
+            }
+            tx.deferredAll = ast.mode === 'DEFERRED';
+            tx.deferredConstraints.clear();
+            return `{"status":"ok","command":"SET CONSTRAINTS"}\0`;
+        }
+
+        const findConstraintMatches = (constraintName) => {
+            const target = constraintName.toLowerCase();
+            const fks = [];
+            let foundNonDeferrableOther = false;
+            const visitedSchemas = new Set();
+            const inspectSchema = (schema) => {
+                if (!schema || schema.isVirtual || visitedSchemas.has(schema.name)) return;
+                visitedSchemas.add(schema.name);
+                for (const table of schema.tables.values()) {
+                    if (table.isVirtual) continue;
+                    for (const fk of table.foreignKeys || []) {
+                        if (String(fk.name || '').toLowerCase() === target) {
+                            fks.push(fk);
+                        }
+                    }
+                    const pkName = (table.primaryKeyConstraintName || `${table.name}_pkey`).toLowerCase();
+                    if (table.getPrimaryKeyColumns().length > 0 && pkName === target) {
+                        foundNonDeferrableOther = true;
+                    }
+                    for (const cc of table.checkConstraints || []) {
+                        if (String(cc.name || '').toLowerCase() === target) {
+                            foundNonDeferrableOther = true;
+                        }
+                    }
+                    for (const idx of table.indexes.values()) {
+                        if (idx.unique && String(idx.name || '').toLowerCase() === target) {
+                            foundNonDeferrableOther = true;
+                        }
+                    }
+                }
+            };
+
+            for (const schemaName of searchPath) {
+                inspectSchema(catalog.getSchema(schemaName));
+            }
+            if (fks.length === 0 && !foundNonDeferrableOther) {
+                for (const schema of catalog.schemas.values()) {
+                    inspectSchema(schema);
+                }
+            }
+            return { fks, foundNonDeferrableOther };
+        };
+
+        const targetFilterSet = new Set();
+        for (const cName of ast.names) {
+            const { fks, foundNonDeferrableOther } = findConstraintMatches(cName);
+            if (fks.length === 0 && !foundNonDeferrableOther) {
+                throw new ValidationError(`constraint "${cName}" does not exist`, '42704');
+            }
+            const hasDeferrable = fks.some(fk => Boolean(fk.deferrable));
+            if (ast.mode === 'DEFERRED' && !hasDeferrable) {
+                throw new ValidationError(`constraint "${cName}" is not deferrable`, '55000');
+            }
+            targetFilterSet.add(cName.toLowerCase());
+        }
+
+        if (ast.mode === 'IMMEDIATE' && tx.writeOverlay && tx.writeOverlay.size > 0) {
+            await withStatementSnapshot(txManager, session, (readTs) =>
+                ForeignKeyManager.validateCommitOverlay({
+                    overlay: tx.writeOverlay,
+                    catalog,
+                    lsm,
+                    indexManager,
+                    tx,
+                    constraintFilter: targetFilterSet,
+                    validateAll: false,
+                    readTs
+                })
+            );
+        }
+
+        const isDeferred = ast.mode === 'DEFERRED';
+        for (const cName of targetFilterSet) {
+            tx.deferredConstraints.set(cName, isDeferred);
+        }
+        return `{"status":"ok","command":"SET CONSTRAINTS"}\0`;
     } else if (ast.type === 'SET_STATEMENT') {
         const paramName = ast.variable.toLowerCase();
         const tx = session?.transaction;

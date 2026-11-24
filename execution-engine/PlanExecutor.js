@@ -239,6 +239,33 @@ export function substituteOuterLevelOneRefs(expr, resolveOuterCol) {
  *
  * SELECT pipeline: BoundSelect → LogicalPlanner → Optimizer → execute() → format
  */
+/**
+ * Resolves the PostgreSQL-compatible output column name for a SELECT expression.
+ * Maps EXISTS subqueries to `'exists'` and function calls to lowercase function names,
+ * matching PostgreSQL clients that key associative rows by column name.
+ *
+ * @param {Object} exp - Bound or AST projection expression.
+ * @param {boolean} [hasFromClause=true] - Whether the enclosing query has a FROM clause.
+ * @returns {string} Output column name.
+ */
+export function resolveSelectColumnName(exp, hasFromClause = true) {
+    if (exp?.alias) {
+        return typeof exp.alias === 'object' ? exp.alias.value : exp.alias;
+    }
+    const inner = exp?.boundExpression || exp?.expression || exp;
+    if (!inner) return 'column';
+    if (inner.type === 'BoundSubqueryExists' || inner.type === 'SUBQUERY_EXISTS') {
+        return 'exists';
+    }
+    if ((inner.type === 'BoundFunction' || inner.type === 'FUNCTION_CALL') && inner.name) {
+        return String(inner.name).toLowerCase();
+    }
+    if (!hasFromClause) {
+        return 'column';
+    }
+    return inner.attribute || inner.name || inner.column || inner.value || 'column';
+}
+
 export class PlanExecutor {
     constructor(
         catalog, tables, lsm, indexManager, unifiedWal, commitMutex,
@@ -675,13 +702,7 @@ export class PlanExecutor {
             ).join(', ') + ']';
         }).join(', ');
 
-        const columnNames = selectList.map(exp => {
-            if (exp.alias) {
-                return typeof exp.alias === 'object' ? exp.alias.value : exp.alias;
-            }
-            const inner = exp.boundExpression || exp.expression;
-            return inner.attribute || inner.name || inner.column || inner.value || 'column';
-        });
+        const columnNames = selectList.map(exp => resolveSelectColumnName(exp, true));
         const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
 
         const columnTypes = selectList.map(se => {
@@ -990,13 +1011,7 @@ export class PlanExecutor {
             ).join(', ') + ']';
         }).join(', ');
 
-        const columnNames = selectExpressions.map(exp => {
-            if (exp.alias) {
-                return typeof exp.alias === 'object' ? exp.alias.value : exp.alias;
-            }
-            const inner = exp.boundExpression || exp.expression;
-            return inner.attribute || inner.name || inner.column || inner.value || 'column';
-        });
+        const columnNames = selectExpressions.map(exp => resolveSelectColumnName(exp, true));
         const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
 
         const columnTypes = selectExpressions.map(se => {
@@ -1061,11 +1076,7 @@ export class PlanExecutor {
             values.push(val);
         }
 
-        const columnNames = selectExpressions.map(exp => {
-            const alias = exp.alias;
-            if (!alias) return 'column';
-            return typeof alias === 'object' ? alias.value : alias;
-        });
+        const columnNames = selectExpressions.map(exp => resolveSelectColumnName(exp, false));
         const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
 
         const result = values.map(value =>

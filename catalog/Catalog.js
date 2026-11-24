@@ -303,8 +303,28 @@ export class Catalog {
                                 refTable: fk.refTable,
                                 refColumns: [...fk.refColumns],
                                 onDelete: fk.onDelete ?? 'NO ACTION',
-                                onUpdate: fk.onUpdate ?? 'NO ACTION'
+                                onUpdate: fk.onUpdate ?? 'NO ACTION',
+                                ...(fk.deferrable ? { deferrable: true } : {}),
+                                ...(fk.initiallyDeferred ? { initiallyDeferred: true } : {})
                             }));
+                        }
+                        if (edit.primaryKeyColumns !== undefined) {
+                            const pkCols = [...edit.primaryKeyColumns];
+                            const pkSet = new Set(pkCols);
+                            table.primaryKeyColumns = pkCols;
+                            table.primaryKey = edit.primaryKey !== undefined
+                                ? edit.primaryKey
+                                : (pkCols.length === 1 ? pkCols[0] : null);
+                            // ColumnDescriptor instances are frozen, so rebuild modified column descriptors
+                            table.columns = table.columns.map(col => {
+                                const isPkCol = pkSet.has(col.name);
+                                return new ColumnDescriptor({
+                                    ...col.toJSON(),
+                                    notNull: isPkCol ? true : col.notNull,
+                                    primaryKey: isPkCol && pkCols.length === 1
+                                });
+                            });
+                            this.pendingOps.delete(`alter_pk:${schemaName}.${edit.name}`);
                         }
                         if (edit.primaryKeyConstraintName !== undefined) {
                             table.primaryKeyConstraintName = edit.primaryKeyConstraintName;
@@ -421,6 +441,22 @@ export class Catalog {
                 this.pendingOps.delete(`schema:${edit.name}`);
                 break;
             }
+            case 'BEGIN_ALTER_PK': {
+                const schemaName = edit.schema ?? 'public';
+                this.pendingOps.set(`alter_pk:${schemaName}.${edit.name}`, {
+                    type: 'ALTER_PK',
+                    schema: schemaName,
+                    name: edit.name,
+                    pkColumns: [...(edit.pkColumns || [])],
+                    constraintName: edit.constraintName ?? null
+                });
+                break;
+            }
+            case 'END_ALTER_PK': {
+                const schemaName = edit.schema ?? 'public';
+                this.pendingOps.delete(`alter_pk:${schemaName}.${edit.name}`);
+                break;
+            }
         }
     }
 
@@ -526,6 +562,14 @@ export class Catalog {
                     });
                 } else if (op.type === 'DROP_SCHEMA') {
                     edits.push({ type: 'BEGIN_DROP_SCHEMA', name: op.schemaName, indexNames: op.indexNames });
+                } else if (op.type === 'ALTER_PK') {
+                    edits.push({
+                        type: 'BEGIN_ALTER_PK',
+                        schema: op.schema ?? 'public',
+                        name: op.name,
+                        pkColumns: op.pkColumns || [],
+                        constraintName: op.constraintName ?? null
+                    });
                 }
             }
 
@@ -805,13 +849,13 @@ export class Catalog {
     }
 
     /**
-     * Persist updated foreign key constraints for an existing table in MANIFEST.
-     * Used when DROP TABLE ... CASCADE removes referencing foreign keys from child tables.
+     * Persist updated table constraints (primary key metadata and/or foreign keys) in MANIFEST.
+     * Clears any pending ALTER_PK marker when primary key columns are applied.
      * @param {string} schema - Schema name
      * @param {string} name - Table name
-     * @param {Array<Object>} foreignKeys - Updated foreign key descriptors
+     * @param {Object} updates - Constraint updates (`primaryKey`, `primaryKeyColumns`, `primaryKeyConstraintName`, `foreignKeys`)
      */
-    async updateTableForeignKeys(schema, name, foreignKeys) {
+    async updateTableConstraints(schema, name, updates = {}) {
         const s = this.schemas.get(schema);
         if (!s || !s.tables.has(name)) {
             throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
@@ -820,10 +864,24 @@ export class Catalog {
             type: 'UPDATE_TABLE_CONSTRAINTS',
             schema,
             name,
-            foreignKeys
+            ...(updates.primaryKey !== undefined && { primaryKey: updates.primaryKey }),
+            ...(updates.primaryKeyColumns !== undefined && { primaryKeyColumns: updates.primaryKeyColumns }),
+            ...(updates.primaryKeyConstraintName !== undefined && { primaryKeyConstraintName: updates.primaryKeyConstraintName }),
+            ...(updates.foreignKeys !== undefined && { foreignKeys: updates.foreignKeys })
         };
         await this._appendEdit(edit);
         this._applyEdit(edit);
+    }
+
+    /**
+     * Persist updated foreign key constraints for an existing table in MANIFEST.
+     * Used when DROP TABLE ... CASCADE removes referencing foreign keys from child tables.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {Array<Object>} foreignKeys - Updated foreign key descriptors
+     */
+    async updateTableForeignKeys(schema, name, foreignKeys) {
+        return this.updateTableConstraints(schema, name, { foreignKeys });
     }
 
     /**
@@ -1256,8 +1314,44 @@ export class Catalog {
     }
 
     /**
+     * Mark an ALTER TABLE ADD PRIMARY KEY migration as pending for crash recovery.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string[]} pkColumns - Ordered primary key column names
+     * @param {string|null} [constraintName=null] - Explicit PRIMARY KEY constraint name
+     */
+    async markAlterPkPending(schema, name, pkColumns, constraintName = null) {
+        const schemaName = schema ?? 'public';
+        const edit = {
+            type: 'BEGIN_ALTER_PK',
+            schema: schemaName,
+            name,
+            pkColumns: [...pkColumns],
+            constraintName
+        };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * Clear a pending ALTER_PK marker without updating constraints (used when a
+     * pending table was dropped before recovery completed).
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     */
+    async clearAlterPkPending(schema, name) {
+        const schemaName = schema ?? 'public';
+        if (!this.pendingOps.has(`alter_pk:${schemaName}.${name}`)) {
+            return;
+        }
+        const edit = { type: 'END_ALTER_PK', schema: schemaName, name };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
      * Get all pending (incomplete) DDL operations.
-     * @returns {Array<{key: string, name: string, schema: string, type: 'CREATE'|'DROP'|'DROP_SCHEMA', indexDef?: Object, schemaName?: string, indexNames?: string[]}>}
+     * @returns {Array<{key: string, name: string, schema: string, type: 'CREATE'|'DROP'|'DROP_SCHEMA'|'ALTER_PK', indexDef?: Object, schemaName?: string, indexNames?: string[], pkColumns?: string[], constraintName?: string|null}>}
      */
     getPendingOps() {
         return [...this.pendingOps.entries()].map(([key, op]) => ({
@@ -1267,7 +1361,9 @@ export class Catalog {
             type: op.type,
             indexDef: op.indexDef,
             schemaName: op.schemaName,
-            indexNames: op.indexNames
+            indexNames: op.indexNames,
+            pkColumns: op.pkColumns,
+            constraintName: op.constraintName
         }));
     }
 

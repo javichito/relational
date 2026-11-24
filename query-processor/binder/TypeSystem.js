@@ -178,8 +178,8 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
     }
 
     // Temporal & Utility
-    if (name === 'CURRENT_TIMESTAMP' || name === 'NOW') return 'TIMESTAMP';
-    if (name === 'CURRENT_DATE') return 'DATE';
+    if (name === 'CURRENT_TIMESTAMP' || name === 'NOW' || name === 'TO_TIMESTAMP') return 'TIMESTAMP';
+    if (name === 'CURRENT_DATE' || name === 'TO_DATE') return 'DATE';
     if (name === 'CURRENT_TIME') return 'TIME';
     if (name === 'EXTRACT' || name === 'DATE_PART') return 'DOUBLE PRECISION';
     if (name === 'DATE_TRUNC') return argTypes[1]?.toUpperCase() === 'TIMESTAMPTZ' ? 'TIMESTAMPTZ' : 'TIMESTAMP';

@@ -128,7 +128,7 @@ export class BindingContext {
      * Used for SELECT * expansion.
      * @param {string|null} [targetTableAlias=null] - Optional table alias or name
      * @param {string|null} [targetSchemaName=null] - Optional schema qualifier
-     * @returns {Array<{table: string, schema: string, column: string, dataType: string}>}
+     * @returns {Array<{table: string, schema: string, column: string, dataType: string, maxLength: number|null}>}
      */
     getAllColumns(targetTableAlias = null, targetSchemaName = null) {
         const results = [];
@@ -152,7 +152,8 @@ export class BindingContext {
                     table: alias,
                     schema,
                     column: col.name,
-                    dataType: col.dataType
+                    dataType: col.dataType,
+                    maxLength: col.maxLength ?? null
                 });
             });
             return results;
@@ -165,7 +166,8 @@ export class BindingContext {
                     table: alias,
                     schema,
                     column: col.name,
-                    dataType: col.dataType
+                    dataType: col.dataType,
+                    maxLength: col.maxLength ?? null
                 });
             });
         }

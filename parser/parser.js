@@ -41,6 +41,19 @@ export default class Parser {
     }
 
     /**
+     * Non-destructively peeks at the token immediately following `this.currentToken`.
+     * @returns {import('./token.js').Token}
+     */
+    _peekNextToken() {
+        const savedPos = this.lexer.position;
+        const savedChar = this.lexer.currentChar;
+        const nextTok = this.lexer.getNextToken();
+        this.lexer.position = savedPos;
+        this.lexer.currentChar = savedChar;
+        return nextTok;
+    }
+
+    /**
      * Checks whether a token can be used as an identifier (either a regular/quoted
      * identifier or an unreserved SQL keyword).
      * @param {Object} [token=this.currentToken]
@@ -109,6 +122,32 @@ export default class Parser {
     }
 
     /**
+     * Checks whether the current (or given) token is an identifier or keyword
+     * matching the specified uppercase word. Keeps auxiliary DDL clause words
+     * unreserved so table/column names remain unaffected.
+     * @param {string} word - Uppercase word to match
+     * @param {Object} [token=this.currentToken] - Token to inspect
+     * @returns {boolean}
+     */
+    _isContextualWord(word, token = this.currentToken) {
+        if (!token) return false;
+        if (token.type !== TOKEN_TYPES.IDENTIFIER && token.type !== TOKEN_TYPES.KEYWORD) return false;
+        return String(token.value).toUpperCase() === word;
+    }
+
+    /**
+     * Consumes the current token if it matches the given uppercase word, or throws.
+     * @param {string} word - Expected uppercase word
+     * @param {string|null} [errorMessage=null] - Custom error message on mismatch
+     */
+    _eatContextualWord(word, errorMessage = null) {
+        if (!this._isContextualWord(word)) {
+            throw new Error(errorMessage || `Parser error: Expected '${word}', but got ${this.currentToken?.value ?? this.currentToken?.type}`);
+        }
+        this.eat(this.currentToken.type);
+    }
+
+    /**
      * Parses a SELECT statement.
      * @param {Object} [options] - Parser options.
      * @param {boolean} [options.includeTrailingClauses=true] - Whether to parse ORDER BY, LIMIT/OFFSET, and FOR locking clauses.
@@ -134,7 +173,14 @@ export default class Parser {
             };
         }
 
-        const columns = this.parseSelectList();
+        const emptySelectKeywords = new Set([
+            'FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET',
+            'UNION', 'INTERSECT', 'EXCEPT', 'FOR'
+        ]);
+        const hasEmptySelectList = this.currentToken.type === TOKEN_TYPES.EOF
+            || this.currentToken.type === TOKEN_TYPES.PARENTHESIS_CLOSE
+            || (this.currentToken.type === TOKEN_TYPES.KEYWORD && emptySelectKeywords.has(this.currentToken.value));
+        const columns = hasEmptySelectList ? [] : this.parseSelectList();
 
         let from = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM') {
@@ -1472,7 +1518,135 @@ export default class Parser {
             return this.parseCreateDatabaseStatement();
         }
 
-        throw new Error(`Expected 'TABLE', 'VIEW', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
+        if (this._isContextualWord('USER') || this._isContextualWord('ROLE')) {
+            if (isUnique) {
+                throw new Error(`Parser error: UNIQUE cannot be used with CREATE ${String(this.currentToken.value).toUpperCase()}`);
+            }
+            return this.parseCreateRoleStatement();
+        }
+
+        throw new Error(`Expected 'TABLE', 'VIEW', 'INDEX', 'SCHEMA', 'DATABASE', 'USER', or 'ROLE' but got ${this.currentToken.value}`);
+    }
+
+    /**
+     * Parses CREATE USER | ROLE name [[WITH] options...].
+     * @returns {Object} AST node for CREATE_ROLE_STATEMENT
+     */
+    parseCreateRoleStatement() {
+        const isUser = this._isContextualWord('USER');
+        this.eat(this.currentToken.type); // USER | ROLE
+
+        const roleName = this.consumeIdentifier().value;
+        const options = this._parseRoleOptions();
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'CREATE_ROLE_STATEMENT',
+            roleName,
+            isUser,
+            options
+        };
+    }
+
+    /**
+     * Parses role attributes for CREATE/ALTER USER|ROLE.
+     * @returns {Object} Parsed role options
+     */
+    _parseRoleOptions() {
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+
+        const options = {};
+        while (this.currentToken.type !== TOKEN_TYPES.SEMICOLON && this.currentToken.type !== TOKEN_TYPES.EOF) {
+            if (this._isContextualWord('SUPERUSER')) {
+                this.eat(this.currentToken.type);
+                options.isSuperuser = true;
+            } else if (this._isContextualWord('NOSUPERUSER')) {
+                this.eat(this.currentToken.type);
+                options.isSuperuser = false;
+            } else if (this._isContextualWord('CREATEDB')) {
+                this.eat(this.currentToken.type);
+                options.canCreateDb = true;
+            } else if (this._isContextualWord('NOCREATEDB')) {
+                this.eat(this.currentToken.type);
+                options.canCreateDb = false;
+            } else if (this._isContextualWord('CREATEROLE')) {
+                this.eat(this.currentToken.type);
+                options.canCreateRole = true;
+            } else if (this._isContextualWord('NOCREATEROLE')) {
+                this.eat(this.currentToken.type);
+                options.canCreateRole = false;
+            } else if (this._isContextualWord('INHERIT')) {
+                this.eat(this.currentToken.type);
+                options.canInherit = true;
+            } else if (this._isContextualWord('NOINHERIT')) {
+                this.eat(this.currentToken.type);
+                options.canInherit = false;
+            } else if (this._isContextualWord('LOGIN')) {
+                this.eat(this.currentToken.type);
+                options.canLogin = true;
+            } else if (this._isContextualWord('NOLOGIN')) {
+                this.eat(this.currentToken.type);
+                options.canLogin = false;
+            } else if (this._isContextualWord('REPLICATION')) {
+                this.eat(this.currentToken.type);
+                options.canReplication = true;
+            } else if (this._isContextualWord('NOREPLICATION')) {
+                this.eat(this.currentToken.type);
+                options.canReplication = false;
+            } else if (this._isContextualWord('BYPASSRLS')) {
+                this.eat(this.currentToken.type);
+                options.bypassRls = true;
+            } else if (this._isContextualWord('NOBYPASSRLS')) {
+                this.eat(this.currentToken.type);
+                options.bypassRls = false;
+            } else if (this._isContextualWord('ENCRYPTED') || this._isContextualWord('UNENCRYPTED')) {
+                this.eat(this.currentToken.type);
+                this._eatContextualWord('PASSWORD', "Parser error: Expected 'PASSWORD' after ENCRYPTED/UNENCRYPTED");
+                options.password = this._parseRolePasswordLiteral();
+            } else if (this._isContextualWord('PASSWORD')) {
+                this.eat(this.currentToken.type);
+                options.password = this._parseRolePasswordLiteral();
+            } else if (this._isContextualWord('CONNECTION')) {
+                this.eat(this.currentToken.type);
+                this._eatContextualWord('LIMIT', "Parser error: Expected 'LIMIT' after 'CONNECTION'");
+                let sign = 1;
+                if (this.currentToken.type === TOKEN_TYPES.MINUS) {
+                    this.eat(TOKEN_TYPES.MINUS);
+                    sign = -1;
+                }
+                if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
+                    throw new Error(`Parser error: Expected integer after CONNECTION LIMIT, got ${this.currentToken.value}`);
+                }
+                options.connLimit = sign * Number(this.currentToken.value);
+                this.eat(TOKEN_TYPES.NUMBER);
+            } else {
+                throw new Error(`Parser error: Unexpected option '${this.currentToken.value}' in role statement`);
+            }
+        }
+
+        return options;
+    }
+
+    /**
+     * Parses a role password literal (`'secret'` or `NULL`).
+     * @returns {string|null}
+     */
+    _parseRolePasswordLiteral() {
+        if (this.currentToken.type === TOKEN_TYPES.STRING) {
+            const val = this.currentToken.value;
+            this.eat(TOKEN_TYPES.STRING);
+            return val;
+        }
+        if (this.currentToken.type === TOKEN_TYPES.NULL) {
+            this.eat(TOKEN_TYPES.NULL);
+            return null;
+        }
+        throw new Error(`Parser error: Expected password string literal or NULL, got ${this.currentToken.value}`);
     }
 
     /**
@@ -1567,7 +1741,7 @@ export default class Parser {
 
     /**
      * Parses CREATE DATABASE statement.
-     * Syntax: CREATE DATABASE [IF NOT EXISTS] database_name;
+     * Syntax: CREATE DATABASE [IF NOT EXISTS] database_name [[WITH] [OWNER [=] role] [TABLESPACE [=] ts] ...];
      * @returns {Object} AST node for CREATE_DATABASE_STATEMENT
      */
     parseCreateDatabaseStatement() {
@@ -1589,6 +1763,50 @@ export default class Parser {
 
         const databaseName = this.consumeIdentifier().value;
 
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        }
+
+        let owner;
+        let tablespace;
+        while (this.currentToken.type !== TOKEN_TYPES.SEMICOLON && this.currentToken.type !== TOKEN_TYPES.EOF) {
+            if (this._isContextualWord('OWNER')) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.EQUAL) {
+                    this.eat(TOKEN_TYPES.EQUAL);
+                }
+                owner = this.consumeIdentifier().value;
+            } else if (this._isContextualWord('TABLESPACE')) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.EQUAL) {
+                    this.eat(TOKEN_TYPES.EQUAL);
+                }
+                tablespace = this.consumeIdentifier().value;
+            } else if (this._isContextualWord('ENCODING') || this._isContextualWord('TEMPLATE') || this._isContextualWord('LC_COLLATE') || this._isContextualWord('LC_CTYPE')) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.EQUAL) {
+                    this.eat(TOKEN_TYPES.EQUAL);
+                }
+                if (this.currentToken.type === TOKEN_TYPES.STRING) {
+                    this.eat(TOKEN_TYPES.STRING);
+                } else {
+                    this.consumeIdentifier();
+                }
+            } else if (this._isContextualWord('CONNECTION')) {
+                this.eat(this.currentToken.type);
+                this._eatContextualWord('LIMIT', "Parser error: Expected 'LIMIT' after 'CONNECTION'");
+                if (this.currentToken.type === TOKEN_TYPES.EQUAL) {
+                    this.eat(TOKEN_TYPES.EQUAL);
+                }
+                if (this.currentToken.type === TOKEN_TYPES.MINUS) {
+                    this.eat(TOKEN_TYPES.MINUS);
+                }
+                this.eat(TOKEN_TYPES.NUMBER);
+            } else {
+                throw new Error(`Parser error: Unexpected option '${this.currentToken.value}' in CREATE DATABASE`);
+            }
+        }
+
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
@@ -1596,7 +1814,9 @@ export default class Parser {
         return {
             type: 'CREATE_DATABASE_STATEMENT',
             databaseName,
-            ifNotExists
+            ifNotExists,
+            ...(owner !== undefined && { owner }),
+            ...(tablespace !== undefined && { tablespace })
         };
     }
 
@@ -1876,9 +2096,9 @@ export default class Parser {
     }
 
     /**
-     * Parses a `REFERENCES ref_table [(ref_col[, ...])] [ON DELETE action] [ON UPDATE action]` clause.
+     * Parses a `REFERENCES ref_table [(ref_col[, ...])] [ON DELETE action] [ON UPDATE action] [[NOT] DEFERRABLE] [INITIALLY IMMEDIATE|DEFERRED]` clause.
      * Assumes the `REFERENCES` keyword has already been consumed.
-     * @returns {{ refSchema: string|null, refTable: string, refColumns: string[]|null, onDelete: string, onUpdate: string }}
+     * @returns {{ refSchema: string|null, refTable: string, refColumns: string[]|null, onDelete: string, onUpdate: string, deferrable?: boolean, initiallyDeferred?: boolean }}
      */
     _parseReferencesClause() {
         const { schemaName: refSchema, tableName: refTable } = this.parseQualifiedTableName();
@@ -1892,29 +2112,89 @@ export default class Parser {
         let onUpdate = 'NO ACTION';
         let hasOnDelete = false;
         let hasOnUpdate = false;
+        let deferrable = false;
+        let initiallyDeferred = false;
+        let hasDeferrableClause = false;
+        let hasNotDeferrable = false;
+        let hasInitiallyClause = false;
 
-        while (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ON') {
-            this.eat(TOKEN_TYPES.KEYWORD); // ON
-            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
-                if (hasOnDelete) {
-                    throw new Error("Parser error: Duplicate ON DELETE clause in FOREIGN KEY constraint");
+        while (true) {
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ON') {
+                this.eat(TOKEN_TYPES.KEYWORD); // ON
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
+                    if (hasOnDelete) {
+                        throw new Error("Parser error: Duplicate ON DELETE clause in FOREIGN KEY constraint");
+                    }
+                    this.eat(TOKEN_TYPES.KEYWORD); // DELETE
+                    onDelete = this._parseReferentialAction();
+                    hasOnDelete = true;
+                } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
+                    if (hasOnUpdate) {
+                        throw new Error("Parser error: Duplicate ON UPDATE clause in FOREIGN KEY constraint");
+                    }
+                    this.eat(TOKEN_TYPES.KEYWORD); // UPDATE
+                    onUpdate = this._parseReferentialAction();
+                    hasOnUpdate = true;
+                } else {
+                    throw new Error(`Parser error: Expected 'DELETE' or 'UPDATE' after 'ON', got ${this.currentToken.value}`);
                 }
-                this.eat(TOKEN_TYPES.KEYWORD); // DELETE
-                onDelete = this._parseReferentialAction();
-                hasOnDelete = true;
-            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
-                if (hasOnUpdate) {
-                    throw new Error("Parser error: Duplicate ON UPDATE clause in FOREIGN KEY constraint");
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
+                // Only consume NOT if followed by DEFERRABLE so column-level `REFERENCES t(id) NOT NULL` still leaves `NOT NULL` intact.
+                const nextTok = this._peekNextToken();
+                if (!this._isContextualWord('DEFERRABLE', nextTok)) {
+                    break;
                 }
-                this.eat(TOKEN_TYPES.KEYWORD); // UPDATE
-                onUpdate = this._parseReferentialAction();
-                hasOnUpdate = true;
+                if (hasDeferrableClause) {
+                    throw new ValidationError('conflicting or redundant constraint deferrability specification', '42601');
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // NOT
+                this._eatContextualWord('DEFERRABLE');
+                deferrable = false;
+                hasNotDeferrable = true;
+                hasDeferrableClause = true;
+            } else if (this._isContextualWord('DEFERRABLE')) {
+                if (hasDeferrableClause) {
+                    throw new ValidationError('conflicting or redundant constraint deferrability specification', '42601');
+                }
+                this.eat(this.currentToken.type);
+                deferrable = true;
+                hasDeferrableClause = true;
+            } else if (this._isContextualWord('INITIALLY')) {
+                if (hasInitiallyClause) {
+                    throw new ValidationError('conflicting or redundant INITIALLY clause in constraint', '42601');
+                }
+                this.eat(this.currentToken.type);
+                if (this._isContextualWord('DEFERRED')) {
+                    this.eat(this.currentToken.type);
+                    initiallyDeferred = true;
+                } else if (this._isContextualWord('IMMEDIATE')) {
+                    this.eat(this.currentToken.type);
+                    initiallyDeferred = false;
+                } else {
+                    throw new Error(`Parser error: Expected DEFERRED or IMMEDIATE after INITIALLY, got ${this.currentToken.value}`);
+                }
+                hasInitiallyClause = true;
             } else {
-                throw new Error(`Parser error: Expected 'DELETE' or 'UPDATE' after 'ON', got ${this.currentToken.value}`);
+                break;
             }
         }
 
-        return { refSchema, refTable, refColumns, onDelete, onUpdate };
+        if (hasNotDeferrable && initiallyDeferred) {
+            throw new ValidationError('constraint declared INITIALLY DEFERRED must be DEFERRABLE', '42601');
+        }
+        if (initiallyDeferred && !hasDeferrableClause) {
+            deferrable = true;
+        }
+
+        return {
+            refSchema,
+            refTable,
+            refColumns,
+            onDelete,
+            onUpdate,
+            ...(deferrable ? { deferrable: true } : {}),
+            ...(initiallyDeferred ? { initiallyDeferred: true } : {})
+        };
     }
 
     /**
@@ -1985,11 +2265,19 @@ export default class Parser {
         let primaryKeyColumns = null;
         let primaryKeyConstraintName = null;
 
-        const validPKTypes = ['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'];
+        const validPKTypes = [
+            'INTEGER',
+            'INT',
+            'SMALLINT',
+            'BIGINT',
+            'TEXT',
+            'VARCHAR',
+            'CHAR',
+            'NUMERIC',
+            'DECIMAL'
+        ];
         const validCompositePKTypes = [
             ...validPKTypes,
-            'NUMERIC',
-            'DECIMAL',
             'REAL',
             'DOUBLE PRECISION',
             'DATE',
@@ -2100,7 +2388,9 @@ export default class Parser {
                         refTable: refInfo.refTable,
                         refColumns: refInfo.refColumns,
                         onDelete: refInfo.onDelete,
-                        onUpdate: refInfo.onUpdate
+                        onUpdate: refInfo.onUpdate,
+                        ...(refInfo.deferrable ? { deferrable: true } : {}),
+                        ...(refInfo.initiallyDeferred ? { initiallyDeferred: true } : {})
                     });
                 } else {
                     if (constraintName !== null) {
@@ -2195,7 +2485,9 @@ export default class Parser {
                     refTable: refInfo.refTable,
                     refColumns: refInfo.refColumns,
                     onDelete: refInfo.onDelete,
-                    onUpdate: refInfo.onUpdate
+                    onUpdate: refInfo.onUpdate,
+                    ...(refInfo.deferrable ? { deferrable: true } : {}),
+                    ...(refInfo.initiallyDeferred ? { initiallyDeferred: true } : {})
                 });
                 return;
             }
@@ -2479,7 +2771,33 @@ export default class Parser {
             };
         }
 
-        throw new Error(`Expected 'TABLE', 'VIEW', 'INDEX', 'SCHEMA', or 'DATABASE' but got ${this.currentToken.value}`);
+        if (this._isContextualWord('ROLE') || this._isContextualWord('USER')) {
+            this.eat(this.currentToken.type); // ROLE | USER
+
+            let ifExists = false;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                    throw new Error("Parser error: Expected 'EXISTS' after 'IF'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifExists = true;
+            }
+
+            const roleName = this.consumeIdentifier().value;
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'DROP_ROLE_STATEMENT',
+                roleName,
+                ifExists
+            };
+        }
+
+        throw new Error(`Expected 'TABLE', 'VIEW', 'INDEX', 'SCHEMA', 'DATABASE', 'USER', or 'ROLE' but got ${this.currentToken.value}`);
     }
 
     parseInsertStatement() {
@@ -3038,6 +3356,52 @@ export default class Parser {
     parseSetStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT SET
 
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINTS') {
+            this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINTS
+            let all = false;
+            const names = [];
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ALL') {
+                this.eat(TOKEN_TYPES.KEYWORD); // ALL
+                all = true;
+            } else {
+                const parseConstraintName = () => {
+                    const first = this.consumeIdentifier().value;
+                    if (this.currentToken.type === TOKEN_TYPES.DOT) {
+                        this.eat(TOKEN_TYPES.DOT);
+                        return this.consumeAnyIdentifierOrKeyword().value;
+                    }
+                    return first;
+                };
+                names.push(parseConstraintName());
+                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    names.push(parseConstraintName());
+                }
+            }
+
+            let mode;
+            if (this._isContextualWord('DEFERRED')) {
+                this.eat(this.currentToken.type);
+                mode = 'DEFERRED';
+            } else if (this._isContextualWord('IMMEDIATE')) {
+                this.eat(this.currentToken.type);
+                mode = 'IMMEDIATE';
+            } else {
+                throw new Error(`Parser error: Expected DEFERRED or IMMEDIATE in SET CONSTRAINTS, got ${this.currentToken.value}`);
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'SET_CONSTRAINTS_STATEMENT',
+                all,
+                names,
+                mode
+            };
+        }
+
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TRANSACTION') {
             this.eat(TOKEN_TYPES.KEYWORD); // TRANSACTION
             if (this.currentToken.type !== TOKEN_TYPES.IDENTIFIER || this.currentToken.value !== 'isolation') {
@@ -3204,6 +3568,238 @@ export default class Parser {
     }
 
     /**
+     * Parses ALTER statements (`TABLE`, `DATABASE`, `USER`, `ROLE`).
+     * @returns {Object} AST node
+     */
+    parseAlterStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT ALTER
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
+            return this.parseAlterTableStatement();
+        }
+        if (this._isContextualWord('USER') || this._isContextualWord('ROLE')) {
+            return this.parseAlterRoleStatement();
+        }
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DATABASE') {
+            return this.parseAlterDatabaseStatement();
+        }
+
+        throw new Error(`Expected 'TABLE', 'DATABASE', 'USER', or 'ROLE' after ALTER, got ${this.currentToken.value}`);
+    }
+
+    /**
+     * Parses ALTER TABLE [schema.]table ADD [CONSTRAINT name] (PRIMARY KEY | FOREIGN KEY ...).
+     * @returns {Object} AST node for ALTER_TABLE_STATEMENT
+     */
+    parseAlterTableStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
+        const { schemaName, tableName } = this.parseQualifiedTableName();
+
+        this._eatContextualWord('ADD', "Parser error: Expected 'ADD' in ALTER TABLE");
+
+        let constraintName = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            constraintName = this.consumeIdentifier().value;
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
+            this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // KEY
+            const columns = this._parseParenthesizedColumnList();
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'ALTER_TABLE_STATEMENT',
+                schemaName,
+                tableName,
+                action: 'ADD_PRIMARY_KEY',
+                constraintName,
+                columns
+            };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FOREIGN') {
+            this.eat(TOKEN_TYPES.KEYWORD); // FOREIGN
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                throw new Error("Parser error: Expected 'KEY' after 'FOREIGN'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // KEY
+            const fkCols = this._parseParenthesizedColumnList();
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'REFERENCES') {
+                throw new Error("Parser error: Expected 'REFERENCES' in FOREIGN KEY constraint");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // REFERENCES
+            const refInfo = this._parseReferencesClause();
+            if (refInfo.refColumns && refInfo.refColumns.length !== fkCols.length) {
+                const err = new Error('number of referencing and referenced columns for foreign key disagree');
+                err.sqlState = '42830';
+                throw err;
+            }
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'ALTER_TABLE_STATEMENT',
+                schemaName,
+                tableName,
+                action: 'ADD_FOREIGN_KEY',
+                constraint: {
+                    name: constraintName || `${tableName}_${fkCols.join('_')}_fkey`,
+                    columns: fkCols,
+                    refSchema: refInfo.refSchema,
+                    refTable: refInfo.refTable,
+                    refColumns: refInfo.refColumns,
+                    onDelete: refInfo.onDelete,
+                    onUpdate: refInfo.onUpdate,
+                    ...(refInfo.deferrable ? { deferrable: true } : {}),
+                    ...(refInfo.initiallyDeferred ? { initiallyDeferred: true } : {})
+                }
+            };
+        }
+
+        throw new Error(`Parser error: Expected PRIMARY KEY or FOREIGN KEY in ALTER TABLE ... ADD, got ${this.currentToken.value}`);
+    }
+
+    /**
+     * Parses ALTER USER | ROLE name [[WITH] options...].
+     * @returns {Object} AST node for ALTER_ROLE_STATEMENT
+     */
+    parseAlterRoleStatement() {
+        this.eat(this.currentToken.type); // USER | ROLE
+        const roleName = this.consumeIdentifier().value;
+        const options = this._parseRoleOptions();
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'ALTER_ROLE_STATEMENT',
+            roleName,
+            options
+        };
+    }
+
+    /**
+     * Parses ALTER DATABASE name (OWNER TO role | SET TABLESPACE ts).
+     * @returns {Object} AST node for ALTER_DATABASE_STATEMENT
+     */
+    parseAlterDatabaseStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT DATABASE
+        const databaseName = this.consumeIdentifier().value;
+
+        if (this._isContextualWord('OWNER')) {
+            this.eat(this.currentToken.type);
+            this._eatContextualWord('TO', "Parser error: Expected 'TO' after OWNER");
+            const owner = this.consumeIdentifier().value;
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'ALTER_DATABASE_STATEMENT',
+                databaseName,
+                action: 'OWNER_TO',
+                owner
+            };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SET') {
+            this.eat(TOKEN_TYPES.KEYWORD); // SET
+            this._eatContextualWord('TABLESPACE', "Parser error: Expected 'TABLESPACE' after ALTER DATABASE ... SET");
+            const tablespace = this.consumeIdentifier().value;
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'ALTER_DATABASE_STATEMENT',
+                databaseName,
+                action: 'SET_TABLESPACE',
+                tablespace
+            };
+        }
+
+        throw new Error(`Parser error: Unsupported ALTER DATABASE clause near '${this.currentToken.value}'`);
+    }
+
+    /**
+     * Parses GRANT role [, ...] TO grantee [, ...].
+     * @returns {Object} AST node for GRANT_ROLE_STATEMENT
+     */
+    parseGrantStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT GRANT
+
+        const roles = [this.consumeIdentifier().value];
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            roles.push(this.consumeIdentifier().value);
+        }
+
+        this._eatContextualWord('TO', "Parser error: Expected 'TO' in GRANT statement");
+
+        const grantees = [this.consumeIdentifier().value];
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            grantees.push(this.consumeIdentifier().value);
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            this._eatContextualWord('ADMIN');
+            this._eatContextualWord('OPTION');
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'GRANT_ROLE_STATEMENT',
+            roles,
+            grantees
+        };
+    }
+
+    /**
+     * Parses REVOKE [ADMIN OPTION FOR] role [, ...] FROM grantee [, ...].
+     * @returns {Object} AST node for REVOKE_ROLE_STATEMENT
+     */
+    parseRevokeStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT REVOKE
+
+        const roles = [this.consumeIdentifier().value];
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            roles.push(this.consumeIdentifier().value);
+        }
+
+        if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM')) {
+            throw new Error(`Parser error: Expected 'FROM' in REVOKE statement, got ${this.currentToken.value}`);
+        }
+        this.eat(TOKEN_TYPES.KEYWORD); // FROM
+
+        const grantees = [this.consumeIdentifier().value];
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            grantees.push(this.consumeIdentifier().value);
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'REVOKE_ROLE_STATEMENT',
+            roles,
+            grantees
+        };
+    }
+
+    /**
      * Parses USE database statement.
      * Syntax: USE database_name [;]
      * @returns {Object} AST node for USE_DATABASE_STATEMENT
@@ -3276,6 +3872,12 @@ export default class Parser {
             ast = this.parseAnalyzeStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SET') {
             ast = this.parseSetStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ALTER') {
+            ast = this.parseAlterStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'GRANT') {
+            ast = this.parseGrantStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'REVOKE') {
+            ast = this.parseRevokeStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
             ast = this.parseUseStatement();
         } else {

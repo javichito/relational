@@ -24,18 +24,14 @@ import {
 
 import { estimatePredicateSelectivity } from './SelectivityEstimator.js';
 
-const ORDER_PRESERVING_PK_TYPES = new Set([
+const ORDER_PRESERVING_COMPOSITE_PK_TYPES = new Set([
     'SMALLINT',
     'INTEGER',
     'INT',
     'BIGINT',
     'TEXT',
     'VARCHAR',
-    'CHAR'
-]);
-
-const ORDER_PRESERVING_COMPOSITE_PK_TYPES = new Set([
-    ...ORDER_PRESERVING_PK_TYPES,
+    'CHAR',
     'NUMERIC',
     'DECIMAL',
     'REAL',
@@ -51,6 +47,7 @@ const ORDER_PRESERVING_COMPOSITE_PK_TYPES = new Set([
     'TIMESTAMP',
     'TIMESTAMPTZ'
 ]);
+const ORDER_PRESERVING_PK_TYPES = ORDER_PRESERVING_COMPOSITE_PK_TYPES;
 
 /**
  * Converts a predicate bound value (either a literal or a `BoundParameter` AST node)

@@ -40,6 +40,42 @@ export class ExpressionBinder {
     }
 
     /**
+     * Checks whether a bound expression carries fixed-width CHAR(n) length metadata.
+     * @param {Object|null|undefined} node - Bound expression node.
+     * @returns {boolean}
+     */
+    _isFixedCharNode(node) {
+        return Boolean(
+            node &&
+            ['CHAR', 'CHARACTER', 'BPCHAR'].includes(node.dataType?.toUpperCase()) &&
+            Number.isInteger(node.maxLength) &&
+            node.maxLength > 0
+        );
+    }
+
+    /**
+     * Coerces an untyped string literal ('STRING') to space-padded CHAR(n) width when
+     * compared directly against a CHAR(n) expression. Typed VARCHAR/TEXT nodes are not coerced.
+     * @param {Object} node - Candidate BoundLiteral operand.
+     * @param {Object} charNode - Fixed-width CHAR(n) sibling node.
+     */
+    _coerceUntypedStringLiteralForChar(node, charNode) {
+        if (
+            node &&
+            node.type === 'BoundLiteral' &&
+            node.dataType === 'STRING' &&
+            typeof node.value === 'string' &&
+            this._isFixedCharNode(charNode)
+        ) {
+            const trimmed = node.value.replace(/ +$/, '');
+            if (trimmed.length <= charNode.maxLength) {
+                node.value = trimmed.padEnd(charNode.maxLength, ' ');
+                node.dataType = 'CHAR';
+            }
+        }
+    }
+
+    /**
      * Bind an AST expression to a bound representation.
      * @param {Object} expr - AST expression node.
      * @param {import('./BindingContext.js').BindingContext} context - Scope context.
@@ -107,6 +143,7 @@ export class ExpressionBinder {
                 table: alias || table.name,
                 schema,
                 dataType: column.dataType,
+                ...(column.maxLength != null ? { maxLength: column.maxLength } : {}),
                 ...(outerLevel > 0 ? { outerLevel } : {})
             };
         }
@@ -119,6 +156,7 @@ export class ExpressionBinder {
                 table: alias || table.name,
                 schema,
                 dataType: column.dataType,
+                ...(column.maxLength != null ? { maxLength: column.maxLength } : {}),
                 ...(outerLevel > 0 ? { outerLevel } : {})
             };
         }
@@ -171,6 +209,12 @@ export class ExpressionBinder {
             if (firstTemporal) {
                 for (const o of operands) {
                     this._coerceUntypedStringLiteral(o, firstTemporal.dataType);
+                }
+            }
+            const firstChar = operands.find(o => this._isFixedCharNode(o));
+            if (firstChar) {
+                for (const o of operands) {
+                    this._coerceUntypedStringLiteralForChar(o, firstChar);
                 }
             }
             if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
@@ -260,6 +304,10 @@ export class ExpressionBinder {
                 this._coerceUntypedStringLiteral(right, left.dataType);
             } else if (TypeSystem.isTemporal(right.dataType)) {
                 this._coerceUntypedStringLiteral(left, right.dataType);
+            } else if (this._isFixedCharNode(left)) {
+                this._coerceUntypedStringLiteralForChar(right, left);
+            } else if (this._isFixedCharNode(right)) {
+                this._coerceUntypedStringLiteralForChar(left, right);
             }
             if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(right.dataType)) {
                 this.binder.inferParameterType(left.index, right.dataType);
@@ -403,6 +451,10 @@ export class ExpressionBinder {
                 argHint = 'BOOLEAN';
             } else if (funcName === 'CURRENT_SETTING') {
                 argHint = idx === 0 ? 'TEXT' : 'BOOLEAN';
+            } else if (funcName === 'TO_DATE') {
+                argHint = 'TEXT';
+            } else if (funcName === 'TO_TIMESTAMP') {
+                argHint = expr.arguments.length === 1 ? 'DOUBLE PRECISION' : 'TEXT';
             } else if (funcName === 'PG_GET_USERBYID') {
                 argHint = 'INTEGER';
             }
@@ -512,6 +564,12 @@ export class ExpressionBinder {
                 this._coerceUntypedStringLiteral(o, firstTemporal.dataType);
             }
         }
+        const firstChar = operands.find(o => this._isFixedCharNode(o));
+        if (firstChar) {
+            for (const o of operands) {
+                this._coerceUntypedStringLiteralForChar(o, firstChar);
+            }
+        }
         const firstConcrete = operands.find(o => this._isConcreteType(o.dataType));
         if (firstConcrete) {
             for (const o of operands) {
@@ -569,8 +627,15 @@ export class ExpressionBinder {
                 if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
                     throw new ValidationError(`CASE WHEN condition must be BOOLEAN, got ${condition.dataType}`, '42804');
                 }
-            } else if (baseExpression.type === 'BoundParameter' && !this._isConcreteType(baseExpression.dataType) && this._isConcreteType(condition.dataType)) {
-                this.binder.inferParameterType(baseExpression.index, condition.dataType);
+            } else {
+                if (this._isFixedCharNode(baseExpression)) {
+                    this._coerceUntypedStringLiteralForChar(condition, baseExpression);
+                } else if (this._isFixedCharNode(condition)) {
+                    this._coerceUntypedStringLiteralForChar(baseExpression, condition);
+                }
+                if (baseExpression.type === 'BoundParameter' && !this._isConcreteType(baseExpression.dataType) && this._isConcreteType(condition.dataType)) {
+                    this.binder.inferParameterType(baseExpression.index, condition.dataType);
+                }
             }
             return {
                 condition,
