@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+
 const MAX_SOCKET_TIMEOUT_MS = 2147483647;
 export const DEFAULT_WAL_CHECKPOINT_BYTES = 16 * 1024 * 1024; // 16 MB
 export const DEFAULT_WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+export const VALID_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full']);
 
 /**
  * Parses and validates a non-negative integer configuration setting up to an optional ceiling.
@@ -92,4 +95,62 @@ export function parseWalCheckpointIntervalMs(rawValue, defaultMs = DEFAULT_WAL_C
  */
 export function isLegacyTcpEnabled(env = process.env) {
     return env.ENABLE_LEGACY_TCP === 'true' || env.NODE_ENV === 'development';
+}
+
+/**
+ * Parses and validates PgWire TLS/SSL settings from environment variables
+ * (`PG_SSL_MODE`, `PG_SSL_CERT`, `PG_SSL_KEY`, `PG_SSL_CA`).
+ * Returns `null` when TLS is disabled or unconfigured under permissive modes.
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ mode: string, cert: Buffer, key: Buffer, ca?: Buffer, requireTls: boolean, requestCert: boolean, rejectUnauthorized: boolean, minVersion: string }|null}
+ */
+export function parseTlsConfig(env = process.env) {
+    const rawMode = env.PG_SSL_MODE ? String(env.PG_SSL_MODE).trim().toLowerCase() : '';
+    if (rawMode && !VALID_SSL_MODES.has(rawMode)) {
+        throw new Error(
+            `Invalid PG_SSL_MODE value "${env.PG_SSL_MODE}": expected one of ${[...VALID_SSL_MODES].join(', ')}`
+        );
+    }
+
+    if (rawMode === 'disable') {
+        return null;
+    }
+
+    const certPath = env.PG_SSL_CERT ? String(env.PG_SSL_CERT).trim() : '';
+    const keyPath = env.PG_SSL_KEY ? String(env.PG_SSL_KEY).trim() : '';
+    const caPath = env.PG_SSL_CA ? String(env.PG_SSL_CA).trim() : '';
+
+    if (Boolean(certPath) !== Boolean(keyPath)) {
+        throw new Error('Both PG_SSL_CERT and PG_SSL_KEY must be specified to enable TLS');
+    }
+
+    const requireTls = rawMode === 'require' || rawMode === 'verify-ca' || rawMode === 'verify-full';
+    const verifyClient = rawMode === 'verify-ca' || rawMode === 'verify-full';
+
+    if (!certPath && !keyPath) {
+        if (requireTls) {
+            throw new Error(`PG_SSL_MODE=${rawMode} requires PG_SSL_CERT and PG_SSL_KEY`);
+        }
+        return null;
+    }
+
+    const mode = rawMode || 'prefer';
+    if (verifyClient && !caPath) {
+        throw new Error(`PG_SSL_MODE=${mode} requires PG_SSL_CA`);
+    }
+
+    const cert = fs.readFileSync(certPath);
+    const key = fs.readFileSync(keyPath);
+    const ca = caPath ? fs.readFileSync(caPath) : undefined;
+
+    return {
+        mode,
+        cert,
+        key,
+        ...(ca !== undefined ? { ca } : {}),
+        requireTls,
+        requestCert: verifyClient,
+        rejectUnauthorized: verifyClient,
+        minVersion: 'TLSv1.2'
+    };
 }

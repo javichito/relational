@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import crypto from 'node:crypto';
+import tls from 'node:tls';
 import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
@@ -160,8 +161,9 @@ export class ProtocolHandler {
      * @param {(query: string, proxyCallback: (err, result) => void, options?: { params?: Array<*>, paramOids?: number[] }) => void} onQueryHandler
      * @param {{ transaction: object|null, searchPath?: string[] }} session - Shared session state for this connection
      * @param {import('./Authenticator.js').Authenticator|null} authenticator - Null for trust mode
+     * @param {object|null} [tlsConfig=null] - Optional TLS configuration for SSLRequest upgrade
      */
-    constructor(socket, onQueryHandler, session, authenticator = null) {
+    constructor(socket, onQueryHandler, session, authenticator = null, tlsConfig = null) {
         this.socket = socket;
         this.onQueryHandler = onQueryHandler;
         this.session = session;
@@ -174,6 +176,8 @@ export class ProtocolHandler {
             }
         }
         this.authenticator = authenticator;
+        this.tlsConfig = tlsConfig;
+        this.isTlsUpgraded = false;
         this.state = STATE_STARTUP;
         this.buffer = Buffer.alloc(0);
         this.startupParams = {};
@@ -187,8 +191,9 @@ export class ProtocolHandler {
         this.pendingExecute = false;
         // Prevents recursive re-entry when a query callback fires synchronously inside handleData
         this._draining = false;
+        this._onDataBound = this.handleData.bind(this);
 
-        this.socket.on('data', this.handleData.bind(this));
+        this.socket.on('data', this._onDataBound);
         this.socket.on('error', (err) => {
             console.error(`Socket error from pgwire handler: ${err.message}`);
         });
@@ -276,10 +281,30 @@ export class ProtocolHandler {
 
                         // SSL Request (1234 in high 16 bits, 5679 in low 16 bits -> 80877103)
                         if (protocolVersion === 80877103) {
-                            debugLog('PGWire: SSL connection requested, denying.');
-                            this.socket.write(Buffer.from('N')); // Deny SSL
-                            // Stay in startup state to handle subsequent actual startup message
-                            continue;
+                            if (this.isTlsUpgraded) {
+                                this.socket.write(
+                                    MessageBuilder.errorResponse('FATAL', '08P01', 'SSL already active on this connection')
+                                );
+                                this.socket.end();
+                                return;
+                            }
+                            if (!this.tlsConfig) {
+                                debugLog('PGWire: SSL connection requested, denying.');
+                                this.socket.write(Buffer.from('N')); // Deny SSL
+                                // Stay in startup state to handle subsequent actual startup message
+                                continue;
+                            }
+                            debugLog('PGWire: SSL connection requested, upgrading socket to TLS.');
+                            this._upgradeSocketToTls();
+                            return;
+                        }
+
+                        if (this.tlsConfig?.requireTls && !this.isTlsUpgraded) {
+                            this.socket.write(
+                                MessageBuilder.errorResponse('FATAL', '28000', 'SSL/TLS connection is required by server policy')
+                            );
+                            this.socket.end();
+                            return;
                         }
 
                         this.startupParams = this.parseStartupParams(payload);
@@ -397,6 +422,68 @@ export class ProtocolHandler {
             return startupUser;
         }
         return 'relational';
+    }
+
+    /**
+     * Upgrades the underlying raw TCP socket in-place to a server-side `tls.TLSSocket`
+     * after responding with `'S'` to a PostgreSQL `SSLRequest`.
+     * Uses `tls.createServer().emit('connection', rawSocket)` so Node's full TLS server
+     * certificate-verification pipeline (`authorized` / `rejectUnauthorized`) runs identically
+     * to a native TLS listener without opening a second port.
+     * @private
+     */
+    _upgradeSocketToTls() {
+        const rawSocket = this.socket;
+        if (typeof rawSocket.off === 'function') {
+            rawSocket.off('data', this._onDataBound);
+        } else {
+            rawSocket.removeListener('data', this._onDataBound);
+        }
+
+        rawSocket.write(Buffer.from('S'));
+
+        const upgradeServer = tls.createServer({
+            key: this.tlsConfig.key,
+            cert: this.tlsConfig.cert,
+            ...(this.tlsConfig.ca !== undefined ? { ca: this.tlsConfig.ca } : {}),
+            requestCert: Boolean(this.tlsConfig.requestCert),
+            rejectUnauthorized: Boolean(this.tlsConfig.rejectUnauthorized),
+            minVersion: this.tlsConfig.minVersion || 'TLSv1.2'
+        });
+
+        upgradeServer.on('secureConnection', (tlsSocket) => {
+            this.socket = tlsSocket;
+            this.isTlsUpgraded = true;
+            if (this.session) {
+                this.session.tls = true;
+            }
+
+            if (rawSocket.timeout > 0) {
+                tlsSocket.setTimeout(rawSocket.timeout, () => {
+                    tlsSocket.end();
+                });
+            }
+
+            tlsSocket.on('data', this._onDataBound);
+            tlsSocket.on('error', (err) => {
+                cleanupSession(this.session);
+                console.error(`PGWire TLS error: ${err.message}`);
+                tlsSocket.destroy();
+            });
+            tlsSocket.on('close', () => {
+                cleanupSession(this.session);
+            });
+        });
+
+        upgradeServer.on('tlsClientError', (err, tlsSocket) => {
+            cleanupSession(this.session);
+            console.error(`PGWire TLS handshake error: ${err.message}`);
+            if (tlsSocket && !tlsSocket.destroyed) {
+                tlsSocket.destroy();
+            }
+        });
+
+        upgradeServer.emit('connection', rawSocket);
     }
 
     /**
