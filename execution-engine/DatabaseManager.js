@@ -14,6 +14,7 @@ import { LockManager } from './LockManager.js';
 import { SsiManager } from './SsiManager.js';
 import { migrateTablePrimaryKey } from './AlterTableManager.js';
 import ValidationError from './errors/ValidationError.js';
+import { DataDirLock } from '../utils/DataDirLock.js';
 
 export const DEFAULT_DATABASE = 'relational';
 
@@ -56,6 +57,7 @@ export class DatabaseManager {
         this._manifestHandle = null;
         this._manifestMutex = new Mutex();
         this._ddlMutex = new Mutex();
+        this._dirLock = new DataDirLock(rootDataDir);
         this._seedDefaultClusterMetadata();
     }
 
@@ -139,40 +141,46 @@ export class DatabaseManager {
             throw new Error('DatabaseManager is already open');
         }
 
-        await mkdir(this.rootDataDir, { recursive: true });
-        await mkdir(this.databasesDir, { recursive: true });
+        await this._dirLock.acquire();
+        try {
+            await mkdir(this.rootDataDir, { recursive: true });
+            await mkdir(this.databasesDir, { recursive: true });
 
-        this._manifestHandle = await open(this.manifestPath, 'a+');
-        await this._replayManifest();
+            this._manifestHandle = await open(this.manifestPath, 'a+');
+            await this._replayManifest();
 
-        // Roll forward/back incomplete database DDL before opening surviving databases
-        for (const [name, op] of [...this.pendingOps.entries()]) {
-            if (name !== DEFAULT_DATABASE && VALID_DATABASE_NAME_RE.test(name)) {
-                const dbDir = path.join(this.databasesDir, name);
-                // eslint-disable-next-line no-await-in-loop
-                await rm(dbDir, { recursive: true, force: true });
+            // Roll forward/back incomplete database DDL before opening surviving databases
+            for (const [name, op] of [...this.pendingOps.entries()]) {
+                if (name !== DEFAULT_DATABASE && VALID_DATABASE_NAME_RE.test(name)) {
+                    const dbDir = path.join(this.databasesDir, name);
+                    // eslint-disable-next-line no-await-in-loop
+                    await rm(dbDir, { recursive: true, force: true });
+                }
+                this.persistedDatabases.delete(name);
+                if (op === 'CREATE' || op === 'DROP') {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._appendEdit({ type: 'DROP_DATABASE', name });
+                }
+                this.pendingOps.delete(name);
             }
-            this.persistedDatabases.delete(name);
-            if (op === 'CREATE' || op === 'DROP') {
+
+            this.persistedDatabases.add(DEFAULT_DATABASE);
+
+            // Keep the default 'relational' database rooted at rootDataDir so existing
+            // single-database tools and storage layout expectations remain compatible.
+            const defaultCtx = await this._initDatabaseContext(DEFAULT_DATABASE, this.rootDataDir);
+            this.databases.set(DEFAULT_DATABASE, defaultCtx);
+
+            for (const dbName of this.persistedDatabases) {
+                if (dbName === DEFAULT_DATABASE) continue;
+                const dbDir = path.join(this.databasesDir, dbName);
                 // eslint-disable-next-line no-await-in-loop
-                await this._appendEdit({ type: 'DROP_DATABASE', name });
+                const ctx = await this._initDatabaseContext(dbName, dbDir);
+                this.databases.set(dbName, ctx);
             }
-            this.pendingOps.delete(name);
-        }
-
-        this.persistedDatabases.add(DEFAULT_DATABASE);
-
-        // Keep the default 'relational' database rooted at rootDataDir so existing
-        // single-database tools and storage layout expectations remain compatible.
-        const defaultCtx = await this._initDatabaseContext(DEFAULT_DATABASE, this.rootDataDir);
-        this.databases.set(DEFAULT_DATABASE, defaultCtx);
-
-        for (const dbName of this.persistedDatabases) {
-            if (dbName === DEFAULT_DATABASE) continue;
-            const dbDir = path.join(this.databasesDir, dbName);
-            // eslint-disable-next-line no-await-in-loop
-            const ctx = await this._initDatabaseContext(dbName, dbDir);
-            this.databases.set(dbName, ctx);
+        } catch (err) {
+            await this.closeAll().catch(() => {});
+            throw err;
         }
     }
 
@@ -928,26 +936,30 @@ export class DatabaseManager {
      * Flush stats and close all open databases and the cluster manifest.
      */
     async closeAll() {
-        for (const ctx of this.databases.values()) {
-            ctx.lockManager?.close();
-            ctx.ssiManager?.close();
-            ctx.txManager?.close();
-            // eslint-disable-next-line no-await-in-loop
-            await ctx.catalog.flushStats();
-            // eslint-disable-next-line no-await-in-loop
-            await ctx.unifiedWal.close();
-            // eslint-disable-next-line no-await-in-loop
-            await ctx.indexManager.close();
-            // eslint-disable-next-line no-await-in-loop
-            await ctx.lsm.close();
-            // eslint-disable-next-line no-await-in-loop
-            await ctx.catalog.close();
-        }
-        this.databases.clear();
+        try {
+            for (const ctx of this.databases.values()) {
+                ctx.lockManager?.close();
+                ctx.ssiManager?.close();
+                ctx.txManager?.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.catalog.flushStats();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.unifiedWal.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.indexManager.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.lsm.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.catalog.close();
+            }
+            this.databases.clear();
 
-        if (this._manifestHandle) {
-            await this._manifestHandle.close();
-            this._manifestHandle = null;
+            if (this._manifestHandle) {
+                await this._manifestHandle.close();
+                this._manifestHandle = null;
+            }
+        } finally {
+            await this._dirLock.release();
         }
     }
 }

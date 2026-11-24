@@ -2,6 +2,7 @@ import { jest } from '@jest/globals';
 import { EventEmitter } from 'events';
 import { ProtocolHandler } from '../networking/pgwire/ProtocolHandler.js';
 import { QueryProxy } from '../networking/pgwire/QueryProxy.js';
+import { shutdown } from '../execution-engine/index.js';
 import { readBinaryParam } from '../networking/pgwire/BinaryParamReader.js';
 import { writeBinaryValue } from '../networking/pgwire/BinaryResultWriter.js';
 
@@ -327,8 +328,12 @@ describe('PgWire Extended Query Protocol & Native Typed Parameters (#184)', () =
     }
 
     afterAll(async () => {
-        const { socket } = createConnection();
-        await dropAllTestTables(socket);
+        try {
+            const { socket } = createConnection();
+            await dropAllTestTables(socket);
+        } finally {
+            await shutdown();
+        }
     });
 
     describe('1. Native $N parameter binding across SQL clauses and DML', () => {
