@@ -15,6 +15,7 @@ import { SsiManager } from './SsiManager.js';
 import { migrateTablePrimaryKey } from './AlterTableManager.js';
 import ValidationError from './errors/ValidationError.js';
 import { DataDirLock } from '../utils/DataDirLock.js';
+import { parseWalCheckpointBytes, parseWalCheckpointIntervalMs } from '../utils/config.js';
 
 export const DEFAULT_DATABASE = 'relational';
 
@@ -43,11 +44,20 @@ export class DatabaseManager {
     /**
      * Create a new DatabaseManager rooted at the given cluster data directory.
      * @param {string} rootDataDir - Base data directory for the cluster
+     * @param {Object} [options={}] - Optional checkpoint configuration overrides
+     * @param {number|string} [options.walCheckpointBytes] - Byte threshold for size-based auto-checkpointing (`0` disables)
+     * @param {number|string} [options.walCheckpointIntervalMs] - Interval in ms for periodic auto-checkpointing (`0` disables)
      */
-    constructor(rootDataDir) {
+    constructor(rootDataDir, options = {}) {
         this.rootDataDir = rootDataDir;
         this.databasesDir = path.join(rootDataDir, 'databases');
         this.manifestPath = path.join(rootDataDir, 'DATABASES_MANIFEST');
+        this.walCheckpointBytes = parseWalCheckpointBytes(
+            options.walCheckpointBytes ?? process.env.WAL_CHECKPOINT_BYTES
+        );
+        this.walCheckpointIntervalMs = parseWalCheckpointIntervalMs(
+            options.walCheckpointIntervalMs ?? process.env.WAL_CHECKPOINT_INTERVAL_MS
+        );
         this.databases = new Map();
         this.persistedDatabases = new Set([DEFAULT_DATABASE]);
         this.databaseMeta = new Map();
@@ -344,6 +354,11 @@ export class DatabaseManager {
             const tables = catalog.getTablesView();
 
             unifiedWal = new UnifiedWal(dbDir, {
+                maxWalSizeBytes: this.walCheckpointBytes,
+                checkpointIntervalMs: this.walCheckpointIntervalMs,
+                onAfterCheckpoint: async () => {
+                    await catalog.flushStats();
+                },
                 onReplayEntry: (entry) => {
                     const { txId, isVersioned } = decodeVersionedKey(entry.key);
                     if (isVersioned) {

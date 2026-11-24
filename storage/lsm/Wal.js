@@ -42,8 +42,17 @@ export class Wal {
         this.path = path.join(directory, filename);
         /** @type {fs.FileHandle|null} */
         this.fd = null;
+        this.bytesWritten = 0;
         // Serialize file handle operations so truncate/reopen never races with appends.
         this._ioMutex = new Mutex();
+    }
+
+    /**
+     * Approximate current size of the WAL file in bytes.
+     * @returns {number}
+     */
+    get sizeBytes() {
+        return this.bytesWritten;
     }
 
     /**
@@ -52,6 +61,8 @@ export class Wal {
     async open() {
         await fs.mkdir(this.directory, { recursive: true });
         this.fd = await fs.open(this.path, 'a+');
+        const stats = await this.fd.stat();
+        this.bytesWritten = stats.size;
     }
 
     /**
@@ -195,6 +206,7 @@ export class Wal {
             }
             // Force durability to disk before acknowledging write completion
             await this.fd.sync();
+            this.bytesWritten += buf.length;
         });
     }
 
@@ -214,12 +226,12 @@ export class Wal {
         }
 
         let recordCount = 0;
+        let offset = 0;
 
         try {
             const CHUNK_SIZE = 64 * 1024;
             const readBuf = Buffer.alloc(CHUNK_SIZE);
             let buffer = Buffer.alloc(0);
-            let offset = 0;
 
             const truncateTail = async (reason) => {
                 console.error(`WAL Corruption (${reason}) detected at offset ${offset}. Truncating remainder.`);
@@ -524,6 +536,7 @@ export class Wal {
 
             return recordCount;
         } finally {
+            this.bytesWritten = offset;
             if (handle) await handle.close();
         }
     }
@@ -560,6 +573,7 @@ export class Wal {
             // Reopen in append mode so the file offset resets cleanly on all platforms
             await this.fd.close();
             this.fd = await fs.open(this.path, 'a+');
+            this.bytesWritten = 0;
         }
     }
 

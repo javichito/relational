@@ -20,6 +20,9 @@ export class UnifiedWal {
      * @param {string} dataDir - Root data directory for this database
      * @param {Object} [options]
      * @param {((entry: { type: string, key: string, value?: any }) => void)|null} [options.onReplayEntry=null] - Optional hook invoked for each WAL entry replayed during recovery
+     * @param {number} [options.maxWalSizeBytes=0] - WAL byte threshold triggering automatic background checkpoints (`0` disables)
+     * @param {number} [options.checkpointIntervalMs=0] - Periodic background checkpoint interval in ms (`0` disables)
+     * @param {(() => Promise<void>)|null} [options.onAfterCheckpoint=null] - Optional callback invoked after a successful checkpoint truncation
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -31,6 +34,15 @@ export class UnifiedWal {
         this._writeSeq = 0;
         /** @type {((entry: { type: string, key: string, value?: any }) => void)|null} */
         this.onReplayEntry = typeof options.onReplayEntry === 'function' ? options.onReplayEntry : null;
+        this.maxWalSizeBytes = options.maxWalSizeBytes ?? 0;
+        this.checkpointIntervalMs = options.checkpointIntervalMs ?? 0;
+        /** @type {(() => Promise<void>)|null} */
+        this.onAfterCheckpoint = typeof options.onAfterCheckpoint === 'function' ? options.onAfterCheckpoint : null;
+        this._checkpointTimer = null;
+        this._autoCheckpointPromise = null;
+        this._autoCheckpointPending = false;
+        this.checkpointCount = 0;
+        this.lastCheckpointAt = null;
     }
 
     /**
@@ -58,10 +70,98 @@ export class UnifiedWal {
             await this._migrateLegacyMemtableLog();
             await this.replay();
             this.#state = 'OPEN';
+            this._startCheckpointTimer();
         } catch (err) {
+            this._stopCheckpointTimer();
             await this.wal.close().catch(() => {});
             this.#state = 'CLOSED';
             throw err;
+        }
+    }
+
+    _hasUnflushedData() {
+        if (this.wal.sizeBytes > 0) {
+            return true;
+        }
+        for (const lsm of this.lsmRegistry.values()) {
+            if (!lsm.activeMemtable.isEmpty() || lsm.immutableMemtables.length > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    _startCheckpointTimer() {
+        this._stopCheckpointTimer();
+        if (this.checkpointIntervalMs <= 0 || this.#state !== 'OPEN') {
+            return;
+        }
+        this._checkpointTimer = setInterval(() => {
+            if (this.#state === 'OPEN' && this._hasUnflushedData()) {
+                this.triggerBackgroundCheckpoint();
+            }
+        }, this.checkpointIntervalMs);
+        // Unref so idle interval timers never prevent process exit or hang test runners.
+        if (typeof this._checkpointTimer.unref === 'function') {
+            this._checkpointTimer.unref();
+        }
+    }
+
+    _stopCheckpointTimer() {
+        if (this._checkpointTimer) {
+            clearInterval(this._checkpointTimer);
+            this._checkpointTimer = null;
+        }
+    }
+
+    /**
+     * Trigger a non-blocking background checkpoint if the WAL is open, coalescing
+     * overlapping requests so at most one background run executes at a time.
+     * @returns {Promise<void>|null}
+     */
+    triggerBackgroundCheckpoint() {
+        if (this.#state !== 'OPEN') {
+            return null;
+        }
+        if (this._autoCheckpointPromise) {
+            this._autoCheckpointPending = true;
+            return this._autoCheckpointPromise;
+        }
+
+        this._autoCheckpointPending = false;
+        this._autoCheckpointPromise = (async () => {
+            try {
+                await this.checkpointAll();
+            } catch (err) {
+                if (this.#state === 'OPEN') {
+                    console.error('[UnifiedWal] Background checkpoint error:', err);
+                }
+            } finally {
+                this._autoCheckpointPromise = null;
+            }
+
+            if (
+                this._autoCheckpointPending &&
+                this.#state === 'OPEN' &&
+                this.maxWalSizeBytes > 0 &&
+                this.wal.sizeBytes >= this.maxWalSizeBytes
+            ) {
+                this._autoCheckpointPending = false;
+                return this.triggerBackgroundCheckpoint();
+            }
+            this._autoCheckpointPending = false;
+        })();
+
+        return this._autoCheckpointPromise;
+    }
+
+    /**
+     * Await any currently running background checkpoint triggered by size or timer thresholds.
+     * @returns {Promise<void>}
+     */
+    async waitForBackgroundCheckpoint() {
+        if (this._autoCheckpointPromise) {
+            await this._autoCheckpointPromise;
         }
     }
 
@@ -120,7 +220,7 @@ export class UnifiedWal {
 
         return this._checkpointMutex.runExclusive(async () => {
             if (this.#state !== 'OPEN') {
-                throw new Error(`Cannot checkpoint: UnifiedWal state is ${this.#state}`);
+                return;
             }
 
             // Phase 1: Snapshot write sequence and freeze active memtables under _writeMutex
@@ -142,6 +242,7 @@ export class UnifiedWal {
 
             // Phase 3: Truncate unified.log under _writeMutex, flushing any delta writes
             // that landed after Phase 1 so no unflushed record is ever truncated.
+            let checkpointCompleted = false;
             await this._writeMutex.runExclusive(async () => {
                 if (this.#state !== 'OPEN') {
                     return;
@@ -153,7 +254,18 @@ export class UnifiedWal {
                 }
 
                 await this.wal.truncate();
+                this.checkpointCount += 1;
+                this.lastCheckpointAt = Date.now();
+                checkpointCompleted = true;
             });
+
+            if (checkpointCompleted && this.onAfterCheckpoint) {
+                try {
+                    await this.onAfterCheckpoint();
+                } catch (err) {
+                    console.error('[UnifiedWal] Post-checkpoint callback error:', err);
+                }
+            }
         });
     }
 
@@ -203,27 +315,32 @@ export class UnifiedWal {
             throw new Error('UnifiedWal close already in progress');
         }
 
+        this._stopCheckpointTimer();
+        this._autoCheckpointPending = false;
         this.#state = 'CLOSING';
         let flushFailure = null;
 
         try {
-            const targets = [...this.lsmRegistry.entries()];
-            try {
-                await this._flushAllTargets(targets);
-                await this.wal.truncate();
-            } catch (err) {
-                // Keep unified.log intact so the next startup recovers unflushed data
-                flushFailure = err;
-                console.error(err.message);
-            }
-
-            await this.wal.close();
-            for (const lsm of this.lsmRegistry.values()) {
-                if (lsm && typeof lsm.setExternalWal === 'function') {
-                    lsm.setExternalWal(null);
+            // Serialize final shutdown flush/truncate behind any in-flight background checkpoint.
+            await this._checkpointMutex.runExclusive(async () => {
+                const targets = [...this.lsmRegistry.entries()];
+                try {
+                    await this._flushAllTargets(targets);
+                    await this.wal.truncate();
+                } catch (err) {
+                    // Keep unified.log intact so the next startup recovers unflushed data
+                    flushFailure = err;
+                    console.error(err.message);
                 }
-            }
-            this.lsmRegistry.clear();
+
+                await this.wal.close();
+                for (const lsm of this.lsmRegistry.values()) {
+                    if (lsm && typeof lsm.setExternalWal === 'function') {
+                        lsm.setExternalWal(null);
+                    }
+                }
+                this.lsmRegistry.clear();
+            });
         } finally {
             this.#state = 'CLOSED';
         }
@@ -323,6 +440,12 @@ export class UnifiedWal {
                 lsm.checkFlush().catch(err => {
                     console.error(`[UnifiedWal] Background flush error for '${lsmName}':`, err);
                 });
+            });
+        }
+
+        if (this.maxWalSizeBytes > 0 && this.wal.sizeBytes >= this.maxWalSizeBytes) {
+            setImmediate(() => {
+                this.triggerBackgroundCheckpoint();
             });
         }
     }
