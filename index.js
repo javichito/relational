@@ -2,9 +2,27 @@ import fs from 'node:fs';
 import net from 'net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseSocketTimeoutMs, isLegacyTcpEnabled, parseTlsConfig, parseAuthMethod } from './utils/config.js';
+import {
+    parseSocketTimeoutMs,
+    isLegacyTcpEnabled,
+    parseTlsConfig,
+    parseAuthMethod,
+    parseMaxConnections,
+    parseMaxRecvBufferBytes,
+    parseHandshakeTimeoutMs,
+    parseAuthRateLimitConfig
+} from './utils/config.js';
 
-export { parseSocketTimeoutMs, isLegacyTcpEnabled, parseTlsConfig, parseAuthMethod };
+export {
+    parseSocketTimeoutMs,
+    isLegacyTcpEnabled,
+    parseTlsConfig,
+    parseAuthMethod,
+    parseMaxConnections,
+    parseMaxRecvBufferBytes,
+    parseHandshakeTimeoutMs,
+    parseAuthRateLimitConfig
+};
 
 /**
  * Checks whether this module was executed directly as the Node.js entrypoint.
@@ -156,7 +174,13 @@ async function startServerProcess() {
         method: parseAuthMethod(process.env),
     };
     const pgTlsConfig = parseTlsConfig(process.env);
-    const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig, pgTlsConfig);
+    const pgLimitsConfig = {
+        maxConnections: parseMaxConnections(process.env.PG_MAX_CONNECTIONS),
+        maxRecvBufferBytes: parseMaxRecvBufferBytes(process.env.PG_MAX_RECV_BUFFER_BYTES),
+        handshakeTimeoutMs: parseHandshakeTimeoutMs(process.env.PG_HANDSHAKE_TIMEOUT_MS),
+        authRateLimit: parseAuthRateLimitConfig(process.env)
+    };
+    const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig, pgTlsConfig, pgLimitsConfig);
     pgWireServer.start();
 
     let shutdownInProgress = false;

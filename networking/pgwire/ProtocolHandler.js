@@ -165,8 +165,9 @@ export class ProtocolHandler {
      * @param {{ transaction: object|null, searchPath?: string[] }} session - Shared session state for this connection
      * @param {import('./Authenticator.js').Authenticator|null} authenticator - Null for trust mode
      * @param {object|null} [tlsConfig=null] - Optional TLS configuration for SSLRequest upgrade
+     * @param {object} [options={}] - Connection protection options (maxRecvBufferBytes, handshakeTimeoutMs, authRateLimiter, remoteAddress, acquireRoleSlot)
      */
-    constructor(socket, onQueryHandler, session, authenticator = null, tlsConfig = null) {
+    constructor(socket, onQueryHandler, session, authenticator = null, tlsConfig = null, options = {}) {
         this.socket = socket;
         this.onQueryHandler = onQueryHandler;
         this.session = session;
@@ -180,6 +181,11 @@ export class ProtocolHandler {
         }
         this.authenticator = authenticator;
         this.tlsConfig = tlsConfig;
+        this.maxRecvBufferBytes = options.maxRecvBufferBytes ?? 64 * 1024 * 1024;
+        this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 0;
+        this.authRateLimiter = options.authRateLimiter || null;
+        this.remoteAddress = options.remoteAddress || socket?.remoteAddress || 'unknown';
+        this.acquireRoleSlot = typeof options.acquireRoleSlot === 'function' ? options.acquireRoleSlot : null;
         this.isTlsUpgraded = false;
         this.state = STATE_STARTUP;
         this.buffer = Buffer.alloc(0);
@@ -188,6 +194,7 @@ export class ProtocolHandler {
         this._pendingMd5Hash = null;
         this._pendingScramVerifier = null;
         this.scramSession = null;
+        this._handshakeTimer = null;
 
         /** @type {Map<string, { sql: string, clientParamOids: number[], paramOids: number[], inferredParamTypes: (string|null)[], resultFields: Array<Object>|null, isEmpty: boolean }>} */
         this.preparedStatements = new Map();
@@ -199,10 +206,43 @@ export class ProtocolHandler {
         this._draining = false;
         this._onDataBound = this.handleData.bind(this);
 
+        if (this.handshakeTimeoutMs > 0) {
+            this._handshakeTimer = setTimeout(() => {
+                if (this.state !== STATE_READY && this.socket && !this.socket.destroyed) {
+                    console.error(`PGWire: Handshake timed out after ${this.handshakeTimeoutMs} ms (${this.remoteAddress})`);
+                    try {
+                        this.socket.write(MessageBuilder.errorResponse('FATAL', '08006', 'authentication handshake timeout'));
+                    } catch {
+                        // Ignore write errors on closing sockets
+                    }
+                    cleanupSession(this.session);
+                    this.socket.destroy();
+                }
+            }, this.handshakeTimeoutMs);
+            if (typeof this._handshakeTimer.unref === 'function') {
+                this._handshakeTimer.unref();
+            }
+        }
+
         this.socket.on('data', this._onDataBound);
+        this.socket.on('close', () => {
+            this._clearHandshakeTimer();
+        });
         this.socket.on('error', (err) => {
+            this._clearHandshakeTimer();
             console.error(`Socket error from pgwire handler: ${err.message}`);
         });
+    }
+
+    /**
+     * Clears the authentication handshake timeout once startup completes or the socket closes.
+     * @private
+     */
+    _clearHandshakeTimer() {
+        if (this._handshakeTimer) {
+            clearTimeout(this._handshakeTimer);
+            this._handshakeTimer = null;
+        }
     }
 
     /**
@@ -253,6 +293,21 @@ export class ProtocolHandler {
 
     handleData(data) {
         if (data && data.length > 0) {
+            if (this.maxRecvBufferBytes > 0 && (this.buffer.length + data.length) > this.maxRecvBufferBytes) {
+                this.buffer = Buffer.alloc(0);
+                this._clearHandshakeTimer();
+                console.error(`PGWire: Receive buffer exceeded ${this.maxRecvBufferBytes} bytes (${this.remoteAddress})`);
+                try {
+                    this.socket.write(
+                        MessageBuilder.errorResponse('FATAL', '08P01', 'client protocol buffer exceeded maximum allowed size')
+                    );
+                } catch {
+                    // Ignore write errors on destroyed sockets
+                }
+                cleanupSession(this.session);
+                this.socket.destroy();
+                return;
+            }
             this.buffer = Buffer.concat([this.buffer, data]);
         }
 
@@ -323,8 +378,19 @@ export class ProtocolHandler {
                             : { action: 'trust' };
 
                         if (strategy.action === 'deny') {
+                            this._clearHandshakeTimer();
                             this.socket.write(
                                 MessageBuilder.errorResponse('FATAL', strategy.code || '28000', strategy.message)
+                            );
+                            this.socket.end();
+                            return;
+                        }
+
+                        if ((strategy.action === 'md5' || strategy.action === 'scram-sha-256') &&
+                            this.authRateLimiter?.isBlocked(this.remoteAddress, username)) {
+                            this._clearHandshakeTimer();
+                            this.socket.write(
+                                MessageBuilder.errorResponse('FATAL', '28000', 'too many failed authentication attempts; try again later')
                             );
                             this.socket.end();
                             return;
@@ -359,11 +425,14 @@ export class ProtocolHandler {
                             : this.authenticator.verifyMD5Response(this.authSalt, username, clientHash);
 
                         if (ok) {
+                            this.authRateLimiter?.recordSuccess(this.remoteAddress, username);
                             debugLog('PGWire: MD5 authentication successful.');
                             if (!this.completeStartup()) {
                                 return;
                             }
                         } else {
+                            this.authRateLimiter?.recordFailure(this.remoteAddress, username);
+                            this._clearHandshakeTimer();
                             console.error('PGWire: MD5 authentication failed.');
                             this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
                             this.socket.end();
@@ -381,6 +450,7 @@ export class ProtocolHandler {
                                 this._pendingScramVerifier
                             ));
                         } catch (saslErr) {
+                            this._clearHandshakeTimer();
                             this.socket.write(
                                 MessageBuilder.errorResponse('FATAL', saslErr.code || '28000', saslErr.message)
                             );
@@ -398,12 +468,15 @@ export class ProtocolHandler {
                         const username = this.startupParams.user || 'postgres';
                         const result = this.scramSession.handleClientFinal(payload);
                         if (result.ok) {
+                            this.authRateLimiter?.recordSuccess(this.remoteAddress, username);
                             debugLog('PGWire: SCRAM-SHA-256 authentication successful.');
                             this.socket.write(MessageBuilder.authenticationSASLFinal(result.serverFinalMessage));
                             if (!this.completeStartup()) {
                                 return;
                             }
                         } else {
+                            this.authRateLimiter?.recordFailure(this.remoteAddress, username);
+                            this._clearHandshakeTimer();
                             console.error('PGWire: SCRAM-SHA-256 authentication failed.');
                             this.socket.write(
                                 MessageBuilder.errorResponse('FATAL', '28P01', `password authentication failed for user "${username}"`)
@@ -550,16 +623,19 @@ export class ProtocolHandler {
 
             tlsSocket.on('data', this._onDataBound);
             tlsSocket.on('error', (err) => {
+                this._clearHandshakeTimer();
                 cleanupSession(this.session);
                 console.error(`PGWire TLS error: ${err.message}`);
                 tlsSocket.destroy();
             });
             tlsSocket.on('close', () => {
+                this._clearHandshakeTimer();
                 cleanupSession(this.session);
             });
         });
 
         upgradeServer.on('tlsClientError', (err, tlsSocket) => {
+            this._clearHandshakeTimer();
             cleanupSession(this.session);
             console.error(`PGWire TLS handshake error: ${err.message}`);
             if (tlsSocket && !tlsSocket.destroyed) {
@@ -572,18 +648,32 @@ export class ProtocolHandler {
 
     /**
      * Completes startup after authentication succeeds (or in trust mode): validates the target
-     * database, sends AuthenticationOk, startup ParameterStatus messages, BackendKeyData, and
-     * ReadyForQuery.
+     * database, checks per-role connection limits, sends AuthenticationOk, startup ParameterStatus
+     * messages, BackendKeyData, and ReadyForQuery.
      * @returns {boolean} True when startup succeeded; false when connection was rejected and closed
      */
     completeStartup() {
         const targetDb = this.resolveStartupDatabase();
         if (targetDb === null) {
+            this._clearHandshakeTimer();
             return false;
         }
+        const username = this.startupParams.user || 'postgres';
+        if (this.acquireRoleSlot) {
+            const roleRecord = getDatabaseManager().getRole(username);
+            if (!this.acquireRoleSlot(username, roleRecord)) {
+                this._clearHandshakeTimer();
+                this.socket.write(
+                    MessageBuilder.errorResponse('FATAL', '53300', `too many connections for role "${username}"`)
+                );
+                this.socket.end();
+                return false;
+            }
+        }
+        this._clearHandshakeTimer();
         if (this.session) {
             this.session.currentDatabase = targetDb;
-            this.session.user = this.startupParams.user || 'postgres';
+            this.session.user = username;
         }
         this.state = STATE_AUTHENTICATED;
         this.socket.write(MessageBuilder.authenticationOk());
