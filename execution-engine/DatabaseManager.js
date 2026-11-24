@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import { open, mkdir, rm } from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../utils/Mutex.js';
 import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { Catalog } from '../catalog/Catalog.js';
+import { POSTGRES_ROLE_OID, ROLE_OID_BASE } from '../catalog/oid.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
 import { decodeVersionedKey } from '../storage/lsm/mvccUtils.js';
@@ -10,6 +12,7 @@ import { PlanExecutor } from './PlanExecutor.js';
 import { TransactionManager } from './TransactionManager.js';
 import { LockManager } from './LockManager.js';
 import { SsiManager } from './SsiManager.js';
+import { migrateTablePrimaryKey } from './AlterTableManager.js';
 import ValidationError from './errors/ValidationError.js';
 
 export const DEFAULT_DATABASE = 'relational';
@@ -18,8 +21,22 @@ const MAX_DATABASE_NAME_LENGTH = 63;
 const VALID_DATABASE_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 /**
+ * Compute PostgreSQL-style MD5 password verifier so credentials are not stored in plaintext.
+ * @param {string|null|undefined} password - Cleartext password
+ * @param {string} roleName - Role identifier
+ * @returns {string|null}
+ */
+function hashRolePassword(password, roleName) {
+    if (password === null || password === undefined) {
+        return null;
+    }
+    const digest = crypto.createHash('md5').update(`${password}${roleName}`, 'utf8').digest('hex');
+    return `md5${digest}`;
+}
+
+/**
  * Manages isolated database instances (Catalog, LSMTree, IndexManager, UnifiedWal, PlanExecutor)
- * under a cluster data directory with crash-safe manifest persistence.
+ * and cluster-wide roles/databases under a cluster data directory with crash-safe manifest persistence.
  */
 export class DatabaseManager {
     /**
@@ -32,10 +49,58 @@ export class DatabaseManager {
         this.manifestPath = path.join(rootDataDir, 'DATABASES_MANIFEST');
         this.databases = new Map();
         this.persistedDatabases = new Set([DEFAULT_DATABASE]);
+        this.databaseMeta = new Map();
+        this.roles = new Map();
+        this.nextRoleOid = ROLE_OID_BASE;
         this.pendingOps = new Map();
         this._manifestHandle = null;
         this._manifestMutex = new Mutex();
         this._ddlMutex = new Mutex();
+        this._seedDefaultClusterMetadata();
+    }
+
+    /**
+     * Initialize built-in superuser role and default database metadata.
+     * @private
+     */
+    _seedDefaultClusterMetadata() {
+        this.roles.clear();
+        this.roles.set('postgres', {
+            oid: POSTGRES_ROLE_OID,
+            name: 'postgres',
+            isSuperuser: true,
+            canInherit: true,
+            canCreateRole: true,
+            canCreateDb: true,
+            canLogin: true,
+            canReplication: true,
+            connLimit: -1,
+            bypassRls: true,
+            passwordHash: null,
+            memberOf: new Set()
+        });
+        this.nextRoleOid = ROLE_OID_BASE;
+        this.databaseMeta.clear();
+        this.databaseMeta.set(DEFAULT_DATABASE, { owner: 'postgres', tablespace: 'pg_default' });
+    }
+
+    /**
+     * Validate a user-supplied role identifier against PostgreSQL limits and reserved prefixes.
+     * @param {string} name - Candidate role name
+     */
+    validateRoleName(name) {
+        if (typeof name !== 'string' || name.length === 0) {
+            throw new ValidationError('Role name cannot be empty', '42602');
+        }
+        if (name.length > MAX_DATABASE_NAME_LENGTH) {
+            throw new ValidationError(
+                `Role name '${name}' exceeds maximum length (${MAX_DATABASE_NAME_LENGTH})`,
+                '42602'
+            );
+        }
+        if (name.startsWith('rel_') || name.startsWith('pg_')) {
+            throw new ValidationError(`Role name '${name}' uses a reserved prefix`, '42939');
+        }
     }
 
     /**
@@ -112,12 +177,13 @@ export class DatabaseManager {
     }
 
     /**
-     * Replay DATABASES_MANIFEST to reconstruct persisted database membership and pending DDL.
+     * Replay DATABASES_MANIFEST to reconstruct persisted database membership, roles, and pending DDL.
      * @private
      */
     async _replayManifest() {
         this.persistedDatabases = new Set([DEFAULT_DATABASE]);
         this.pendingOps.clear();
+        this._seedDefaultClusterMetadata();
 
         const content = await this._manifestHandle.readFile('utf8');
         if (!content.trim()) return;
@@ -133,6 +199,10 @@ export class DatabaseManager {
                     case 'CREATE_DATABASE':
                         this.pendingOps.delete(edit.name);
                         this.persistedDatabases.add(edit.name);
+                        this.databaseMeta.set(edit.name, {
+                            owner: edit.owner || 'postgres',
+                            tablespace: edit.tablespace || 'pg_default'
+                        });
                         break;
                     case 'BEGIN_DROP_DATABASE':
                         this.pendingOps.set(edit.name, 'DROP');
@@ -140,7 +210,76 @@ export class DatabaseManager {
                     case 'DROP_DATABASE':
                         this.pendingOps.delete(edit.name);
                         this.persistedDatabases.delete(edit.name);
+                        this.databaseMeta.delete(edit.name);
                         break;
+                    case 'ALTER_DATABASE': {
+                        const existingMeta = this.databaseMeta.get(edit.name) || {
+                            owner: 'postgres',
+                            tablespace: 'pg_default'
+                        };
+                        this.databaseMeta.set(edit.name, {
+                            owner: edit.owner ?? existingMeta.owner,
+                            tablespace: edit.tablespace ?? existingMeta.tablespace
+                        });
+                        break;
+                    }
+                    case 'CREATE_ROLE': {
+                        const oid = typeof edit.oid === 'number' ? edit.oid : this.nextRoleOid++;
+                        if (oid >= this.nextRoleOid) {
+                            this.nextRoleOid = oid + 1;
+                        }
+                        this.roles.set(edit.name, {
+                            oid,
+                            name: edit.name,
+                            isSuperuser: Boolean(edit.isSuperuser),
+                            canInherit: edit.canInherit !== undefined ? Boolean(edit.canInherit) : true,
+                            canCreateRole: Boolean(edit.canCreateRole),
+                            canCreateDb: Boolean(edit.canCreateDb),
+                            canLogin: edit.canLogin !== undefined ? Boolean(edit.canLogin) : true,
+                            canReplication: Boolean(edit.canReplication),
+                            connLimit: edit.connLimit ?? -1,
+                            bypassRls: Boolean(edit.bypassRls),
+                            passwordHash: edit.passwordHash ?? null,
+                            memberOf: new Set()
+                        });
+                        break;
+                    }
+                    case 'ALTER_ROLE': {
+                        const existingRole = this.roles.get(edit.name);
+                        if (existingRole) {
+                            if (edit.isSuperuser !== undefined) existingRole.isSuperuser = Boolean(edit.isSuperuser);
+                            if (edit.canInherit !== undefined) existingRole.canInherit = Boolean(edit.canInherit);
+                            if (edit.canCreateRole !== undefined) existingRole.canCreateRole = Boolean(edit.canCreateRole);
+                            if (edit.canCreateDb !== undefined) existingRole.canCreateDb = Boolean(edit.canCreateDb);
+                            if (edit.canLogin !== undefined) existingRole.canLogin = Boolean(edit.canLogin);
+                            if (edit.canReplication !== undefined) existingRole.canReplication = Boolean(edit.canReplication);
+                            if (edit.connLimit !== undefined) existingRole.connLimit = edit.connLimit;
+                            if (edit.bypassRls !== undefined) existingRole.bypassRls = Boolean(edit.bypassRls);
+                            if (edit.passwordHash !== undefined) existingRole.passwordHash = edit.passwordHash;
+                        }
+                        break;
+                    }
+                    case 'DROP_ROLE': {
+                        this.roles.delete(edit.name);
+                        for (const r of this.roles.values()) {
+                            r.memberOf.delete(edit.name);
+                        }
+                        break;
+                    }
+                    case 'GRANT_ROLE': {
+                        const grantee = this.roles.get(edit.grantee);
+                        if (grantee && this.roles.has(edit.role)) {
+                            grantee.memberOf.add(edit.role);
+                        }
+                        break;
+                    }
+                    case 'REVOKE_ROLE': {
+                        const grantee = this.roles.get(edit.grantee);
+                        if (grantee) {
+                            grantee.memberOf.delete(edit.role);
+                        }
+                        break;
+                    }
                 }
             } catch {
                 // Skip truncated/corrupt tail lines for crash tolerance
@@ -189,6 +328,9 @@ export class DatabaseManager {
 
             catalog = new Catalog(dbDir);
             catalog.listDatabases = () => this.listDatabases();
+            catalog.getDatabaseMeta = (dbName) => this.getDatabaseMeta(dbName);
+            catalog.listRoles = () => this.listRoles();
+            catalog.getRole = (roleName) => this.getRole(roleName);
             await catalog.open();
 
             const tables = catalog.getTablesView();
@@ -235,6 +377,7 @@ export class DatabaseManager {
             };
 
             const pendingSchemaDrops = [];
+            const pendingAlterPks = [];
 
             // Complete or roll back any interrupted DDL recorded in this database's MANIFEST
             for (const pending of catalog.getPendingOps()) {
@@ -263,6 +406,8 @@ export class DatabaseManager {
                         await catalog.dropSchema(schemaName, true);
                     }
                     pendingSchemaDrops.push(schemaName);
+                } else if (pending.type === 'ALTER_PK') {
+                    pendingAlterPks.push(pending);
                 }
             }
 
@@ -300,6 +445,30 @@ export class DatabaseManager {
                 await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`);
                 // eslint-disable-next-line no-await-in-loop
                 await catalog.clearSchemaDropPending(schemaName);
+            }
+
+            // Roll forward interrupted ALTER TABLE ADD PRIMARY KEY migrations after UnifiedWal replay
+            // and finalizeRecovery() so remaining UUID-keyed rows and indexes migrate idempotently.
+            for (const pendingPk of pendingAlterPks) {
+                const targetTable = catalog.resolveTable(pendingPk.schema, pendingPk.name);
+                if (!targetTable) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await catalog.clearAlterPkPending(pendingPk.schema, pendingPk.name);
+                    continue;
+                }
+                // eslint-disable-next-line no-await-in-loop
+                await migrateTablePrimaryKey({
+                    catalog,
+                    lsm,
+                    indexManager,
+                    unifiedWal,
+                    txManager,
+                    schemaName: pendingPk.schema,
+                    table: targetTable,
+                    pkColumns: pendingPk.pkColumns,
+                    constraintName: pendingPk.constraintName,
+                    skipValidation: true
+                });
             }
 
             const commitMutex = new Mutex();
@@ -355,9 +524,10 @@ export class DatabaseManager {
      * Create a new isolated database and persist its registration to DATABASES_MANIFEST.
      * @param {string} name - Database name
      * @param {boolean} [ifNotExists=false] - Return existing database without error if already present
+     * @param {{ owner?: string, tablespace?: string }} [options={}] - Optional database owner and tablespace
      * @returns {Promise<Object>} Created or existing database context
      */
-    async createDatabase(name, ifNotExists = false) {
+    async createDatabase(name, ifNotExists = false, options = {}) {
         return this._ddlMutex.runExclusive(async () => {
             this.validateDatabaseName(name);
 
@@ -369,6 +539,12 @@ export class DatabaseManager {
                 err.sqlState = '42P04';
                 throw err;
             }
+
+            const owner = options.owner || 'postgres';
+            if (!this.roles.has(owner)) {
+                throw new ValidationError(`Role "${owner}" does not exist`, '42704');
+            }
+            const tablespace = options.tablespace || 'pg_default';
 
             const dbDir = path.join(this.databasesDir, name);
             await this._appendEdit({ type: 'BEGIN_CREATE_DATABASE', name });
@@ -382,10 +558,42 @@ export class DatabaseManager {
                 throw err;
             }
 
-            await this._appendEdit({ type: 'CREATE_DATABASE', name });
+            await this._appendEdit({ type: 'CREATE_DATABASE', name, owner, tablespace });
             this.databases.set(name, ctx);
             this.persistedDatabases.add(name);
+            this.databaseMeta.set(name, { owner, tablespace });
             return ctx;
+        });
+    }
+
+    /**
+     * Alter owner or tablespace metadata of an existing database and persist durably.
+     * @param {string} name - Target database name
+     * @param {{ owner?: string, tablespace?: string }} updates - Attributes to modify
+     */
+    async alterDatabase(name, updates = {}) {
+        return this._ddlMutex.runExclusive(async () => {
+            if (!this.databases.has(name)) {
+                throw new ValidationError(`Database ${name} doesn't exist`, '3D000');
+            }
+            if (updates.owner !== undefined && !this.roles.has(updates.owner)) {
+                throw new ValidationError(`Role "${updates.owner}" does not exist`, '42704');
+            }
+            if (updates.tablespace !== undefined && (typeof updates.tablespace !== 'string' || updates.tablespace.length === 0)) {
+                throw new ValidationError('Tablespace name cannot be empty', '42602');
+            }
+
+            const existingMeta = this.databaseMeta.get(name) || { owner: 'postgres', tablespace: 'pg_default' };
+            const nextOwner = updates.owner ?? existingMeta.owner;
+            const nextTablespace = updates.tablespace ?? existingMeta.tablespace;
+
+            await this._appendEdit({
+                type: 'ALTER_DATABASE',
+                name,
+                owner: nextOwner,
+                tablespace: nextTablespace
+            });
+            this.databaseMeta.set(name, { owner: nextOwner, tablespace: nextTablespace });
         });
     }
 
@@ -425,6 +633,7 @@ export class DatabaseManager {
 
                 this.databases.delete(name);
                 this.persistedDatabases.delete(name);
+                this.databaseMeta.delete(name);
 
                 // Close unifiedWal while LSMs are still open so its flush/truncate succeeds cleanly
                 ctx.lockManager?.close();
@@ -441,6 +650,252 @@ export class DatabaseManager {
 
             return true;
         });
+    }
+
+    /**
+     * Create a new cluster-wide role/user and persist it to DATABASES_MANIFEST.
+     * @param {string} name - Role name
+     * @param {Object} [options={}] - Role attributes (`password`, `isSuperuser`, `canLogin`, etc.)
+     * @returns {Promise<Object>} Created role descriptor
+     */
+    async createRole(name, options = {}) {
+        return this._ddlMutex.runExclusive(async () => {
+            this.validateRoleName(name);
+            if (this.roles.has(name)) {
+                throw new ValidationError(`Role "${name}" already exists`, '42710');
+            }
+
+            const oid = this.nextRoleOid++;
+            const passwordHash = options.password !== undefined ? hashRolePassword(options.password, name) : null;
+            const roleRecord = {
+                oid,
+                name,
+                isSuperuser: Boolean(options.isSuperuser),
+                canInherit: options.canInherit !== undefined ? Boolean(options.canInherit) : true,
+                canCreateRole: Boolean(options.canCreateRole),
+                canCreateDb: Boolean(options.canCreateDb),
+                canLogin: options.canLogin !== undefined ? Boolean(options.canLogin) : true,
+                canReplication: Boolean(options.canReplication),
+                connLimit: options.connLimit ?? -1,
+                bypassRls: Boolean(options.bypassRls),
+                passwordHash,
+                memberOf: new Set()
+            };
+
+            await this._appendEdit({
+                type: 'CREATE_ROLE',
+                oid: roleRecord.oid,
+                name: roleRecord.name,
+                isSuperuser: roleRecord.isSuperuser,
+                canInherit: roleRecord.canInherit,
+                canCreateRole: roleRecord.canCreateRole,
+                canCreateDb: roleRecord.canCreateDb,
+                canLogin: roleRecord.canLogin,
+                canReplication: roleRecord.canReplication,
+                connLimit: roleRecord.connLimit,
+                bypassRls: roleRecord.bypassRls,
+                passwordHash: roleRecord.passwordHash
+            });
+
+            this.roles.set(name, roleRecord);
+            return roleRecord;
+        });
+    }
+
+    /**
+     * Modify attributes of an existing cluster role and persist to DATABASES_MANIFEST.
+     * @param {string} name - Role name
+     * @param {Object} [options={}] - Updated attributes
+     * @returns {Promise<Object>} Updated role descriptor
+     */
+    async alterRole(name, options = {}) {
+        return this._ddlMutex.runExclusive(async () => {
+            const role = this.roles.get(name);
+            if (!role) {
+                throw new ValidationError(`Role "${name}" does not exist`, '42704');
+            }
+
+            const edit = { type: 'ALTER_ROLE', name };
+            if (options.isSuperuser !== undefined) edit.isSuperuser = Boolean(options.isSuperuser);
+            if (options.canInherit !== undefined) edit.canInherit = Boolean(options.canInherit);
+            if (options.canCreateRole !== undefined) edit.canCreateRole = Boolean(options.canCreateRole);
+            if (options.canCreateDb !== undefined) edit.canCreateDb = Boolean(options.canCreateDb);
+            if (options.canLogin !== undefined) edit.canLogin = Boolean(options.canLogin);
+            if (options.canReplication !== undefined) edit.canReplication = Boolean(options.canReplication);
+            if (options.connLimit !== undefined) edit.connLimit = options.connLimit;
+            if (options.bypassRls !== undefined) edit.bypassRls = Boolean(options.bypassRls);
+            if (options.password !== undefined) {
+                edit.passwordHash = options.password === null ? null : hashRolePassword(options.password, name);
+            }
+
+            await this._appendEdit(edit);
+
+            if (edit.isSuperuser !== undefined) role.isSuperuser = edit.isSuperuser;
+            if (edit.canInherit !== undefined) role.canInherit = edit.canInherit;
+            if (edit.canCreateRole !== undefined) role.canCreateRole = edit.canCreateRole;
+            if (edit.canCreateDb !== undefined) role.canCreateDb = edit.canCreateDb;
+            if (edit.canLogin !== undefined) role.canLogin = edit.canLogin;
+            if (edit.canReplication !== undefined) role.canReplication = edit.canReplication;
+            if (edit.connLimit !== undefined) role.connLimit = edit.connLimit;
+            if (edit.bypassRls !== undefined) role.bypassRls = edit.bypassRls;
+            if (edit.passwordHash !== undefined) role.passwordHash = edit.passwordHash;
+            return role;
+        });
+    }
+
+    /**
+     * Drop a cluster role if no database depends on it and persist to DATABASES_MANIFEST.
+     * @param {string} name - Role name to drop
+     * @param {boolean} [ifExists=false] - Return false cleanly when role is absent
+     * @returns {Promise<boolean>} True if dropped, false if absent with IF EXISTS
+     */
+    async dropRole(name, ifExists = false) {
+        return this._ddlMutex.runExclusive(async () => {
+            if (name === 'postgres') {
+                throw new ValidationError('Cannot drop built-in superuser role "postgres"', '42501');
+            }
+            if (!this.roles.has(name)) {
+                if (ifExists) return false;
+                throw new ValidationError(`Role "${name}" does not exist`, '42704');
+            }
+
+            // Enforce owner dependency check so dropping a role that owns a database never orphans metadata
+            for (const dbName of this.persistedDatabases) {
+                const meta = this.databaseMeta.get(dbName);
+                if (meta && meta.owner === name) {
+                    throw new ValidationError(
+                        `role "${name}" cannot be dropped because some objects depend on it`,
+                        '2BP01'
+                    );
+                }
+            }
+
+            await this._appendEdit({ type: 'DROP_ROLE', name });
+            this.roles.delete(name);
+            for (const r of this.roles.values()) {
+                r.memberOf.delete(name);
+            }
+            return true;
+        });
+    }
+
+    /**
+     * Grant membership in one or more roles to one or more grantee roles.
+     * @param {string[]} roleNames - Roles to grant
+     * @param {string[]} granteeNames - Recipient roles
+     */
+    async grantRoles(roleNames, granteeNames) {
+        return this._ddlMutex.runExclusive(async () => {
+            for (const roleName of roleNames) {
+                if (!this.roles.has(roleName)) {
+                    throw new ValidationError(`Role "${roleName}" does not exist`, '42704');
+                }
+            }
+            for (const granteeName of granteeNames) {
+                if (!this.roles.has(granteeName)) {
+                    throw new ValidationError(`Role "${granteeName}" does not exist`, '42704');
+                }
+            }
+
+            // Reject direct or transitive circular role membership (PostgreSQL SQLSTATE 0LP01)
+            const wouldCycle = (targetRole, candidateGrantee) => {
+                if (targetRole === candidateGrantee) return true;
+                const visited = new Set([targetRole]);
+                const queue = [targetRole];
+                while (queue.length > 0) {
+                    const curr = queue.shift();
+                    const obj = this.roles.get(curr);
+                    if (!obj) continue;
+                    for (const parent of obj.memberOf) {
+                        if (parent === candidateGrantee) return true;
+                        if (!visited.has(parent)) {
+                            visited.add(parent);
+                            queue.push(parent);
+                        }
+                    }
+                }
+                return false;
+            };
+
+            for (const roleName of roleNames) {
+                for (const granteeName of granteeNames) {
+                    if (wouldCycle(roleName, granteeName)) {
+                        throw new ValidationError(
+                            `role "${granteeName}" cannot be a member of "${roleName}"`,
+                            '0LP01'
+                        );
+                    }
+                }
+            }
+
+            for (const roleName of roleNames) {
+                for (const granteeName of granteeNames) {
+                    const grantee = this.roles.get(granteeName);
+                    if (!grantee.memberOf.has(roleName)) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await this._appendEdit({ type: 'GRANT_ROLE', role: roleName, grantee: granteeName });
+                        grantee.memberOf.add(roleName);
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * Revoke membership in one or more roles from one or more grantee roles.
+     * @param {string[]} roleNames - Roles to revoke
+     * @param {string[]} granteeNames - Recipient roles
+     */
+    async revokeRoles(roleNames, granteeNames) {
+        return this._ddlMutex.runExclusive(async () => {
+            for (const roleName of roleNames) {
+                if (!this.roles.has(roleName)) {
+                    throw new ValidationError(`Role "${roleName}" does not exist`, '42704');
+                }
+            }
+            for (const granteeName of granteeNames) {
+                if (!this.roles.has(granteeName)) {
+                    throw new ValidationError(`Role "${granteeName}" does not exist`, '42704');
+                }
+            }
+
+            for (const roleName of roleNames) {
+                for (const granteeName of granteeNames) {
+                    const grantee = this.roles.get(granteeName);
+                    if (grantee.memberOf.has(roleName)) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await this._appendEdit({ type: 'REVOKE_ROLE', role: roleName, grantee: granteeName });
+                        grantee.memberOf.delete(roleName);
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * List all registered cluster roles sorted by OID.
+     * @returns {Array<Object>}
+     */
+    listRoles() {
+        return [...this.roles.values()].sort((a, b) => a.oid - b.oid);
+    }
+
+    /**
+     * Retrieve a single cluster role descriptor by name.
+     * @param {string} name - Role name
+     * @returns {Object|null}
+     */
+    getRole(name) {
+        return this.roles.get(name) ?? null;
+    }
+
+    /**
+     * Retrieve owner and tablespace metadata for a database.
+     * @param {string} name - Database name
+     * @returns {{ owner: string, tablespace: string }}
+     */
+    getDatabaseMeta(name) {
+        return this.databaseMeta.get(name) ?? { owner: 'postgres', tablespace: 'pg_default' };
     }
 
     /**

@@ -332,6 +332,9 @@ export default class Lexer {
             'CHECK',
             'SAVEPOINT',
             'RELEASE',
+            'ALTER',
+            'GRANT',
+            'REVOKE',
         ]);
 
         if (keywordSet.has(upperValue)) {

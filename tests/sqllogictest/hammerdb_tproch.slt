@@ -1,0 +1,813 @@
+# HammerDB TPROC-H end-to-end compatibility test suite (#214)
+
+statement ok
+USE relational
+
+# Ensure clean state in case a previous interrupted run left artifacts
+statement ok
+DROP DATABASE IF EXISTS hdb_e2e_db
+
+statement ok
+DROP DATABASE IF EXISTS hdb_tpch
+
+statement ok
+DROP ROLE IF EXISTS tpch_user
+
+statement ok
+DROP ROLE IF EXISTS hdb_admin
+
+statement ok
+DROP ROLE IF EXISTS hdb_reader
+
+statement ok
+DROP SCHEMA IF EXISTS hdb_test CASCADE
+
+# ============================================================================
+# G1. Cluster Roles / Users, Ownership, Grants, and Database DDL
+# ============================================================================
+
+statement ok
+CREATE USER tpch_user WITH PASSWORD 'tpch_pass'
+
+statement ok
+CREATE ROLE hdb_admin SUPERUSER CREATEDB CREATEROLE LOGIN
+
+statement ok
+CREATE ROLE hdb_reader NOLOGIN
+
+statement ok
+ALTER ROLE hdb_reader WITH LOGIN CREATEDB
+
+statement ok
+GRANT hdb_reader TO tpch_user
+
+# Circular role grant must fail (0LP01)
+statement error
+GRANT tpch_user TO hdb_reader
+
+statement ok
+REVOKE hdb_reader FROM tpch_user
+
+statement ok
+CREATE DATABASE hdb_tpch OWNER tpch_user TABLESPACE pg_default
+
+statement ok
+ALTER DATABASE hdb_tpch OWNER TO hdb_admin
+
+statement ok
+ALTER DATABASE hdb_tpch SET TABLESPACE pg_default
+
+query TBBBBBB
+SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolbypassrls FROM pg_catalog.pg_roles WHERE rolname IN ('tpch_user', 'hdb_admin', 'hdb_reader') ORDER BY rolname
+----
+hdb_admin	true	true	true	true	true	false
+hdb_reader	false	true	false	true	true	false
+tpch_user	false	true	false	false	true	false
+
+query TBBB
+SELECT usename, usecreatedb, usesuper, usebypassrls FROM pg_catalog.pg_user WHERE usename IN ('tpch_user', 'hdb_admin') ORDER BY usename
+----
+hdb_admin	true	true	false
+tpch_user	false	false	false
+
+query B
+SELECT d.datdba = r.oid FROM pg_catalog.pg_database d, pg_catalog.pg_roles r WHERE d.datname = 'hdb_tpch' AND r.rolname = 'hdb_admin'
+----
+true
+
+# Dependent owner cannot be dropped (2BP01)
+statement error
+DROP ROLE hdb_admin
+
+statement ok
+DROP DATABASE hdb_tpch
+
+statement ok
+DROP ROLE tpch_user
+
+statement ok
+DROP ROLE hdb_admin
+
+statement ok
+DROP ROLE hdb_reader
+
+# ============================================================================
+# G2 & G3. Single-col NUMERIC PK, ALTER TABLE ADD PK/FK, and pg_catalog.pg_indexes
+# ============================================================================
+
+statement ok
+CREATE SCHEMA hdb_test
+
+statement ok
+CREATE TABLE hdb_test.parents (id NUMERIC, name TEXT)
+
+statement ok
+CREATE INDEX idx_parents_name ON hdb_test.parents (name)
+
+statement ok
+INSERT INTO hdb_test.parents VALUES (10, 'alpha'), (20, 'beta')
+
+# Pre-populated rows migrate cleanly to NUMERIC primary key while preserving secondary indexes
+statement ok
+ALTER TABLE hdb_test.parents ADD CONSTRAINT parents_pk PRIMARY KEY (id)
+
+# Duplicate or NULL key violations rejected after ADD PRIMARY KEY
+statement error
+INSERT INTO hdb_test.parents VALUES (10, 'dup')
+
+statement error
+INSERT INTO hdb_test.parents VALUES (NULL, 'nullpk')
+
+# Multiple primary keys rejected
+statement error
+ALTER TABLE hdb_test.parents ADD CONSTRAINT parents_pk2 PRIMARY KEY (id)
+
+query IT
+SELECT id, name FROM hdb_test.parents WHERE name = 'beta'
+----
+20	beta
+
+query TTTT
+SELECT schemaname, tablename, indexname, tablespace FROM pg_catalog.pg_indexes WHERE schemaname = 'hdb_test' AND tablename = 'parents' ORDER BY indexname
+----
+hdb_test	parents	idx_parents_name	NULL
+hdb_test	parents	parents_pk	NULL
+
+# Table with duplicate or NULL values rejects ALTER TABLE ADD PRIMARY KEY
+statement ok
+CREATE TABLE hdb_test.bad_dup (id NUMERIC)
+
+statement ok
+INSERT INTO hdb_test.bad_dup VALUES (1), (1)
+
+statement error
+ALTER TABLE hdb_test.bad_dup ADD PRIMARY KEY (id)
+
+statement ok
+CREATE TABLE hdb_test.bad_null (id NUMERIC)
+
+statement ok
+INSERT INTO hdb_test.bad_null VALUES (1), (NULL)
+
+statement error
+ALTER TABLE hdb_test.bad_null ADD PRIMARY KEY (id)
+
+# ALTER TABLE ADD FOREIGN KEY validates existing child rows
+statement ok
+CREATE TABLE hdb_test.children (cid NUMERIC PRIMARY KEY, pid NUMERIC, tag CHAR(4))
+
+statement ok
+INSERT INTO hdb_test.children VALUES (1, 10, 'AA'), (2, 999, 'BB')
+
+statement error
+ALTER TABLE hdb_test.children ADD CONSTRAINT child_parent_fk FOREIGN KEY (pid) REFERENCES hdb_test.parents (id) NOT DEFERRABLE
+
+statement ok
+DELETE FROM hdb_test.children WHERE cid = 2
+
+statement ok
+ALTER TABLE hdb_test.children ADD CONSTRAINT child_parent_fk FOREIGN KEY (pid) REFERENCES hdb_test.parents (id) NOT DEFERRABLE
+
+# ============================================================================
+# G4. DEFERRABLE Foreign Keys & SET CONSTRAINTS
+# ============================================================================
+
+statement ok
+CREATE TABLE hdb_test.def_parent (id NUMERIC PRIMARY KEY)
+
+statement ok
+CREATE TABLE hdb_test.def_child (
+    cid NUMERIC PRIMARY KEY,
+    pid NUMERIC,
+    CONSTRAINT fk_imm FOREIGN KEY (pid) REFERENCES hdb_test.def_parent (id) DEFERRABLE INITIALLY IMMEDIATE
+)
+
+# Non-deferrable FK rejects SET CONSTRAINTS ... DEFERRED
+statement ok
+BEGIN
+
+statement error
+SET CONSTRAINTS child_parent_fk DEFERRED
+
+statement ok
+ROLLBACK
+
+# Immediate check fails immediately when child inserted before parent
+statement ok
+BEGIN
+
+statement error
+INSERT INTO hdb_test.def_child VALUES (1, 100)
+
+statement ok
+ROLLBACK
+
+# Deferring allows child-before-parent insert within transaction
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS fk_imm DEFERRED
+
+statement ok
+INSERT INTO hdb_test.def_child VALUES (1, 100)
+
+statement ok
+INSERT INTO hdb_test.def_parent VALUES (100)
+
+statement ok
+COMMIT
+
+query II
+SELECT cid, pid FROM hdb_test.def_child
+----
+1	100
+
+# Unresolved deferred FK fails at COMMIT and rolls back transaction atomically
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement ok
+INSERT INTO hdb_test.def_parent VALUES (200)
+
+statement ok
+INSERT INTO hdb_test.def_child VALUES (2, 999)
+
+statement error
+COMMIT
+
+query I
+SELECT COUNT(*) FROM hdb_test.def_parent
+----
+1
+
+# SAVEPOINT / ROLLBACK TO SAVEPOINT restores deferred constraint state
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO hdb_test.def_parent VALUES (300)
+
+statement ok
+SAVEPOINT sp_def
+
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement ok
+INSERT INTO hdb_test.def_child VALUES (3, 777)
+
+statement ok
+ROLLBACK TO SAVEPOINT sp_def
+
+# Mode restored to INITIALLY IMMEDIATE -> unresolvable child fails immediately again
+statement error
+INSERT INTO hdb_test.def_child VALUES (4, 888)
+
+statement ok
+ROLLBACK
+
+# ============================================================================
+# G5. TO_DATE and TO_TIMESTAMP
+# ============================================================================
+
+query TT
+SELECT TO_DATE('1995-Mar-15', 'YYYY-Mon-DD'), TO_DATE('19980902', 'YYYYMMDD')
+----
+1995-03-15	1998-09-02
+
+query TT
+SELECT TO_TIMESTAMP('1996-01-01', 'YYYY-MM-DD'), TO_TIMESTAMP('1996-Jan-05 12:30:45', 'YYYY-Mon-DD HH24:MI:SS')
+----
+1996-01-01T00:00:00.000000	1996-01-05T12:30:45.000000
+
+query T
+SELECT TO_DATE(NULL, 'YYYY-MM-DD')
+----
+NULL
+
+statement error
+SELECT TO_DATE('not-a-date', 'YYYY-MM-DD')
+
+# ============================================================================
+# G6. GUCs, COMMIT/ROLLBACK Outside Tx, Empty SELECT FROM, EXISTS Column
+# ============================================================================
+
+statement ok
+SET client_min_messages = 'error'
+
+query T
+SHOW client_min_messages
+----
+error
+
+statement ok
+SET client_min_messages = 'warning'
+
+statement error
+SET client_min_messages = 'invalid_level'
+
+statement ok
+SET max_parallel_workers_per_gather = 4
+
+query T
+SHOW max_parallel_workers_per_gather
+----
+4
+
+statement error
+SET max_parallel_workers_per_gather = -1
+
+statement ok
+SET max_parallel_workers = 8
+
+query T
+SHOW max_parallel_workers
+----
+8
+
+statement error
+SET max_parallel_workers = 2048
+
+statement ok
+SET client_min_messages TO DEFAULT
+
+statement ok
+SET max_parallel_workers_per_gather TO DEFAULT
+
+statement ok
+SET max_parallel_workers TO DEFAULT
+
+statement ok
+COMMIT
+
+statement ok
+ROLLBACK
+
+query BB
+SELECT EXISTS (SELECT FROM pg_catalog.pg_tables WHERE schemaname = 'hdb_test' AND tablename = 'parents'), EXISTS (SELECT FROM pg_catalog.pg_tables WHERE schemaname = 'hdb_test' AND tablename = 'no_such_table')
+----
+true	false
+
+# ============================================================================
+# G7. CHAR(n) Untyped String Literal Coercion
+# ============================================================================
+
+statement ok
+CREATE TABLE hdb_test.char_t (
+    id INTEGER PRIMARY KEY,
+    mode CHAR(10),
+    prio CHAR(15),
+    v VARCHAR(10),
+    t TEXT
+)
+
+statement ok
+INSERT INTO hdb_test.char_t VALUES
+    (1, 'AIR', '1-URGENT', 'AIR', 'AIR'),
+    (2, 'MAIL', '2-HIGH', 'MAIL', 'MAIL'),
+    (3, 'SHIP', '5-LOW', 'SHIP', 'SHIP')
+
+query I
+SELECT id FROM hdb_test.char_t WHERE mode = 'AIR'
+----
+1
+
+query I
+SELECT id FROM hdb_test.char_t WHERE mode = 'AIR   '
+----
+1
+
+query I
+SELECT id FROM hdb_test.char_t WHERE mode IN ('AIR', 'SHIP') ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM hdb_test.char_t WHERE mode BETWEEN 'AIR' AND 'MAIL' ORDER BY id
+----
+1
+2
+
+query IT
+SELECT id, CASE prio WHEN '1-URGENT' THEN 'U' WHEN '2-HIGH' THEN 'H' ELSE 'O' END FROM hdb_test.char_t ORDER BY id
+----
+1	U
+2	H
+3	O
+
+# Derived table preserves CHAR(n) width for untyped literal comparisons
+query I
+SELECT id FROM (SELECT id, mode FROM hdb_test.char_t) sub WHERE mode = 'MAIL'
+----
+2
+
+# Literal exceeding CHAR(n) width is not truncated to match
+query I
+SELECT COUNT(*) FROM hdb_test.char_t WHERE mode = 'AIRXXXXXXXX'
+----
+0
+
+# Typed VARCHAR and TEXT remain uncoerced against CHAR(n)
+query BB
+SELECT mode = v, mode = t FROM hdb_test.char_t WHERE id = 1
+----
+false	false
+
+statement ok
+DROP SCHEMA hdb_test CASCADE
+
+# ============================================================================
+# Mini HammerDB TPROC-H End-to-End Lifecycle (Schema, 24 CreateIndexes DDL,
+# ANALYZE, check_tpch, All 22 Queries Q1-Q22, RF1, RF2)
+# ============================================================================
+
+statement ok
+CREATE DATABASE hdb_e2e_db
+
+statement ok
+USE hdb_e2e_db
+
+statement ok
+CREATE TABLE ORDERS (O_ORDERDATE TIMESTAMP, O_ORDERKEY NUMERIC NOT NULL, O_CUSTKEY NUMERIC NOT NULL, O_ORDERPRIORITY CHAR(15), O_SHIPPRIORITY NUMERIC, O_CLERK CHAR(15), O_ORDERSTATUS CHAR(1), O_TOTALPRICE NUMERIC, O_COMMENT VARCHAR(79))
+
+statement ok
+CREATE TABLE PARTSUPP (PS_PARTKEY NUMERIC NOT NULL, PS_SUPPKEY NUMERIC NOT NULL, PS_SUPPLYCOST NUMERIC NOT NULL, PS_AVAILQTY NUMERIC, PS_COMMENT VARCHAR(199))
+
+statement ok
+CREATE TABLE CUSTOMER(C_CUSTKEY NUMERIC NOT NULL, C_MKTSEGMENT CHAR(10), C_NATIONKEY NUMERIC, C_NAME VARCHAR(25), C_ADDRESS VARCHAR(40), C_PHONE CHAR(15), C_ACCTBAL NUMERIC, C_COMMENT VARCHAR(118))
+
+statement ok
+CREATE TABLE PART(P_PARTKEY NUMERIC NOT NULL, P_TYPE VARCHAR(25), P_SIZE NUMERIC, P_BRAND CHAR(10), P_NAME VARCHAR(55), P_CONTAINER CHAR(10), P_MFGR CHAR(25), P_RETAILPRICE NUMERIC, P_COMMENT VARCHAR(23))
+
+statement ok
+CREATE TABLE SUPPLIER(S_SUPPKEY NUMERIC NOT NULL, S_NATIONKEY NUMERIC, S_COMMENT VARCHAR(102), S_NAME CHAR(25), S_ADDRESS VARCHAR(40), S_PHONE CHAR(15), S_ACCTBAL NUMERIC)
+
+statement ok
+CREATE TABLE NATION(N_NATIONKEY NUMERIC NOT NULL, N_NAME CHAR(25), N_REGIONKEY NUMERIC, N_COMMENT VARCHAR(152))
+
+statement ok
+CREATE TABLE REGION(R_REGIONKEY NUMERIC, R_NAME CHAR(25), R_COMMENT VARCHAR(152))
+
+statement ok
+CREATE TABLE LINEITEM(L_SHIPDATE TIMESTAMP, L_ORDERKEY NUMERIC NOT NULL, L_DISCOUNT NUMERIC NOT NULL, L_EXTENDEDPRICE NUMERIC NOT NULL, L_SUPPKEY NUMERIC NOT NULL, L_QUANTITY NUMERIC NOT NULL, L_RETURNFLAG CHAR(1), L_PARTKEY NUMERIC NOT NULL, L_LINESTATUS CHAR(1), L_TAX NUMERIC NOT NULL, L_COMMITDATE TIMESTAMP, L_RECEIPTDATE TIMESTAMP, L_SHIPMODE CHAR(10), L_LINENUMBER NUMERIC NOT NULL, L_SHIPINSTRUCT CHAR(25), L_COMMENT VARCHAR(44))
+
+# Populate tables prior to CreateIndexes (matching HammerDB build order)
+statement ok
+INSERT INTO REGION (R_REGIONKEY, R_NAME, R_COMMENT) VALUES (0, 'AFRICA', 'r0'), (1, 'AMERICA', 'r1'), (2, 'ASIA', 'r2'), (3, 'EUROPE', 'r3'), (4, 'MIDDLE EAST', 'r4')
+
+statement ok
+INSERT INTO NATION (N_NATIONKEY, N_NAME, N_REGIONKEY, N_COMMENT) VALUES (5, 'FRANCE', 3, 'n5'), (6, 'GERMANY', 3, 'n6'), (7, 'BRAZIL', 1, 'n7'), (8, 'CANADA', 1, 'n8'), (9, 'SAUDI ARABIA', 4, 'n9')
+
+statement ok
+INSERT INTO SUPPLIER (S_SUPPKEY, S_NATIONKEY, S_COMMENT, S_NAME, S_ADDRESS, S_PHONE, S_ACCTBAL) VALUES
+    (10, 6, 'regular supplier', 'Supplier#000000010', 'addr10', '16-100', 500.00),
+    (20, 5, 'regular supplier', 'Supplier#000000020', 'addr20', '15-200', 800.00),
+    (30, 7, 'bad Customer Complaints', 'Supplier#000000030', 'addr30', '17-300', 300.00),
+    (40, 8, 'canadian supplier', 'Supplier#000000040', 'addr40', '18-400', 400.00),
+    (50, 9, 'saudi supplier', 'Supplier#000000050', 'addr50', '19-500', 600.00)
+
+statement ok
+INSERT INTO CUSTOMER (C_CUSTKEY, C_MKTSEGMENT, C_NATIONKEY, C_NAME, C_ADDRESS, C_PHONE, C_ACCTBAL, C_COMMENT) VALUES
+    (1, 'BUILDING', 6, 'Customer#000000001', 'c1', '13-111-111-1111', 500.00, 'c1'),
+    (2, 'MACHINERY', 5, 'Customer#000000002', 'c2', '23-222-222-2222', 200.00, 'c2'),
+    (3, 'BUILDING', 7, 'Customer#000000003', 'c3', '31-333-333-3333', 900.00, 'no orders'),
+    (4, 'AUTOMOBILE', 7, 'Customer#000000004', 'c4', '14-444-444-4444', 100.00, 'brazil buyer')
+
+statement ok
+INSERT INTO PART (P_PARTKEY, P_TYPE, P_SIZE, P_BRAND, P_NAME, P_CONTAINER, P_MFGR, P_RETAILPRICE, P_COMMENT) VALUES
+    (100, 'STANDARD ANODIZED STEEL', 15, 'Brand#12', 'green sapphire', 'SM CASE', 'Manufacturer#1', 1000.00, 'p100'),
+    (200, 'PROMO BRUSHED BRASS', 4, 'Brand#23', 'blue ruby green', 'MED BAG', 'Manufacturer#2', 1200.00, 'p200'),
+    (300, 'SMALL PLATED TIN', 25, 'Brand#45', 'red forest', 'LG BOX', 'Manufacturer#3', 1500.00, 'p300')
+
+statement ok
+INSERT INTO PARTSUPP (PS_PARTKEY, PS_SUPPKEY, PS_SUPPLYCOST, PS_AVAILQTY, PS_COMMENT) VALUES
+    (100, 10, 50.00, 100, 'ps1'),
+    (100, 20, 60.00, 200, 'ps2'),
+    (100, 40, 80.00, 300, 'ps3'),
+    (200, 20, 40.00, 150, 'ps4'),
+    (200, 30, 90.00, 50, 'ps5'),
+    (300, 50, 70.00, 120, 'ps6')
+
+statement ok
+INSERT INTO LINEITEM (L_SHIPDATE, L_ORDERKEY, L_DISCOUNT, L_EXTENDEDPRICE, L_SUPPKEY, L_QUANTITY, L_RETURNFLAG, L_PARTKEY, L_LINESTATUS, L_TAX, L_COMMITDATE, L_RECEIPTDATE, L_SHIPMODE, L_LINENUMBER, L_SHIPINSTRUCT, L_COMMENT) VALUES
+    (to_timestamp('1995-Mar-20', 'YYYY-Mon-DD'), 1001, 0.05, 1000.00, 20, 10, 'R', 100, 'F', 0.04, to_timestamp('1995-Mar-25', 'YYYY-Mon-DD'), to_timestamp('1995-Mar-30', 'YYYY-Mon-DD'), 'AIR', 1, 'DELIVER IN PERSON', 'li1'),
+    (to_timestamp('1996-Mar-01', 'YYYY-Mon-DD'), 1002, 0.06, 2000.00, 20, 15, 'A', 200, 'F', 0.02, to_timestamp('1996-Mar-10', 'YYYY-Mon-DD'), to_timestamp('1996-Mar-15', 'YYYY-Mon-DD'), 'MAIL', 1, 'DELIVER IN PERSON', 'li2'),
+    (to_timestamp('1996-Mar-05', 'YYYY-Mon-DD'), 1002, 0.00, 500.00, 30, 5, 'A', 200, 'F', 0.00, to_timestamp('1996-Mar-10', 'YYYY-Mon-DD'), to_timestamp('1996-Mar-12', 'YYYY-Mon-DD'), 'SHIP', 2, 'COLLECT COD', 'li3'),
+    (to_timestamp('1995-Jul-01', 'YYYY-Mon-DD'), 1003, 0.05, 10000.00, 10, 350, 'N', 100, 'F', 0.05, to_timestamp('1995-Jul-10', 'YYYY-Mon-DD'), to_timestamp('1995-Jul-15', 'YYYY-Mon-DD'), 'AIR', 1, 'NONE', 'li4'),
+    (to_timestamp('1997-Feb-01', 'YYYY-Mon-DD'), 1004, 0.05, 2000.00, 50, 20, 'N', 300, 'F', 0.00, to_timestamp('1997-Feb-10', 'YYYY-Mon-DD'), to_timestamp('1997-Feb-20', 'YYYY-Mon-DD'), 'RAIL', 1, 'NONE', 'li5'),
+    (to_timestamp('1997-Feb-01', 'YYYY-Mon-DD'), 1004, 0.00, 2000.00, 10, 20, 'N', 100, 'F', 0.00, to_timestamp('1997-Feb-25', 'YYYY-Mon-DD'), to_timestamp('1997-Feb-20', 'YYYY-Mon-DD'), 'SHIP', 2, 'NONE', 'li6'),
+    (to_timestamp('1995-Sep-01', 'YYYY-Mon-DD'), 1005, 0.00, 1000.00, 40, 10, 'N', 100, 'F', 0.00, to_timestamp('1995-Sep-10', 'YYYY-Mon-DD'), to_timestamp('1995-Sep-05', 'YYYY-Mon-DD'), 'MAIL', 1, 'NONE', 'li7')
+
+statement ok
+INSERT INTO ORDERS (O_ORDERDATE, O_ORDERKEY, O_CUSTKEY, O_ORDERPRIORITY, O_SHIPPRIORITY, O_CLERK, O_ORDERSTATUS, O_TOTALPRICE, O_COMMENT) VALUES
+    (to_timestamp('1995-Feb-01', 'YYYY-Mon-DD'), 1001, 1, '1-URGENT', 0, 'Clerk#000000001', 'F', 988.00, 'normal order'),
+    (to_timestamp('1996-Feb-01', 'YYYY-Mon-DD'), 1002, 1, '2-HIGH', 0, 'Clerk#000000001', 'O', 2417.60, 'unusual special requests here'),
+    (to_timestamp('1995-Jun-15', 'YYYY-Mon-DD'), 1003, 1, '1-URGENT', 0, 'Clerk#000000001', 'F', 9975.00, 'fast order'),
+    (to_timestamp('1997-Jan-15', 'YYYY-Mon-DD'), 1004, 2, '5-LOW', 0, 'Clerk#000000002', 'F', 3900.00, 'saudi split'),
+    (to_timestamp('1995-Aug-01', 'YYYY-Mon-DD'), 1005, 4, '3-MEDIUM', 0, 'Clerk#000000002', 'O', 1000.00, 'brazil order')
+
+# All 24 HammerDB CreateIndexes DDL statements
+statement ok
+ALTER TABLE REGION ADD CONSTRAINT REGION_PK PRIMARY KEY (R_REGIONKEY)
+
+statement ok
+ALTER TABLE NATION ADD CONSTRAINT NATION_PK PRIMARY KEY (N_NATIONKEY)
+
+statement ok
+ALTER TABLE SUPPLIER ADD CONSTRAINT SUPPLIER_PK PRIMARY KEY (S_SUPPKEY)
+
+statement ok
+ALTER TABLE PARTSUPP ADD CONSTRAINT PARTSUPP_PK PRIMARY KEY (PS_PARTKEY,PS_SUPPKEY)
+
+statement ok
+ALTER TABLE PART ADD CONSTRAINT PART_PK PRIMARY KEY (P_PARTKEY)
+
+statement ok
+ALTER TABLE ORDERS ADD CONSTRAINT ORDERS_PK PRIMARY KEY (O_ORDERKEY)
+
+statement ok
+ALTER TABLE LINEITEM ADD CONSTRAINT LINEITEM_PK PRIMARY KEY (L_LINENUMBER, L_ORDERKEY)
+
+statement ok
+ALTER TABLE CUSTOMER ADD CONSTRAINT CUSTOMER_PK PRIMARY KEY (C_CUSTKEY)
+
+statement ok
+ALTER TABLE LINEITEM ADD CONSTRAINT LINEITEM_PARTSUPP_FK FOREIGN KEY (L_PARTKEY, L_SUPPKEY) REFERENCES PARTSUPP(PS_PARTKEY, PS_SUPPKEY) NOT DEFERRABLE
+
+statement ok
+ALTER TABLE ORDERS ADD CONSTRAINT ORDER_CUSTOMER_FK FOREIGN KEY (O_CUSTKEY) REFERENCES CUSTOMER (C_CUSTKEY) NOT DEFERRABLE
+
+statement ok
+ALTER TABLE PARTSUPP ADD CONSTRAINT PARTSUPP_PART_FK FOREIGN KEY (PS_PARTKEY) REFERENCES PART (P_PARTKEY) NOT DEFERRABLE
+
+statement ok
+ALTER TABLE PARTSUPP ADD CONSTRAINT PARTSUPP_SUPPLIER_FK FOREIGN KEY (PS_SUPPKEY) REFERENCES SUPPLIER (S_SUPPKEY) NOT DEFERRABLE
+
+statement ok
+ALTER TABLE SUPPLIER ADD CONSTRAINT SUPPLIER_NATION_FK FOREIGN KEY (S_NATIONKEY) REFERENCES NATION (N_NATIONKEY) NOT DEFERRABLE
+
+statement ok
+ALTER TABLE CUSTOMER ADD CONSTRAINT CUSTOMER_NATION_FK FOREIGN KEY (C_NATIONKEY) REFERENCES NATION (N_NATIONKEY) NOT DEFERRABLE
+
+statement ok
+ALTER TABLE NATION ADD CONSTRAINT NATION_REGION_FK FOREIGN KEY (N_REGIONKEY) REFERENCES REGION (R_REGIONKEY) NOT DEFERRABLE
+
+statement ok
+ALTER TABLE LINEITEM ADD CONSTRAINT LINEITEM_ORDER_FK FOREIGN KEY (L_ORDERKEY) REFERENCES ORDERS (O_ORDERKEY) DEFERRABLE
+
+statement ok
+CREATE INDEX LINEITEM_PART_SUPP_FKIDX ON LINEITEM (L_PARTKEY,L_SUPPKEY)
+
+statement ok
+CREATE INDEX ORDER_CUSTOMER_FKIDX ON ORDERS (O_CUSTKEY)
+
+statement ok
+CREATE INDEX PARTSUPP_PART_FKIDX ON PARTSUPP (PS_PARTKEY)
+
+statement ok
+CREATE INDEX PARTSUPP_SUPPLIER_FKIDX ON PARTSUPP (PS_SUPPKEY)
+
+statement ok
+CREATE INDEX SUPPLIER_NATION_FKIDX ON SUPPLIER (S_NATIONKEY)
+
+statement ok
+CREATE INDEX CUSTOMER_NATION_FKIDX ON CUSTOMER (C_NATIONKEY)
+
+statement ok
+CREATE INDEX NATION_REGIONKEY_FKIDX ON NATION (N_REGIONKEY)
+
+statement ok
+CREATE INDEX IDX_LINEITEM_ORDERKEY_FKIDX ON LINEITEM (L_ORDERKEY)
+
+# GatherStatistics equivalent
+statement ok
+ANALYZE REGION
+
+statement ok
+ANALYZE NATION
+
+statement ok
+ANALYZE SUPPLIER
+
+statement ok
+ANALYZE PARTSUPP
+
+statement ok
+ANALYZE PART
+
+statement ok
+ANALYZE ORDERS
+
+statement ok
+ANALYZE LINEITEM
+
+statement ok
+ANALYZE CUSTOMER
+
+# check_tpch verification queries
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND tablename IN ('region', 'nation', 'supplier', 'partsupp', 'part', 'orders', 'lineitem', 'customer')
+----
+16
+
+query II
+SELECT * FROM (SELECT o_orderkey, o_totalprice - SUM(truncate(truncate(l_extendedprice * (1 - l_discount),2) * (1 + l_tax),2)) part_res FROM orders, lineitem WHERE o_orderkey=l_orderkey GROUP BY o_orderkey, o_totalprice) temp WHERE not part_res=0
+----
+
+# All 22 HammerDB TPROC-H Queries (Q1 - Q22)
+# Q1
+query TTRRRRRRRI
+select l_returnflag, l_linestatus, sum(l_quantity) as sum_qty, sum(l_extendedprice) as sum_base_price, sum(l_extendedprice * (1 - l_discount)) as sum_disc_price, sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) as sum_charge, avg(l_quantity) as avg_qty, avg(l_extendedprice) as avg_price, avg(l_discount) as avg_disc, count(*) as count_order from lineitem where l_shipdate <= date '1998-12-01' - interval '90 day' group by l_returnflag, l_linestatus order by l_returnflag, l_linestatus
+----
+A	F	20	2500	2380	2417.6	10	1250	0.03	2
+N	F	400	15000	14400	14875	100	3750	0.025	4
+R	F	10	1000	950	988	10	1000	0.05	1
+
+# Q2
+query RTTTITTT
+select s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment from part, supplier, partsupp, nation, region where p_partkey = ps_partkey and s_suppkey = ps_suppkey and p_size = 15 and p_type like '%STEEL' and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE' and ps_supplycost = ( select min(ps_supplycost) from partsupp, supplier, nation, region where p_partkey = ps_partkey and s_suppkey = ps_suppkey and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE') order by s_acctbal desc, n_name, s_name, p_partkey
+----
+500	Supplier#000000010       	GERMANY                  	100	Manufacturer#1           	addr10	16-100         	regular supplier
+
+# Q3
+query IRTI
+select l_orderkey, sum(l_extendedprice * (1 - l_discount)) as revenue, o_orderdate, o_shippriority from customer, orders, lineitem where c_mktsegment = 'BUILDING' and c_custkey = o_custkey and l_orderkey = o_orderkey and o_orderdate < date '1995-03-15' and l_shipdate > date '1995-03-15' group by l_orderkey, o_orderdate, o_shippriority order by revenue desc, o_orderdate
+----
+1001	950	1995-02-01T00:00:00.000000	0
+
+# Q4
+query TI
+select o_orderpriority, count(*) as order_count from orders where o_orderdate >= date '1995-01-01' and o_orderdate < date '1995-01-01' + interval '3 month' and exists ( select * from lineitem where l_orderkey = o_orderkey and l_commitdate < l_receiptdate) group by o_orderpriority order by o_orderpriority
+----
+1-URGENT       	1
+
+# Q5
+query TR
+select n_name, sum(l_extendedprice * (1 - l_discount)) as revenue from customer, orders, lineitem, supplier, nation, region where c_custkey = o_custkey and l_orderkey = o_orderkey and l_suppkey = s_suppkey and c_nationkey = s_nationkey and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE' and o_orderdate >= date '1995-01-01' and o_orderdate < date '1995-01-01' + interval '1 year' group by n_name order by revenue desc
+----
+GERMANY                  	9500
+
+# Q6
+query R
+select sum(l_extendedprice * l_discount) as revenue from lineitem where l_shipdate >= date '1996-01-01' and l_shipdate < date '1996-01-01' + interval '1 year' and l_discount between 0.06 - 0.01 and 0.06 + 0.01 and l_quantity < 24
+----
+120
+
+# Q7
+query TTIR
+select supp_nation, cust_nation, l_year, sum(volume) as revenue from ( select n1.n_name as supp_nation, n2.n_name as cust_nation, extract(year from l_shipdate) as l_year, l_extendedprice * (1 - l_discount) as volume from supplier, lineitem, orders, customer, nation n1, nation n2 where s_suppkey = l_suppkey and o_orderkey = l_orderkey and c_custkey = o_custkey and s_nationkey = n1.n_nationkey and c_nationkey = n2.n_nationkey and ( (n1.n_name = 'FRANCE' and n2.n_name = 'GERMANY') or (n1.n_name = 'GERMANY' and n2.n_name = 'FRANCE')) and l_shipdate between date '1995-01-01' and date '1996-12-31') shipping group by supp_nation, cust_nation, l_year order by supp_nation, cust_nation, l_year
+----
+FRANCE                   	GERMANY                  	1995	950
+FRANCE                   	GERMANY                  	1996	1880
+
+# Q8
+query IR
+select o_year, sum(case when nation = 'BRAZIL' then volume else 0 end) / sum(volume) as mkt_share from ( select extract(year from o_orderdate) as o_year, l_extendedprice * (1 - l_discount) as volume, n2.n_name as nation from part, supplier, lineitem, orders, customer, nation n1, nation n2, region where p_partkey = l_partkey and s_suppkey = l_suppkey and l_orderkey = o_orderkey and o_custkey = c_custkey and c_nationkey = n1.n_nationkey and n1.n_regionkey = r_regionkey and r_name = 'AMERICA' and s_nationkey = n2.n_nationkey and o_orderdate between date '1995-01-01' and date '1996-12-31' and p_type = 'STANDARD ANODIZED STEEL') all_nations group by o_year order by o_year
+----
+1995	0
+
+# Q9
+query TIR
+select nation, o_year, sum(amount) as sum_profit from ( select n_name as nation, extract(year from o_orderdate) as o_year, l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity as amount from part, supplier, lineitem, partsupp, orders, nation where s_suppkey = l_suppkey and ps_suppkey = l_suppkey and ps_partkey = l_partkey and p_partkey = l_partkey and o_orderkey = l_orderkey and s_nationkey = n_nationkey and p_name like '%green%') profit group by nation, o_year order by nation, o_year desc
+----
+BRAZIL                   	1996	50
+CANADA                   	1995	200
+FRANCE                   	1996	1280
+FRANCE                   	1995	350
+GERMANY                  	1997	1000
+GERMANY                  	1995	-8000
+
+# Q10
+query ITRTTTTT
+select c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) as revenue, c_acctbal, n_name, c_address, c_phone, c_comment from customer, orders, lineitem, nation where c_custkey = o_custkey and l_orderkey = o_orderkey and o_orderdate >= date '1995-01-01' and o_orderdate < date '1995-01-01' + interval '3 month' and l_returnflag = 'R' and c_nationkey = n_nationkey group by c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment order by revenue desc
+----
+1	Customer#000000001	950	500	GERMANY                  	c1	13-111-111-1111	c1
+
+# Q11
+query IR
+select ps_partkey, sum(ps_supplycost * ps_availqty) as value from partsupp, supplier, nation where ps_suppkey = s_suppkey and s_nationkey = n_nationkey and n_name = 'GERMANY' group by ps_partkey having sum(ps_supplycost * ps_availqty) > ( select sum(ps_supplycost * ps_availqty) * 0.0001 from partsupp, supplier, nation where ps_suppkey = s_suppkey and s_nationkey = n_nationkey and n_name = 'GERMANY') order by value desc
+----
+100	5000
+
+# Q12
+query TII
+select l_shipmode, sum(case when o_orderpriority = '1-URGENT' or o_orderpriority = '2-HIGH' then 1 else 0 end) as high_line_count, sum(case when o_orderpriority <> '1-URGENT' and o_orderpriority <> '2-HIGH' then 1 else 0 end) as low_line_count from orders, lineitem where o_orderkey = l_orderkey and l_shipmode in ('MAIL', 'SHIP') and l_commitdate < l_receiptdate and l_shipdate < l_commitdate and l_receiptdate >= date '1996-01-01' and l_receiptdate < date '1996-01-01' + interval '1 year' group by l_shipmode order by l_shipmode
+----
+MAIL      	1	0
+SHIP      	1	0
+
+# Q13
+query II
+select c_count, count(*) as custdist from ( select c_custkey, count(o_orderkey) as c_count from customer left outer join orders on c_custkey = o_custkey and o_comment not like '%special%requests%' group by c_custkey) c_orders group by c_count order by custdist desc, c_count desc
+----
+1	2
+2	1
+0	1
+
+# Q14
+query R
+select 100.00 * sum(case when p_type like 'PROMO%' then l_extendedprice * (1 - l_discount) else 0 end) / sum(l_extendedprice * (1 - l_discount)) as promo_revenue from lineitem, part where l_partkey = p_partkey and l_shipdate >= date '1996-03-01' and l_shipdate < date '1996-03-01' + interval '1 month'
+----
+100
+
+# Q15
+statement ok
+create or replace view revenue0 (supplier_no, total_revenue) as select l_suppkey, sum(l_extendedprice * (1 - l_discount)) from lineitem where l_shipdate >= to_date('1996-01-01', 'YYYY-MM-DD') and l_shipdate < (to_date('1996-01-01', 'YYYY-MM-DD') + interval '3 month') group by l_suppkey
+
+query ITTTTR
+select s_suppkey, s_name, s_address, s_phone, total_revenue from supplier, revenue0 where s_suppkey = supplier_no and total_revenue = ( select max(total_revenue) from revenue0) order by s_suppkey
+----
+20	Supplier#000000020       	addr20	15-200         	1880
+
+statement ok
+drop view revenue0
+
+# Q16
+query TTII
+select p_brand, p_type, p_size, count(distinct ps_suppkey) as supplier_cnt from partsupp, part where p_partkey = ps_partkey and p_brand <> 'Brand#45' and p_type not like 'SMALL PLATED%' and p_size in (4, 15, 25, 1, 2, 3, 5, 6) and ps_suppkey not in ( select s_suppkey from supplier where s_comment like '%Customer%Complaints%') group by p_brand, p_type, p_size order by supplier_cnt desc, p_brand, p_type, p_size
+----
+Brand#12  	STANDARD ANODIZED STEEL	15	3
+Brand#23  	PROMO BRUSHED BRASS	4	1
+
+# Q17
+query R
+select sum(l_extendedprice) / 7.0 as avg_yearly from lineitem, part where p_partkey = l_partkey and p_brand = 'Brand#23' and p_container = 'MED BAG' and l_quantity < ( select 0.2 * avg(l_quantity) from lineitem where l_partkey = p_partkey)
+----
+NULL
+
+# Q18
+query TIITRR
+select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity) from customer, orders, lineitem where o_orderkey in ( select l_orderkey from lineitem group by l_orderkey having sum(l_quantity) > 300) and c_custkey = o_custkey and o_orderkey = l_orderkey group by c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice order by o_totalprice desc, o_orderdate
+----
+Customer#000000001	1	1003	1995-06-15T00:00:00.000000	9975	350
+
+# Q19
+query R
+select sum(l_extendedprice* (1 - l_discount)) as revenue from lineitem, part where ( p_partkey = l_partkey and p_brand = 'Brand#12' and p_container in ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG') and l_quantity >= 1 and l_quantity <= 1 + 10 and p_size between 1 and 20 and l_shipmode in ('AIR', 'AIR REG') and l_shipinstruct = 'DELIVER IN PERSON') or ( p_partkey = l_partkey and p_brand = 'Brand#23' and p_container in ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK') and l_quantity >= 10 and l_quantity <= 10 + 10 and p_size between 1 and 10 and l_shipmode in ('AIR', 'AIR REG') and l_shipinstruct = 'DELIVER IN PERSON') or ( p_partkey = l_partkey and p_brand = 'Brand#45' and p_container in ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG') and l_quantity >= 20 and l_quantity <= 20 + 10 and p_size between 1 and 15 and l_shipmode in ('AIR', 'AIR REG') and l_shipinstruct = 'DELIVER IN PERSON')
+----
+950
+
+# Q20
+query TT
+select s_name, s_address from supplier, nation where s_suppkey in ( select ps_suppkey from partsupp where ps_partkey in ( select p_partkey from part where p_name like 'green%') and ps_availqty > ( select 0.5 * sum(l_quantity) from lineitem where l_partkey = ps_partkey and l_suppkey = ps_suppkey and l_shipdate >= date '1995-01-01' and l_shipdate < date '1995-01-01' + interval '1 year')) and s_nationkey = n_nationkey and n_name = 'CANADA' order by s_name
+----
+Supplier#000000040       	addr40
+
+# Q21
+query TI
+select s_name, count(*) as numwait from supplier, lineitem l1, orders, nation where s_suppkey = l1.l_suppkey and o_orderkey = l1.l_orderkey and o_orderstatus = 'F' and l1.l_receiptdate > l1.l_commitdate and exists ( select * from lineitem l2 where l2.l_orderkey = l1.l_orderkey and l2.l_suppkey <> l1.l_suppkey) and not exists ( select * from lineitem l3 where l3.l_orderkey = l1.l_orderkey and l3.l_suppkey <> l1.l_suppkey and l3.l_receiptdate > l3.l_commitdate) and s_nationkey = n_nationkey and n_name = 'SAUDI ARABIA' group by s_name order by numwait desc, s_name
+----
+Supplier#000000050       	1
+
+# Q22
+query TIR
+select cntrycode, count(*) as numcust, sum(c_acctbal) as totacctbal from ( select substr(c_phone, 1, 2) as cntrycode, c_acctbal from customer where substr(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') and c_acctbal > ( select avg(c_acctbal) from customer where c_acctbal > 0.00 and substr(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17')) and not exists ( select * from orders where o_custkey = c_custkey)) custsale group by cntrycode order by cntrycode
+----
+31	1	900
+
+# ============================================================================
+# HammerDB RF1 (LINEITEM before ORDERS with DEFERRABLE FK) & RF2 (DELETE)
+# ============================================================================
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS LINEITEM_ORDER_FK DEFERRED
+
+statement ok
+INSERT INTO LINEITEM (L_SHIPDATE, L_ORDERKEY, L_DISCOUNT, L_EXTENDEDPRICE, L_SUPPKEY, L_QUANTITY, L_RETURNFLAG, L_PARTKEY, L_LINESTATUS, L_TAX, L_COMMITDATE, L_RECEIPTDATE, L_SHIPMODE, L_LINENUMBER, L_SHIPINSTRUCT, L_COMMENT) VALUES (to_timestamp('1996-May-10', 'YYYY-Mon-DD'), 2001, 0.00, 100.00, 10, 1, 'N', 100, 'F', 0.00, to_timestamp('1996-May-15', 'YYYY-Mon-DD'), to_timestamp('1996-May-20', 'YYYY-Mon-DD'), 'AIR', 1, 'NONE', 'rf1')
+
+statement ok
+INSERT INTO ORDERS (O_ORDERDATE, O_ORDERKEY, O_CUSTKEY, O_ORDERPRIORITY, O_SHIPPRIORITY, O_CLERK, O_ORDERSTATUS, O_TOTALPRICE, O_COMMENT) VALUES (to_timestamp('1996-May-01', 'YYYY-Mon-DD'), 2001, 1, '1-URGENT', 0, 'Clerk#000000001', 'F', 100.00, 'rf1 order')
+
+statement ok
+COMMIT
+
+query I
+SELECT COUNT(*) FROM orders WHERE o_orderkey = 2001
+----
+1
+
+statement ok
+DELETE FROM LINEITEM WHERE L_ORDERKEY = 2001
+
+statement ok
+DELETE FROM ORDERS WHERE O_ORDERKEY = 2001
+
+query I
+SELECT COUNT(*) FROM orders WHERE o_orderkey = 2001
+----
+0
+
+# Cleanup database and return to default 'relational' database
+statement ok
+USE relational
+
+statement ok
+DROP DATABASE hdb_e2e_db

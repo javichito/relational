@@ -33,15 +33,13 @@ import { getTemporalType } from '../../execution-engine/ValueUtils.js';
 import * as TypeSystem from '../binder/TypeSystem.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
-const SINGLE_PK_ORDER_TYPES = new Set([
-    'SMALLINT', 'INTEGER', 'INT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR'
-]);
 const COMPOSITE_PK_ORDER_TYPES = new Set([
-    ...SINGLE_PK_ORDER_TYPES,
+    'SMALLINT', 'INTEGER', 'INT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR',
     'NUMERIC', 'DECIMAL', 'REAL', 'FLOAT4',
     'DOUBLE PRECISION', 'DOUBLE', 'FLOAT', 'FLOAT8',
     'BOOLEAN', 'BOOL', 'DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ'
 ]);
+const SINGLE_PK_ORDER_TYPES = COMPOSITE_PK_ORDER_TYPES;
 const RANGE_OPS = new Map([
     ['>', 'GT'], ['MORE_THAN', 'GT'],
     ['>=', 'GTE'], ['GREATER_THAN_OR_EQUAL', 'GTE'],

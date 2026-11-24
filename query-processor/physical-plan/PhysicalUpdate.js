@@ -485,7 +485,8 @@ export class PhysicalUpdate extends PhysicalNode {
                                 readTs: constraintReadTs,
                                 overlay: stagedOverlay,
                                 ssiManager: ctx.ssiManager,
-                                ssiTxId
+                                ssiTxId,
+                                tx
                             });
                         }
                     }
@@ -502,7 +503,8 @@ export class PhysicalUpdate extends PhysicalNode {
                         lockManager: ctx.lockManager,
                         lockTxId,
                         timeoutMs,
-                        readTs: constraintReadTs
+                        readTs: constraintReadTs,
+                        tx
                     });
 
                     tx.writeOverlay = stagedOverlay;

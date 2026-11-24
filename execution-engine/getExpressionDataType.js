@@ -187,8 +187,8 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         }
-        if (fnName === 'CURRENT_TIMESTAMP' || fnName === 'NOW') return 'TIMESTAMP';
-        if (fnName === 'CURRENT_DATE') return 'DATE';
+        if (fnName === 'CURRENT_TIMESTAMP' || fnName === 'NOW' || fnName === 'TO_TIMESTAMP') return 'TIMESTAMP';
+        if (fnName === 'CURRENT_DATE' || fnName === 'TO_DATE') return 'DATE';
         if (fnName === 'CURRENT_TIME') return 'TIME';
         if (fnName === 'EXTRACT' || fnName === 'DATE_PART') return 'DOUBLE PRECISION';
         if (fnName === 'DATE_TRUNC') {

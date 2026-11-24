@@ -187,6 +187,17 @@ const VIRTUAL_SCHEMA_DEFS = [
                 ]
             },
             {
+                name: 'pg_indexes',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_indexes'],
+                columns: [
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'tablename', dataType: 'TEXT', notNull: true },
+                    { name: 'indexname', dataType: 'TEXT', notNull: true },
+                    { name: 'tablespace', dataType: 'TEXT' },
+                    { name: 'indexdef', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
                 name: 'pg_index',
                 oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_index'],
                 columns: [
@@ -744,6 +755,50 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
             return;
         }
 
+        case 'pg_catalog.pg_indexes': {
+            let schemasIter = catalog.schemas.values();
+            if (hints.schemaname !== undefined) {
+                const s = catalog.getSchema(hints.schemaname);
+                schemasIter = s ? [s] : [];
+            }
+
+            for (const s of schemasIter) {
+                if (s.isVirtual) continue;
+                const tablesIter = hints.tablename !== undefined
+                    ? (s.tables.has(hints.tablename) ? [s.tables.get(hints.tablename)] : [])
+                    : s.tables.values();
+
+                for (const t of tablesIter) {
+                    if (t.isVirtual) continue;
+                    const pkCols = _getTablePkColumns(t);
+                    const pkName = _getPkIndexName(t);
+                    if (pkCols.length > 0 && !t.indexes.has(pkName)) {
+                        if (hints.indexname === undefined || pkName === hints.indexname) {
+                            yield [
+                                s.name,
+                                t.name,
+                                pkName,
+                                null,
+                                `CREATE UNIQUE INDEX ${pkName} ON ${s.name}.${t.name} USING btree (${pkCols.join(', ')})`
+                            ];
+                        }
+                    }
+                    for (const idx of t.indexes.values()) {
+                        if (hints.indexname !== undefined && idx.name !== hints.indexname) continue;
+                        const uniqueSql = idx.unique ? 'UNIQUE ' : '';
+                        yield [
+                            s.name,
+                            t.name,
+                            idx.name,
+                            null,
+                            `CREATE ${uniqueSql}INDEX ${idx.name} ON ${s.name}.${t.name} USING btree (${idx.columns.join(', ')})`
+                        ];
+                    }
+                }
+            }
+            return;
+        }
+
         case 'pg_catalog.pg_index': {
             if (hints.indexrelid !== undefined) {
                 const pkTableOid = getTableOidFromSyntheticPkIndexOid(hints.indexrelid);
@@ -889,22 +944,79 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                 const oid = DATABASE_OID_BASE + i;
                 if (hints.oid !== undefined && oid !== hints.oid) continue;
                 if (hints.datname !== undefined && datname !== hints.datname) continue;
-                yield [oid, datname, POSTGRES_ROLE_OID, 6, 'C', 'C', false, true, -1];
+                const dbMeta = typeof catalog.getDatabaseMeta === 'function'
+                    ? catalog.getDatabaseMeta(datname)
+                    : { owner: 'postgres', tablespace: 'pg_default' };
+                const ownerRole = typeof catalog.getRole === 'function'
+                    ? catalog.getRole(dbMeta.owner)
+                    : null;
+                const datdba = ownerRole?.oid ?? POSTGRES_ROLE_OID;
+                yield [oid, datname, datdba, 6, 'C', 'C', false, true, -1];
             }
             return;
         }
 
         case 'pg_catalog.pg_roles': {
-            if (hints.oid !== undefined && hints.oid !== POSTGRES_ROLE_OID) return;
-            if (hints.rolname !== undefined && hints.rolname !== 'postgres') return;
-            yield [POSTGRES_ROLE_OID, 'postgres', true, true, true, true, true, true, -1, true];
+            const rolesList = typeof catalog.listRoles === 'function'
+                ? catalog.listRoles()
+                : [{
+                    oid: POSTGRES_ROLE_OID,
+                    name: 'postgres',
+                    isSuperuser: true,
+                    canInherit: true,
+                    canCreateRole: true,
+                    canCreateDb: true,
+                    canLogin: true,
+                    canReplication: true,
+                    connLimit: -1,
+                    bypassRls: true
+                }];
+            for (const r of rolesList) {
+                if (hints.oid !== undefined && r.oid !== hints.oid) continue;
+                if (hints.rolname !== undefined && r.name !== hints.rolname) continue;
+                yield [
+                    r.oid,
+                    r.name,
+                    Boolean(r.isSuperuser),
+                    r.canInherit !== undefined ? Boolean(r.canInherit) : true,
+                    Boolean(r.canCreateRole),
+                    Boolean(r.canCreateDb),
+                    r.canLogin !== undefined ? Boolean(r.canLogin) : true,
+                    Boolean(r.canReplication),
+                    r.connLimit ?? -1,
+                    Boolean(r.bypassRls)
+                ];
+            }
             return;
         }
 
         case 'pg_catalog.pg_user': {
-            if (hints.usename !== undefined && hints.usename !== 'postgres') return;
-            if (hints.usesysid !== undefined && hints.usesysid !== POSTGRES_ROLE_OID) return;
-            yield ['postgres', POSTGRES_ROLE_OID, true, true, true, true, '********', null];
+            const rolesList = typeof catalog.listRoles === 'function'
+                ? catalog.listRoles()
+                : [{
+                    oid: POSTGRES_ROLE_OID,
+                    name: 'postgres',
+                    isSuperuser: true,
+                    canCreateDb: true,
+                    canLogin: true,
+                    canReplication: true,
+                    bypassRls: true
+                }];
+            for (const r of rolesList) {
+                if (r.canLogin === false) continue;
+                if (hints.usename !== undefined && r.name !== hints.usename) continue;
+                if (hints.usesysid !== undefined && r.oid !== hints.usesysid) continue;
+                yield [
+                    r.name,
+                    r.oid,
+                    Boolean(r.canCreateDb),
+                    Boolean(r.isSuperuser),
+                    Boolean(r.canReplication),
+                    Boolean(r.bypassRls),
+                    '********',
+                    null
+                ];
+            }
             return;
         }
 
@@ -1345,8 +1457,8 @@ function _buildTableConstraintRows(catalog, schema, table) {
             fk.name,
             schema.oid,
             'f',
-            false,
-            false,
+            Boolean(fk.deferrable),
+            Boolean(fk.initiallyDeferred),
             true,
             table.oid,
             refPkIndexOid,

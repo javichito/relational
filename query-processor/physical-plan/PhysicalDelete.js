@@ -223,7 +223,8 @@ export class PhysicalDelete extends PhysicalNode {
                         lockManager: ctx.lockManager,
                         lockTxId,
                         timeoutMs,
-                        readTs: constraintReadTs
+                        readTs: constraintReadTs,
+                        tx
                     });
 
                     tx.writeOverlay = stagedOverlay;

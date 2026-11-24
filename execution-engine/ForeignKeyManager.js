@@ -256,7 +256,9 @@ export function validateAndResolveForeignKeys({
             refTable: fk.refTable,
             refColumns,
             onDelete: fk.onDelete ?? 'NO ACTION',
-            onUpdate: fk.onUpdate ?? 'NO ACTION'
+            onUpdate: fk.onUpdate ?? 'NO ACTION',
+            ...(fk.deferrable ? { deferrable: true } : {}),
+            ...(fk.initiallyDeferred ? { initiallyDeferred: true } : {})
         });
     }
 
@@ -273,6 +275,28 @@ export function validateAndResolveForeignKeys({
  * index lookups or versioned range scans only for non-PK columns.
  */
 export class ForeignKeyManager {
+    /**
+     * Determine whether foreign key `fk` is currently deferred within transaction `tx`.
+     * Only constraints declared `DEFERRABLE` can be deferred; non-deferrable constraints
+     * always evaluate immediately.
+     * @param {Object} fk - Foreign key descriptor
+     * @param {Object|null|undefined} tx - Active transaction state
+     * @returns {boolean}
+     */
+    static isConstraintDeferred(fk, tx) {
+        if (!tx || !fk || !fk.deferrable) {
+            return false;
+        }
+        const key = String(fk.name || '').toLowerCase();
+        if (tx.deferredConstraints && tx.deferredConstraints.has(key)) {
+            return Boolean(tx.deferredConstraints.get(key));
+        }
+        if (tx.deferredAll !== null && tx.deferredAll !== undefined) {
+            return Boolean(tx.deferredAll);
+        }
+        return Boolean(fk.initiallyDeferred);
+    }
+
     /**
      * Find all foreign keys across all live tables in the catalog that reference `(parentSchema, parentTable)`.
      * @param {import('../catalog/Catalog.js').Catalog} catalog
@@ -335,13 +359,22 @@ export class ForeignKeyManager {
         readTs = Infinity,
         overlay = null,
         ssiManager = null,
-        ssiTxId = null
+        ssiTxId = null,
+        tx = null,
+        constraintFilter = null
     }) {
         if (!Array.isArray(childTable.foreignKeys) || childTable.foreignKeys.length === 0) {
             return;
         }
 
         for (const fk of childTable.foreignKeys) {
+            if (constraintFilter) {
+                if (!constraintFilter.has(String(fk.name || '').toLowerCase())) {
+                    continue;
+                }
+            } else if (this.isConstraintDeferred(fk, tx)) {
+                continue;
+            }
             const childColIndices = fk.columns.map(colName =>
                 childTable.columns.findIndex(c => c.name === colName)
             );
@@ -785,7 +818,8 @@ export class ForeignKeyManager {
         lockManager = null,
         lockTxId = null,
         timeoutMs = 0,
-        readTs = Infinity
+        readTs = Infinity,
+        tx = null
     }) {
         const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
         if (referencing.length === 0 || deletedParentRows.length === 0) {
@@ -793,6 +827,11 @@ export class ForeignKeyManager {
         }
 
         for (const { childSchema, childTable, fk } of referencing) {
+            const action = (fk.onDelete || 'NO ACTION').toUpperCase();
+            // Only NO ACTION is deferrable per PostgreSQL semantics; RESTRICT always checks immediately
+            if (action === 'NO ACTION' && this.isConstraintDeferred(fk, tx)) {
+                continue;
+            }
             const parentColIndices = fk.refColumns.map(colName =>
                 parentTable.columns.findIndex(c => c.name === colName)
             );
@@ -880,7 +919,8 @@ export class ForeignKeyManager {
                         lockManager,
                         lockTxId,
                         timeoutMs,
-                        readTs
+                        readTs,
+                        tx
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
                     const newChildValues = fk.columns.map(colName => {
@@ -904,7 +944,8 @@ export class ForeignKeyManager {
                         lockManager,
                         lockTxId,
                         timeoutMs,
-                        readTs
+                        readTs,
+                        tx
                     });
                 }
             }
@@ -939,7 +980,8 @@ export class ForeignKeyManager {
         lockManager = null,
         lockTxId = null,
         timeoutMs = 0,
-        readTs = Infinity
+        readTs = Infinity,
+        tx = null
     }) {
         const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
         if (referencing.length === 0 || updatedParentRows.length === 0) {
@@ -947,6 +989,10 @@ export class ForeignKeyManager {
         }
 
         for (const { childSchema, childTable, fk } of referencing) {
+            const action = (fk.onUpdate || 'NO ACTION').toUpperCase();
+            if (action === 'NO ACTION' && this.isConstraintDeferred(fk, tx)) {
+                continue;
+            }
             const parentColIndices = fk.refColumns.map(colName =>
                 parentTable.columns.findIndex(c => c.name === colName)
             );
@@ -1015,7 +1061,8 @@ export class ForeignKeyManager {
                         lockManager,
                         lockTxId,
                         timeoutMs,
-                        readTs
+                        readTs,
+                        tx
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
                     const nullValues = fk.columns.map(colName => {
@@ -1039,7 +1086,8 @@ export class ForeignKeyManager {
                         lockManager,
                         lockTxId,
                         timeoutMs,
-                        readTs
+                        readTs,
+                        tx
                     });
                 }
             }
@@ -1065,7 +1113,8 @@ export class ForeignKeyManager {
         lockManager,
         lockTxId,
         timeoutMs,
-        readTs
+        readTs,
+        tx = null
     }) {
         const childColIndices = fk.columns.map(colName =>
             childTable.columns.findIndex(c => c.name === colName)
@@ -1190,7 +1239,8 @@ export class ForeignKeyManager {
                 lsm,
                 indexManager,
                 readTs,
-                overlay: stagedOverlay
+                overlay: stagedOverlay,
+                tx
             });
 
             cascadedUpdates.push({
@@ -1247,32 +1297,56 @@ export class ForeignKeyManager {
             lockManager,
             lockTxId,
             timeoutMs,
-            readTs
+            readTs,
+            tx
         });
     }
 
     /**
-     * Re-validates all foreign key constraints affected by `overlay` against the latest
-     * committed state (`readTs = Infinity`) under `commitMutex` at `COMMIT` time,
-     * preventing concurrent transactions from breaking referential integrity under MVCC.
+     * Re-validates foreign key constraints affected by `overlay` against storage at `readTs`
+     * plus `overlay`. Used both at `COMMIT` time (with `validateAll: true`, `readTs: Infinity`
+     * under `commitMutex`) and mid-transaction when `SET CONSTRAINTS ... IMMEDIATE` runs.
      *
      * @param {Object} params
      * @param {Map<string, Object>} params.overlay
      * @param {import('../catalog/Catalog.js').Catalog} params.catalog
      * @param {import('../storage/lsm/LSMTree.js').LSMTree} params.lsm
      * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
+     * @param {Object|null} [params.tx=null]
+     * @param {Set<string>|null} [params.constraintFilter=null] - Optional lowercase FK names to validate
+     * @param {boolean} [params.validateAll=true] - When true, validates even currently deferred FKs
+     * @param {number} [params.readTs=Infinity]
      */
-    static async validateCommitOverlay({ overlay, catalog, lsm, indexManager }) {
+    static async validateCommitOverlay({
+        overlay,
+        catalog,
+        lsm,
+        indexManager,
+        tx = null,
+        constraintFilter = null,
+        validateAll = true,
+        readTs = Infinity
+    }) {
         if (!overlay || overlay.size === 0) {
             return;
         }
+
+        const shouldCheckFk = (fk) => {
+            if (constraintFilter) {
+                return constraintFilter.has(String(fk.name || '').toLowerCase());
+            }
+            if (validateAll) {
+                return true;
+            }
+            return !this.isConstraintDeferred(fk, tx);
+        };
 
         for (const entry of overlay.values()) {
             const table = catalog.resolveTable(entry.schemaName, entry.tableName);
             if (!table) continue;
 
             if (entry.type === 'put') {
-                // 1. Validate child row's foreign keys against latest committed state + overlay
+                // 1. Validate child row's foreign keys against storage + overlay
                 if (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0) {
                     // eslint-disable-next-line no-await-in-loop
                     await this.validateChildRow({
@@ -1282,15 +1356,20 @@ export class ForeignKeyManager {
                         catalog,
                         lsm,
                         indexManager,
-                        readTs: Infinity,
-                        overlay
+                        readTs,
+                        overlay,
+                        tx: validateAll ? null : tx,
+                        constraintFilter
                     });
                 }
 
-                // 2. If this put modified a referenced parent key in-place, verify no committed child row still points to old key
+                // 2. If this put modified a referenced parent key in-place, verify no child row still points to old key
                 if (!entry.isNew && entry.baseRow) {
                     const referencing = this.findReferencingForeignKeys(catalog, entry.schemaName, entry.tableName);
                     for (const { childSchema, childTable, fk } of referencing) {
+                        if (!shouldCheckFk(fk)) {
+                            continue;
+                        }
                         const parentColIndices = fk.refColumns.map(colName =>
                             table.columns.findIndex(c => c.name === colName)
                         );
@@ -1308,7 +1387,7 @@ export class ForeignKeyManager {
                             targetValues: oldValues,
                             lsm,
                             indexManager,
-                            readTs: Infinity,
+                            readTs,
                             overlay
                         });
                         if (oldStillExists) {
@@ -1322,7 +1401,7 @@ export class ForeignKeyManager {
                             parentKeyValues: oldValues,
                             lsm,
                             indexManager,
-                            readTs: Infinity,
+                            readTs,
                             overlay
                         });
                         if (referencingChildren.length > 0) {
@@ -1334,9 +1413,12 @@ export class ForeignKeyManager {
                     }
                 }
             } else if (entry.type === 'del' && entry.baseRow) {
-                // 3. Verify no live child row (including concurrently inserted ones) still references a deleted parent row
+                // 3. Verify no live child row still references a deleted parent row
                 const referencing = this.findReferencingForeignKeys(catalog, entry.schemaName, entry.tableName);
                 for (const { childSchema, childTable, fk } of referencing) {
+                    if (!shouldCheckFk(fk)) {
+                        continue;
+                    }
                     const parentColIndices = fk.refColumns.map(colName =>
                         table.columns.findIndex(c => c.name === colName)
                     );
@@ -1352,7 +1434,7 @@ export class ForeignKeyManager {
                         targetValues: oldValues,
                         lsm,
                         indexManager,
-                        readTs: Infinity,
+                        readTs,
                         overlay
                     });
                     if (oldStillExists) {
@@ -1366,10 +1448,10 @@ export class ForeignKeyManager {
                         parentKeyValues: oldValues,
                         lsm,
                         indexManager,
-                        readTs: Infinity,
+                        readTs,
                         overlay
                     });
-                    if ( referencingChildren.length > 0) {
+                    if (referencingChildren.length > 0) {
                         throw new ValidationError(
                             `update or delete on table "${table.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
                             '23503'

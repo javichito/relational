@@ -370,6 +370,292 @@ export const parseTimestampTZ = (str) => {
     return new TimestampTZValue(date.toISOString());
 };
 
+const FULL_MONTH_NAMES = [
+    'january', 'february', 'march', 'april', 'may', 'june',
+    'july', 'august', 'september', 'october', 'november', 'december'
+];
+const SHORT_MONTH_NAMES = [
+    'jan', 'feb', 'mar', 'apr', 'may', 'jun',
+    'jul', 'aug', 'sep', 'oct', 'nov', 'dec'
+];
+
+const FORMAT_TOKENS = [
+    'YYYY', 'MONTH', 'HH24', 'HH12', 'A.M.', 'P.M.',
+    'YYY', 'MON', 'YY', 'MM', 'DD', 'HH', 'MI', 'SS',
+    'MS', 'US', 'AM', 'PM', 'TZ', 'OF', 'FX'
+];
+
+/**
+ * Parses a date/time string using a PostgreSQL `to_date`/`to_timestamp` format template.
+ * @param {string} str - Input date/time string
+ * @param {string} fmt - Format template (e.g. `'YYYY-Mon-DD'`, `'YYYY-MM-DD HH24:MI:SS'`)
+ * @returns {{ year: number, month: number, day: number, hour: number, minute: number, second: number, micros: number, tzOffset: string|null }}
+ */
+export function parseFormattedDateTime(str, fmt) {
+    if (typeof str !== 'string' || typeof fmt !== 'string') {
+        throw valueError('to_date/to_timestamp arguments must be strings', '22007');
+    }
+
+    let year = null;
+    let month = null;
+    let day = null;
+    let hour = 0;
+    let minute = 0;
+    let second = 0;
+    let micros = 0;
+    let meridiem = null;
+    let is12Hour = false;
+    let tzOffset = null;
+    let strictFx = false;
+
+    let si = 0;
+    let fi = 0;
+
+    const matchDigits = (maxLen) => {
+        if (!strictFx) {
+            while (si < str.length && /\s/.test(str[si])) si++;
+        }
+        const slice = str.slice(si);
+        const m = new RegExp(`^(\\d{1,${maxLen}})`).exec(slice);
+        if (!m) {
+            throw valueError(`invalid value "${slice.slice(0, 12)}" for format "${fmt}"`, '22007');
+        }
+        si += m[1].length;
+        return parseInt(m[1], 10);
+    };
+
+    while (fi < fmt.length) {
+        if (fmt[fi] === '"') {
+            fi++;
+            const closeIdx = fmt.indexOf('"', fi);
+            if (closeIdx === -1) {
+                throw valueError(`unterminated quoted literal in format "${fmt}"`, '22007');
+            }
+            const lit = fmt.slice(fi, closeIdx);
+            if (!str.startsWith(lit, si)) {
+                throw valueError(`input "${str}" does not match quoted text "${lit}" in format "${fmt}"`, '22007');
+            }
+            si += lit.length;
+            fi = closeIdx + 1;
+            continue;
+        }
+
+        const upperRest = fmt.slice(fi).toUpperCase();
+        const tok = FORMAT_TOKENS.find(t => upperRest.startsWith(t));
+
+        if (tok === 'FX' && fi === 0) {
+            strictFx = true;
+            fi += 2;
+            continue;
+        }
+
+        if (tok) {
+            fi += tok.length;
+            switch (tok) {
+                case 'YYYY':
+                    year = matchDigits(4);
+                    break;
+                case 'YYY':
+                    year = 2000 + matchDigits(3);
+                    break;
+                case 'YY': {
+                    const yy = matchDigits(2);
+                    year = yy <= 69 ? 2000 + yy : 1900 + yy;
+                    break;
+                }
+                case 'MONTH': {
+                    if (!strictFx) while (si < str.length && /\s/.test(str[si])) si++;
+                    const lowerSlice = str.slice(si).toLowerCase();
+                    const idx = FULL_MONTH_NAMES.findIndex(name => lowerSlice.startsWith(name));
+                    if (idx === -1) {
+                        throw valueError(`invalid month name in "${str}" for format "${fmt}"`, '22007');
+                    }
+                    month = idx + 1;
+                    si += FULL_MONTH_NAMES[idx].length;
+                    break;
+                }
+                case 'MON': {
+                    if (!strictFx) while (si < str.length && /\s/.test(str[si])) si++;
+                    const lowerSlice = str.slice(si).toLowerCase();
+                    const idx = SHORT_MONTH_NAMES.findIndex(name => lowerSlice.startsWith(name));
+                    if (idx === -1) {
+                        throw valueError(`invalid abbreviated month name in "${str}" for format "${fmt}"`, '22007');
+                    }
+                    month = idx + 1;
+                    si += SHORT_MONTH_NAMES[idx].length;
+                    break;
+                }
+                case 'MM':
+                    month = matchDigits(2);
+                    break;
+                case 'DD':
+                    day = matchDigits(2);
+                    break;
+                case 'HH24':
+                    hour = matchDigits(2);
+                    is12Hour = false;
+                    break;
+                case 'HH12':
+                case 'HH':
+                    hour = matchDigits(2);
+                    is12Hour = true;
+                    break;
+                case 'AM':
+                case 'PM':
+                case 'A.M.':
+                case 'P.M.': {
+                    if (!strictFx) while (si < str.length && /\s/.test(str[si])) si++;
+                    const m = /^(a\.?m\.?|p\.?m\.?)/i.exec(str.slice(si));
+                    if (!m) {
+                        throw valueError(`invalid AM/PM indicator in "${str}" for format "${fmt}"`, '22007');
+                    }
+                    meridiem = m[1][0].toUpperCase() === 'P' ? 'PM' : 'AM';
+                    si += m[1].length;
+                    break;
+                }
+                case 'MI':
+                    minute = matchDigits(2);
+                    break;
+                case 'SS':
+                    second = matchDigits(2);
+                    break;
+                case 'US': {
+                    if (!strictFx) while (si < str.length && /\s/.test(str[si])) si++;
+                    const m = /^(\d{1,6})/.exec(str.slice(si));
+                    if (!m) {
+                        throw valueError(`invalid microseconds in "${str}" for format "${fmt}"`, '22007');
+                    }
+                    micros = parseInt(m[1].padEnd(6, '0'), 10);
+                    si += m[1].length;
+                    break;
+                }
+                case 'MS': {
+                    if (!strictFx) while (si < str.length && /\s/.test(str[si])) si++;
+                    const m = /^(\d{1,3})/.exec(str.slice(si));
+                    if (!m) {
+                        throw valueError(`invalid milliseconds in "${str}" for format "${fmt}"`, '22007');
+                    }
+                    micros = parseInt(m[1].padEnd(3, '0'), 10) * 1000;
+                    si += m[1].length;
+                    break;
+                }
+                case 'TZ':
+                case 'OF': {
+                    if (!strictFx) while (si < str.length && /\s/.test(str[si])) si++;
+                    const tzMatch = /^(Z|UTC|GMT|[+-]\d{2}(?::?\d{2})?)/i.exec(str.slice(si));
+                    if (!tzMatch) {
+                        throw valueError(`invalid timezone in "${str}" for format "${fmt}"`, '22007');
+                    }
+                    const rawZone = tzMatch[1].toUpperCase();
+                    if (rawZone === 'UTC' || rawZone === 'GMT' || rawZone === 'Z') {
+                        tzOffset = 'Z';
+                    } else if (/^[+-]\d{4}$/.test(rawZone)) {
+                        tzOffset = `${rawZone.slice(0, 3)}:${rawZone.slice(3)}`;
+                    } else {
+                        tzOffset = rawZone;
+                    }
+                    si += tzMatch[1].length;
+                    break;
+                }
+                default:
+                    break;
+            }
+            continue;
+        }
+
+        const ch = fmt[fi];
+        fi++;
+        if (strictFx) {
+            if (str[si] !== ch) {
+                throw valueError(`input "${str}" does not match format "${fmt}"`, '22007');
+            }
+            si++;
+        } else if (/\s/.test(ch)) {
+            while (si < str.length && /\s/.test(str[si])) si++;
+        } else if (si < str.length && str[si] === ch) {
+            si++;
+        } else if (!/[A-Za-z0-9]/.test(ch)) {
+            while (si < str.length && (/\s/.test(str[si]) || !/[A-Za-z0-9]/.test(str[si]))) {
+                const consumed = str[si];
+                si++;
+                if (consumed === ch) break;
+            }
+        }
+    }
+
+    const finalYear = year ?? 1;
+    const finalMonth = month ?? 1;
+    const finalDay = day ?? 1;
+
+    if (is12Hour || meridiem !== null) {
+        if (hour < 1 || hour > 12) {
+            throw valueError(`hour "${hour}" is invalid for 12-hour clock in "${str}"`, '22008');
+        }
+        if (meridiem === 'AM') {
+            hour = hour === 12 ? 0 : hour;
+        } else if (meridiem === 'PM') {
+            hour = hour === 12 ? 12 : hour + 12;
+        }
+    }
+
+    validateDateTimeComponents(finalYear, finalMonth, finalDay, hour, minute, second, 'TIMESTAMP', str);
+
+    return {
+        year: finalYear,
+        month: finalMonth,
+        day: finalDay,
+        hour,
+        minute,
+        second,
+        micros,
+        tzOffset
+    };
+}
+
+/**
+ * Converts a formatted date string into a `DateValue` using PostgreSQL `to_date(text, text)` rules.
+ * @param {string} str - Input date string
+ * @param {string} fmt - Format template
+ * @returns {DateValue}
+ */
+export function toDateFromFormat(str, fmt) {
+    const parts = parseFormattedDateTime(str, fmt);
+    const yyyy = String(parts.year).padStart(4, '0');
+    const mo = String(parts.month).padStart(2, '0');
+    const dd = String(parts.day).padStart(2, '0');
+    return new DateValue(`${yyyy}-${mo}-${dd}`);
+}
+
+/**
+ * Converts a formatted timestamp string into a `TimestampValue` (or `TimestampTZValue`
+ * if a timezone token was parsed) using PostgreSQL `to_timestamp(text, text)` rules.
+ * @param {string} str - Input timestamp string
+ * @param {string} fmt - Format template
+ * @returns {TimestampValue|TimestampTZValue}
+ */
+export function toTimestampFromFormat(str, fmt) {
+    const parts = parseFormattedDateTime(str, fmt);
+    const yyyy = String(parts.year).padStart(4, '0');
+    const mo = String(parts.month).padStart(2, '0');
+    const dd = String(parts.day).padStart(2, '0');
+    const hh = String(parts.hour).padStart(2, '0');
+    const mi = String(parts.minute).padStart(2, '0');
+    const ss = String(parts.second).padStart(2, '0');
+    const microsStr = String(parts.micros).padStart(6, '0');
+
+    if (parts.tzOffset) {
+        const normTz = parseTimezoneOffset(parts.tzOffset, 'TIMESTAMPTZ', str);
+        const msStr = microsStr.slice(0, 3);
+        const d = new Date(`${yyyy}-${mo}-${dd}T${hh}:${mi}:${ss}.${msStr}${normTz}`);
+        if (isNaN(d.getTime())) {
+            throw valueError(`Invalid TIMESTAMPTZ value: '${str}'`, '22007');
+        }
+        return new TimestampTZValue(d.toISOString());
+    }
+
+    return new TimestampValue(`${yyyy}-${mo}-${dd}T${hh}:${mi}:${ss}.${microsStr}`);
+}
+
 /**
  * Returns the current UTC date as a `DateValue` (`YYYY-MM-DD`).
  * @param {Date} [now=new Date()] - Reference clock instant
@@ -1309,17 +1595,7 @@ const PK_DECIMAL_EXP_MAX = 999999;
  * @throws {Error} - If PK exceeds length limit
  */
 export function encodePrimaryKey(value, dataType) {
-    switch (dataType) {
-        case 'SMALLINT':
-            return encodeSmallIntPK(value);
-        case 'INTEGER':
-        case 'INT':
-            return encodeIntPK(value);
-        case 'BIGINT':
-            return encodeBigIntPK(value);
-        default:
-            return encodeStringPK(value);
-    }
+    return encodeCompositePKComponent(value, dataType);
 }
 
 /**

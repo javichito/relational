@@ -116,6 +116,8 @@ export class TransactionManager {
             hasExecutedStatement: false,
             preTxGucs: null,
             localGucs: new Map(),
+            deferredConstraints: new Map(),
+            deferredAll: null,
             savepoints: [],
             failed: false,
             committed: false,

@@ -243,7 +243,8 @@ export class Binder {
             }
             const rawType = item.boundExpression?.dataType || item.dataType || 'TEXT';
             const dataType = (rawType === 'UNKNOWN' || rawType === 'NULL' || rawType === 'ANY') ? 'TEXT' : rawType;
-            return new ColumnDescriptor({ name, dataType });
+            const maxLength = item.boundExpression?.maxLength ?? item.maxLength ?? null;
+            return new ColumnDescriptor({ name, dataType, ...(maxLength != null ? { maxLength } : {}) });
         });
     }
 
@@ -319,6 +320,7 @@ export class Binder {
                 }
                 return ast;
             case 'DROP_TABLE_EXPRESSION':
+            case 'ALTER_TABLE_STATEMENT':
             case 'CREATE_INDEX_STATEMENT':
             case 'ANALYZE_STATEMENT': {
                 const targetSchema = ast.schemaName || null;
@@ -373,7 +375,8 @@ export class Binder {
                             column: c.column,
                             table: c.table,
                             schema: c.schema,
-                            dataType: c.dataType
+                            dataType: c.dataType,
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
                         },
                         alias: null
                     });
@@ -389,7 +392,8 @@ export class Binder {
                             column: c.column,
                             table: c.table,
                             schema: c.schema,
-                            dataType: c.dataType
+                            dataType: c.dataType,
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
                         },
                         alias: null
                     });
@@ -498,7 +502,8 @@ export class Binder {
                             column: c.column,
                             table: c.table,
                             schema: c.schema,
-                            dataType: c.dataType
+                            dataType: c.dataType,
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
                         },
                         alias: null
                     });
@@ -514,7 +519,8 @@ export class Binder {
                             column: c.column,
                             table: c.table,
                             schema: c.schema,
-                            dataType: c.dataType
+                            dataType: c.dataType,
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
                         },
                         alias: null
                     });
