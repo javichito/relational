@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { open, mkdir, rm } from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../utils/Mutex.js';
@@ -16,6 +15,7 @@ import { migrateTablePrimaryKey } from './AlterTableManager.js';
 import ValidationError from './errors/ValidationError.js';
 import { DataDirLock } from '../utils/DataDirLock.js';
 import { parseWalCheckpointBytes, parseWalCheckpointIntervalMs } from '../utils/config.js';
+import { hashPasswordScramSha256 } from '../networking/pgwire/Authenticator.js';
 
 export const DEFAULT_DATABASE = 'relational';
 
@@ -23,17 +23,20 @@ const MAX_DATABASE_NAME_LENGTH = 63;
 const VALID_DATABASE_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 /**
- * Compute PostgreSQL-style MD5 password verifier so credentials are not stored in plaintext.
+ * Computes a salted SCRAM-SHA-256 password verifier so role credentials are never stored in plaintext.
  * @param {string|null|undefined} password - Cleartext password
- * @param {string} roleName - Role identifier
+ * @param {string} _roleName - Role identifier
  * @returns {string|null}
  */
-function hashRolePassword(password, roleName) {
+function hashRolePassword(password, _roleName) {
     if (password === null || password === undefined) {
         return null;
     }
-    const digest = crypto.createHash('md5').update(`${password}${roleName}`, 'utf8').digest('hex');
-    return `md5${digest}`;
+    // Preserve pre-hashed verifiers if passed directly
+    if (typeof password === 'string' && password.startsWith('SCRAM-SHA-256$')) {
+        return password;
+    }
+    return hashPasswordScramSha256(password);
 }
 
 /**

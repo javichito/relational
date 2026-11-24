@@ -18,7 +18,7 @@ export class PgWireServer {
      * @param {number|string} [port=5432] - Listening TCP port
      * @param {string} [host='127.0.0.1'] - Bind address
      * @param {number|string} [socketTimeoutMs=0] - Idle socket timeout in ms (0 disables idle disconnects)
-     * @param {{ user?: string, password?: string }} [authConfig={}] - Optional MD5 auth credentials; omit for trust mode
+     * @param {{ user?: string, password?: string, method?: 'trust'|'md5'|'scram-sha-256'|'auto' }} [authConfig={}] - Auth configuration
      * @param {object|null} [tlsConfig=null] - Optional TLS configuration from parseTlsConfig()
      */
     constructor(port = 5432, host = '127.0.0.1', socketTimeoutMs = 0, authConfig = {}, tlsConfig = null) {
@@ -27,9 +27,10 @@ export class PgWireServer {
         this.socketTimeoutMs = parseSocketTimeoutMs(socketTimeoutMs, 0);
         this.server = null;
 
-        this.authenticator = (authConfig.user && authConfig.password)
-            ? new Authenticator(authConfig.user, authConfig.password)
-            : null;
+        const authMethod = authConfig.method || ((authConfig.user && authConfig.password) ? 'md5' : 'auto');
+        this.authenticator = authMethod === 'trust'
+            ? null
+            : new Authenticator(authConfig.user || null, authConfig.password || null, { method: authMethod });
 
         if (tlsConfig) {
             const minVersion = tlsConfig.minVersion || 'TLSv1.2';
@@ -88,7 +89,7 @@ export class PgWireServer {
             });
         });
 
-        const mode = this.authenticator ? 'MD5' : 'trust';
+        const mode = this.authenticator ? this.authenticator.method.toUpperCase() : 'trust';
         const tlsMode = this.tlsConfig ? `, tls: ${this.tlsConfig.mode || 'prefer'}` : '';
         this.server.listen(this.port, this.host, () => {
             console.log(`[PgWire] PostgreSQL Wire Protocol server listening on ${this.host}:${this.port} (auth: ${mode}${tlsMode})`);
