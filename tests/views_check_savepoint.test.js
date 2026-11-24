@@ -148,6 +148,10 @@ function sendAndCollect(socket, data) {
 const tick = (ms = 25) => new Promise(r => setTimeout(r, ms));
 
 describe('Milestone 3 PR A: Quoted Identifiers, Views, CHECK, Savepoints, Multi-Statement PgWire', () => {
+    afterAll(async () => {
+        await getDatabaseManager().closeAll();
+    });
+
     describe('1. Quoted Identifier Alias Case Preservation & Lexer SQLSTATE', () => {
         test('preserves exact uppercase case for double-quoted SELECT aliases', async () => {
             const session = { transaction: null };

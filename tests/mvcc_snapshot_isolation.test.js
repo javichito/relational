@@ -641,6 +641,7 @@ describe('MVCC Storage Versioning, Snapshot Isolation, RYOW & Compaction GC (#10
             db1.txManager.close();
             await mgr1._manifestHandle.close();
             mgr1._manifestHandle = null;
+            await mgr1._dirLock.release();
 
             fs.unlinkSync(path.join(clusterDir, TX_EPOCH_FILENAME));
 
