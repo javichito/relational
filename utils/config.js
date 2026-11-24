@@ -5,6 +5,11 @@ export const DEFAULT_WAL_CHECKPOINT_BYTES = 16 * 1024 * 1024; // 16 MB
 export const DEFAULT_WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 export const VALID_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full']);
 export const VALID_PG_AUTH_METHODS = new Set(['trust', 'md5', 'scram-sha-256', 'auto']);
+export const DEFAULT_MAX_CONNECTIONS = 100;
+export const DEFAULT_MAX_RECV_BUFFER_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
+export const DEFAULT_AUTH_MAX_FAILURES = 10;
+export const DEFAULT_AUTH_WINDOW_MS = 60_000;
 
 /**
  * Parses and validates a non-negative integer configuration setting up to an optional ceiling.
@@ -181,4 +186,63 @@ export function parseAuthMethod(env = process.env) {
         return 'scram-sha-256';
     }
     return 'auto';
+}
+
+/**
+ * Parses `PG_MAX_CONNECTIONS` (0 disables the global connection cap).
+ * @param {string|number|undefined|null} rawValue - Raw connection limit
+ * @param {number} [defaultMax=DEFAULT_MAX_CONNECTIONS] - Fallback cap when unset
+ * @returns {number}
+ */
+export function parseMaxConnections(rawValue, defaultMax = DEFAULT_MAX_CONNECTIONS) {
+    return parseNonNegativeIntSetting(rawValue, defaultMax, 'PG_MAX_CONNECTIONS');
+}
+
+/**
+ * Parses `PG_MAX_RECV_BUFFER_BYTES` (0 disables; positive values must be >= 1024 bytes).
+ * @param {string|number|undefined|null} rawValue - Raw buffer cap in bytes
+ * @param {number} [defaultBytes=DEFAULT_MAX_RECV_BUFFER_BYTES] - Fallback byte cap when unset
+ * @returns {number}
+ */
+export function parseMaxRecvBufferBytes(rawValue, defaultBytes = DEFAULT_MAX_RECV_BUFFER_BYTES) {
+    const parsed = parseNonNegativeIntSetting(rawValue, defaultBytes, 'PG_MAX_RECV_BUFFER_BYTES');
+    if (parsed > 0 && parsed < 1024) {
+        throw new Error(
+            `Invalid PG_MAX_RECV_BUFFER_BYTES value "${rawValue}": must be 0 (disabled) or at least 1024 bytes`
+        );
+    }
+    return parsed;
+}
+
+/**
+ * Parses `PG_HANDSHAKE_TIMEOUT_MS` (0 disables; max 2^31 - 1 ms).
+ * @param {string|number|undefined|null} rawValue - Raw handshake timeout in milliseconds
+ * @param {number} [defaultMs=DEFAULT_HANDSHAKE_TIMEOUT_MS] - Fallback timeout when unset
+ * @returns {number}
+ */
+export function parseHandshakeTimeoutMs(rawValue, defaultMs = DEFAULT_HANDSHAKE_TIMEOUT_MS) {
+    return parseNonNegativeIntSetting(rawValue, defaultMs, 'PG_HANDSHAKE_TIMEOUT_MS', MAX_SOCKET_TIMEOUT_MS);
+}
+
+/**
+ * Parses `PG_AUTH_MAX_FAILURES` and `PG_AUTH_WINDOW_MS` for authentication brute-force rate limiting.
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ maxFailures: number, windowMs: number }}
+ */
+export function parseAuthRateLimitConfig(env = process.env) {
+    const maxFailures = parseNonNegativeIntSetting(
+        env.PG_AUTH_MAX_FAILURES,
+        DEFAULT_AUTH_MAX_FAILURES,
+        'PG_AUTH_MAX_FAILURES'
+    );
+    const windowMs = parseNonNegativeIntSetting(
+        env.PG_AUTH_WINDOW_MS,
+        DEFAULT_AUTH_WINDOW_MS,
+        'PG_AUTH_WINDOW_MS',
+        MAX_SOCKET_TIMEOUT_MS
+    );
+    if (maxFailures > 0 && windowMs === 0) {
+        throw new Error('Invalid PG_AUTH_WINDOW_MS value "0": must be > 0 when PG_AUTH_MAX_FAILURES > 0');
+    }
+    return { maxFailures, windowMs };
 }
