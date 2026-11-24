@@ -5,6 +5,7 @@ import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
 import { QueryProxy, classifySqlState, isPgWireDebugEnabled } from './QueryProxy.js';
+import { ScramSha256Session } from './Authenticator.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { getDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
 
@@ -128,6 +129,8 @@ const STATE_STARTUP = 0;
 const STATE_AWAITING_AUTH = 1;
 const STATE_AUTHENTICATED = 2;
 const STATE_READY = 3;
+const STATE_AWAITING_SASL_INITIAL = 4;
+const STATE_AWAITING_SASL_FINAL = 5;
 
 /**
  * Resolves the format code for a specific parameter or result column index
@@ -182,6 +185,9 @@ export class ProtocolHandler {
         this.buffer = Buffer.alloc(0);
         this.startupParams = {};
         this.authSalt = null;
+        this._pendingMd5Hash = null;
+        this._pendingScramVerifier = null;
+        this.scramSession = null;
 
         /** @type {Map<string, { sql: string, clientParamOids: number[], paramOids: number[], inferredParamTypes: (string|null)[], resultFields: Array<Object>|null, isEmpty: boolean }>} */
         this.preparedStatements = new Map();
@@ -310,10 +316,30 @@ export class ProtocolHandler {
                         this.startupParams = this.parseStartupParams(payload);
                         debugLog(`PGWire: StartupMessage received (Protocol version: ${protocolVersion})`);
 
-                        if (this.authenticator) {
+                        const username = this.startupParams.user || 'postgres';
+                        const roleRecord = getDatabaseManager().getRole(username);
+                        const strategy = this.authenticator
+                            ? this.authenticator.resolveAuthStrategy(username, roleRecord)
+                            : { action: 'trust' };
+
+                        if (strategy.action === 'deny') {
+                            this.socket.write(
+                                MessageBuilder.errorResponse('FATAL', strategy.code || '28000', strategy.message)
+                            );
+                            this.socket.end();
+                            return;
+                        }
+
+                        if (strategy.action === 'md5') {
+                            this._pendingMd5Hash = strategy.md5Hash || null;
                             this.authSalt = this.authenticator.generateSalt();
                             this.socket.write(this.authenticator.buildMD5Challenge(this.authSalt));
                             this.state = STATE_AWAITING_AUTH;
+                        } else if (strategy.action === 'scram-sha-256') {
+                            this._pendingScramVerifier = strategy.verifier || null;
+                            this.scramSession = new ScramSha256Session();
+                            this.socket.write(MessageBuilder.authenticationSASL(['SCRAM-SHA-256']));
+                            this.state = STATE_AWAITING_SASL_INITIAL;
                         } else {
                             // Trust mode — no authentication required
                             if (!this.completeStartup()) {
@@ -321,35 +347,18 @@ export class ProtocolHandler {
                             }
                         }
                     } else if (this.state === STATE_AWAITING_AUTH) {
-                        // Expecting a PasswordMessage: type(1) + length(4) + payload
-                        if (this.buffer.length < 5) return;
-
-                        const type = String.fromCharCode(this.buffer[0]);
-                        const length = this.buffer.readUInt32BE(1);
-
-                        if (type !== 'p') {
-                            console.error(`PGWire: Expected PasswordMessage ('p'), got '${type}' during auth.`);
-                            this.socket.write(MessageBuilder.errorResponse('FATAL', '08P01', 'Expected password response'));
-                            this.socket.end();
-                            return;
-                        }
-
-                        if (length < 4 || length > 16 * 1024 * 1024) {
-                            console.error('PGWire: Invalid PasswordMessage length.');
-                            this.socket.end();
-                            return;
-                        }
-
-                        if (this.buffer.length < 1 + length) return; // Wait for more data
-
-                        const payload = this.buffer.subarray(5, 1 + length);
-                        this.buffer = this.buffer.subarray(1 + length);
+                        const payload = this._readAuthMessageFrame('PasswordMessage');
+                        if (payload === null) return;
+                        if (payload === 'ABORT') return;
 
                         // Password payload is a null-terminated string
                         const clientHash = payload.toString('utf8', 0, payload.length - 1);
                         const username = this.startupParams.user || '';
+                        const ok = this._pendingMd5Hash
+                            ? this.authenticator.verifyMD5Hash(this.authSalt, this._pendingMd5Hash, clientHash)
+                            : this.authenticator.verifyMD5Response(this.authSalt, username, clientHash);
 
-                        if (this.authenticator.verifyMD5Response(this.authSalt, username, clientHash)) {
+                        if (ok) {
                             debugLog('PGWire: MD5 authentication successful.');
                             if (!this.completeStartup()) {
                                 return;
@@ -357,6 +366,48 @@ export class ProtocolHandler {
                         } else {
                             console.error('PGWire: MD5 authentication failed.');
                             this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
+                            this.socket.end();
+                            return;
+                        }
+                    } else if (this.state === STATE_AWAITING_SASL_INITIAL) {
+                        const payload = this._readAuthMessageFrame('SASLInitialResponse');
+                        if (payload === null) return;
+                        if (payload === 'ABORT') return;
+
+                        let serverFirstMessage;
+                        try {
+                            ({ serverFirstMessage } = this.scramSession.handleClientFirst(
+                                payload,
+                                this._pendingScramVerifier
+                            ));
+                        } catch (saslErr) {
+                            this.socket.write(
+                                MessageBuilder.errorResponse('FATAL', saslErr.code || '28000', saslErr.message)
+                            );
+                            this.socket.end();
+                            return;
+                        }
+
+                        this.socket.write(MessageBuilder.authenticationSASLContinue(serverFirstMessage));
+                        this.state = STATE_AWAITING_SASL_FINAL;
+                    } else if (this.state === STATE_AWAITING_SASL_FINAL) {
+                        const payload = this._readAuthMessageFrame('SASLResponse');
+                        if (payload === null) return;
+                        if (payload === 'ABORT') return;
+
+                        const username = this.startupParams.user || 'postgres';
+                        const result = this.scramSession.handleClientFinal(payload);
+                        if (result.ok) {
+                            debugLog('PGWire: SCRAM-SHA-256 authentication successful.');
+                            this.socket.write(MessageBuilder.authenticationSASLFinal(result.serverFinalMessage));
+                            if (!this.completeStartup()) {
+                                return;
+                            }
+                        } else {
+                            console.error('PGWire: SCRAM-SHA-256 authentication failed.');
+                            this.socket.write(
+                                MessageBuilder.errorResponse('FATAL', '28P01', `password authentication failed for user "${username}"`)
+                            );
                             this.socket.end();
                             return;
                         }
@@ -391,6 +442,39 @@ export class ProtocolHandler {
         } finally {
             this._draining = false;
         }
+    }
+
+    /**
+     * Reads and validates a single `'p'`-framed authentication payload (PasswordMessage,
+     * SASLInitialResponse, or SASLResponse) from the receive buffer.
+     * @param {string} expectedLabel - Human-readable message label for diagnostic logs
+     * @returns {Buffer|null|'ABORT'} Complete payload buffer, `null` when more bytes are needed, or `'ABORT'` on protocol error
+     * @private
+     */
+    _readAuthMessageFrame(expectedLabel) {
+        if (this.buffer.length < 5) return null;
+
+        const type = String.fromCharCode(this.buffer[0]);
+        const length = this.buffer.readUInt32BE(1);
+
+        if (type !== 'p') {
+            console.error(`PGWire: Expected ${expectedLabel} ('p'), got '${type}' during auth.`);
+            this.socket.write(MessageBuilder.errorResponse('FATAL', '08P01', 'Expected password response'));
+            this.socket.end();
+            return 'ABORT';
+        }
+
+        if (length < 4 || length > 16 * 1024 * 1024) {
+            console.error(`PGWire: Invalid ${expectedLabel} length.`);
+            this.socket.end();
+            return 'ABORT';
+        }
+
+        if (this.buffer.length < 1 + length) return null;
+
+        const payload = this.buffer.subarray(5, 1 + length);
+        this.buffer = this.buffer.subarray(1 + length);
+        return payload;
     }
 
     /**

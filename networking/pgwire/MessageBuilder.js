@@ -39,6 +39,55 @@ export class MessageBuilder {
     }
 
     /**
+     * Builds an AuthenticationSASL message listing supported SASL mechanism names.
+     * Format: 'R' (int32 length) (int32 authType=10) (string mechanism\0)... (\0)
+     * @param {string[]} [mechanisms=['SCRAM-SHA-256']] - Supported SASL mechanisms
+     * @returns {Buffer}
+     */
+    static authenticationSASL(mechanisms = ['SCRAM-SHA-256']) {
+        const mechBuffers = mechanisms.map((m) => Buffer.from(`${m}\0`, 'utf8'));
+        const bodyLen = mechBuffers.reduce((sum, b) => sum + b.length, 0) + 1;
+        const length = 4 + 4 + bodyLen;
+        const header = Buffer.alloc(9);
+        header.write('R', 0);
+        header.writeUInt32BE(length, 1);
+        header.writeUInt32BE(10, 5);
+        return Buffer.concat([header, ...mechBuffers, Buffer.from([0])]);
+    }
+
+    /**
+     * Builds an AuthenticationSASLContinue message carrying the server-first-message.
+     * Format: 'R' (int32 length) (int32 authType=11) (bytes serverFirstMessage)
+     * @param {string} serverFirstMessage - UTF-8 SCRAM server-first-message (no null terminator)
+     * @returns {Buffer}
+     */
+    static authenticationSASLContinue(serverFirstMessage) {
+        const dataBuf = Buffer.from(serverFirstMessage, 'utf8');
+        const length = 4 + 4 + dataBuf.length;
+        const header = Buffer.alloc(9);
+        header.write('R', 0);
+        header.writeUInt32BE(length, 1);
+        header.writeUInt32BE(11, 5);
+        return Buffer.concat([header, dataBuf]);
+    }
+
+    /**
+     * Builds an AuthenticationSASLFinal message carrying the server-final-message signature.
+     * Format: 'R' (int32 length) (int32 authType=12) (bytes serverFinalMessage)
+     * @param {string} serverFinalMessage - UTF-8 SCRAM server-final-message (no null terminator)
+     * @returns {Buffer}
+     */
+    static authenticationSASLFinal(serverFinalMessage) {
+        const dataBuf = Buffer.from(serverFinalMessage, 'utf8');
+        const length = 4 + 4 + dataBuf.length;
+        const header = Buffer.alloc(9);
+        header.write('R', 0);
+        header.writeUInt32BE(length, 1);
+        header.writeUInt32BE(12, 5);
+        return Buffer.concat([header, dataBuf]);
+    }
+
+    /**
      * Builds a ReadyForQuery message.
      * Format: 'Z' (int32 length = 5) (byte status)
      * @param {string} status - 'I' for idle, 'T' mapped to transaction block, 'E' mapped to failed transaction

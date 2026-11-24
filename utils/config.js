@@ -4,6 +4,7 @@ const MAX_SOCKET_TIMEOUT_MS = 2147483647;
 export const DEFAULT_WAL_CHECKPOINT_BYTES = 16 * 1024 * 1024; // 16 MB
 export const DEFAULT_WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 export const VALID_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full']);
+export const VALID_PG_AUTH_METHODS = new Set(['trust', 'md5', 'scram-sha-256', 'auto']);
 
 /**
  * Parses and validates a non-negative integer configuration setting up to an optional ceiling.
@@ -153,4 +154,31 @@ export function parseTlsConfig(env = process.env) {
         rejectUnauthorized: verifyClient,
         minVersion: 'TLSv1.2'
     };
+}
+
+/**
+ * Resolves and validates the PgWire authentication method (`PG_AUTH_METHOD`).
+ * Defaults to `'md5'` when static `PG_USER`/`PG_PASSWORD` are supplied, `'scram-sha-256'`
+ * when `NODE_ENV === 'production'`, and `'auto'` otherwise (enforcing SCRAM/MD5 for roles
+ * with persisted password verifiers while permitting passwordless local dev roles).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {'trust'|'md5'|'scram-sha-256'|'auto'}
+ */
+export function parseAuthMethod(env = process.env) {
+    const raw = env.PG_AUTH_METHOD ? String(env.PG_AUTH_METHOD).trim().toLowerCase() : '';
+    if (raw) {
+        if (!VALID_PG_AUTH_METHODS.has(raw)) {
+            throw new Error(
+                `Invalid PG_AUTH_METHOD value "${env.PG_AUTH_METHOD}": expected one of ${[...VALID_PG_AUTH_METHODS].join(', ')}`
+            );
+        }
+        return raw;
+    }
+    if (env.PG_USER && env.PG_PASSWORD) {
+        return 'md5';
+    }
+    if (env.NODE_ENV === 'production') {
+        return 'scram-sha-256';
+    }
+    return 'auto';
 }

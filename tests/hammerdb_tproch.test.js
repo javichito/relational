@@ -367,7 +367,7 @@ describe('HammerDB TPROC-H Durability, Crash Recovery, and PgWire Protocol (#214
             const ownerRole = dm2.getRole('hdb_owner');
             expect(tpchRole).not.toBeNull();
             expect(tpchRole.canCreateDb).toBe(true);
-            expect(tpchRole.passwordHash).toMatch(/^md5[0-9a-f]{32}$/);
+            expect(tpchRole.passwordHash).toMatch(/^SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/);
             expect(tpchRole.memberOf).toContain('hdb_owner');
 
             expect(ownerRole.oid).toBe(createdRoleOid);
