@@ -7,6 +7,7 @@ import { readBinaryParam } from './BinaryParamReader.js';
 import { QueryProxy, classifySqlState, isPgWireDebugEnabled } from './QueryProxy.js';
 import { ScramSha256Session } from './Authenticator.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
+import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { getDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
 
 export { isPgWireDebugEnabled };
@@ -186,6 +187,10 @@ export class ProtocolHandler {
         this.authRateLimiter = options.authRateLimiter || null;
         this.remoteAddress = options.remoteAddress || socket?.remoteAddress || 'unknown';
         this.acquireRoleSlot = typeof options.acquireRoleSlot === 'function' ? options.acquireRoleSlot : null;
+        this.backendPid = options.backendPid ?? process.pid;
+        this.secretKey = options.secretKey ?? crypto.randomInt(1, 2 ** 31);
+        this.onRegisterBackend = typeof options.onRegisterBackend === 'function' ? options.onRegisterBackend : null;
+        this.onCancelRequest = typeof options.onCancelRequest === 'function' ? options.onCancelRequest : null;
         this.isTlsUpgraded = false;
         this.state = STATE_STARTUP;
         this.buffer = Buffer.alloc(0);
@@ -195,6 +200,7 @@ export class ProtocolHandler {
         this._pendingScramVerifier = null;
         this.scramSession = null;
         this._handshakeTimer = null;
+        this._idleInTxTimer = null;
 
         /** @type {Map<string, { sql: string, clientParamOids: number[], paramOids: number[], inferredParamTypes: (string|null)[], resultFields: Array<Object>|null, isEmpty: boolean }>} */
         this.preparedStatements = new Map();
@@ -229,10 +235,12 @@ export class ProtocolHandler {
         this.socket.on('data', this._onDataBound);
         this.socket.on('close', () => {
             this._clearHandshakeTimer();
+            this._clearIdleInTxTimer();
             this._resolveIdleWaiters();
         });
         this.socket.on('error', (err) => {
             this._clearHandshakeTimer();
+            this._clearIdleInTxTimer();
             this._resolveIdleWaiters();
             console.error(`Socket error from pgwire handler: ${err.message}`);
         });
@@ -285,11 +293,60 @@ export class ProtocolHandler {
     }
 
     /**
+     * Clears the idle-in-transaction session timeout when a message begins or connection ends.
+     * @private
+     */
+    _clearIdleInTxTimer() {
+        if (this._idleInTxTimer) {
+            clearTimeout(this._idleInTxTimer);
+            this._idleInTxTimer = null;
+        }
+    }
+
+    /**
+     * Arms the `idle_in_transaction_session_timeout` timer when entering ReadyForQuery
+     * inside an open transaction block.
+     * @private
+     */
+    _armIdleInTxTimer() {
+        this._clearIdleInTxTimer();
+        if (this.isShuttingDown || this.pendingExecute || !this.session?.transaction || !this.socket || this.socket.destroyed) {
+            return;
+        }
+        const timeoutMs = parseLockTimeoutMs(
+            GucRegistry.ensureSession(this.session).getOrNull('idle_in_transaction_session_timeout')
+        );
+        if (timeoutMs <= 0) {
+            return;
+        }
+        this._idleInTxTimer = setTimeout(() => {
+            this._idleInTxTimer = null;
+            if (this.isShuttingDown || this.pendingExecute || !this.session?.transaction || !this.socket || this.socket.destroyed) {
+                return;
+            }
+            cleanupSession(this.session);
+            try {
+                this.socket.write(
+                    MessageBuilder.errorResponse('FATAL', '25P03', 'terminating connection due to idle-in-transaction timeout')
+                );
+                this.socket.end();
+            } catch {
+                this.socket.destroy();
+            }
+            this._resolveIdleWaiters();
+        }, timeoutMs);
+        if (typeof this._idleInTxTimer.unref === 'function') {
+            this._idleInTxTimer.unref();
+        }
+    }
+
+    /**
      * Marks this connection as draining so new queries and incomplete startups are rejected.
      */
     beginShutdown() {
         this.isShuttingDown = true;
         this._clearHandshakeTimer();
+        this._clearIdleInTxTimer();
     }
 
     /**
@@ -298,6 +355,7 @@ export class ProtocolHandler {
      */
     terminateForShutdown(forceDestroy = false) {
         this.beginShutdown();
+        this._clearIdleInTxTimer();
         if (this.socket && !this.socket.destroyed) {
             try {
                 this.socket.write(
@@ -429,6 +487,18 @@ export class ProtocolHandler {
                             }
                             debugLog('PGWire: SSL connection requested, upgrading socket to TLS.');
                             this._upgradeSocketToTls();
+                            return;
+                        }
+
+                        // Cancel Request (1234 in high 16 bits, 5678 in low 16 bits -> 80877102)
+                        if (protocolVersion === 80877102) {
+                            this._clearHandshakeTimer();
+                            if (length === 16 && this.onCancelRequest) {
+                                const targetPid = payload.readInt32BE(8);
+                                const targetSecretKey = payload.readInt32BE(12);
+                                this.onCancelRequest(targetPid, targetSecretKey);
+                            }
+                            this.socket.end();
                             return;
                         }
 
@@ -696,12 +766,14 @@ export class ProtocolHandler {
             tlsSocket.on('data', this._onDataBound);
             tlsSocket.on('error', (err) => {
                 this._clearHandshakeTimer();
+                this._clearIdleInTxTimer();
                 cleanupSession(this.session);
                 console.error(`PGWire TLS error: ${err.message}`);
                 tlsSocket.destroy();
             });
             tlsSocket.on('close', () => {
                 this._clearHandshakeTimer();
+                this._clearIdleInTxTimer();
                 cleanupSession(this.session);
                 this._resolveIdleWaiters();
             });
@@ -806,11 +878,12 @@ export class ProtocolHandler {
         ps('application_name', gucs.get('application_name'));
         ps('relational_version', RELATIONAL_VERSION);
 
-        const secretKey = crypto.randomInt(0, 2 ** 31);
-        this.socket.write(MessageBuilder.backendKeyData(process.pid, secretKey));
+        this.onRegisterBackend?.(this.backendPid, this.secretKey);
+        this.socket.write(MessageBuilder.backendKeyData(this.backendPid, this.secretKey));
     }
 
     handleMessage(type, payload) {
+        this._clearIdleInTxTimer();
         if (this.isShuttingDown && type !== 'X') {
             this.terminateForShutdown(false);
             return;
@@ -827,6 +900,7 @@ export class ProtocolHandler {
                     this.markTransactionFailed();
                     this.socket.write(MessageBuilder.errorResponse('ERROR', '08P01', 'Query message missing null terminator'));
                     this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    this._armIdleInTxTimer();
                     break;
                 }
                 const query = payload.toString('utf8', 0, payload.length - 1);
@@ -849,6 +923,7 @@ export class ProtocolHandler {
                         } else {
                             this.sendResult(result);
                         }
+                        this._armIdleInTxTimer();
                         this._resolveIdleWaiters();
                         this.handleData(Buffer.alloc(0));
                     });
@@ -858,6 +933,7 @@ export class ProtocolHandler {
                     this.markTransactionFailed();
                     this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
                     this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    this._armIdleInTxTimer();
                     this._resolveIdleWaiters();
                 }
                 break;
@@ -900,6 +976,7 @@ export class ProtocolHandler {
                 console.warn(`PGWire: Unhandled message type ${type}`);
                 this.socket.write(MessageBuilder.errorResponse('ERROR', '0A000', `Unsupported protocol message type: ${type}`));
                 this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                this._armIdleInTxTimer();
                 break;
         }
     }
@@ -1346,6 +1423,7 @@ export class ProtocolHandler {
     handleSync() {
         this.discardUntilSync = false;
         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+        this._armIdleInTxTimer();
     }
 
     /**
@@ -1493,6 +1571,7 @@ export class ProtocolHandler {
             if (index >= statements.length) {
                 this.pendingExecute = false;
                 this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                this._armIdleInTxTimer();
                 this._resolveIdleWaiters();
                 this.handleData(Buffer.alloc(0));
                 return;
@@ -1506,6 +1585,7 @@ export class ProtocolHandler {
                         const errCode = error.code || classifySqlState(error);
                         this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
                         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                        this._armIdleInTxTimer();
                         this._resolveIdleWaiters();
                         this.handleData(Buffer.alloc(0));
                         return;
@@ -1519,6 +1599,7 @@ export class ProtocolHandler {
                 this.markTransactionFailed();
                 this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
                 this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                this._armIdleInTxTimer();
                 this._resolveIdleWaiters();
                 this.handleData(Buffer.alloc(0));
             }

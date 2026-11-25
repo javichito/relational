@@ -1,0 +1,48 @@
+# Statement timeout GUC enforcement (#224)
+
+statement ok
+SET statement_timeout = '100ms'
+
+query T
+SHOW statement_timeout
+----
+100
+
+statement error canceling statement due to statement timeout
+SELECT PG_SLEEP(1)
+
+statement ok
+SET statement_timeout = '500ms'
+
+query T
+SELECT PG_SLEEP(0.02)
+----
+NULL
+
+statement ok
+SET statement_timeout = 0
+
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL statement_timeout = '100ms'
+
+statement error canceling statement due to statement timeout
+SELECT PG_SLEEP(1)
+
+statement error current transaction is aborted
+SELECT 1
+
+statement ok
+ROLLBACK
+
+query T
+SHOW statement_timeout
+----
+0
+
+query T
+SELECT PG_SLEEP(0.15)
+----
+NULL

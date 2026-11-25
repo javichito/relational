@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import ValidationError from './errors/ValidationError.js';
+import { checkCancellation, createUserCancelError } from './QueryCancellation.js';
 import {
     Decimal, isDecimal, isNumeric, compareValues,
     TimestampValue, TimestampTZValue, IntervalValue,
@@ -1068,9 +1069,29 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
             if (!Number.isFinite(seconds)) {
                 throw new ValidationError(`Invalid duration for ${functionName}`, '22023');
             }
+            checkCancellation(session);
             if (seconds > 0) {
                 const ms = Math.round(seconds * 1000);
-                await new Promise(resolve => setTimeout(resolve, ms));
+                const signal = session?.activeQueryController?.signal;
+                await new Promise((resolve, reject) => {
+                    if (signal?.aborted) {
+                        reject(signal.reason || createUserCancelError());
+                        return;
+                    }
+                    let timer = null;
+                    const onAbort = () => {
+                        if (timer) {
+                            clearTimeout(timer);
+                            timer = null;
+                        }
+                        reject(signal.reason || createUserCancelError());
+                    };
+                    timer = setTimeout(() => {
+                        signal?.removeEventListener('abort', onAbort);
+                        resolve();
+                    }, ms);
+                    signal?.addEventListener('abort', onAbort, { once: true });
+                });
             }
             return null;
         }

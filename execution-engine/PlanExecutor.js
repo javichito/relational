@@ -1,6 +1,7 @@
 import evaluateExpression, { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
 import { GucRegistry } from './GucRegistry.js';
+import { checkCancellation } from './QueryCancellation.js';
 import { compareValues, isDecimal, serializeKeyValue, toOutputValue } from './ValueUtils.js';
 import ValidationError from './errors/ValidationError.js';
 import processFromClause from './processFromClause.js';
@@ -337,7 +338,12 @@ export class PlanExecutor {
 
         // Consume the iterator
         const resultRows = [];
+        let rowCount = 0;
+        checkCancellation(session);
         for await (const row of physicalPlan.execute(ctx)) {
+            if ((++rowCount & 0xff) === 0) {
+                checkCancellation(session);
+            }
             resultRows.push(row);
         }
 
@@ -453,7 +459,12 @@ export class PlanExecutor {
         }
 
         const rows = [];
+        let rowCount = 0;
+        checkCancellation(session);
         for await (const row of physicalPlan.execute(ctx)) {
+            if ((++rowCount & 0xff) === 0) {
+                checkCancellation(session);
+            }
             if (row._projected) {
                 rows.push(row._projected);
             } else {

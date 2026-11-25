@@ -806,6 +806,7 @@ export class ForeignKeyManager {
      * @param {number|null} [params.lockTxId=null]
      * @param {number} [params.timeoutMs=0]
      * @param {number} [params.readTs=Infinity]
+     * @param {AbortSignal|null} [params.signal=null]
      */
     static async applyParentDeletes({
         parentTable,
@@ -819,7 +820,8 @@ export class ForeignKeyManager {
         lockTxId = null,
         timeoutMs = 0,
         readTs = Infinity,
-        tx = null
+        tx = null,
+        signal = null
     }) {
         const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
         if (referencing.length === 0 || deletedParentRows.length === 0) {
@@ -887,7 +889,7 @@ export class ForeignKeyManager {
                     for (const child of childRows) {
                         if (lockManager && lockTxId !== null) {
                             // eslint-disable-next-line no-await-in-loop
-                            await lockManager.acquire(lockTxId, child.key, 'EXCLUSIVE', { timeoutMs });
+                            await lockManager.acquire(lockTxId, child.key, 'EXCLUSIVE', { timeoutMs, signal });
                         }
                         if (child.isNew) {
                             stagedOverlay.delete(child.key);
@@ -920,7 +922,8 @@ export class ForeignKeyManager {
                         lockTxId,
                         timeoutMs,
                         readTs,
-                        tx
+                        tx,
+                        signal
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
                     const newChildValues = fk.columns.map(colName => {
@@ -945,7 +948,8 @@ export class ForeignKeyManager {
                         lockTxId,
                         timeoutMs,
                         readTs,
-                        tx
+                        tx,
+                        signal
                     });
                 }
             }
@@ -968,6 +972,7 @@ export class ForeignKeyManager {
      * @param {number|null} [params.lockTxId=null]
      * @param {number} [params.timeoutMs=0]
      * @param {number} [params.readTs=Infinity]
+     * @param {AbortSignal|null} [params.signal=null]
      */
     static async applyParentUpdates({
         parentTable,
@@ -981,7 +986,8 @@ export class ForeignKeyManager {
         lockTxId = null,
         timeoutMs = 0,
         readTs = Infinity,
-        tx = null
+        tx = null,
+        signal = null
     }) {
         const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
         if (referencing.length === 0 || updatedParentRows.length === 0) {
@@ -1062,7 +1068,8 @@ export class ForeignKeyManager {
                         lockTxId,
                         timeoutMs,
                         readTs,
-                        tx
+                        tx,
+                        signal
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
                     const nullValues = fk.columns.map(colName => {
@@ -1087,7 +1094,8 @@ export class ForeignKeyManager {
                         lockTxId,
                         timeoutMs,
                         readTs,
-                        tx
+                        tx,
+                        signal
                     });
                 }
             }
@@ -1114,7 +1122,8 @@ export class ForeignKeyManager {
         lockTxId,
         timeoutMs,
         readTs,
-        tx = null
+        tx = null,
+        signal = null
     }) {
         const childColIndices = fk.columns.map(colName =>
             childTable.columns.findIndex(c => c.name === colName)
@@ -1131,7 +1140,7 @@ export class ForeignKeyManager {
         for (const child of childRows) {
             if (lockManager && lockTxId !== null) {
                 // eslint-disable-next-line no-await-in-loop
-                await lockManager.acquire(lockTxId, child.key, 'EXCLUSIVE', { timeoutMs });
+                await lockManager.acquire(lockTxId, child.key, 'EXCLUSIVE', { timeoutMs, signal });
             }
 
             const newRow = [...child.row];
@@ -1162,7 +1171,7 @@ export class ForeignKeyManager {
                 newKey = buildRowKey(childTable.name, newEncodedPk, childSchema);
                 if (lockManager && lockTxId !== null && newKey !== child.key) {
                     // eslint-disable-next-line no-await-in-loop
-                    await lockManager.acquire(lockTxId, newKey, 'EXCLUSIVE', { timeoutMs });
+                    await lockManager.acquire(lockTxId, newKey, 'EXCLUSIVE', { timeoutMs, signal });
                 }
             }
 
@@ -1298,7 +1307,8 @@ export class ForeignKeyManager {
             lockTxId,
             timeoutMs,
             readTs,
-            tx
+            tx,
+            signal
         });
     }
 

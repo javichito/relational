@@ -13,6 +13,7 @@ import {
     fromStorageValue
 } from '../../execution-engine/ValueUtils.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
+import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
@@ -451,9 +452,15 @@ export class PhysicalHashJoin extends PhysicalNode {
             unmatchedBuildNullRows = [];
         };
 
+        let iterCount = 0;
+        checkCancellation(ctx.session);
+
         try {
             // Phase 1: Build (in-memory up to work_mem, spilling to disk partitions if exceeded)
             for await (const buildRow of buildChild.execute(ctx)) {
+                if ((++iterCount & 0xff) === 0) {
+                    checkCancellation(ctx.session);
+                }
                 buildRowCount++;
                 const hashKey = await computeHashKey(buildRow, buildKeys, buildRowKey, buildKeysHaveSubquery);
 
@@ -501,6 +508,9 @@ export class PhysicalHashJoin extends PhysicalNode {
             if (!spilled) {
                 // Phase 2a: Fast in-memory probe
                 for await (const probeRow of probeChild.execute(ctx)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        checkCancellation(ctx.session);
+                    }
                     probeRowCount++;
                     const hashKey = await computeHashKey(probeRow, probeKeys, probeRowKey, probeKeysHaveSubquery);
                     let probeMatched = false;
@@ -509,6 +519,9 @@ export class PhysicalHashJoin extends PhysicalNode {
                         const bucket = hashTable.get(hashKey);
                         if (bucket) {
                             for (const entry of bucket) {
+                                if ((++iterCount & 0xff) === 0) {
+                                    checkCancellation(ctx.session);
+                                }
                                 const combinedRow = combineRows(entry.row, probeRow);
                                 // eslint-disable-next-line no-await-in-loop -- residual check may evaluate async subqueries
                                 if (await passesResidual(combinedRow)) {
@@ -557,6 +570,9 @@ export class PhysicalHashJoin extends PhysicalNode {
             );
 
             for await (const probeRow of probeChild.execute(ctx)) {
+                if ((++iterCount & 0xff) === 0) {
+                    checkCancellation(ctx.session);
+                }
                 probeRowCount++;
                 const hashKey = await computeHashKey(probeRow, probeKeys, probeRowKey, probeKeysHaveSubquery);
                 if (hashKey === null) {
@@ -607,6 +623,9 @@ export class PhysicalHashJoin extends PhysicalNode {
                 const partMap = new Map();
                 // eslint-disable-next-line no-await-in-loop -- Grace hash join loads one partition build table at a time to bound memory
                 for await (const rec of readSpillRecords(buildFile)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        checkCancellation(ctx.session);
+                    }
                     const row = deserializeSpillRow(rec.r);
                     let bucket = partMap.get(rec.k);
                     if (!bucket) {
@@ -618,6 +637,9 @@ export class PhysicalHashJoin extends PhysicalNode {
 
                 // eslint-disable-next-line no-await-in-loop -- Grace hash join streams one partition probe file at a time
                 for await (const rec of readSpillRecords(probeFile)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        checkCancellation(ctx.session);
+                    }
                     const probeRow = deserializeSpillRow(rec.r);
                     let probeMatched = false;
                     const bucket = partMap.get(rec.k);

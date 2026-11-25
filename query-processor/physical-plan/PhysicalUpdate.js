@@ -167,6 +167,7 @@ export class PhysicalUpdate extends PhysicalNode {
         const isolationLevel = tx ? (tx.isolationLevel || 'read committed') : 'read committed';
         const isSnapshotIsolation = isolationLevel === 'repeatable read' || isolationLevel === 'serializable';
         const timeoutMs = parseLockTimeoutMs(ctx.gucs?.getOrNull('lock_timeout'));
+        const signal = ctx.session?.activeQueryController?.signal ?? null;
         const readTs = ctx.readTs ?? Infinity;
         const plannedUpdates = [];
 
@@ -179,7 +180,7 @@ export class PhysicalUpdate extends PhysicalNode {
 
                 if (ctx.lockManager && lockTxId !== null) {
                     // eslint-disable-next-line no-await-in-loop
-                    await ctx.lockManager.acquire(lockTxId, key, 'EXCLUSIVE', { timeoutMs });
+                    await ctx.lockManager.acquire(lockTxId, key, 'EXCLUSIVE', { timeoutMs, signal });
                 }
 
                 let effectiveRow = row;
@@ -338,7 +339,7 @@ export class PhysicalUpdate extends PhysicalNode {
                 )].sort();
                 for (const destKey of movedNewKeys) {
                     // eslint-disable-next-line no-await-in-loop
-                    await ctx.lockManager.acquire(lockTxId, destKey, 'EXCLUSIVE', { timeoutMs });
+                    await ctx.lockManager.acquire(lockTxId, destKey, 'EXCLUSIVE', { timeoutMs, signal });
                 }
             }
 
@@ -504,7 +505,8 @@ export class PhysicalUpdate extends PhysicalNode {
                         lockTxId,
                         timeoutMs,
                         readTs: constraintReadTs,
-                        tx
+                        tx,
+                        signal
                     });
 
                     tx.writeOverlay = stagedOverlay;
