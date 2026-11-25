@@ -697,4 +697,88 @@ export class LockManager {
             this._recomputeBlockers(entry);
         }
     }
+
+    /**
+     * Parses a logical row lock key (`row:{schema}.{table}:{encodedPk}`) into components.
+     * @param {string} key - Logical lock key
+     * @returns {{ schemaName: string|null, tableName: string|null, encodedPk: string|null }}
+     * @private
+     */
+    _parseRowLockKey(key) {
+        if (typeof key !== 'string' || !key.startsWith('row:')) {
+            return { schemaName: null, tableName: null, encodedPk: null };
+        }
+        const firstSep = 4;
+        const secondSep = key.indexOf(':', firstSep);
+        if (secondSep === -1) {
+            return { schemaName: null, tableName: null, encodedPk: null };
+        }
+        const qualified = key.slice(firstSep, secondSep);
+        const dotIdx = qualified.indexOf('.');
+        const schemaName = dotIdx === -1 ? 'public' : qualified.slice(0, dotIdx);
+        const tableName = dotIdx === -1 ? qualified : qualified.slice(dotIdx + 1);
+        const encodedPk = key.slice(secondSep + 1);
+        return { schemaName, tableName, encodedPk };
+    }
+
+    /**
+     * Returns whether `txId` is currently blocked waiting in any lock queue.
+     * @param {number|null|undefined} txId - Transaction identifier
+     * @returns {boolean}
+     */
+    isWaiting(txId) {
+        if (txId === null || txId === undefined) {
+            return false;
+        }
+        const waiters = this.txWaiters.get(txId);
+        return Boolean(waiters && waiters.size > 0);
+    }
+
+    /**
+     * Returns aggregate counts of currently held and queued lock entries for Prometheus gauges.
+     * @returns {{ held: number, waiting: number }}
+     */
+    getCounts() {
+        let held = 0;
+        let waiting = 0;
+        for (const entry of this.locks.values()) {
+            held += entry.holders.size;
+            waiting += entry.waitQueue.length;
+        }
+        return { held, waiting };
+    }
+
+    /**
+     * Captures a consistent snapshot of all held and waiting row locks for `pg_locks`.
+     * @returns {Array<{ locktype: string, key: string, schemaName: string|null, tableName: string|null, encodedPk: string|null, transactionid: number, mode: 'ExclusiveLock'|'ShareLock', granted: boolean }>}
+     */
+    getLocksSnapshot() {
+        const snapshot = [];
+        const formatMode = (mode) => (mode === 'EXCLUSIVE' ? 'ExclusiveLock' : 'ShareLock');
+
+        for (const [key, entry] of this.locks.entries()) {
+            const parsed = this._parseRowLockKey(key);
+            for (const [txId, mode] of entry.holders.entries()) {
+                snapshot.push({
+                    locktype: 'tuple',
+                    key,
+                    ...parsed,
+                    transactionid: txId,
+                    mode: formatMode(mode),
+                    granted: true
+                });
+            }
+            for (const waiter of entry.waitQueue) {
+                snapshot.push({
+                    locktype: 'tuple',
+                    key,
+                    ...parsed,
+                    transactionid: waiter.txId,
+                    mode: formatMode(waiter.mode),
+                    granted: false
+                });
+            }
+        }
+        return snapshot;
+    }
 }

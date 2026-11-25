@@ -16,6 +16,7 @@ import ValidationError from './errors/ValidationError.js';
 import { DataDirLock } from '../utils/DataDirLock.js';
 import { parseWalCheckpointBytes, parseWalCheckpointIntervalMs, parseWalGroupCommitConfig } from '../utils/config.js';
 import { hashPasswordScramSha256 } from '../networking/pgwire/Authenticator.js';
+import { getSessionRegistry } from './SessionRegistry.js';
 import {
     PUBLIC_GRANTEE,
     createDefaultDatabaseAcl,
@@ -536,6 +537,12 @@ export class DatabaseManager {
             const commitMutex = new Mutex();
             lockManager = new LockManager();
             ssiManager = new SsiManager();
+            const sessionRegistry = getSessionRegistry();
+            catalog.getDatabaseName = () => name;
+            catalog.listActiveSessions = () => sessionRegistry.listSessions();
+            catalog.findPidByTxId = (txId) => sessionRegistry.findPidByTxId(txId);
+            catalog.getLockSnapshot = () => lockManager.getLocksSnapshot();
+            catalog.isTxWaitingOnLock = (txId) => lockManager.isWaiting(txId);
             const planExecutor = new PlanExecutor(
                 catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager, lockManager, ssiManager
             );

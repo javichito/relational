@@ -13,6 +13,9 @@ import {
     parseMaxRecvBufferBytes,
     parseHandshakeTimeoutMs
 } from '../../utils/config.js';
+import { getLogger } from '../../utils/Logger.js';
+import { getMetricsRegistry } from '../../utils/MetricsRegistry.js';
+import { getSessionRegistry } from '../../execution-engine/SessionRegistry.js';
 import { cleanupSession } from '../../execution-engine/index.js';
 
 export { parseSocketTimeoutMs };
@@ -48,6 +51,9 @@ export class PgWireServer {
         this._nextBackendPid = 1;
         /** @type {Map<number, { secretKey: number, session: object }>} */
         this.backendRegistry = new Map();
+        this.logger = getLogger().child({ component: 'pgwire' });
+        this.metricsRegistry = getMetricsRegistry();
+        this.sessionRegistry = getSessionRegistry();
 
         const authMethod = authConfig.method || ((authConfig.user && authConfig.password) ? 'md5' : 'auto');
         this.authenticator = authMethod === 'trust'
@@ -75,21 +81,26 @@ export class PgWireServer {
     start() {
         this.server = net.createServer((socket) => {
             if (this.maxConnections > 0 && this.activeConnections.size >= this.maxConnections) {
+                this.metricsRegistry.recordConnectionRejected('max_connections');
+                this.logger.warn('Rejected client connection: max_connections reached', {
+                    max_connections: this.maxConnections
+                });
                 socket.write(MessageBuilder.errorResponse('FATAL', '53300', 'sorry, too many clients already'));
                 socket.end();
                 return;
             }
 
+            this.metricsRegistry.recordConnectionAccepted();
             const client = `${socket.remoteAddress}:${socket.remotePort}`;
             if (isPgWireDebugEnabled()) {
-                console.log(`[PgWire] Client connected: ${client}`);
+                this.logger.debug('Client connected', { client });
             }
 
             // Only arm idle timeouts when explicitly configured so pooled connections stay alive by default
             if (this.socketTimeoutMs > 0) {
                 socket.setTimeout(this.socketTimeoutMs);
                 socket.on('timeout', () => {
-                    console.error(`[PgWire] Client ${client} timed out after ${this.socketTimeoutMs} ms`);
+                    this.logger.warn('Client socket idle timeout', { client, timeout_ms: this.socketTimeoutMs });
                     socket.end();
                 });
             }
@@ -110,6 +121,7 @@ export class PgWireServer {
                 this.activeConnections.delete(connEntry);
                 if (connEntry.backendPid !== null) {
                     this.backendRegistry.delete(connEntry.backendPid);
+                    this.sessionRegistry.unregisterSession(connEntry.backendPid);
                     connEntry.backendPid = null;
                 }
                 if (connEntry.roleName !== null) {
@@ -156,6 +168,11 @@ export class PgWireServer {
                     onRegisterBackend: (pid, key) => {
                         this.backendRegistry.set(pid, { secretKey: key, session });
                         connEntry.backendPid = pid;
+                        this.sessionRegistry.registerSession(pid, {
+                            session,
+                            clientAddr: socket.remoteAddress || null,
+                            clientPort: socket.remotePort ?? null
+                        });
                     },
                     onCancelRequest: (pid, key) => this.handleCancelRequest(pid, key)
                 }
@@ -164,7 +181,7 @@ export class PgWireServer {
             socket.on('end', () => {
                 cleanupSession(session);
                 if (isPgWireDebugEnabled()) {
-                    console.log(`[PgWire] Client disconnected: ${client}`);
+                    this.logger.debug('Client disconnected', { client, pid: connEntry.backendPid });
                 }
             });
 
@@ -176,21 +193,26 @@ export class PgWireServer {
             socket.on('error', (error) => {
                 releaseConnection();
                 cleanupSession(session);
-                console.error(`[PgWire] Socket error for client ${client}: ${error.message}`);
+                this.logger.error('Client socket error', { client, error: error.message });
             });
         });
 
         const mode = this.authenticator ? this.authenticator.method.toUpperCase() : 'trust';
-        const tlsMode = this.tlsConfig ? `, tls: ${this.tlsConfig.mode || 'prefer'}` : '';
+        const tlsMode = this.tlsConfig ? (this.tlsConfig.mode || 'prefer') : 'off';
         this.server.listen(this.port, this.host, () => {
-            console.log(`[PgWire] PostgreSQL Wire Protocol server listening on ${this.host}:${this.port} (auth: ${mode}${tlsMode})`);
+            this.logger.info('PgWire server listening', {
+                host: this.host,
+                port: this.port,
+                auth: mode,
+                tls: tlsMode
+            });
         });
 
         this.server.on('error', (error) => {
             if (error.code === 'EADDRINUSE') {
-                console.error(`[PgWire] Port ${this.port} is already in use.`);
+                this.logger.error('PgWire port already in use', { port: this.port });
             } else {
-                console.error(`[PgWire] Server error: ${error.message}`);
+                this.logger.error('PgWire server error', { error: error.message });
             }
         });
     }
@@ -198,7 +220,7 @@ export class PgWireServer {
     close() {
         if (this.server) {
             this.server.close();
-            console.log('[PgWire] Server closed');
+            this.logger.info('PgWire server closed');
         }
     }
 
@@ -300,7 +322,7 @@ export class PgWireServer {
 
         const forced = timedOut ? destroyRemaining() : 0;
         await closePromise;
-        console.log(`[PgWire] Server closed gracefully (forced: ${forced})`);
+        this.logger.info('PgWire server closed gracefully', { forced });
         return { forced };
     }
 }

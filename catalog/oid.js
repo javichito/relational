@@ -52,6 +52,8 @@ export const VIRTUAL_TABLE_OIDS = Object.freeze({
     'pg_catalog.pg_statio_user_tables': 12205,
     'pg_catalog.pg_stat_user_indexes': 12206,
     'pg_catalog.pg_statio_user_indexes': 12207,
+    'pg_catalog.pg_stat_activity': 12208,
+    'pg_catalog.pg_locks': 12209,
     'information_schema.schemata': 13001,
     'information_schema.tables': 13002,
     'information_schema.columns': 13003

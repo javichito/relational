@@ -9,6 +9,7 @@ import executeSql, {
 import { RELATIONAL_VERSION } from '../../utils/version.js';
 import { IntrospectionHandler } from './IntrospectionHandler.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
+import { getMetricsRegistry } from '../../utils/MetricsRegistry.js';
 
 const SQLSTATE_PATTERNS = [
     { pattern: /canceling statement due to (?:statement timeout|user request)/i, code: '57014' },
@@ -275,6 +276,7 @@ export class QueryProxy {
             const paramTypes = paramOids.map(oid => oidToInternalType(oid));
             const execOptions = {
                 returnObject: true,
+                rawSql: query,
                 ...(options?.streamCallbacks ? { streamCallbacks: options.streamCallbacks } : {})
             };
 
@@ -352,6 +354,10 @@ export class QueryProxy {
             callback(null, result);
         } catch (e) {
             e.code = classifySqlState(e);
+            if (!e._metricsRecorded) {
+                e._metricsRecorded = true;
+                getMetricsRegistry().recordErrorSqlState(e.code);
+            }
             if (isPgWireDebugEnabled() || e.code === 'XX000') {
                 console.error('Error executing query via pgwire:', e);
             }
