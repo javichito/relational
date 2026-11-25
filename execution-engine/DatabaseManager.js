@@ -14,7 +14,7 @@ import { SsiManager } from './SsiManager.js';
 import { migrateTablePrimaryKey } from './AlterTableManager.js';
 import ValidationError from './errors/ValidationError.js';
 import { DataDirLock } from '../utils/DataDirLock.js';
-import { parseWalCheckpointBytes, parseWalCheckpointIntervalMs } from '../utils/config.js';
+import { parseWalCheckpointBytes, parseWalCheckpointIntervalMs, parseWalGroupCommitConfig } from '../utils/config.js';
 import { hashPasswordScramSha256 } from '../networking/pgwire/Authenticator.js';
 
 export const DEFAULT_DATABASE = 'relational';
@@ -61,6 +61,7 @@ export class DatabaseManager {
         this.walCheckpointIntervalMs = parseWalCheckpointIntervalMs(
             options.walCheckpointIntervalMs ?? process.env.WAL_CHECKPOINT_INTERVAL_MS
         );
+        this.walGroupCommit = options.walGroupCommit ?? parseWalGroupCommitConfig(process.env);
         this.databases = new Map();
         this.persistedDatabases = new Set([DEFAULT_DATABASE]);
         this.databaseMeta = new Map();
@@ -359,6 +360,7 @@ export class DatabaseManager {
             unifiedWal = new UnifiedWal(dbDir, {
                 maxWalSizeBytes: this.walCheckpointBytes,
                 checkpointIntervalMs: this.walCheckpointIntervalMs,
+                walGroupCommit: this.walGroupCommit,
                 onAfterCheckpoint: async () => {
                     await catalog.flushStats();
                 },

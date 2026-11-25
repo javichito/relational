@@ -516,7 +516,7 @@ export class PhysicalUpdate extends PhysicalNode {
                 }
             } else {
                 // Autocommit mode: validate OCC + constraints, allocate commitTs, apply durably, publish commitTs
-                await ctx.commitMutex.runExclusive(async () => {
+                const commitResult = await ctx.commitMutex.runExclusive(async () => {
                     const vacatedOldKeys = new Set(plannedUpdates.map(u => u.key));
                     const vacatedOldPks = new Set(plannedUpdates.map(u => u.encodedPk));
                     const usedNewKeys = new Set();
@@ -657,7 +657,7 @@ export class PhysicalUpdate extends PhysicalNode {
                                 unifiedWal: ctx.unifiedWal,
                                 txManager: ctx.txManager
                             });
-                            return;
+                            return { deferred: false };
                         }
                     }
 
@@ -713,11 +713,28 @@ export class PhysicalUpdate extends PhysicalNode {
                         }
                     }
 
+                    if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
+                        ctx.txManager.registerPendingCommit(commitTs);
+                        const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches);
+                        return { deferred: true, durabilityPromise, commitTs };
+                    }
+
                     await ctx.unifiedWal.multiLSMBatch(lsmBatches);
                     if (ctx.txManager && commitTs !== null) {
                         ctx.txManager.publishCommitTs(commitTs);
                     }
+                    return { deferred: false };
                 });
+
+                if (commitResult?.deferred) {
+                    try {
+                        await commitResult.durabilityPromise;
+                    } catch (err) {
+                        ctx.txManager.abortPendingCommit(commitResult.commitTs);
+                        throw err;
+                    }
+                    ctx.txManager.publishCommitTs(commitResult.commitTs);
+                }
             }
         } finally {
             // Release ephemeral autocommit locks strictly AFTER commitMutex has published commitTs

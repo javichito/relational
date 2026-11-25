@@ -888,9 +888,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             return `{"status":"ok","command":"COMMIT","notice":{"severity":"WARNING","code":"25P01","message":"there is no transaction in progress"}}\0`;
         }
 
-        return await commitMutex.runExclusive(async () => {
-            const tx = session.transaction;
-            try {
+        let txOutcome = null;
+        try {
+            txOutcome = await commitMutex.runExclusive(async () => {
+                const tx = session.transaction;
                 const overlay = tx.writeOverlay;
                 const hasOverlayWrites = Boolean(overlay && overlay.size > 0);
                 const resolvedTables = new Map();
@@ -1096,6 +1097,20 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         }
                     }
 
+                    if (lsmBatches.size > 0 && !hasViewOverlayWrites) {
+                        txManager.registerPendingCommit(commitTs);
+                        const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches);
+                        if (trackSsi) {
+                            ssiManager.finalizeCommit(tx.txId, ssiWriteSummary, commitTs, ssiValidatedEdges);
+                        }
+                        return {
+                            deferred: true,
+                            durabilityPromise,
+                            commitTs,
+                            statDeltas
+                        };
+                    }
+
                     if (lsmBatches.size > 0) {
                         await unifiedWal.multiLSMBatch(lsmBatches);
                     }
@@ -1147,13 +1162,42 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
                 session.searchPath = gucs.getSearchPathArray();
                 session.transaction = null;
+                return { deferred: false, response: `{"status":"ok"}\0` };
+            });
+
+            if (txOutcome.deferred) {
+                const tx = session.transaction;
+                try {
+                    await txOutcome.durabilityPromise;
+                } catch (err) {
+                    txManager.abortPendingCommit(txOutcome.commitTs);
+                    throw err;
+                }
+                txManager.publishCommitTs(txOutcome.commitTs);
+                for (const [qualifiedName, delta] of txOutcome.statDeltas) {
+                    if (delta !== 0) {
+                        catalog.updateStats(qualifiedName, delta);
+                    }
+                }
+                tx.committed = true;
+                releaseTransactionSnapshot(tx);
+                if (tx.localGucs) {
+                    for (const [k, prevVal] of tx.localGucs.entries()) {
+                        gucs.values.set(k, prevVal);
+                    }
+                }
+                gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
+                session.searchPath = gucs.getSearchPathArray();
+                session.transaction = null;
                 return `{"status":"ok"}\0`;
-            } catch (err) {
-                // COMMIT terminates the transaction block even when commit-time validation fails
-                rollbackTransactionState(session, gucs);
-                throw err;
             }
-        });
+
+            return txOutcome.response;
+        } catch (err) {
+            // COMMIT terminates the transaction block even when commit-time validation or durability fails
+            rollbackTransactionState(session, gucs);
+            throw err;
+        }
     } else if (ast.type === 'ROLLBACK_TRANSACTION') {
         if (!session || !session.transaction) {
             return `{"status":"ok","command":"ROLLBACK","notice":{"severity":"WARNING","code":"25P01","message":"there is no transaction in progress"}}\0`;
@@ -1894,7 +1938,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     }
                 }
 
-                await commitMutex.runExclusive(async () => {
+                const commitResult = await commitMutex.runExclusive(async () => {
                     const batchAddedRows = [];
                     const batchOverlay = (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0)
                         ? new Map()
@@ -1974,10 +2018,19 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     for (const [indexName, entries] of allIndexEntries) {
                         lsmBatches.set(indexName, entries);
                     }
-                    await unifiedWal.multiLSMBatch(lsmBatches);
-                    txManager.publishCommitTs(commitTs);
-                    catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
+                    txManager.registerPendingCommit(commitTs);
+                    const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches);
+                    return { durabilityPromise, commitTs };
                 });
+
+                try {
+                    await commitResult.durabilityPromise;
+                } catch (err) {
+                    txManager.abortPendingCommit(commitResult.commitTs);
+                    throw err;
+                }
+                txManager.publishCommitTs(commitResult.commitTs);
+                catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
             } finally {
                 if (ephemeralTxId !== null) {
                     lockManager.releaseAll(ephemeralTxId);

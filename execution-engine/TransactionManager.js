@@ -30,6 +30,8 @@ export class TransactionManager {
         this._nextSnapshotId = 1;
         /** @type {Map<number, { id: number, readTs: number }>} */
         this.activeSnapshots = new Map();
+        /** @type {Array<{ ts: number, completed: boolean }>} */
+        this.pendingCommits = [];
         this.closed = false;
     }
 
@@ -181,17 +183,65 @@ export class TransactionManager {
     }
 
     /**
+     * Registers an in-flight commit timestamp whose WAL fsync has not yet completed
+     * so `lastCommittedTs` advances monotonically in commit order without holes.
+     * @param {number} commitTs - Timestamp returned by `allocateCommitTs()`
+     */
+    registerPendingCommit(commitTs) {
+        this.pendingCommits.push({ ts: commitTs, completed: false });
+    }
+
+    /**
+     * Removes a failed/aborted in-flight commit timestamp from the ordered commit queue
+     * and advances the committed watermark over any already-durable followers behind it.
+     * @param {number} commitTs - Timestamp previously registered via `registerPendingCommit()`
+     */
+    abortPendingCommit(commitTs) {
+        const idx = this.pendingCommits.findIndex((entry) => entry.ts === commitTs);
+        if (idx !== -1) {
+            this.pendingCommits.splice(idx, 1);
+        }
+        while (this.pendingCommits.length > 0 && this.pendingCommits[0].completed) {
+            const head = this.pendingCommits.shift();
+            if (head.ts > this.lastCommittedTs) {
+                this.lastCommittedTs = head.ts;
+            }
+            if (head.ts > this.lastAllocatedTs) {
+                this.lastAllocatedTs = head.ts;
+            }
+        }
+    }
+
+    /**
      * Make a durably applied commit visible to subsequent snapshots.
-     * Must be called inside `commitMutex` only AFTER `unifiedWal.multiLSMBatch()` succeeds
-     * so concurrent readers never observe in-flight or failed multi-LSM writes.
+     * Must be called ONLY after WAL durability completes; when `registerPendingCommit()`
+     * was used for concurrent group commit, holds back watermark advancement until all
+     * earlier in-flight commits become durable or abort.
      * @param {number} commitTs - Timestamp returned by `allocateCommitTs()`
      */
     publishCommitTs(commitTs) {
-        if (commitTs > this.lastCommittedTs) {
-            this.lastCommittedTs = commitTs;
+        if (this.pendingCommits.length === 0) {
+            if (commitTs > this.lastCommittedTs) {
+                this.lastCommittedTs = commitTs;
+            }
+            if (commitTs > this.lastAllocatedTs) {
+                this.lastAllocatedTs = commitTs;
+            }
+            return;
         }
-        if (commitTs > this.lastAllocatedTs) {
-            this.lastAllocatedTs = commitTs;
+
+        const entry = this.pendingCommits.find((item) => item.ts === commitTs);
+        if (entry) {
+            entry.completed = true;
+        }
+        while (this.pendingCommits.length > 0 && this.pendingCommits[0].completed) {
+            const head = this.pendingCommits.shift();
+            if (head.ts > this.lastCommittedTs) {
+                this.lastCommittedTs = head.ts;
+            }
+            if (head.ts > this.lastAllocatedTs) {
+                this.lastAllocatedTs = head.ts;
+            }
         }
     }
 
