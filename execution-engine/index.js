@@ -30,6 +30,30 @@ import { migrateTablePrimaryKey, validateExistingForeignKeyRows } from './AlterT
 import { resolveSelectColumnName } from './PlanExecutor.js';
 import { evaluateColumnDefault, validateColumnDefaults } from './DefaultUtils.js';
 import { validateCheckConstraints, enforceCheckConstraints } from './CheckConstraintUtils.js';
+import {
+    PUBLIC_GRANTEE,
+    normalizePrivileges,
+    cloneAclMap,
+    getSessionUser,
+    getAuthenticatedUser,
+    getCurrentUser,
+    syncSessionRoleState,
+    isSuperuser,
+    isMemberOf,
+    isObjectOwner,
+    hasSchemaPrivilege,
+    assertSuperuser,
+    assertCanCreateDb,
+    assertCanCreateRole,
+    assertCanAlterRole,
+    assertCanDropRole,
+    assertCanGrantOrRevokeRole,
+    assertDatabasePrivilege,
+    assertSchemaPrivilege,
+    assertRelationPrivilege,
+    assertObjectOwner,
+    assertCanGrantOrRevokeOnObject
+} from './AccessControl.js';
 
 export { ValidationError, DivisionByZeroError };
 
@@ -80,12 +104,144 @@ export function getCatalogReader(databaseName = DEFAULT_DATABASE) {
  * @param {string[]} searchPath - Session search path
  * @returns {{ schema: string, table: import('../catalog/TableDescriptor.js').TableDescriptor }|null}
  */
-function resolveTableWithSchema(catalog, schemaName, tableName, searchPath) {
+function resolveTableWithSchema(catalog, schemaName, tableName, searchPath, activeRole = null) {
     if (schemaName) {
+        if (activeRole) {
+            const schema = catalog.getSchema(schemaName);
+            if (schema && !hasSchemaPrivilege(databaseManager, schema, activeRole, 'USAGE')) {
+                throw new ValidationError(`permission denied for schema ${schemaName}`, '42501');
+            }
+        }
         const table = catalog.resolveTable(schemaName, tableName);
         return table ? { schema: schemaName, table } : null;
     }
+    if (activeRole) {
+        let firstDeniedSchema = null;
+        for (const s of searchPath) {
+            const schema = catalog.getSchema(s);
+            if (!schema) continue;
+            const table = catalog.resolveTable(s, tableName);
+            if (!table) continue;
+            if (!hasSchemaPrivilege(databaseManager, schema, activeRole, 'USAGE')) {
+                if (!firstDeniedSchema) {
+                    firstDeniedSchema = s;
+                }
+                continue;
+            }
+            return { schema: s, table };
+        }
+        if (firstDeniedSchema) {
+            throw new ValidationError(`permission denied for schema ${firstDeniedSchema}`, '42501');
+        }
+        return null;
+    }
     return catalog.resolveTableBySearchPath(tableName, searchPath);
+}
+
+/**
+ * Resolve a relation (table or view) by explicit schema or searchPath with optional `USAGE` checks.
+ * @param {import('../catalog/Catalog.js').Catalog} catalog
+ * @param {string|null|undefined} schemaName
+ * @param {string} relationName
+ * @param {string[]} searchPath
+ * @param {string|null} [activeRole=null]
+ * @returns {{ kind: 'TABLE'|'VIEW', schema: string, descriptor: Object }|null}
+ */
+function resolveRelationWithSchema(catalog, schemaName, relationName, searchPath, activeRole = null) {
+    if (schemaName) {
+        if (activeRole) {
+            const schema = catalog.getSchema(schemaName);
+            if (schema && !hasSchemaPrivilege(databaseManager, schema, activeRole, 'USAGE')) {
+                throw new ValidationError(`permission denied for schema ${schemaName}`, '42501');
+            }
+        }
+        const table = catalog.resolveTable(schemaName, relationName);
+        if (table) return { kind: 'TABLE', schema: schemaName, descriptor: table };
+        const view = catalog.resolveView(schemaName, relationName);
+        if (view) return { kind: 'VIEW', schema: schemaName, descriptor: view };
+        return null;
+    }
+    let firstDeniedSchema = null;
+    for (const s of searchPath) {
+        const schema = catalog.getSchema(s);
+        if (!schema) continue;
+        const table = catalog.resolveTable(s, relationName);
+        const view = !table ? catalog.resolveView(s, relationName) : null;
+        if (!table && !view) continue;
+        if (activeRole && !hasSchemaPrivilege(databaseManager, schema, activeRole, 'USAGE')) {
+            if (!firstDeniedSchema) {
+                firstDeniedSchema = s;
+            }
+            continue;
+        }
+        return table
+            ? { kind: 'TABLE', schema: s, descriptor: table }
+            : { kind: 'VIEW', schema: s, descriptor: view };
+    }
+    if (firstDeniedSchema) {
+        throw new ValidationError(`permission denied for schema ${firstDeniedSchema}`, '42501');
+    }
+    return null;
+}
+
+/**
+ * Applies a GRANT or REVOKE privilege update to an existing ACL and grant-option map.
+ * @param {{ action: 'GRANT'|'REVOKE', privileges: string[], grantees: string[], withGrantOption?: boolean, grantOptionFor?: boolean, currentAcl: Map, currentGrantOpt: Map }} params
+ * @returns {{ nextAcl: Map<string, Set<string>>, nextGrantOpt: Map<string, Set<string>> }}
+ */
+function computeUpdatedAclMaps({
+    action, privileges, grantees, withGrantOption = false, grantOptionFor = false, currentAcl, currentGrantOpt
+}) {
+    const nextAcl = cloneAclMap(currentAcl);
+    const nextGrantOpt = cloneAclMap(currentGrantOpt);
+
+    if (action === 'GRANT') {
+        for (const grantee of grantees) {
+            let aclSet = nextAcl.get(grantee);
+            if (!aclSet) {
+                aclSet = new Set();
+                nextAcl.set(grantee, aclSet);
+            }
+            for (const priv of privileges) {
+                aclSet.add(priv);
+            }
+            if (withGrantOption) {
+                let goSet = nextGrantOpt.get(grantee);
+                if (!goSet) {
+                    goSet = new Set();
+                    nextGrantOpt.set(grantee, goSet);
+                }
+                for (const priv of privileges) {
+                    goSet.add(priv);
+                }
+            }
+        }
+    } else {
+        for (const grantee of grantees) {
+            const goSet = nextGrantOpt.get(grantee);
+            if (goSet) {
+                for (const priv of privileges) {
+                    goSet.delete(priv);
+                }
+                if (goSet.size === 0) {
+                    nextGrantOpt.delete(grantee);
+                }
+            }
+            if (!grantOptionFor) {
+                const aclSet = nextAcl.get(grantee);
+                if (aclSet) {
+                    for (const priv of privileges) {
+                        aclSet.delete(priv);
+                    }
+                    if (aclSet.size === 0) {
+                        nextAcl.delete(grantee);
+                    }
+                }
+            }
+        }
+    }
+
+    return { nextAcl, nextGrantOpt };
 }
 
 /**
@@ -252,6 +408,7 @@ function rollbackToSavepoint(session, gucs, name) {
     if (sp.gucSnapshot && gucs) {
         gucs.restore(sp.gucSnapshot);
         session.searchPath = gucs.getSearchPathArray();
+        syncSessionRoleState(session, gucs, databaseManager);
     }
     if (tx.lockManager) {
         tx.lockManager.restoreHeldLocks(tx.txId, sp.heldLocks);
@@ -339,6 +496,7 @@ function rollbackTransactionState(session, gucs) {
         if (tx.preTxGucs && gucs) {
             gucs.restore(tx.preTxGucs);
             session.searchPath = gucs.getSearchPathArray();
+            syncSessionRoleState(session, gucs, databaseManager);
         }
     }
     session.transaction = null;
@@ -514,11 +672,20 @@ export function describeSql(ast, session = null, paramTypes = []) {
         'CREATE_DATABASE_STATEMENT',
         'ALTER_DATABASE_STATEMENT',
         'DROP_DATABASE_STATEMENT',
+        'ALTER_SCHEMA_STATEMENT',
+        'ALTER_VIEW_STATEMENT',
         'CREATE_ROLE_STATEMENT',
         'ALTER_ROLE_STATEMENT',
         'DROP_ROLE_STATEMENT',
         'GRANT_ROLE_STATEMENT',
         'REVOKE_ROLE_STATEMENT',
+        'GRANT_PRIVILEGES_STATEMENT',
+        'REVOKE_PRIVILEGES_STATEMENT',
+        'SET_ROLE_STATEMENT',
+        'RESET_ROLE_STATEMENT',
+        'SET_SESSION_AUTHORIZATION_STATEMENT',
+        'RESET_SESSION_AUTHORIZATION_STATEMENT',
+        'RESET_STATEMENT',
         'USE_DATABASE_STATEMENT'
     ].includes(ast.type)) {
         return { inferredParamTypes: [], resultColumns: null };
@@ -772,11 +939,15 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         'CREATE_DATABASE_STATEMENT',
         'ALTER_DATABASE_STATEMENT',
         'DROP_DATABASE_STATEMENT',
+        'ALTER_SCHEMA_STATEMENT',
+        'ALTER_VIEW_STATEMENT',
         'CREATE_ROLE_STATEMENT',
         'ALTER_ROLE_STATEMENT',
         'DROP_ROLE_STATEMENT',
         'GRANT_ROLE_STATEMENT',
         'REVOKE_ROLE_STATEMENT',
+        'GRANT_PRIVILEGES_STATEMENT',
+        'REVOKE_PRIVILEGES_STATEMENT',
         'USE_DATABASE_STATEMENT',
         'CREATE_SCHEMA_STATEMENT',
         'DROP_SCHEMA_STATEMENT',
@@ -792,34 +963,71 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         throw err;
     }
 
+    const currentUser = getCurrentUser(session);
+
     if (ast.type === 'CREATE_ROLE_STATEMENT') {
+        assertCanCreateRole(databaseManager, currentUser, ast.options);
         await databaseManager.createRole(ast.roleName, ast.options);
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'ALTER_ROLE_STATEMENT') {
+        const targetRole = databaseManager.getRole(ast.roleName);
+        if (!targetRole) {
+            throw new ValidationError(`Role "${ast.roleName}" does not exist`, '42704');
+        }
+        assertCanAlterRole(databaseManager, currentUser, ast.roleName, targetRole, ast.options);
         await databaseManager.alterRole(ast.roleName, ast.options);
+        syncSessionRoleState(session, gucs, databaseManager);
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'DROP_ROLE_STATEMENT') {
+        if (ast.roleName === currentUser || ast.roleName === getSessionUser(session)) {
+            throw new ValidationError('current user cannot be dropped', '55006');
+        }
+        const targetRole = databaseManager.getRole(ast.roleName);
+        assertCanDropRole(databaseManager, currentUser, ast.roleName, targetRole);
         await databaseManager.dropRole(ast.roleName, ast.ifExists);
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'GRANT_ROLE_STATEMENT') {
+        assertCanGrantOrRevokeRole(databaseManager, currentUser, ast.roles);
         await databaseManager.grantRoles(ast.roles, ast.grantees);
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'REVOKE_ROLE_STATEMENT') {
+        assertCanGrantOrRevokeRole(databaseManager, currentUser, ast.roles);
         await databaseManager.revokeRoles(ast.roles, ast.grantees);
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'CREATE_DATABASE_STATEMENT') {
+        assertCanCreateDb(databaseManager, currentUser);
+        const targetOwner = ast.owner || currentUser;
+        if (
+            targetOwner !== currentUser &&
+            !isSuperuser(databaseManager, currentUser) &&
+            !isMemberOf(databaseManager, currentUser, targetOwner)
+        ) {
+            throw new ValidationError(`must be member of role "${targetOwner}"`, '42501');
+        }
         await databaseManager.createDatabase(ast.databaseName, ast.ifNotExists, {
-            owner: ast.owner,
+            owner: targetOwner,
             tablespace: ast.tablespace
         });
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'ALTER_DATABASE_STATEMENT') {
+        if (!databaseManager.hasDatabase(ast.databaseName)) {
+            throw new ValidationError(`Database ${ast.databaseName} doesn't exist`, '3D000');
+        }
+        const dbMeta = databaseManager.getDatabaseMeta(ast.databaseName);
+        assertObjectOwner(databaseManager, currentUser, dbMeta.owner, 'database', ast.databaseName);
+        if (
+            ast.owner !== undefined &&
+            !isSuperuser(databaseManager, currentUser) &&
+            !isMemberOf(databaseManager, currentUser, ast.owner)
+        ) {
+            throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
+        }
         await databaseManager.alterDatabase(ast.databaseName, {
             ...(ast.owner !== undefined && { owner: ast.owner }),
             ...(ast.tablespace !== undefined && { tablespace: ast.tablespace })
@@ -827,6 +1035,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'DROP_DATABASE_STATEMENT') {
+        if (databaseManager.hasDatabase(ast.databaseName)) {
+            const dbMeta = databaseManager.getDatabaseMeta(ast.databaseName);
+            assertObjectOwner(databaseManager, currentUser, dbMeta.owner, 'database', ast.databaseName);
+        }
         const currentDbName = session?.currentDatabase || DEFAULT_DATABASE;
         await databaseManager.dropDatabase(ast.databaseName, ast.ifExists, currentDbName);
         return `{"status":"ok"}\0`;
@@ -837,6 +1049,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             err.sqlState = '3D000';
             throw err;
         }
+        assertDatabasePrivilege(databaseManager, ast.databaseName, currentUser, 'CONNECT');
         if (session) {
             session.currentDatabase = ast.databaseName;
             gucs.reset('search_path');
@@ -867,7 +1080,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         : (Array.isArray(params)
             ? params.map(p => (isParameterDescriptor(p) && p.dataType ? p.dataType : null))
             : []);
-    const binder = new Binder(catalog, searchPath, effectiveParamTypes, session?.transaction?.viewOverlay || null);
+    const binder = new Binder(
+        catalog,
+        searchPath,
+        effectiveParamTypes,
+        session?.transaction?.viewOverlay || null,
+        { databaseManager, activeRole: currentUser }
+    );
     const boundNode = binder.bind(ast);
 
     if (ast.type === 'BEGIN_TRANSACTION') {
@@ -1137,7 +1356,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                                 entry.view.columns,
                                 entry.view.columnAliases,
                                 Boolean(entry.orReplace || entry.replacesDrop),
-                                Boolean(entry.ifNotExists)
+                                Boolean(entry.ifNotExists),
+                                { owner: entry.view.owner }
                             );
                         } else if (entry.op === 'drop') {
                             // eslint-disable-next-line no-await-in-loop -- sequential MANIFEST appends under commitMutex
@@ -1163,6 +1383,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
                 session.searchPath = gucs.getSearchPathArray();
+                syncSessionRoleState(session, gucs, databaseManager);
                 session.transaction = null;
                 return { deferred: false, response: `{"status":"ok"}\0` };
             });
@@ -1190,6 +1411,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
                 session.searchPath = gucs.getSearchPathArray();
+                syncSessionRoleState(session, gucs, databaseManager);
                 session.transaction = null;
                 return `{"status":"ok"}\0`;
             }
@@ -1250,12 +1472,27 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         tx.savepoints.length = idx;
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CHECKPOINT_STATEMENT') {
+        assertSuperuser(databaseManager, currentUser, 'must be superuser to execute CHECKPOINT');
         await catalog.flushStats();
         await lsm.checkpoint();
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_SCHEMA_STATEMENT') {
+        assertDatabasePrivilege(databaseManager, currentDbName, currentUser, 'CREATE');
         if (ast.schemaName.startsWith('rel_')) {
             throw new ValidationError(`Schema name cannot start with reserved prefix 'rel_'`, '42939');
+        }
+        const owner = ast.authorization || currentUser;
+        if (ast.authorization) {
+            if (!databaseManager.getRole(ast.authorization)) {
+                throw new ValidationError(`Role "${ast.authorization}" does not exist`, '42704');
+            }
+            if (
+                ast.authorization !== currentUser &&
+                !isSuperuser(databaseManager, currentUser) &&
+                !isMemberOf(databaseManager, currentUser, ast.authorization)
+            ) {
+                throw new ValidationError(`must be member of role "${ast.authorization}"`, '42501');
+            }
         }
         return await commitMutex.runExclusive(async () => {
             if (catalog.getSchema(ast.schemaName)) {
@@ -1264,7 +1501,27 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 throw new ValidationError(`Schema ${ast.schemaName} already exists`, '42P06');
             }
-            await catalog.createSchema(ast.schemaName);
+            await catalog.createSchema(ast.schemaName, { owner });
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'ALTER_SCHEMA_STATEMENT') {
+        return await commitMutex.runExclusive(async () => {
+            assertWritableSchema(ast.schemaName);
+            const schema = catalog.getSchema(ast.schemaName);
+            if (!schema) {
+                throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
+            }
+            assertObjectOwner(databaseManager, currentUser, schema.owner, 'schema', ast.schemaName);
+            if (!databaseManager.getRole(ast.owner)) {
+                throw new ValidationError(`Role "${ast.owner}" does not exist`, '42704');
+            }
+            if (!isSuperuser(databaseManager, currentUser)) {
+                if (!isMemberOf(databaseManager, currentUser, ast.owner)) {
+                    throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
+                }
+                assertDatabasePrivilege(databaseManager, currentDbName, currentUser, 'CREATE');
+            }
+            await catalog.alterSchemaOwner(ast.schemaName, ast.owner);
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'DROP_SCHEMA_STATEMENT') {
@@ -1279,6 +1536,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
             }
+            assertObjectOwner(databaseManager, currentUser, schema.owner, 'schema', ast.schemaName);
             if ((schema.tables.size > 0 || schema.views.size > 0) && !ast.cascade) {
                 throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`, '2BP01');
             }
@@ -1319,9 +1577,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
             }
             assertWritableSchema(targetSchema);
-            if (!catalog.getSchema(targetSchema)) {
+            const targetSchemaDesc = catalog.getSchema(targetSchema);
+            if (!targetSchemaDesc) {
                 throw new ValidationError(`Schema ${targetSchema} doesn't exist`, '3F000');
             }
+            assertSchemaPrivilege(databaseManager, targetSchemaDesc, currentUser, 'CREATE');
             if (catalog.resolveTable(targetSchema, ast.tableName)) {
                 throw new ValidationError(`Table ${ast.tableName} already exists`, '42P07');
             }
@@ -1346,12 +1606,23 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 foreignKeys: ast.foreignKeys || [],
                 searchPath
             });
+            for (const fk of resolvedForeignKeys) {
+                const refSchemaDesc = catalog.getSchema(fk.refSchema);
+                if (refSchemaDesc) {
+                    assertSchemaPrivilege(databaseManager, refSchemaDesc, currentUser, 'USAGE');
+                }
+                const refTableDesc = catalog.resolveTable(fk.refSchema, fk.refTable);
+                if (refTableDesc) {
+                    assertRelationPrivilege(databaseManager, refTableDesc, currentUser, 'REFERENCES');
+                }
+            }
 
             const createdTable = await catalog.createTable(targetSchema, ast.tableName, columns, {
                 primaryKeyColumns: ast.primaryKeyColumns ?? null,
                 primaryKeyConstraintName: ast.primaryKeyConstraintName ?? null,
                 foreignKeys: resolvedForeignKeys,
-                checkConstraints
+                checkConstraints,
+                owner: currentUser
             });
 
             // Automatically create backing unique secondary indexes for column/table-level UNIQUE constraints
@@ -1394,6 +1665,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             if (!schema) {
                 throw new ValidationError(`Schema ${targetSchema} doesn't exist`, '3F000');
             }
+            assertSchemaPrivilege(databaseManager, schema, currentUser, 'CREATE');
             if (schema.tables.has(ast.viewName)) {
                 throw new ValidationError(
                     `Relation "${ast.viewName}" already exists as a table in schema ${targetSchema}`,
@@ -1408,8 +1680,15 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 if (!ast.orReplace) {
                     throw new ValidationError(`View ${ast.viewName} already exists in schema ${targetSchema}`, '42P07');
                 }
+                assertObjectOwner(databaseManager, currentUser, existingView.owner, 'view', ast.viewName);
             }
-            const viewBinder = new Binder(catalog, searchPath, [], viewOverlay);
+            const viewBinder = new Binder(
+                catalog,
+                searchPath,
+                [],
+                viewOverlay,
+                { databaseManager, activeRole: currentUser }
+            );
             const boundQuery = viewBinder.bind(ast.query);
             const colDescriptors = viewBinder.deriveQueryOutputColumns(boundQuery, ast.columnAliases || null);
             return { skip: false, targetSchema, existingView, colDescriptors };
@@ -1431,7 +1710,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 prep.colDescriptors,
                 prep.targetSchema,
                 prep.existingView?.oid ?? null,
-                ast.columnAliases || null
+                ast.columnAliases || null,
+                { owner: prep.existingView?.owner || currentUser }
             );
             viewOverlay.set(key, {
                 op: 'create',
@@ -1456,9 +1736,45 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     prep.colDescriptors,
                     ast.columnAliases || null,
                     ast.orReplace,
-                    ast.ifNotExists
+                    ast.ifNotExists,
+                    { owner: prep.existingView?.owner || currentUser }
                 );
             }
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'ALTER_VIEW_STATEMENT') {
+        return await commitMutex.runExclusive(async () => {
+            if (ast.schemaName) {
+                assertWritableSchema(ast.schemaName);
+            }
+            const resolved = ast.schemaName
+                ? (() => {
+                    const sc = catalog.getSchema(ast.schemaName);
+                    if (sc && !hasSchemaPrivilege(databaseManager, sc, currentUser, 'USAGE')) {
+                        throw new ValidationError(`permission denied for schema ${ast.schemaName}`, '42501');
+                    }
+                    const vw = catalog.resolveView(ast.schemaName, ast.viewName);
+                    return vw ? { schema: ast.schemaName, view: vw } : null;
+                })()
+                : resolveEffectiveViewBySearchPath(catalog, null, ast.viewName, searchPath);
+            if (!resolved) {
+                const displayName = ast.schemaName ? `${ast.schemaName}.${ast.viewName}` : ast.viewName;
+                throw new ValidationError(`View ${displayName} doesn't exist`, '42P01');
+            }
+            const { schema: schemaName, view } = resolved;
+            assertWritableSchema(schemaName);
+            assertObjectOwner(databaseManager, currentUser, view.owner, 'view', view.name);
+            if (!databaseManager.getRole(ast.owner)) {
+                throw new ValidationError(`Role "${ast.owner}" does not exist`, '42704');
+            }
+            if (!isSuperuser(databaseManager, currentUser)) {
+                if (!isMemberOf(databaseManager, currentUser, ast.owner)) {
+                    throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
+                }
+                const sc = catalog.getSchema(schemaName);
+                assertSchemaPrivilege(databaseManager, sc, currentUser, 'CREATE');
+            }
+            await catalog.alterViewOwner(schemaName, view.name, ast.owner);
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'DROP_VIEW_STATEMENT') {
@@ -1477,6 +1793,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         return { skip: true, schemaName: null };
                     }
                     throw new ValidationError(`View ${ast.viewName} doesn't exist`, '42P01');
+                }
+            } else {
+                const sc = catalog.getSchema(schemaName);
+                if (sc && !hasSchemaPrivilege(databaseManager, sc, currentUser, 'USAGE')) {
+                    throw new ValidationError(`permission denied for schema ${schemaName}`, '42501');
                 }
             }
             assertWritableSchema(schemaName);
@@ -1501,6 +1822,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 throw new ValidationError(`View ${ast.viewName} doesn't exist`, '42P01');
             }
+            if (
+                !isObjectOwner(databaseManager, currentUser, existingView.owner) &&
+                !isObjectOwner(databaseManager, currentUser, schema?.owner)
+            ) {
+                throw new ValidationError(`must be owner of view ${ast.viewName}`, '42501');
+            }
             const key = `${schemaName}.${ast.viewName}`;
             if (!catalog.resolveView(schemaName, ast.viewName)) {
                 viewOverlay.delete(key);
@@ -1518,19 +1845,45 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return await commitMutex.runExclusive(async () => {
             const { skip, schemaName } = resolveDropTarget(null);
             if (!skip) {
+                const schema = catalog.getSchema(schemaName);
+                const existingView = catalog.resolveView(schemaName, ast.viewName);
+                if (existingView) {
+                    if (
+                        !isObjectOwner(databaseManager, currentUser, existingView.owner) &&
+                        !isObjectOwner(databaseManager, currentUser, schema?.owner)
+                    ) {
+                        throw new ValidationError(`must be owner of view ${ast.viewName}`, '42501');
+                    }
+                }
                 await catalog.dropView(ast.viewName, ast.ifExists, schemaName);
             }
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'ALTER_TABLE_STATEMENT') {
         return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
             if (!resolved) {
                 const displayName = ast.schemaName ? `${ast.schemaName}.${ast.tableName}` : ast.tableName;
                 throw new ValidationError(`Table ${displayName} doesn't exist`, '42P01');
             }
             const { schema: schemaName, table } = resolved;
             assertWritableSchema(schemaName);
+            assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
+
+            if (ast.action === 'OWNER_TO') {
+                if (!databaseManager.getRole(ast.owner)) {
+                    throw new ValidationError(`Role "${ast.owner}" does not exist`, '42704');
+                }
+                if (!isSuperuser(databaseManager, currentUser)) {
+                    if (!isMemberOf(databaseManager, currentUser, ast.owner)) {
+                        throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
+                    }
+                    const schemaDesc = catalog.getSchema(schemaName);
+                    assertSchemaPrivilege(databaseManager, schemaDesc, currentUser, 'CREATE');
+                }
+                await catalog.alterTableOwner(schemaName, table.name, ast.owner);
+                return `{"status":"ok"}\0`;
+            }
 
             if (ast.action === 'ADD_PRIMARY_KEY') {
                 if (ast.constraintName) {
@@ -1581,6 +1934,14 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     foreignKeys: [ast.constraint],
                     searchPath
                 });
+                const refSchemaDesc = catalog.getSchema(resolvedFk.refSchema);
+                if (refSchemaDesc) {
+                    assertSchemaPrivilege(databaseManager, refSchemaDesc, currentUser, 'USAGE');
+                }
+                const refTableDesc = catalog.resolveTable(resolvedFk.refSchema, resolvedFk.refTable);
+                if (refTableDesc) {
+                    assertRelationPrivilege(databaseManager, refTableDesc, currentUser, 'REFERENCES');
+                }
 
                 await validateExistingForeignKeyRows({
                     catalog,
@@ -1603,10 +1964,17 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
         return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
             if (resolved) {
-                const { schema: schemaName } = resolved;
+                const { schema: schemaName, table } = resolved;
                 assertWritableSchema(schemaName);
+                const schemaDesc = catalog.getSchema(schemaName);
+                if (
+                    !isObjectOwner(databaseManager, currentUser, table.owner) &&
+                    !isObjectOwner(databaseManager, currentUser, schemaDesc?.owner)
+                ) {
+                    throw new ValidationError(`must be owner of table ${ast.tableName}`, '42501');
+                }
 
                 // Check for referencing foreign key constraints on other live tables
                 const dependents = ForeignKeyManager.findReferencingForeignKeys(
@@ -2083,12 +2451,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         throw new ValidationError('DELETE statement was not bound');
     } else if (ast.type === 'CREATE_INDEX_STATEMENT') {
         return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
             if (!resolved) {
                 throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
             }
             const { schema: schemaName, table } = resolved;
             assertWritableSchema(schemaName);
+            assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
 
             if (catalog.hasIndex(ast.indexName, schemaName)) {
                 throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
@@ -2168,6 +2537,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             }
 
             assertWritableSchema(schemaName);
+            const owningTable = catalog.resolveTable(schemaName, existingIndex.tableName);
+            const ownerName = owningTable?.owner || catalog.getSchema(schemaName)?.owner || 'postgres';
+            assertObjectOwner(databaseManager, currentUser, ownerName, 'index', indexName);
 
             // Mark pending for crash recovery - ensures drop completes on restart
             await catalog.markIndexPending(indexName, 'DROP', null, schemaName);
@@ -2283,6 +2655,196 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             tx.deferredConstraints.set(cName, isDeferred);
         }
         return `{"status":"ok","command":"SET CONSTRAINTS"}\0`;
+    } else if (ast.type === 'GRANT_PRIVILEGES_STATEMENT' || ast.type === 'REVOKE_PRIVILEGES_STATEMENT') {
+        const action = ast.type === 'GRANT_PRIVILEGES_STATEMENT' ? 'GRANT' : 'REVOKE';
+        for (const grantee of ast.grantees) {
+            if (grantee !== PUBLIC_GRANTEE && !databaseManager.getRole(grantee)) {
+                throw new ValidationError(`Role "${grantee}" does not exist`, '42704');
+            }
+        }
+        if (ast.withGrantOption && ast.grantees.includes(PUBLIC_GRANTEE)) {
+            throw new ValidationError('grant options can only be granted to roles', '0LP01');
+        }
+
+        const effectiveObjectType = ast.objectType === 'ALL_TABLES_IN_SCHEMA' ? 'TABLE' : ast.objectType;
+        const privileges = normalizePrivileges(effectiveObjectType, ast.privileges);
+
+        if (ast.objectType === 'DATABASE') {
+            for (const dbName of ast.targets) {
+                if (!databaseManager.hasDatabase(dbName)) {
+                    throw new ValidationError(`Database ${dbName} doesn't exist`, '3D000');
+                }
+                const dbMeta = databaseManager.getDatabaseMeta(dbName);
+                assertCanGrantOrRevokeOnObject(
+                    databaseManager, currentUser, dbMeta.owner, dbMeta.grantOptions, privileges, 'database', dbName
+                );
+            }
+            for (const dbName of ast.targets) {
+                const dbMeta = databaseManager.getDatabaseMeta(dbName);
+                const { nextAcl, nextGrantOpt } = computeUpdatedAclMaps({
+                    action,
+                    privileges,
+                    grantees: ast.grantees,
+                    withGrantOption: Boolean(ast.withGrantOption),
+                    grantOptionFor: Boolean(ast.grantOptionFor),
+                    currentAcl: dbMeta.acl,
+                    currentGrantOpt: dbMeta.grantOptions
+                });
+                // eslint-disable-next-line no-await-in-loop
+                await databaseManager.updateDatabaseAcl(dbName, nextAcl, nextGrantOpt);
+            }
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const ops = [];
+            if (ast.objectType === 'SCHEMA') {
+                for (const schemaName of ast.targets) {
+                    assertWritableSchema(schemaName);
+                    const schema = catalog.getSchema(schemaName);
+                    if (!schema) {
+                        throw new ValidationError(`Schema ${schemaName} doesn't exist`, '3F000');
+                    }
+                    assertCanGrantOrRevokeOnObject(
+                        databaseManager, currentUser, schema.owner, schema.grantOptions, privileges, 'schema', schemaName
+                    );
+                    ops.push({ objectType: 'SCHEMA', schemaName, name: schemaName, descriptor: schema });
+                }
+            } else if (ast.objectType === 'TABLE') {
+                for (const target of ast.targets) {
+                    const resolved = resolveRelationWithSchema(
+                        catalog, target.schemaName, target.tableName, searchPath, currentUser
+                    );
+                    if (!resolved) {
+                        const displayName = target.schemaName
+                            ? `${target.schemaName}.${target.tableName}`
+                            : target.tableName;
+                        throw new ValidationError(`Table ${displayName} doesn't exist`, '42P01');
+                    }
+                    assertWritableSchema(resolved.schema);
+                    assertCanGrantOrRevokeOnObject(
+                        databaseManager,
+                        currentUser,
+                        resolved.descriptor.owner,
+                        resolved.descriptor.grantOptions,
+                        privileges,
+                        resolved.kind === 'VIEW' ? 'view' : 'table',
+                        resolved.descriptor.name
+                    );
+                    ops.push({
+                        objectType: resolved.kind,
+                        schemaName: resolved.schema,
+                        name: resolved.descriptor.name,
+                        descriptor: resolved.descriptor
+                    });
+                }
+            } else if (ast.objectType === 'ALL_TABLES_IN_SCHEMA') {
+                for (const schemaName of ast.schemas) {
+                    assertWritableSchema(schemaName);
+                    const schema = catalog.getSchema(schemaName);
+                    if (!schema) {
+                        throw new ValidationError(`Schema ${schemaName} doesn't exist`, '3F000');
+                    }
+                    for (const table of schema.tables.values()) {
+                        assertCanGrantOrRevokeOnObject(
+                            databaseManager, currentUser, table.owner, table.grantOptions, privileges, 'table', table.name
+                        );
+                        ops.push({ objectType: 'TABLE', schemaName, name: table.name, descriptor: table });
+                    }
+                    for (const view of schema.views.values()) {
+                        assertCanGrantOrRevokeOnObject(
+                            databaseManager, currentUser, view.owner, view.grantOptions, privileges, 'view', view.name
+                        );
+                        ops.push({ objectType: 'VIEW', schemaName, name: view.name, descriptor: view });
+                    }
+                }
+            }
+
+            for (const op of ops) {
+                const { nextAcl, nextGrantOpt } = computeUpdatedAclMaps({
+                    action,
+                    privileges,
+                    grantees: ast.grantees,
+                    withGrantOption: Boolean(ast.withGrantOption),
+                    grantOptionFor: Boolean(ast.grantOptionFor),
+                    currentAcl: op.descriptor.acl,
+                    currentGrantOpt: op.descriptor.grantOptions
+                });
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.updateObjectAcl(op.objectType, op.schemaName, op.name, nextAcl, nextGrantOpt);
+            }
+
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'SET_ROLE_STATEMENT' || ast.type === 'RESET_ROLE_STATEMENT') {
+        const tx = session?.transaction;
+        const isReset = ast.type === 'RESET_ROLE_STATEMENT' || ast.isReset;
+        if (!isReset) {
+            const targetRole = databaseManager.getRole(ast.roleName);
+            if (!targetRole) {
+                throw new ValidationError(`role "${ast.roleName}" does not exist`, '22023');
+            }
+            const sessionUser = getSessionUser(session);
+            if (!isSuperuser(databaseManager, sessionUser) && !isMemberOf(databaseManager, sessionUser, ast.roleName)) {
+                throw new ValidationError(`permission denied to set role "${ast.roleName}"`, '42501');
+            }
+        }
+        const prevVal = tx ? gucs.get('role') : undefined;
+        if (isReset) {
+            gucs.reset('role');
+        } else {
+            gucs.set('role', ast.roleName);
+        }
+        if (tx && prevVal !== undefined) {
+            if (ast.scope === 'LOCAL') {
+                if (!tx.localGucs.has('role')) {
+                    tx.localGucs.set('role', prevVal);
+                }
+            } else {
+                tx.localGucs.delete('role');
+            }
+        }
+        syncSessionRoleState(session, gucs, databaseManager);
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'SET_SESSION_AUTHORIZATION_STATEMENT' || ast.type === 'RESET_SESSION_AUTHORIZATION_STATEMENT') {
+        const authUser = getAuthenticatedUser(session);
+        const isReset = ast.type === 'RESET_SESSION_AUTHORIZATION_STATEMENT' || ast.isDefault;
+        const targetRole = isReset ? authUser : ast.roleName;
+        if (!isSuperuser(databaseManager, authUser) && targetRole !== authUser) {
+            throw new ValidationError('permission denied to set session authorization', '42501');
+        }
+        if (!databaseManager.getRole(targetRole)) {
+            throw new ValidationError(`role "${targetRole}" does not exist`, '22023');
+        }
+        if (session) {
+            session.user = targetRole;
+        }
+        gucs.reset('role');
+        syncSessionRoleState(session, gucs, databaseManager);
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'RESET_STATEMENT') {
+        if (ast.all) {
+            for (const item of gucs.getAll()) {
+                const def = gucs.getDefinition(item.name);
+                if (!def.readOnly) {
+                    gucs.reset(def.name);
+                }
+            }
+            if (session) {
+                session.searchPath = gucs.getSearchPathArray();
+            }
+            syncSessionRoleState(session, gucs, databaseManager);
+            return `{"status":"ok"}\0`;
+        }
+        const paramName = ast.variable.toLowerCase();
+        gucs.reset(paramName);
+        if (paramName === 'search_path' && session) {
+            session.searchPath = gucs.getSearchPathArray();
+        }
+        if (paramName === 'role') {
+            syncSessionRoleState(session, gucs, databaseManager);
+        }
+        return `{"status":"ok"}\0`;
     } else if (ast.type === 'SET_STATEMENT') {
         const paramName = ast.variable.toLowerCase();
         const tx = session?.transaction;
@@ -2331,6 +2893,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 result = SystemTables.getSchemasList(catalog);
                 break;
             case 'GUC': {
+                syncSessionRoleState(session, gucs, databaseManager);
                 const def = gucs.getDefinition(ast.variable);
                 const value = gucs.get(ast.variable);
                 result = {
@@ -2341,6 +2904,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 break;
             }
             case 'ALL': {
+                syncSessionRoleState(session, gucs, databaseManager);
                 const all = gucs.getAll();
                 result = {
                     rows: all.map(item => [item.name, item.setting, item.description]),
@@ -2393,7 +2957,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
 
     } else if (ast.type === 'ANALYZE_STATEMENT') {
-        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
         if (!resolved) {
             throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         }
@@ -2402,6 +2966,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         if (table.isVirtual) {
             throw new ValidationError(`Cannot analyze virtual system table ${schemaName}.${ast.tableName}`, '42501');
         }
+        assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
         const statsKey = `${schemaName}.${ast.tableName}`;
         const indexes = catalog.getIndexesForTable(ast.tableName, schemaName);
 

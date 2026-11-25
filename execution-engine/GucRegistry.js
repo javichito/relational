@@ -448,6 +448,14 @@ export const GUC_DEFINITIONS = Object.freeze({
         readOnly: true,
         description: 'Shows whether the current user is a superuser.'
     },
+    role: {
+        name: 'role',
+        type: 'string',
+        defaultValue: 'none',
+        readOnly: false,
+        description: 'Sets the current role.',
+        validate: (raw) => validateBoundedString(raw, 'role')
+    },
     session_authorization: {
         name: 'session_authorization',
         type: 'string',

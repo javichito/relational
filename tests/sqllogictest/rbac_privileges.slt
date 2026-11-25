@@ -1,0 +1,448 @@
+# Comprehensive SQL RBAC, Role Attributes, Ownership, and Privilege Tests (#220)
+
+statement ok
+CREATE ROLE rbac_owner LOGIN
+
+statement ok
+CREATE ROLE rbac_reader LOGIN
+
+statement ok
+CREATE ROLE rbac_writer LOGIN
+
+statement ok
+CREATE ROLE rbac_group NOLOGIN
+
+statement ok
+CREATE ROLE rbac_subgroup NOLOGIN
+
+statement ok
+CREATE ROLE rbac_creator CREATEROLE CREATEDB LOGIN
+
+statement ok
+CREATE ROLE rbac_noinherit NOINHERIT LOGIN
+
+# 1. Default session identity and role/session authorization switching
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+postgres	postgres
+
+statement ok
+SET SESSION AUTHORIZATION rbac_reader
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+rbac_reader	rbac_reader
+
+# Non-superuser cannot SET ROLE to a role it is not a member of (42501)
+statement error
+SET ROLE rbac_writer
+
+# Non-superuser without CREATEDB/CREATEROLE cannot CREATE DATABASE or CREATE ROLE or CHECKPOINT (42501)
+statement error
+CREATE DATABASE rbac_denied_db
+
+statement error
+CREATE ROLE rbac_denied_role LOGIN
+
+statement error
+CHECKPOINT
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+postgres	postgres
+
+# 2. Privilege escalation prevention for CREATEROLE non-superuser
+statement ok
+SET SESSION AUTHORIZATION rbac_creator
+
+statement ok
+CREATE ROLE rbac_subuser LOGIN
+
+statement ok
+GRANT rbac_group TO rbac_subuser
+
+# CREATEROLE cannot create SUPERUSER, REPLICATION, BYPASSRLS, or grant postgres
+statement error
+CREATE ROLE rbac_bad_su SUPERUSER LOGIN
+
+statement error
+CREATE ROLE rbac_bad_repl REPLICATION LOGIN
+
+statement error
+CREATE ROLE rbac_bad_rls BYPASSRLS LOGIN
+
+statement error
+ALTER ROLE rbac_subuser SUPERUSER
+
+statement error
+GRANT postgres TO rbac_subuser
+
+# Database creation permitted via CREATEDB; ownership defaults to creator
+statement ok
+CREATE DATABASE rbac_user_db
+
+query T
+SELECT pg_get_userbyid(datdba) FROM pg_catalog.pg_database WHERE datname = 'rbac_user_db'
+----
+rbac_creator
+
+statement ok
+DROP DATABASE rbac_user_db
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+statement ok
+DROP ROLE rbac_subuser
+
+# 3. Transitive inheritance vs NOINHERIT and SET LOCAL ROLE transactional scope
+statement ok
+GRANT rbac_subgroup TO rbac_group
+
+statement ok
+GRANT rbac_group TO rbac_reader
+
+statement ok
+GRANT rbac_subgroup TO rbac_noinherit
+
+statement ok
+CREATE SCHEMA rbac_priv_schema AUTHORIZATION rbac_owner
+
+statement ok
+SET SESSION AUTHORIZATION rbac_owner
+
+statement ok
+CREATE TABLE rbac_priv_schema.items (id INTEGER PRIMARY KEY, note TEXT)
+
+statement ok
+INSERT INTO rbac_priv_schema.items VALUES (1, 'secret'), (2, 'classified')
+
+# Verify pg_class / pg_namespace / pg_get_userbyid reflect real owner
+query TT
+SELECT pg_get_userbyid(c.relowner), pg_get_userbyid(n.nspowner) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'rbac_priv_schema' AND c.relname = 'items'
+----
+rbac_owner	rbac_owner
+
+# Non-member/unprivileged user lacks schema USAGE and table SELECT
+statement ok
+SET SESSION AUTHORIZATION rbac_reader
+
+statement error
+SELECT id FROM rbac_priv_schema.items
+
+statement ok
+SET SESSION AUTHORIZATION rbac_owner
+
+# Grant schema USAGE + table SELECT to rbac_subgroup (transitively inherited by rbac_reader)
+statement ok
+GRANT USAGE ON SCHEMA rbac_priv_schema TO rbac_subgroup
+
+statement ok
+GRANT SELECT ON rbac_priv_schema.items TO rbac_subgroup
+
+statement ok
+SET SESSION AUTHORIZATION rbac_reader
+
+query IT
+SELECT id, note FROM rbac_priv_schema.items ORDER BY id
+----
+1	secret
+2	classified
+
+# rbac_reader still lacks INSERT/UPDATE/DELETE
+statement error
+INSERT INTO rbac_priv_schema.items VALUES (3, 'nope')
+
+statement error
+DELETE FROM rbac_priv_schema.items
+
+# NOINHERIT role cannot use inherited privilege until explicit SET ROLE
+statement ok
+SET SESSION AUTHORIZATION rbac_noinherit
+
+statement error
+SELECT id FROM rbac_priv_schema.items
+
+statement ok
+SET ROLE rbac_subgroup
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+rbac_subgroup	rbac_noinherit
+
+query I
+SELECT COUNT(*) FROM rbac_priv_schema.items
+----
+2
+
+statement ok
+RESET ROLE
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+rbac_noinherit	rbac_noinherit
+
+statement error
+SELECT id FROM rbac_priv_schema.items
+
+# SET LOCAL ROLE inside transaction and SAVEPOINT recovery
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL ROLE rbac_subgroup
+
+query T
+SELECT CURRENT_USER
+----
+rbac_subgroup
+
+query I
+SELECT COUNT(*) FROM rbac_priv_schema.items
+----
+2
+
+statement ok
+SAVEPOINT sp_role
+
+statement ok
+RESET ROLE
+
+query T
+SELECT CURRENT_USER
+----
+rbac_noinherit
+
+statement ok
+ROLLBACK TO SAVEPOINT sp_role
+
+query T
+SELECT CURRENT_USER
+----
+rbac_subgroup
+
+statement ok
+COMMIT
+
+query T
+SELECT CURRENT_USER
+----
+rbac_noinherit
+
+# 4. Blind vs filtered UPDATE/DELETE and INSERT ... RETURNING SELECT requirement
+statement ok
+SET SESSION AUTHORIZATION rbac_owner
+
+statement ok
+GRANT USAGE ON SCHEMA rbac_priv_schema TO rbac_writer
+
+statement ok
+GRANT INSERT, UPDATE, DELETE ON TABLE rbac_priv_schema.items TO rbac_writer
+
+statement ok
+SET SESSION AUTHORIZATION rbac_writer
+
+# Blind INSERT without RETURNING succeeds
+statement ok
+INSERT INTO rbac_priv_schema.items VALUES (3, 'blind')
+
+# INSERT ... RETURNING id requires SELECT privilege
+statement error
+INSERT INTO rbac_priv_schema.items VALUES (4, 'ret') RETURNING id
+
+# Blind UPDATE succeeds without SELECT; filtered UPDATE with WHERE or RHS column ref fails
+statement ok
+UPDATE rbac_priv_schema.items SET note = 'updated_all'
+
+statement error
+UPDATE rbac_priv_schema.items SET note = 'x' WHERE id = 1
+
+statement error
+UPDATE rbac_priv_schema.items SET note = note
+
+# DELETE with WHERE requires SELECT; unqualified DELETE succeeds
+statement error
+DELETE FROM rbac_priv_schema.items WHERE id = 3
+
+statement ok
+DELETE FROM rbac_priv_schema.items
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# Re-seed clean rows via owner
+statement ok
+SET SESSION AUTHORIZATION rbac_owner
+
+statement ok
+INSERT INTO rbac_priv_schema.items VALUES (1, 'alpha'), (2, 'beta')
+
+# 5. Definer-rights Views (select on view succeeds without SELECT on underlying table)
+statement ok
+CREATE VIEW rbac_priv_schema.public_view AS SELECT id, note FROM rbac_priv_schema.items
+
+statement ok
+GRANT SELECT ON rbac_priv_schema.public_view TO rbac_writer
+
+statement ok
+SET SESSION AUTHORIZATION rbac_writer
+
+statement error
+SELECT * FROM rbac_priv_schema.items
+
+query IT
+SELECT id, note FROM rbac_priv_schema.public_view ORDER BY id
+----
+1	alpha
+2	beta
+
+# 6. WITH GRANT OPTION, REVOKE GRANT OPTION FOR, and ALL TABLES IN SCHEMA
+statement ok
+SET SESSION AUTHORIZATION rbac_owner
+
+statement ok
+CREATE TABLE rbac_priv_schema.extra (k INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO rbac_priv_schema.extra VALUES (42)
+
+statement ok
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA rbac_priv_schema TO rbac_writer WITH GRANT OPTION
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+statement ok
+CREATE ROLE rbac_third LOGIN
+
+statement ok
+SET SESSION AUTHORIZATION rbac_writer
+
+# rbac_writer can re-grant extra because it received WITH GRANT OPTION
+statement ok
+GRANT SELECT ON rbac_priv_schema.extra TO rbac_third
+
+# Cannot grant without GRANT OPTION if privilege not held with grant option
+statement ok
+REVOKE GRANT OPTION FOR SELECT ON rbac_priv_schema.extra FROM rbac_writer
+
+statement error
+GRANT SELECT ON rbac_priv_schema.extra TO rbac_third
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# Verify rbac_third can still read extra before revoke
+statement ok
+SET SESSION AUTHORIZATION rbac_third
+
+statement error
+SELECT k FROM rbac_priv_schema.extra
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+statement ok
+GRANT USAGE ON SCHEMA rbac_priv_schema TO rbac_third
+
+statement ok
+SET SESSION AUTHORIZATION rbac_third
+
+query I
+SELECT k FROM rbac_priv_schema.extra
+----
+42
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# 7. Public schema CREATE enforcement (revoke & cleanly restore)
+statement ok
+REVOKE CREATE ON SCHEMA public FROM PUBLIC
+
+statement ok
+SET SESSION AUTHORIZATION rbac_writer
+
+statement error
+CREATE TABLE public.rbac_unauthorized_tbl (id INTEGER)
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+statement ok
+GRANT CREATE ON SCHEMA public TO PUBLIC
+
+# 8. Ownership transfer (OWNER TO) and DROP ROLE dependency + ACL scrubbing
+statement ok
+ALTER TABLE rbac_priv_schema.extra OWNER TO rbac_writer
+
+statement ok
+ALTER VIEW rbac_priv_schema.public_view OWNER TO rbac_writer
+
+# Dropping rbac_owner fails while it still owns schema/table (2BP01)
+statement error
+DROP ROLE rbac_owner
+
+statement ok
+ALTER SCHEMA rbac_priv_schema OWNER TO postgres
+
+statement ok
+ALTER TABLE rbac_priv_schema.items OWNER TO postgres
+
+statement ok
+ALTER TABLE rbac_priv_schema.extra OWNER TO postgres
+
+statement ok
+ALTER VIEW rbac_priv_schema.public_view OWNER TO postgres
+
+statement ok
+DROP ROLE rbac_owner
+
+# Dropping rbac_third scrubs its ACL entry; recreating rbac_third does NOT inherit old grants
+statement ok
+DROP ROLE rbac_third
+
+statement ok
+CREATE ROLE rbac_third LOGIN
+
+statement ok
+SET SESSION AUTHORIZATION rbac_third
+
+statement error
+SELECT k FROM rbac_priv_schema.extra
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# Cleanup all test schemas, objects, and roles
+statement ok
+DROP SCHEMA rbac_priv_schema CASCADE
+
+statement ok
+DROP ROLE rbac_third
+
+statement ok
+DROP ROLE rbac_noinherit
+
+statement ok
+DROP ROLE rbac_creator
+
+statement ok
+DROP ROLE rbac_reader
+
+statement ok
+DROP ROLE rbac_writer
+
+statement ok
+DROP ROLE rbac_group
+
+statement ok
+DROP ROLE rbac_subgroup

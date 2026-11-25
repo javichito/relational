@@ -9,6 +9,10 @@ import { ScramSha256Session } from './Authenticator.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { getDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
+import {
+    hasDatabasePrivilege,
+    syncSessionRoleState
+} from '../../execution-engine/AccessControl.js';
 
 export { isPgWireDebugEnabled };
 
@@ -869,8 +873,17 @@ export class ProtocolHandler {
             return false;
         }
         const username = this.startupParams.user || 'postgres';
+        const databaseManager = getDatabaseManager();
+        if (!hasDatabasePrivilege(databaseManager, targetDb, username, 'CONNECT')) {
+            this._clearHandshakeTimer();
+            this.socket.write(
+                MessageBuilder.errorResponse('FATAL', '42501', `permission denied for database "${targetDb}"`)
+            );
+            this.socket.end();
+            return false;
+        }
         if (this.acquireRoleSlot) {
-            const roleRecord = getDatabaseManager().getRole(username);
+            const roleRecord = databaseManager.getRole(username);
             if (!this.acquireRoleSlot(username, roleRecord)) {
                 this._clearHandshakeTimer();
                 this.socket.write(
@@ -884,6 +897,8 @@ export class ProtocolHandler {
         if (this.session) {
             this.session.currentDatabase = targetDb;
             this.session.user = username;
+            this.session.authenticatedUser = username;
+            this.session.currentRole = null;
         }
         this.state = STATE_AUTHENTICATED;
         this.socket.write(MessageBuilder.authenticationOk());
@@ -902,13 +917,7 @@ export class ProtocolHandler {
             this.session.currentDatabase = 'relational';
         }
         const gucs = GucRegistry.ensureSession(this.session);
-        if (this.startupParams.user) {
-            try {
-                gucs.setInternal('session_authorization', this.startupParams.user);
-            } catch {
-                // Ignore invalid startup user length/characters
-            }
-        }
+        syncSessionRoleState(this.session, gucs, getDatabaseManager());
         if (this.startupParams.application_name) {
             try {
                 gucs.set('application_name', this.startupParams.application_name);

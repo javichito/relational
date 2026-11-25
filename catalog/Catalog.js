@@ -9,6 +9,12 @@ import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { FIRST_NORMAL_OID, getWellKnownSchemaOid } from './oid.js';
 import { registerVirtualSystemTables, isVirtualSchemaName } from './VirtualSystemTables.js';
 import Mutex from '../utils/Mutex.js';
+import {
+    PUBLIC_GRANTEE,
+    createDefaultPublicSchemaAcl,
+    serializeAclMap,
+    deserializeAclMap
+} from '../execution-engine/AccessControl.js';
 
 /**
  * Creates a catalog error carrying a standard PostgreSQL SQLSTATE code.
@@ -176,9 +182,67 @@ export class Catalog {
             }
             case 'CREATE_SCHEMA': {
                 const oid = edit.oid ?? getWellKnownSchemaOid(edit.name) ?? this._allocateOid();
-                const schema = new SchemaDescriptor(edit.name, new Map(), oid);
+                const hasExplicitAcl = edit.acl !== undefined;
+                const schema = new SchemaDescriptor(edit.name, new Map(), oid, false, new Map(), {
+                    owner: edit.owner || 'postgres',
+                    acl: hasExplicitAcl
+                        ? edit.acl
+                        : (edit.name === 'public' ? createDefaultPublicSchemaAcl() : null),
+                    grantOptions: edit.grantOptions ?? null,
+                    aclModified: Boolean(edit.aclModified)
+                });
                 this.schemas.set(edit.name, schema);
                 this._recordOid(oid, 'schema', schema);
+                break;
+            }
+            case 'ALTER_SCHEMA_OWNER': {
+                const schema = this.schemas.get(edit.name);
+                if (schema && !schema.isVirtual) {
+                    schema.owner = edit.owner;
+                }
+                break;
+            }
+            case 'ALTER_TABLE_OWNER': {
+                const schema = this.schemas.get(edit.schema ?? 'public');
+                const table = schema?.tables.get(edit.name);
+                if (table && !table.isVirtual) {
+                    table.owner = edit.owner;
+                }
+                break;
+            }
+            case 'ALTER_VIEW_OWNER': {
+                const schema = this.schemas.get(edit.schema ?? 'public');
+                const view = schema?.views?.get(edit.name);
+                if (view) {
+                    view.owner = edit.owner;
+                }
+                break;
+            }
+            case 'UPDATE_ACL': {
+                const aclMap = deserializeAclMap(edit.acl);
+                const grantOptMap = deserializeAclMap(edit.grantOptions);
+                if (edit.objectType === 'SCHEMA') {
+                    const schema = this.schemas.get(edit.name);
+                    if (schema && !schema.isVirtual) {
+                        schema.acl = aclMap;
+                        schema.grantOptions = grantOptMap;
+                        schema.aclModified = true;
+                    }
+                } else if (edit.objectType === 'TABLE') {
+                    const schema = this.schemas.get(edit.schema ?? 'public');
+                    const table = schema?.tables.get(edit.name);
+                    if (table && !table.isVirtual) {
+                        table.acl = aclMap;
+                        table.grantOptions = grantOptMap;
+                    }
+                } else if (edit.objectType === 'VIEW') {
+                    const schema = this.schemas.get(edit.schema ?? 'public');
+                    const view = schema?.views?.get(edit.name);
+                    if (view) {
+                        view.acl = aclMap;
+                        view.grantOptions = grantOptMap;
+                    }
+                }
                 break;
             }
             case 'DROP_SCHEMA': {
@@ -231,7 +295,10 @@ export class Catalog {
                     primaryKeyColumns,
                     primaryKeyConstraintName: edit.primaryKeyConstraintName ?? null,
                     foreignKeys: edit.foreignKeys ?? [],
-                    checkConstraints: edit.checkConstraints ?? []
+                    checkConstraints: edit.checkConstraints ?? [],
+                    owner: edit.owner || 'postgres',
+                    acl: edit.acl ?? null,
+                    grantOptions: edit.grantOptions ?? null
                 });
                 schema.tables.set(edit.name, table);
                 this._recordOid(oid, 'table', table);
@@ -262,7 +329,12 @@ export class Catalog {
                     columns,
                     schemaName,
                     oid,
-                    edit.columnAliases ?? null
+                    edit.columnAliases ?? null,
+                    {
+                        owner: edit.owner || existing?.owner || 'postgres',
+                        acl: edit.acl !== undefined ? edit.acl : (existing?.acl ?? null),
+                        grantOptions: edit.grantOptions !== undefined ? edit.grantOptions : (existing?.grantOptions ?? null)
+                    }
                 );
                 schema.views.set(edit.name, view);
                 this._recordOid(oid, 'view', view);
@@ -490,7 +562,11 @@ export class Catalog {
                 edits.push({
                     type: 'CREATE_SCHEMA',
                     name: schema.name,
-                    oid: schema.oid
+                    oid: schema.oid,
+                    owner: schema.owner || 'postgres',
+                    acl: serializeAclMap(schema.acl),
+                    ...(schema.grantOptions?.size > 0 && { grantOptions: serializeAclMap(schema.grantOptions) }),
+                    ...(schema.aclModified && { aclModified: true })
                 });
                 for (const table of schema.tables.values()) {
                     const pkCols = table.getPrimaryKeyColumns();
@@ -499,6 +575,9 @@ export class Catalog {
                         schema: schema.name,
                         name: table.name,
                         oid: table.oid,
+                        owner: table.owner || 'postgres',
+                        ...(table.acl?.size > 0 && { acl: serializeAclMap(table.acl) }),
+                        ...(table.grantOptions?.size > 0 && { grantOptions: serializeAclMap(table.grantOptions) }),
                         columns: table.columns.map(c => c.toJSON()),
                         primaryKey: table.primaryKey,
                         ...(pkCols.length > 0 && { primaryKeyColumns: pkCols }),
@@ -513,6 +592,9 @@ export class Catalog {
                         schema: schema.name,
                         name: view.name,
                         oid: view.oid,
+                        owner: view.owner || 'postgres',
+                        ...(view.acl?.size > 0 && { acl: serializeAclMap(view.acl) }),
+                        ...(view.grantOptions?.size > 0 && { grantOptions: serializeAclMap(view.grantOptions) }),
                         querySql: view.querySql,
                         columns: view.columns.map(c => c.toJSON()),
                         ...(view.columnAliases && { columnAliases: [...view.columnAliases] })
@@ -656,9 +738,10 @@ export class Catalog {
     /**
      * Create a new schema.
      * @param {string} name - Schema name
+     * @param {Object} [options={}] - Ownership and ACL metadata
      * @returns {Promise<SchemaDescriptor>}
      */
-    async createSchema(name) {
+    async createSchema(name, options = {}) {
         if (name.startsWith('rel_') || isVirtualSchemaName(name)) {
             throw catalogError(`Cannot create reserved system schema '${name}'`, '42939');
         }
@@ -667,10 +750,16 @@ export class Catalog {
         }
 
         const oid = getWellKnownSchemaOid(name) ?? this._allocateOid();
+        const defaultAcl = options.acl !== undefined
+            ? options.acl
+            : (name === 'public' ? createDefaultPublicSchemaAcl() : new Map());
         const edit = {
             type: 'CREATE_SCHEMA',
             name,
-            oid
+            oid,
+            owner: options.owner || 'postgres',
+            acl: serializeAclMap(defaultAcl instanceof Map ? defaultAcl : deserializeAclMap(defaultAcl)),
+            ...(options.aclModified && { aclModified: true })
         };
 
         await this._appendEdit(edit);
@@ -828,12 +917,20 @@ export class Catalog {
         const primaryKeyConstraintName = options.primaryKeyConstraintName ?? null;
         const foreignKeys = Array.isArray(options.foreignKeys) ? options.foreignKeys : [];
         const checkConstraints = Array.isArray(options.checkConstraints) ? options.checkConstraints : [];
+        const owner = options.owner || 'postgres';
+        const aclMap = options.acl instanceof Map ? options.acl : deserializeAclMap(options.acl);
+        const grantOptMap = options.grantOptions instanceof Map
+            ? options.grantOptions
+            : deserializeAclMap(options.grantOptions);
 
         const edit = {
             type: 'CREATE_TABLE',
             schema: schemaName,
             name,
             oid,
+            owner,
+            ...(aclMap.size > 0 && { acl: serializeAclMap(aclMap) }),
+            ...(grantOptMap.size > 0 && { grantOptions: serializeAclMap(grantOptMap) }),
             columns: columns.map(c => c.toJSON()),
             primaryKey,
             ...(primaryKeyColumns.length > 0 && { primaryKeyColumns }),
@@ -954,9 +1051,10 @@ export class Catalog {
      * @param {string[]|null} [columnAliases=null] - Optional explicit column aliases
      * @param {boolean} [orReplace=false] - Whether to replace an existing view
      * @param {boolean} [ifNotExists=false] - Whether to silently succeed if the view already exists
+     * @param {Object} [options={}] - Ownership and ACL metadata
      * @returns {Promise<ViewDescriptor>}
      */
-    async createView(schemaName, name, querySql, columnDefs, columnAliases = null, orReplace = false, ifNotExists = false) {
+    async createView(schemaName, name, querySql, columnDefs, columnAliases = null, orReplace = false, ifNotExists = false, options = {}) {
         if (isVirtualSchemaName(schemaName)) {
             throw catalogError(`Cannot create view in system schema ${schemaName}`, '42501');
         }
@@ -979,11 +1077,21 @@ export class Catalog {
 
         const columns = columnDefs.map(c => (c instanceof ColumnDescriptor ? c : new ColumnDescriptor(c)));
         const oid = existing?.oid ?? this._allocateOid();
+        const owner = options.owner || existing?.owner || 'postgres';
+        const aclMap = options.acl !== undefined
+            ? (options.acl instanceof Map ? options.acl : deserializeAclMap(options.acl))
+            : existing?.acl;
+        const grantOptMap = options.grantOptions !== undefined
+            ? (options.grantOptions instanceof Map ? options.grantOptions : deserializeAclMap(options.grantOptions))
+            : existing?.grantOptions;
         const edit = {
             type: 'CREATE_VIEW',
             schema: schemaName,
             name,
             oid,
+            owner,
+            ...(aclMap?.size > 0 && { acl: serializeAclMap(aclMap) }),
+            ...(grantOptMap?.size > 0 && { grantOptions: serializeAclMap(grantOptMap) }),
             querySql,
             columns: columns.map(c => c.toJSON()),
             ...(columnAliases && { columnAliases: [...columnAliases] })
@@ -993,6 +1101,146 @@ export class Catalog {
         this._applyEdit(edit);
 
         return schema.views.get(name);
+    }
+
+    /**
+     * Updates the owner of a non-virtual schema and persists the change to MANIFEST.
+     * @param {string} schemaName - Target schema name
+     * @param {string} newOwner - New owner role name
+     */
+    async alterSchemaOwner(schemaName, newOwner) {
+        const schema = this.schemas.get(schemaName);
+        if (isVirtualSchemaName(schemaName) || schema?.isVirtual) {
+            throw catalogError(`Cannot modify system schema ${schemaName}`, '42501');
+        }
+        if (!schema) {
+            throw catalogError(`Schema ${schemaName} doesn't exist`, '3F000');
+        }
+        const edit = { type: 'ALTER_SCHEMA_OWNER', name: schemaName, owner: newOwner };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * Updates the owner of a non-virtual table and persists the change to MANIFEST.
+     * @param {string} schemaName - Owning schema name
+     * @param {string} tableName - Target table name
+     * @param {string} newOwner - New owner role name
+     */
+    async alterTableOwner(schemaName, tableName, newOwner) {
+        if (isVirtualSchemaName(schemaName)) {
+            throw catalogError(`Cannot modify system schema ${schemaName}`, '42501');
+        }
+        const table = this.resolveTable(schemaName, tableName);
+        if (!table) {
+            throw catalogError(`Table ${tableName} doesn't exist in schema ${schemaName}`, '42P01');
+        }
+        const edit = { type: 'ALTER_TABLE_OWNER', schema: schemaName, name: tableName, owner: newOwner };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * Updates the owner of a view and persists the change to MANIFEST.
+     * @param {string} schemaName - Owning schema name
+     * @param {string} viewName - Target view name
+     * @param {string} newOwner - New owner role name
+     */
+    async alterViewOwner(schemaName, viewName, newOwner) {
+        if (isVirtualSchemaName(schemaName)) {
+            throw catalogError(`Cannot modify system schema ${schemaName}`, '42501');
+        }
+        const view = this.resolveView(schemaName, viewName);
+        if (!view) {
+            throw catalogError(`View ${viewName} doesn't exist in schema ${schemaName}`, '42P01');
+        }
+        const edit = { type: 'ALTER_VIEW_OWNER', schema: schemaName, name: viewName, owner: newOwner };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * Persists an updated ACL and grant-option map for a schema, table, or view to MANIFEST.
+     * @param {'SCHEMA'|'TABLE'|'VIEW'} objectType - Object category
+     * @param {string|null} schemaName - Owning schema name (ignored for SCHEMA)
+     * @param {string} objectName - Object name
+     * @param {Map<string, Set<string>>} acl - Updated ACL map
+     * @param {Map<string, Set<string>>} grantOptions - Updated grant option map
+     */
+    async updateObjectAcl(objectType, schemaName, objectName, acl, grantOptions) {
+        const edit = {
+            type: 'UPDATE_ACL',
+            objectType,
+            schema: schemaName,
+            name: objectName,
+            acl: serializeAclMap(acl),
+            grantOptions: serializeAclMap(grantOptions)
+        };
+        await this._appendEdit(edit);
+        this._applyEdit(edit);
+    }
+
+    /**
+     * Lists all non-virtual schemas, tables, and views owned by `roleName`.
+     * @param {string} roleName - Role name to check ownership for
+     * @returns {Array<{ type: 'schema'|'table'|'view', schema: string, name: string }>}
+     */
+    findObjectsOwnedBy(roleName) {
+        const owned = [];
+        for (const schema of this.schemas.values()) {
+            if (schema.isVirtual) continue;
+            if (schema.owner === roleName) {
+                owned.push({ type: 'schema', schema: schema.name, name: schema.name });
+            }
+            for (const table of schema.tables.values()) {
+                if (table.owner === roleName) {
+                    owned.push({ type: 'table', schema: schema.name, name: table.name });
+                }
+            }
+            for (const view of schema.views.values()) {
+                if (view.owner === roleName) {
+                    owned.push({ type: 'view', schema: schema.name, name: view.name });
+                }
+            }
+        }
+        return owned;
+    }
+
+    /**
+     * Scrubs all ACL and grant-option entries referencing `roleName` before dropping the role
+     * so future roles created with the same name never inherit stale privileges.
+     * @param {string} roleName - Dropped role name
+     */
+    async removeRoleFromAcls(roleName) {
+        if (!roleName || roleName === PUBLIC_GRANTEE) {
+            return;
+        }
+        const scrubTarget = async (objectType, schemaName, objectName, descriptor) => {
+            const hasAcl = descriptor.acl?.has(roleName);
+            const hasGrantOpt = descriptor.grantOptions?.has(roleName);
+            if (!hasAcl && !hasGrantOpt) {
+                return;
+            }
+            const nextAcl = deserializeAclMap(descriptor.acl);
+            const nextGrantOpt = deserializeAclMap(descriptor.grantOptions);
+            nextAcl.delete(roleName);
+            nextGrantOpt.delete(roleName);
+            await this.updateObjectAcl(objectType, schemaName, objectName, nextAcl, nextGrantOpt);
+        };
+
+        for (const schema of this.schemas.values()) {
+            if (schema.isVirtual) continue;
+            // eslint-disable-next-line no-await-in-loop
+            await scrubTarget('SCHEMA', schema.name, schema.name, schema);
+            for (const table of schema.tables.values()) {
+                // eslint-disable-next-line no-await-in-loop
+                await scrubTarget('TABLE', schema.name, table.name, table);
+            }
+            for (const view of schema.views.values()) {
+                // eslint-disable-next-line no-await-in-loop
+                await scrubTarget('VIEW', schema.name, view.name, view);
+            }
+        }
     }
 
     /**
