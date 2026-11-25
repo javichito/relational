@@ -10,6 +10,8 @@ export const DEFAULT_MAX_RECV_BUFFER_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
 export const DEFAULT_AUTH_MAX_FAILURES = 10;
 export const DEFAULT_AUTH_WINDOW_MS = 60_000;
+export const DEFAULT_WAL_GROUP_COMMIT_DELAY_MS = 0;
+export const DEFAULT_WAL_GROUP_COMMIT_MAX_BATCH = 64;
 
 /**
  * Parses and validates a non-negative integer configuration setting up to an optional ceiling.
@@ -258,4 +260,29 @@ export const DEFAULT_SHUTDOWN_GRACE_MS = 10_000;
  */
 export function parseShutdownGraceMs(rawValue, defaultMs = DEFAULT_SHUTDOWN_GRACE_MS) {
     return parseNonNegativeIntSetting(rawValue, defaultMs, 'SHUTDOWN_GRACE_MS', MAX_SOCKET_TIMEOUT_MS);
+}
+
+/**
+ * Parses WAL leader/follower group commit settings (`WAL_GROUP_COMMIT_DELAY_MS`,
+ * `WAL_GROUP_COMMIT_MAX_BATCH`).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ delayMs: number, maxBatchSize: number }}
+ */
+export function parseWalGroupCommitConfig(env = process.env) {
+    const delayMs = parseNonNegativeIntSetting(
+        env.WAL_GROUP_COMMIT_DELAY_MS,
+        DEFAULT_WAL_GROUP_COMMIT_DELAY_MS,
+        'WAL_GROUP_COMMIT_DELAY_MS',
+        1000
+    );
+    const maxBatchSize = parseNonNegativeIntSetting(
+        env.WAL_GROUP_COMMIT_MAX_BATCH,
+        DEFAULT_WAL_GROUP_COMMIT_MAX_BATCH,
+        'WAL_GROUP_COMMIT_MAX_BATCH',
+        4096
+    );
+    if (maxBatchSize === 0) {
+        throw new Error('Invalid WAL_GROUP_COMMIT_MAX_BATCH value "0": must be >= 1');
+    }
+    return { delayMs, maxBatchSize };
 }

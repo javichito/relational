@@ -272,7 +272,7 @@ export class PhysicalDelete extends PhysicalNode {
                 }
             } else {
                 // Autocommit mode: validate OCC, enforce ON DELETE actions, allocate commitTs, write MVCC tombstones, publish commitTs
-                await ctx.commitMutex.runExclusive(async () => {
+                const commitResult = await ctx.commitMutex.runExclusive(async () => {
                     for (const del of plannedDeletes) {
                         // eslint-disable-next-line no-await-in-loop
                         const latest = await ctx.lsm.getVersionedWithMeta(del.key, Infinity);
@@ -328,7 +328,7 @@ export class PhysicalDelete extends PhysicalNode {
                             unifiedWal: ctx.unifiedWal,
                             txManager: ctx.txManager
                         });
-                        return;
+                        return { deferred: false };
                     }
 
                     const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
@@ -360,12 +360,31 @@ export class PhysicalDelete extends PhysicalNode {
                     for (const [indexName, entries] of allIndexEntries) {
                         lsmBatches.set(indexName, entries);
                     }
+
+                    if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
+                        ctx.txManager.registerPendingCommit(commitTs);
+                        const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches);
+                        return { deferred: true, durabilityPromise, commitTs };
+                    }
+
                     await ctx.unifiedWal.multiLSMBatch(lsmBatches);
                     if (ctx.txManager && commitTs !== null) {
                         ctx.txManager.publishCommitTs(commitTs);
                     }
                     ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
+                    return { deferred: false };
                 });
+
+                if (commitResult?.deferred) {
+                    try {
+                        await commitResult.durabilityPromise;
+                    } catch (err) {
+                        ctx.txManager.abortPendingCommit(commitResult.commitTs);
+                        throw err;
+                    }
+                    ctx.txManager.publishCommitTs(commitResult.commitTs);
+                    ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
+                }
             }
         } finally {
             // Release ephemeral autocommit locks strictly AFTER commitMutex has published commitTs

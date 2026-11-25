@@ -26,7 +26,11 @@ export class UnifiedWal {
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
-        this.wal = new Wal(dataDir, UNIFIED_WAL_FILENAME);
+        const walGroupCommit = options.walGroupCommit || {};
+        this.wal = new Wal(dataDir, UNIFIED_WAL_FILENAME, {
+            groupCommitDelayMs: walGroupCommit.delayMs ?? 0,
+            groupCommitMaxBatchSize: walGroupCommit.maxBatchSize ?? 64
+        });
         /** @type {Map<string, import('./LSMTree.js').LSMTree>} */
         this.lsmRegistry = new Map();
         this._writeMutex = new Mutex();
@@ -383,18 +387,24 @@ export class UnifiedWal {
     }
 
     /**
-     * Perform an atomic multi-LSM batch write.
-     * Writes a single Type 3 record to `unified.log`, then applies entries to each
-     * registered LSM's active memtable without writing duplicate local WAL records.
+     * Stages an atomic multi-LSM batch into the WAL group-commit queue and applies
+     * entries to memtables under `_writeMutex` WITHOUT awaiting `fsync()`, returning a
+     * `durabilityPromise` that resolves once the coalesced batch is synced to disk.
+     *
+     * Callers MUST keep row locks held and delay publishing commit visibility until
+     * `durabilityPromise` resolves.
      *
      * @param {Map<string, Array<{type: 'put'|'del', key: string, value?: any}>>} lsmBatches
+     * @returns {Promise<{ durabilityPromise: Promise<void> }>}
      */
-    async multiLSMBatch(lsmBatches) {
+    async stageMultiLSMBatch(lsmBatches) {
         if (this.#state !== 'OPEN') {
             throw new Error(`Cannot write: UnifiedWal state is ${this.#state}`);
         }
 
-        if (lsmBatches.size === 0) return;
+        if (lsmBatches.size === 0) {
+            return { durabilityPromise: Promise.resolve() };
+        }
 
         // Enforce backpressure before acquiring _writeMutex so flushes can drain freely
         for (const lsmName of lsmBatches.keys()) {
@@ -409,6 +419,7 @@ export class UnifiedWal {
         }
 
         const lsmsToCheck = [];
+        let durabilityPromise = null;
         await this._writeMutex.runExclusive(async () => {
             if (this.#state !== 'OPEN') {
                 throw new Error(`Cannot write: UnifiedWal state is ${this.#state}`);
@@ -420,7 +431,7 @@ export class UnifiedWal {
                 }
             }
 
-            await this.wal.appendMultiLSMBatch(lsmBatches);
+            durabilityPromise = this.wal.appendMultiLSMBatch(lsmBatches);
             this._writeSeq += 1;
 
             for (const [lsmName, entries] of lsmBatches) {
@@ -435,18 +446,39 @@ export class UnifiedWal {
             }
         });
 
-        for (const [lsmName, lsm] of lsmsToCheck) {
-            setImmediate(() => {
-                lsm.checkFlush().catch(err => {
-                    console.error(`[UnifiedWal] Background flush error for '${lsmName}':`, err);
+        durabilityPromise.then(() => {
+            if (this.#state !== 'OPEN') {
+                return;
+            }
+            for (const [lsmName, lsm] of lsmsToCheck) {
+                setImmediate(() => {
+                    lsm.checkFlush().catch(err => {
+                        console.error(`[UnifiedWal] Background flush error for '${lsmName}':`, err);
+                    });
                 });
-            });
-        }
+            }
 
-        if (this.maxWalSizeBytes > 0 && this.wal.sizeBytes >= this.maxWalSizeBytes) {
-            setImmediate(() => {
-                this.triggerBackgroundCheckpoint();
-            });
+            if (this.maxWalSizeBytes > 0 && this.wal.sizeBytes >= this.maxWalSizeBytes) {
+                setImmediate(() => {
+                    this.triggerBackgroundCheckpoint();
+                });
+            }
+        }, () => {
+            // Rejection propagates cleanly through returned durabilityPromise
+        });
+
+        return { durabilityPromise };
+    }
+
+    /**
+     * Perform an atomic multi-LSM batch write and await WAL fsync durability.
+     *
+     * @param {Map<string, Array<{type: 'put'|'del', key: string, value?: any}>>} lsmBatches
+     */
+    async multiLSMBatch(lsmBatches) {
+        const res = await this.stageMultiLSMBatch(lsmBatches);
+        if (res?.durabilityPromise) {
+            await res.durabilityPromise;
         }
     }
 

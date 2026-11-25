@@ -35,8 +35,12 @@ export class Wal {
     /**
      * @param {string} directory - Directory containing the WAL file
      * @param {string} [filename='memtable.log'] - WAL file name within directory
+     * @param {Object} [options={}] - Group commit configuration options
+     * @param {number} [options.groupCommitDelayMs=0] - Coalescing wait window in ms (0 = microtask batching only)
+     * @param {number} [options.groupCommitMaxBatchSize=64] - Maximum WAL records coalesced into one fsync batch
+     * @param {number} [options.groupCommitMaxBatchBytes=4194304] - Maximum buffered bytes per fsync batch
      */
-    constructor(directory, filename = 'memtable.log') {
+    constructor(directory, filename = 'memtable.log', options = {}) {
         this.directory = directory;
         this.filename = filename;
         this.path = path.join(directory, filename);
@@ -45,6 +49,34 @@ export class Wal {
         this.bytesWritten = 0;
         // Serialize file handle operations so truncate/reopen never races with appends.
         this._ioMutex = new Mutex();
+
+        this.groupCommitDelayMs = options.groupCommitDelayMs ?? 0;
+        this.groupCommitMaxBatchSize = options.groupCommitMaxBatchSize ?? 64;
+        this.groupCommitMaxBatchBytes = options.groupCommitMaxBatchBytes ?? (4 * 1024 * 1024);
+
+        this._pendingQueue = [];
+        this._pendingBytes = 0;
+        this._flushPromise = null;
+        this._delayTimer = null;
+        this._wakeDelay = null;
+        this._forceFlushImmediate = false;
+
+        this.totalWrites = 0;
+        this.syncCount = 0;
+        this.batchedSyncCount = 0;
+    }
+
+    /**
+     * Returns WAL group-commit durability and batching telemetry.
+     * @returns {{ totalWrites: number, syncCount: number, batchedSyncCount: number, avgBatchSize: number }}
+     */
+    getStats() {
+        return {
+            totalWrites: this.totalWrites,
+            syncCount: this.syncCount,
+            batchedSyncCount: this.batchedSyncCount,
+            avgBatchSize: this.syncCount > 0 ? this.totalWrites / this.syncCount : 0
+        };
     }
 
     /**
@@ -71,7 +103,7 @@ export class Wal {
      */
     async append(entry) {
         const buf = this._serializeEntry(entry);
-        await this._write(buf);
+        return this._write(buf);
     }
 
     /**
@@ -105,7 +137,7 @@ export class Wal {
         const checksum = crc32(dataToCrc);
         buf.writeUInt32BE(checksum, totalLen - 4);
 
-        await this._write(buf);
+        return this._write(buf);
     }
 
     /**
@@ -155,7 +187,7 @@ export class Wal {
         const checksum = crc32(dataToCrc);
         buf.writeUInt32BE(checksum, totalLen - 4);
 
-        await this._write(buf);
+        return this._write(buf);
     }
 
     _serializeEntry(entry) {
@@ -190,24 +222,141 @@ export class Wal {
         return buf;
     }
 
-    async _write(buf) {
-        await this._ioMutex.runExclusive(async () => {
-            if (!this.fd) {
-                throw new Error(`Cannot write to closed WAL: ${this.path}`);
+    _write(buf) {
+        if (!this.fd) {
+            return Promise.reject(new Error(`Cannot write to closed WAL: ${this.path}`));
+        }
+        return new Promise((resolve, reject) => {
+            this._pendingQueue.push({ buf, resolve, reject });
+            this._pendingBytes += buf.length;
+
+            if (
+                this._wakeDelay &&
+                (this._pendingQueue.length >= this.groupCommitMaxBatchSize ||
+                    this._pendingBytes >= this.groupCommitMaxBatchBytes)
+            ) {
+                this._wakeDelay();
             }
-            let written = 0;
-            while (written < buf.length) {
-                // eslint-disable-next-line no-await-in-loop
-                const { bytesWritten } = await this.fd.write(buf, written, buf.length - written);
-                if (bytesWritten === 0) {
-                    throw new Error(`WAL write made no progress for ${this.path}`);
-                }
-                written += bytesWritten;
+
+            if (!this._flushPromise) {
+                this._flushPromise = this._runFlushLoop();
             }
-            // Force durability to disk before acknowledging write completion
-            await this.fd.sync();
-            this.bytesWritten += buf.length;
         });
+    }
+
+    async _runFlushLoop() {
+        try {
+            // Yield one microtask so concurrent appends scheduled in the same tick coalesce at 0ms delay
+            await Promise.resolve();
+            await this._ioMutex.runExclusive(async () => {
+                while (this._pendingQueue.length > 0) {
+                    if (
+                        this.groupCommitDelayMs > 0 &&
+                        !this._forceFlushImmediate &&
+                        this._pendingQueue.length < this.groupCommitMaxBatchSize &&
+                        this._pendingBytes < this.groupCommitMaxBatchBytes
+                    ) {
+                        // eslint-disable-next-line no-await-in-loop -- coalescing delay before batch fsync
+                        await new Promise((resolve) => {
+                            let done = false;
+                            const finish = () => {
+                                if (done) return;
+                                done = true;
+                                if (this._delayTimer) {
+                                    clearTimeout(this._delayTimer);
+                                    this._delayTimer = null;
+                                }
+                                this._wakeDelay = null;
+                                resolve();
+                            };
+                            this._wakeDelay = finish;
+                            this._delayTimer = setTimeout(finish, this.groupCommitDelayMs);
+                            this._delayTimer.unref?.();
+                        });
+                    }
+
+                    if (this._pendingQueue.length === 0) {
+                        break;
+                    }
+
+                    const batch = [];
+                    let batchBytes = 0;
+                    while (
+                        this._pendingQueue.length > 0 &&
+                        batch.length < this.groupCommitMaxBatchSize &&
+                        (batch.length === 0 || (batchBytes + this._pendingQueue[0].buf.length) <= this.groupCommitMaxBatchBytes)
+                    ) {
+                        const item = this._pendingQueue.shift();
+                        this._pendingBytes -= item.buf.length;
+                        batchBytes += item.buf.length;
+                        batch.push(item);
+                    }
+
+                    try {
+                        if (!this.fd) {
+                            throw new Error(`Cannot write to closed WAL: ${this.path}`);
+                        }
+                        const combined = batch.length === 1
+                            ? batch[0].buf
+                            : Buffer.concat(batch.map((item) => item.buf), batchBytes);
+
+                        let written = 0;
+                        while (written < combined.length) {
+                            // eslint-disable-next-line no-await-in-loop
+                            const { bytesWritten } = await this.fd.write(combined, written, combined.length - written);
+                            if (bytesWritten === 0) {
+                                throw new Error(`WAL write made no progress for ${this.path}`);
+                            }
+                            written += bytesWritten;
+                        }
+                        // Force durability to disk once for all waiters in the coalesced batch
+                        // eslint-disable-next-line no-await-in-loop
+                        await this.fd.sync();
+
+                        this.bytesWritten += combined.length;
+                        this.totalWrites += batch.length;
+                        this.syncCount += 1;
+                        if (batch.length > 1) {
+                            this.batchedSyncCount += 1;
+                        }
+                        for (const item of batch) {
+                            item.resolve();
+                        }
+                    } catch (err) {
+                        for (const item of batch) {
+                            item.reject(err);
+                        }
+                    }
+                }
+            });
+        } finally {
+            if (this._delayTimer) {
+                clearTimeout(this._delayTimer);
+                this._delayTimer = null;
+            }
+            this._wakeDelay = null;
+            this._forceFlushImmediate = false;
+            this._flushPromise = null;
+
+            if (this._pendingQueue.length > 0) {
+                this._flushPromise = this._runFlushLoop();
+            }
+        }
+    }
+
+    /**
+     * Immediately flushes and fsyncs all queued group-commit WAL buffers before
+     * truncation or closing.
+     */
+    async flushPending() {
+        this._forceFlushImmediate = true;
+        if (this._wakeDelay) {
+            this._wakeDelay();
+        }
+        while (this._flushPromise) {
+            // eslint-disable-next-line no-await-in-loop
+            await this._flushPromise;
+        }
     }
 
     /**
@@ -545,6 +694,7 @@ export class Wal {
      * Truncate the WAL file to zero bytes and fsync it.
      */
     async truncate() {
+        await this.flushPending();
         await this._ioMutex.runExclusive(async () => {
             await this._truncateUnlocked();
         });
@@ -557,6 +707,7 @@ export class Wal {
      * @returns {Promise<boolean>} True if truncation was performed
      */
     async truncateIf(predicate) {
+        await this.flushPending();
         return this._ioMutex.runExclusive(async () => {
             if (!predicate()) {
                 return false;
@@ -581,6 +732,7 @@ export class Wal {
      * Close the WAL file descriptor.
      */
     async close() {
+        await this.flushPending();
         await this._ioMutex.runExclusive(async () => {
             if (this.fd) {
                 await this.fd.close();
