@@ -1,0 +1,224 @@
+/**
+ * Tracks active backend sessions and their execution state for `pg_stat_activity`
+ * and Prometheus connection/state gauges.
+ */
+export class SessionRegistry {
+    constructor() {
+        /** @type {Map<number, { pid: number, session: Object, clientAddr: string|null, clientPort: number|null, backendStart: Date, xactStart: Date|null, queryStart: Date|null, stateChange: Date, state: string, query: string, waitEventType: string|null, waitEvent: string|null, backendType: string }>} */
+        this.sessions = new Map();
+    }
+
+    /**
+     * Registers a connected session under `pid` and attaches activity tracking state.
+     * @param {number} pid - Backend process/connection identifier
+     * @param {Object} details - Connection metadata
+     * @param {Object} details.session - Session state object
+     * @param {string|null} [details.clientAddr=null] - Remote IP address
+     * @param {number|null} [details.clientPort=null] - Remote TCP port
+     * @param {string} [details.backendType='client backend'] - Backend classification
+     * @returns {Object} Created activity record
+     */
+    registerSession(pid, {
+        session,
+        clientAddr = null,
+        clientPort = null,
+        backendType = 'client backend'
+    }) {
+        const now = new Date();
+        const entry = {
+            pid,
+            session,
+            clientAddr,
+            clientPort,
+            backendStart: now,
+            xactStart: null,
+            queryStart: null,
+            stateChange: now,
+            state: 'idle',
+            query: '',
+            waitEventType: null,
+            waitEvent: null,
+            backendType
+        };
+        if (session && typeof session === 'object') {
+            session.backendPid = pid;
+            session._activity = entry;
+        }
+        this.sessions.set(pid, entry);
+        return entry;
+    }
+
+    /**
+     * Removes a disconnected session from the live registry.
+     * @param {number|null|undefined} pid - Backend identifier
+     */
+    unregisterSession(pid) {
+        if (pid === null || pid === undefined) {
+            return;
+        }
+        const existing = this.sessions.get(pid);
+        if (existing?.session && existing.session._activity === existing) {
+            existing.session._activity = null;
+        }
+        this.sessions.delete(pid);
+    }
+
+    /**
+     * Marks a session as actively executing `queryText`.
+     * @param {Object|null|undefined} session - Session state object
+     * @param {string} queryText - Executing SQL text (or AST fallback)
+     */
+    markQueryStart(session, queryText) {
+        const entry = session?._activity;
+        if (!entry) {
+            return;
+        }
+        const now = new Date();
+        entry.state = 'active';
+        entry.query = typeof queryText === 'string' ? queryText : String(queryText || '');
+        entry.queryStart = now;
+        entry.stateChange = now;
+        entry.waitEventType = null;
+        entry.waitEvent = null;
+    }
+
+    /**
+     * Transitions a session out of `'active'` after query completion, preserving its open-transaction state if any.
+     * @param {Object|null|undefined} session - Session state object
+     */
+    markQueryEnd(session) {
+        const entry = session?._activity;
+        if (!entry) {
+            return;
+        }
+        const now = new Date();
+        if (session.transaction) {
+            entry.state = session.transaction.failed ? 'idle in transaction (aborted)' : 'idle in transaction';
+        } else {
+            entry.state = 'idle';
+            entry.xactStart = null;
+        }
+        entry.stateChange = now;
+        entry.waitEventType = null;
+        entry.waitEvent = null;
+    }
+
+    /**
+     * Records transaction start timestamp on the session activity record.
+     * @param {Object|null|undefined} session - Session state object
+     */
+    markTransactionStart(session) {
+        const entry = session?._activity;
+        if (!entry) {
+            return;
+        }
+        if (!entry.xactStart) {
+            entry.xactStart = new Date();
+        }
+    }
+
+    /**
+     * Clears transaction start timestamp when a transaction commits or rolls back.
+     * @param {Object|null|undefined} session - Session state object
+     */
+    markTransactionEnd(session) {
+        const entry = session?._activity;
+        if (!entry) {
+            return;
+        }
+        entry.xactStart = null;
+    }
+
+    /**
+     * Finds the backend `pid` currently owning transaction `txId`, or null when uncommitted/internal.
+     * @param {number} txId - Transaction identifier
+     * @returns {number|null}
+     */
+    findPidByTxId(txId) {
+        if (txId === null || txId === undefined) {
+            return null;
+        }
+        for (const [pid, entry] of this.sessions.entries()) {
+            if (entry.session?.transaction?.txId === txId) {
+                return pid;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns a point-in-time snapshot of all registered backend sessions for `pg_stat_activity`.
+     * @returns {Array<Object>}
+     */
+    listSessions() {
+        const result = [];
+        for (const entry of this.sessions.values()) {
+            const sess = entry.session;
+            const gucs = sess?.gucs;
+            const appName = gucs?.getOrNull ? (gucs.getOrNull('application_name') || '') : '';
+            const usename = sess?.currentRole || sess?.user || 'postgres';
+            result.push({
+                pid: entry.pid,
+                datname: sess?.currentDatabase || 'relational',
+                usename,
+                applicationName: appName,
+                clientAddr: entry.clientAddr,
+                clientPort: entry.clientPort,
+                backendStart: entry.backendStart,
+                xactStart: sess?.transaction ? (entry.xactStart || entry.queryStart) : null,
+                queryStart: entry.queryStart,
+                stateChange: entry.stateChange,
+                state: entry.state,
+                query: entry.query,
+                waitEventType: entry.waitEventType,
+                waitEvent: entry.waitEvent,
+                backendType: entry.backendType,
+                txId: sess?.transaction?.txId ?? null
+            });
+        }
+        return result;
+    }
+
+    /**
+     * Returns the count of currently connected sessions.
+     * @returns {number}
+     */
+    getActiveCount() {
+        return this.sessions.size;
+    }
+
+    /**
+     * Returns session counts aggregated by `state` (`active`, `idle`, `idle in transaction`, etc.).
+     * @returns {Object.<string, number>}
+     */
+    getStateCounts() {
+        const counts = {
+            active: 0,
+            idle: 0,
+            'idle in transaction': 0,
+            'idle in transaction (aborted)': 0
+        };
+        for (const entry of this.sessions.values()) {
+            const s = entry.state || 'idle';
+            counts[s] = (counts[s] || 0) + 1;
+        }
+        return counts;
+    }
+
+    /**
+     * Clears all tracked sessions (primarily for unit test isolation).
+     */
+    clear() {
+        this.sessions.clear();
+    }
+}
+
+const defaultSessionRegistry = new SessionRegistry();
+
+/**
+ * Returns the shared process-wide SessionRegistry singleton.
+ * @returns {SessionRegistry}
+ */
+export function getSessionRegistry() {
+    return defaultSessionRegistry;
+}

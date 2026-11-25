@@ -1,7 +1,10 @@
 import { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
 import { isParameterDescriptor } from './ParameterUtils.js';
-import { GucRegistry } from './GucRegistry.js';
+import { GucRegistry, parseLogMinDurationMs } from './GucRegistry.js';
+import { getLogger, getDefaultMinDurationStatementMs, logSlowQuery } from '../utils/Logger.js';
+import { getMetricsRegistry, classifyAstCommand } from '../utils/MetricsRegistry.js';
+import { getSessionRegistry } from './SessionRegistry.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 import {
@@ -500,6 +503,7 @@ function rollbackTransactionState(session, gucs) {
         }
     }
     session.transaction = null;
+    getSessionRegistry().markTransactionEnd(session);
 }
 
 /**
@@ -872,26 +876,42 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
         session.currentDatabase = DEFAULT_DATABASE;
     }
 
+    const sessionRegistry = getSessionRegistry();
+    const metricsRegistry = getMetricsRegistry();
+    const startedAt = performance.now();
+    sessionRegistry.markQueryStart(session, execOptions?.rawSql || ast.type);
+
     // Once a transaction has failed, PostgreSQL rejects everything except COMMIT/ROLLBACK
     // and ROLLBACK TO SAVEPOINT until the client ends or recovers the transaction block.
     if (session?.transaction?.failed) {
-        if (ast.type === 'ROLLBACK_TRANSACTION') {
-            rollbackTransactionState(session, gucs);
-            return `{"status":"ok"}\0`;
+        let failedBlockResult;
+        try {
+            if (ast.type === 'ROLLBACK_TRANSACTION') {
+                rollbackTransactionState(session, gucs);
+                metricsRegistry.recordTransaction('rollback');
+                failedBlockResult = `{"status":"ok"}\0`;
+            } else if (ast.type === 'ROLLBACK_TO_SAVEPOINT_STATEMENT') {
+                rollbackToSavepoint(session, gucs, ast.name);
+                failedBlockResult = `{"status":"ok"}\0`;
+            } else if (ast.type === 'COMMIT_TRANSACTION') {
+                rollbackTransactionState(session, gucs);
+                metricsRegistry.recordTransaction('rollback');
+                failedBlockResult = `{"status":"ok","command":"ROLLBACK"}\0`;
+            } else {
+                const abortedErr = new ValidationError(
+                    'current transaction is aborted, commands ignored until end of transaction block'
+                );
+                abortedErr.sqlState = '25P02';
+                throw abortedErr;
+            }
+            metricsRegistry.recordQuery(classifyAstCommand(ast.type), 'ok', (performance.now() - startedAt) / 1000);
+            return failedBlockResult;
+        } catch (err) {
+            metricsRegistry.recordQuery(classifyAstCommand(ast.type), 'error', (performance.now() - startedAt) / 1000);
+            throw err;
+        } finally {
+            sessionRegistry.markQueryEnd(session);
         }
-        if (ast.type === 'ROLLBACK_TO_SAVEPOINT_STATEMENT') {
-            rollbackToSavepoint(session, gucs, ast.name);
-            return `{"status":"ok"}\0`;
-        }
-        if (ast.type === 'COMMIT_TRANSACTION') {
-            rollbackTransactionState(session, gucs);
-            return `{"status":"ok","command":"ROLLBACK"}\0`;
-        }
-        const abortedErr = new ValidationError(
-            'current transaction is aborted, commands ignored until end of transaction block'
-        );
-        abortedErr.sqlState = '25P02';
-        throw abortedErr;
     }
 
     let controller = null;
@@ -911,9 +931,17 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
         }
     }
 
+    let capturedError = null;
+    let statementResult = null;
     try {
-        return await executeStatement(ast, session, gucs, searchPath, params, paramTypes, execOptions);
+        statementResult = await executeStatement(ast, session, gucs, searchPath, params, paramTypes, execOptions);
+        return statementResult;
     } catch (err) {
+        capturedError = err;
+        if (err?.sqlState && !err._metricsRecorded) {
+            err._metricsRecorded = true;
+            metricsRegistry.recordErrorSqlState(err.sqlState);
+        }
         if (session?.transaction && ast.type !== 'COMMIT_TRANSACTION' && ast.type !== 'ROLLBACK_TRANSACTION') {
             if (session.trackFailedTransaction || (session.transaction.savepoints && session.transaction.savepoints.length > 0)) {
                 markTransactionAborted(session.transaction);
@@ -931,6 +959,30 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
             session.activeQueryController = null;
             session.activeQueryDeadline = 0;
         }
+        const durationMs = performance.now() - startedAt;
+        metricsRegistry.recordQuery(
+            classifyAstCommand(ast.type),
+            capturedError ? 'error' : 'ok',
+            durationMs / 1000
+        );
+        const gucThreshold = parseLogMinDurationMs(gucs.getOrNull('log_min_duration_statement'));
+        const thresholdMs = gucThreshold >= 0 ? gucThreshold : getDefaultMinDurationStatementMs();
+        if (thresholdMs >= 0 && durationMs >= thresholdMs) {
+            const rowCount = (statementResult && typeof statementResult === 'object')
+                ? (statementResult.rowCount ?? statementResult.rows?.length ?? null)
+                : null;
+            logSlowQuery(getLogger(), {
+                durationMs,
+                thresholdMs,
+                sql: execOptions?.rawSql || ast.type,
+                user: getCurrentUser(session),
+                database: session?.currentDatabase || DEFAULT_DATABASE,
+                pid: session?.backendPid ?? null,
+                rowCount,
+                error: capturedError
+            });
+        }
+        sessionRegistry.markQueryEnd(session);
     }
 };
 
@@ -1101,6 +1153,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             tx.preTxGucs = gucs.snapshot();
             tx.viewOverlay = new Map();
             session.transaction = tx;
+            getSessionRegistry().markTransactionStart(session);
             gucs.set('transaction_isolation', isolationLevel);
         }
         return `{"status":"ok"}\0`;
@@ -1385,6 +1438,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 session.searchPath = gucs.getSearchPathArray();
                 syncSessionRoleState(session, gucs, databaseManager);
                 session.transaction = null;
+                getSessionRegistry().markTransactionEnd(session);
+                getMetricsRegistry().recordTransaction('commit');
                 return { deferred: false, response: `{"status":"ok"}\0` };
             });
 
@@ -1413,6 +1468,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 session.searchPath = gucs.getSearchPathArray();
                 syncSessionRoleState(session, gucs, databaseManager);
                 session.transaction = null;
+                getSessionRegistry().markTransactionEnd(session);
+                getMetricsRegistry().recordTransaction('commit');
                 return `{"status":"ok"}\0`;
             }
 
@@ -1420,6 +1477,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         } catch (err) {
             // COMMIT terminates the transaction block even when commit-time validation or durability fails
             rollbackTransactionState(session, gucs);
+            getMetricsRegistry().recordTransaction('error');
             throw err;
         }
     } else if (ast.type === 'ROLLBACK_TRANSACTION') {
@@ -1427,6 +1485,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             return `{"status":"ok","command":"ROLLBACK","notice":{"severity":"WARNING","code":"25P01","message":"there is no transaction in progress"}}\0`;
         }
         rollbackTransactionState(session, gucs);
+        getMetricsRegistry().recordTransaction('rollback');
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'SAVEPOINT_STATEMENT') {
         if (!session || !session.transaction) {

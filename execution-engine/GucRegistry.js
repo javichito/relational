@@ -152,6 +152,38 @@ function validateTimeoutMs(raw, paramName) {
 }
 
 /**
+ * Validates and normalizes `log_min_duration_statement` (`-1` disables, `0` logs all, positive logs slow).
+ * Supports `-1`, non-negative integer milliseconds, or unit-suffixed strings (`ms`, `s`, `min`, `h`, `d`).
+ * @param {string|number} raw - Input value
+ * @param {string} paramName - Parameter name for error messages
+ * @returns {string} Canonical `-1` or integer milliseconds string
+ */
+function validateLogMinDuration(raw, paramName) {
+    const str = String(raw).trim().toLowerCase();
+    if (str === '-1') {
+        return '-1';
+    }
+    return validateTimeoutMs(str, paramName);
+}
+
+/**
+ * Parses a `log_min_duration_statement` setting into `-1` (disabled) or non-negative integer ms.
+ * @param {string|number|null|undefined} raw - Raw GUC value
+ * @returns {number}
+ */
+export function parseLogMinDurationMs(raw) {
+    if (raw === null || raw === undefined) {
+        return -1;
+    }
+    const str = String(raw).trim();
+    if (!str || str === '-1') {
+        return -1;
+    }
+    const parsed = Number(str);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : -1;
+}
+
+/**
  * Validates and normalizes an enum GUC value.
  * @param {string} raw - Input value
  * @param {Set<string>} allowed - Allowed lowercase values
@@ -542,6 +574,14 @@ export const GUC_DEFINITIONS = Object.freeze({
         readOnly: false,
         description: 'Sets the maximum number of parallel workers that can be active at one time.',
         validate: (raw) => validateIntRange(raw, 0, 1024, 'max_parallel_workers')
+    },
+    log_min_duration_statement: {
+        name: 'log_min_duration_statement',
+        type: 'integer',
+        defaultValue: '-1',
+        readOnly: false,
+        description: 'Sets the minimum execution time (in ms) above which statements are logged (-1 disables).',
+        validate: (raw) => validateLogMinDuration(raw, 'log_min_duration_statement')
     }
 });
 

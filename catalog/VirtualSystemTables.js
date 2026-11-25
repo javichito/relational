@@ -2,6 +2,7 @@ import { ColumnDescriptor, formatDefaultExpr } from './ColumnDescriptor.js';
 import { TableDescriptor } from './TableDescriptor.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { GUC_DEFINITIONS, defaultGucRegistry } from '../execution-engine/GucRegistry.js';
+import { TimestampTZValue } from '../execution-engine/ValueUtils.js';
 import {
     PG_CATALOG_OID,
     INFORMATION_SCHEMA_OID,
@@ -477,6 +478,50 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'indexrelname', dataType: 'TEXT', notNull: true },
                     { name: 'idx_blks_read', dataType: 'BIGINT', notNull: true },
                     { name: 'idx_blks_hit', dataType: 'BIGINT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_stat_activity',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_activity'],
+                columns: [
+                    { name: 'datid', dataType: 'INTEGER' },
+                    { name: 'datname', dataType: 'TEXT' },
+                    { name: 'pid', dataType: 'INTEGER', notNull: true },
+                    { name: 'usesysid', dataType: 'INTEGER' },
+                    { name: 'usename', dataType: 'TEXT' },
+                    { name: 'application_name', dataType: 'TEXT' },
+                    { name: 'client_addr', dataType: 'TEXT' },
+                    { name: 'client_port', dataType: 'INTEGER' },
+                    { name: 'backend_start', dataType: 'TIMESTAMPTZ' },
+                    { name: 'xact_start', dataType: 'TIMESTAMPTZ' },
+                    { name: 'query_start', dataType: 'TIMESTAMPTZ' },
+                    { name: 'state_change', dataType: 'TIMESTAMPTZ' },
+                    { name: 'wait_event_type', dataType: 'TEXT' },
+                    { name: 'wait_event', dataType: 'TEXT' },
+                    { name: 'state', dataType: 'TEXT' },
+                    { name: 'query', dataType: 'TEXT' },
+                    { name: 'backend_type', dataType: 'TEXT' }
+                ]
+            },
+            {
+                name: 'pg_locks',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_locks'],
+                columns: [
+                    { name: 'locktype', dataType: 'TEXT', notNull: true },
+                    { name: 'database', dataType: 'INTEGER' },
+                    { name: 'relation', dataType: 'INTEGER' },
+                    { name: 'page', dataType: 'INTEGER' },
+                    { name: 'tuple', dataType: 'INTEGER' },
+                    { name: 'virtualxid', dataType: 'TEXT' },
+                    { name: 'transactionid', dataType: 'BIGINT' },
+                    { name: 'classid', dataType: 'INTEGER' },
+                    { name: 'objid', dataType: 'INTEGER' },
+                    { name: 'objsubid', dataType: 'SMALLINT' },
+                    { name: 'virtualtransaction', dataType: 'TEXT' },
+                    { name: 'pid', dataType: 'INTEGER' },
+                    { name: 'mode', dataType: 'TEXT', notNull: true },
+                    { name: 'granted', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'fastpath', dataType: 'BOOLEAN', notNull: true }
                 ]
             }
         ]
@@ -1132,6 +1177,101 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         if (row) yield row;
                     }
                 }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_activity': {
+            const dbNames = typeof catalog.listDatabases === 'function'
+                ? catalog.listDatabases()
+                : ['relational'];
+            const sessions = typeof catalog.listActiveSessions === 'function'
+                ? catalog.listActiveSessions()
+                : [];
+            const toTs = (d) => (d instanceof Date ? new TimestampTZValue(d.toISOString()) : null);
+            for (const s of sessions) {
+                if (hints.pid !== undefined && s.pid !== hints.pid) continue;
+                if (hints.datname !== undefined && s.datname !== hints.datname) continue;
+                if (hints.usename !== undefined && s.usename !== hints.usename) continue;
+                if (hints.state !== undefined && s.state !== hints.state) continue;
+
+                const dbIdx = dbNames.indexOf(s.datname);
+                const datid = dbIdx >= 0 ? DATABASE_OID_BASE + dbIdx : DATABASE_OID_BASE;
+                const role = typeof catalog.getRole === 'function' ? catalog.getRole(s.usename) : null;
+                const usesysid = role?.oid ?? POSTGRES_ROLE_OID;
+                const waiting = s.txId !== null && typeof catalog.isTxWaitingOnLock === 'function'
+                    ? catalog.isTxWaitingOnLock(s.txId)
+                    : false;
+                const waitEventType = waiting ? 'Lock' : s.waitEventType;
+                const waitEvent = waiting ? 'tuple' : s.waitEvent;
+
+                yield [
+                    datid,
+                    s.datname,
+                    s.pid,
+                    usesysid,
+                    s.usename,
+                    s.applicationName || '',
+                    s.clientAddr,
+                    s.clientPort,
+                    toTs(s.backendStart),
+                    toTs(s.xactStart),
+                    toTs(s.queryStart),
+                    toTs(s.stateChange),
+                    waitEventType,
+                    waitEvent,
+                    s.state,
+                    s.query,
+                    s.backendType
+                ];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_locks': {
+            const dbNames = typeof catalog.listDatabases === 'function'
+                ? catalog.listDatabases()
+                : ['relational'];
+            const currentDb = typeof catalog.getDatabaseName === 'function'
+                ? catalog.getDatabaseName()
+                : 'relational';
+            const dbIdx = dbNames.indexOf(currentDb);
+            const databaseOid = dbIdx >= 0 ? DATABASE_OID_BASE + dbIdx : DATABASE_OID_BASE;
+            const locks = typeof catalog.getLockSnapshot === 'function'
+                ? catalog.getLockSnapshot()
+                : [];
+
+            for (const lock of locks) {
+                const table = (lock.schemaName && lock.tableName)
+                    ? catalog.resolveTable(lock.schemaName, lock.tableName)
+                    : null;
+                const relationOid = table?.oid ?? null;
+                const pid = typeof catalog.findPidByTxId === 'function'
+                    ? catalog.findPidByTxId(lock.transactionid)
+                    : null;
+
+                if (hints.pid !== undefined && pid !== hints.pid) continue;
+                if (hints.granted !== undefined && lock.granted !== hints.granted) continue;
+                if (hints.mode !== undefined && lock.mode !== hints.mode) continue;
+                if (hints.relation !== undefined && relationOid !== hints.relation) continue;
+
+                yield [
+                    lock.locktype,
+                    databaseOid,
+                    relationOid,
+                    null,
+                    null,
+                    null,
+                    BigInt(lock.transactionid),
+                    null,
+                    null,
+                    null,
+                    lock.transactionid !== null ? String(lock.transactionid) : null,
+                    pid,
+                    lock.mode,
+                    lock.granted,
+                    false
+                ];
             }
             return;
         }

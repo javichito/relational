@@ -5,6 +5,8 @@ export const DEFAULT_WAL_CHECKPOINT_BYTES = 16 * 1024 * 1024; // 16 MB
 export const DEFAULT_WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 export const VALID_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full']);
 export const VALID_PG_AUTH_METHODS = new Set(['trust', 'md5', 'scram-sha-256', 'auto']);
+export const VALID_LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error', 'silent']);
+export const VALID_LOG_FORMATS = new Set(['json', 'text']);
 export const DEFAULT_MAX_CONNECTIONS = 100;
 export const DEFAULT_MAX_RECV_BUFFER_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -285,4 +287,65 @@ export function parseWalGroupCommitConfig(env = process.env) {
         throw new Error('Invalid WAL_GROUP_COMMIT_MAX_BATCH value "0": must be >= 1');
     }
     return { delayMs, maxBatchSize };
+}
+
+/**
+ * Parses and validates structured logging configuration (`LOG_LEVEL`, `LOG_FORMAT`,
+ * and `LOG_MIN_DURATION_STATEMENT`).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ level: string, format: string, minDurationStatementMs: number }}
+ */
+export function parseLogConfig(env = process.env) {
+    const rawLevel = env.LOG_LEVEL ? String(env.LOG_LEVEL).trim().toLowerCase() : 'info';
+    if (!VALID_LOG_LEVELS.has(rawLevel)) {
+        throw new Error(
+            `Invalid LOG_LEVEL value "${env.LOG_LEVEL}": expected one of ${[...VALID_LOG_LEVELS].join(', ')}`
+        );
+    }
+
+    const defaultFormat = env.NODE_ENV === 'production' ? 'json' : 'text';
+    const rawFormat = env.LOG_FORMAT ? String(env.LOG_FORMAT).trim().toLowerCase() : defaultFormat;
+    if (!VALID_LOG_FORMATS.has(rawFormat)) {
+        throw new Error(
+            `Invalid LOG_FORMAT value "${env.LOG_FORMAT}": expected one of ${[...VALID_LOG_FORMATS].join(', ')}`
+        );
+    }
+
+    let minDurationStatementMs = -1;
+    if (env.LOG_MIN_DURATION_STATEMENT !== undefined && String(env.LOG_MIN_DURATION_STATEMENT).trim() !== '') {
+        const trimmed = String(env.LOG_MIN_DURATION_STATEMENT).trim();
+        if (trimmed === '-1') {
+            minDurationStatementMs = -1;
+        } else {
+            minDurationStatementMs = parseNonNegativeIntSetting(
+                trimmed,
+                -1,
+                'LOG_MIN_DURATION_STATEMENT',
+                MAX_SOCKET_TIMEOUT_MS
+            );
+        }
+    }
+
+    return {
+        level: rawLevel,
+        format: rawFormat,
+        minDurationStatementMs
+    };
+}
+
+/**
+ * Parses configuration for the optional HTTP observability server (`METRICS_PORT` / `HEALTH_PORT`,
+ * `METRICS_HOST` / `HEALTH_HOST` / `HOST`). Disabled unless a port env var is explicitly set.
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ enabled: boolean, port: number, host: string }}
+ */
+export function parseAdminServerConfig(env = process.env) {
+    const rawPort = env.METRICS_PORT ?? env.HEALTH_PORT;
+    const host = env.METRICS_HOST || env.HEALTH_HOST || env.HOST || '127.0.0.1';
+    if (rawPort === undefined || rawPort === null || String(rawPort).trim() === '') {
+        return { enabled: false, port: 0, host };
+    }
+    const envName = env.METRICS_PORT !== undefined ? 'METRICS_PORT' : 'HEALTH_PORT';
+    const port = parseNonNegativeIntSetting(rawPort, 0, envName, 65535);
+    return { enabled: true, port, host };
 }

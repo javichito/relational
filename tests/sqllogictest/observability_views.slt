@@ -1,0 +1,61 @@
+# Observability virtual tables (pg_stat_activity, pg_locks) & slow-query logging GUC (#227)
+
+# 1. log_min_duration_statement GUC configuration & validation
+query T
+SHOW log_min_duration_statement
+----
+-1
+
+statement ok
+SET log_min_duration_statement = '100ms'
+
+query T
+SHOW log_min_duration_statement
+----
+100
+
+statement ok
+SET log_min_duration_statement = -1
+
+query T
+SHOW log_min_duration_statement
+----
+-1
+
+statement error
+SET log_min_duration_statement = -5
+
+# 2. pg_stat_activity live introspection
+query TTTTB
+SELECT datname, usename, state, backend_type, pid > 0 FROM pg_catalog.pg_stat_activity WHERE state = 'active' AND query LIKE '%pg_stat_activity%'
+----
+relational	postgres	active	client backend	true
+
+# 3. pg_locks live row lock inspection & release on COMMIT
+statement ok
+CREATE TABLE obs_slt_tbl (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+INSERT INTO obs_slt_tbl VALUES (1, 'a')
+
+statement ok
+BEGIN
+
+statement ok
+SELECT id FROM obs_slt_tbl WHERE id = 1 FOR UPDATE
+
+query TTB
+SELECT l.locktype, l.mode, l.granted FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid = l.relation WHERE c.relname = 'obs_slt_tbl'
+----
+tuple	ExclusiveLock	true
+
+statement ok
+COMMIT
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid = l.relation WHERE c.relname = 'obs_slt_tbl'
+----
+0
+
+statement ok
+DROP TABLE obs_slt_tbl

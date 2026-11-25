@@ -13,6 +13,7 @@ import {
     hasDatabasePrivilege,
     syncSessionRoleState
 } from '../../execution-engine/AccessControl.js';
+import { getMetricsRegistry } from '../../utils/MetricsRegistry.js';
 
 export { isPgWireDebugEnabled };
 
@@ -638,6 +639,7 @@ export class ProtocolHandler {
                             }
                         } else {
                             this.authRateLimiter?.recordFailure(this.remoteAddress, username);
+                            getMetricsRegistry().recordConnectionRejected('auth_failed');
                             this._clearHandshakeTimer();
                             console.error('PGWire: MD5 authentication failed.');
                             this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
@@ -656,6 +658,7 @@ export class ProtocolHandler {
                                 this._pendingScramVerifier
                             ));
                         } catch (saslErr) {
+                            getMetricsRegistry().recordConnectionRejected('auth_failed');
                             this._clearHandshakeTimer();
                             this.socket.write(
                                 MessageBuilder.errorResponse('FATAL', saslErr.code || '28000', saslErr.message)
@@ -682,6 +685,7 @@ export class ProtocolHandler {
                             }
                         } else {
                             this.authRateLimiter?.recordFailure(this.remoteAddress, username);
+                            getMetricsRegistry().recordConnectionRejected('auth_failed');
                             this._clearHandshakeTimer();
                             console.error('PGWire: SCRAM-SHA-256 authentication failed.');
                             this.socket.write(
@@ -875,6 +879,7 @@ export class ProtocolHandler {
         const username = this.startupParams.user || 'postgres';
         const databaseManager = getDatabaseManager();
         if (!hasDatabasePrivilege(databaseManager, targetDb, username, 'CONNECT')) {
+            getMetricsRegistry().recordConnectionRejected('connect_denied');
             this._clearHandshakeTimer();
             this.socket.write(
                 MessageBuilder.errorResponse('FATAL', '42501', `permission denied for database "${targetDb}"`)
@@ -885,6 +890,7 @@ export class ProtocolHandler {
         if (this.acquireRoleSlot) {
             const roleRecord = databaseManager.getRole(username);
             if (!this.acquireRoleSlot(username, roleRecord)) {
+                getMetricsRegistry().recordConnectionRejected('role_limit');
                 this._clearHandshakeTimer();
                 this.socket.write(
                     MessageBuilder.errorResponse('FATAL', '53300', `too many connections for role "${username}"`)

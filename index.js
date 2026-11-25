@@ -11,8 +11,11 @@ import {
     parseMaxRecvBufferBytes,
     parseHandshakeTimeoutMs,
     parseAuthRateLimitConfig,
-    parseShutdownGraceMs
+    parseShutdownGraceMs,
+    parseLogConfig,
+    parseAdminServerConfig
 } from './utils/config.js';
+import { configureLogger, getLogger } from './utils/Logger.js';
 
 export {
     parseSocketTimeoutMs,
@@ -23,7 +26,9 @@ export {
     parseMaxRecvBufferBytes,
     parseHandshakeTimeoutMs,
     parseAuthRateLimitConfig,
-    parseShutdownGraceMs
+    parseShutdownGraceMs,
+    parseLogConfig,
+    parseAdminServerConfig
 };
 
 /**
@@ -125,6 +130,11 @@ function createLegacyTcpServer({ parseSql, executeSql, ValidationError, Division
  * registering graceful SIGTERM/SIGINT shutdown handlers.
  */
 async function startServerProcess() {
+    configureLogger(parseLogConfig(process.env));
+    const logger = getLogger();
+    const adminConfig = parseAdminServerConfig(process.env);
+    let adminServer = null;
+
     const port = process.env.PORT || 3003;
     const pgwirePort = process.env.PG_WIRE_PORT || 5432;
     const host = process.env.HOST || "127.0.0.1";
@@ -132,13 +142,24 @@ async function startServerProcess() {
 
     const [
         { default: parseSql },
-        { default: executeSql, ValidationError, DivisionByZeroError, cleanupSession, shutdown },
-        { PgWireServer }
+        { default: executeSql, ValidationError, DivisionByZeroError, cleanupSession, shutdown, getDatabaseManager },
+        { PgWireServer },
+        { AdminServer }
     ] = await Promise.all([
         import('./parser/index.js'),
         import('./execution-engine/index.js'),
-        import('./networking/pgwire/PgWireServer.js')
+        import('./networking/pgwire/PgWireServer.js'),
+        import('./networking/http/AdminServer.js')
     ]);
+
+    if (adminConfig.enabled) {
+        adminServer = new AdminServer({
+            port: adminConfig.port,
+            host: adminConfig.host,
+            databaseManager: getDatabaseManager()
+        });
+        await adminServer.start();
+    }
 
     let legacyServer = null;
     const legacySockets = new Set();
@@ -192,6 +213,7 @@ async function startServerProcess() {
     };
     const pgWireServer = new PgWireServer(pgwirePort, host, socketTimeout, pgAuthConfig, pgTlsConfig, pgLimitsConfig);
     pgWireServer.start();
+    adminServer?.setReady(true);
 
     let shutdownInProgress = false;
 
@@ -204,8 +226,9 @@ async function startServerProcess() {
     async function handleShutdown(signal) {
         if (shutdownInProgress) return;
         shutdownInProgress = true;
+        adminServer?.beginShutdown();
 
-        console.log(`Received ${signal}, shutting down gracefully...`);
+        logger.info(`Received ${signal}, shutting down gracefully...`, { signal });
         const shutdownGraceMs = parseShutdownGraceMs(
             process.env.SHUTDOWN_GRACE_MS ?? process.env.PG_SHUTDOWN_GRACE_MS
         );
@@ -219,7 +242,7 @@ async function startServerProcess() {
         try {
             await pgWireServer.drainAndClose(shutdownGraceMs);
         } catch (err) {
-            console.error('Error draining PgWire connections:', err);
+            logger.error('Error draining PgWire connections', { error: err.message });
         }
         for (const socket of legacySockets) {
             if (!socket.destroyed) {
@@ -228,9 +251,15 @@ async function startServerProcess() {
         }
 
         try {
+            await adminServer?.close();
+        } catch (err) {
+            logger.error('Error closing admin HTTP server', { error: err.message });
+        }
+
+        try {
             await shutdown();
         } catch (err) {
-            console.error('Error during shutdown:', err);
+            logger.error('Error during shutdown', { error: err.message });
         }
 
         process.exit(0);
