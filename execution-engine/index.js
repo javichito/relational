@@ -691,9 +691,11 @@ export function describeSql(ast, session = null, paramTypes = []) {
  * @param {Object|null} [session=null] - Session state (transaction, searchPath, gucs)
  * @param {Array<*>|null} [params=null] - Optional bound query parameters for $1..$N placeholders
  * @param {(string|null|undefined)[]} [paramTypes=[]] - Optional client-supplied SQL type names for $1..$N
- * @returns {Promise<string>} Null-terminated JSON response string
+ * @param {Array<string>} [paramTypes=[]] - Declared PostgreSQL parameter types
+ * @param {{ returnObject?: boolean, streamCallbacks?: { onMeta: Function, onRow: Function } }|null} [execOptions=null] - Result delivery options
+ * @returns {Promise<string|Object>} Null-terminated JSON response string or direct structured result object
  */
-export default async (ast, session = null, params = null, paramTypes = []) => {
+export default async (ast, session = null, params = null, paramTypes = [], execOptions = null) => {
     if (!ast) {
         return `{"status":"ok"}\0`;
     }
@@ -743,7 +745,7 @@ export default async (ast, session = null, params = null, paramTypes = []) => {
     }
 
     try {
-        return await executeStatement(ast, session, gucs, searchPath, params, paramTypes);
+        return await executeStatement(ast, session, gucs, searchPath, params, paramTypes, execOptions);
     } catch (err) {
         if (session?.transaction && ast.type !== 'COMMIT_TRANSACTION' && ast.type !== 'ROLLBACK_TRANSACTION') {
             if (session.trackFailedTransaction || (session.transaction.savepoints && session.transaction.savepoints.length > 0)) {
@@ -765,7 +767,7 @@ export default async (ast, session = null, params = null, paramTypes = []) => {
     }
 };
 
-async function executeStatement(ast, session, gucs, searchPath, params = null, paramTypes = []) {
+async function executeStatement(ast, session, gucs, searchPath, params = null, paramTypes = [], execOptions = null) {
     if (session && session.transaction && [
         'CREATE_DATABASE_STATEMENT',
         'ALTER_DATABASE_STATEMENT',
@@ -2055,7 +2057,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 projectedRows.push({ _projected: projected, _sourceRow: row });
             }
-            return planExecutor.formatResult(projectedRows, boundNode.returning, retCols, fromClause, session, `INSERT 0 ${rowCount}`, rowCount, params);
+            return planExecutor.formatResult(
+                projectedRows, boundNode.returning, retCols, fromClause, session,
+                `INSERT 0 ${rowCount}`, rowCount, params, Boolean(execOptions?.returnObject)
+            );
         }
         return `{"status":"ok","command":"INSERT 0 ${rowCount}","rowCount":${rowCount}}\0`;
     } else if (ast.type === 'UPDATE_STATEMENT' || (boundNode && boundNode.type === 'BoundUpdate')) {
@@ -2063,7 +2068,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         if (isBoundUpdate) {
             assertWritableSchema(boundNode.schema);
             return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeUpdate(boundNode, session, readTs, params)
+                planExecutor.executeUpdate(boundNode, session, readTs, params, execOptions)
             );
         }
         throw new ValidationError('UPDATE statement was not bound');
@@ -2072,7 +2077,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         if (isBoundDelete) {
             assertWritableSchema(boundNode.schema);
             return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeDelete(boundNode, session, readTs, params)
+                planExecutor.executeDelete(boundNode, session, readTs, params, execOptions)
             );
         }
         throw new ValidationError('DELETE statement was not bound');
@@ -2520,7 +2525,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         const isBound = boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation');
         if (isBound) {
             return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeSelect(boundNode, session, readTs, params)
+                planExecutor.executeSelect(boundNode, session, readTs, params, execOptions)
             );
         }
         // Fallback for unbound SELECT (shouldn't happen since Binder handles SELECT_STATEMENT)

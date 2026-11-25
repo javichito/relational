@@ -271,8 +271,12 @@ export class QueryProxy {
             const params = options?.params ?? null;
             const paramOids = Array.isArray(options?.paramOids) ? options.paramOids : [];
             const paramTypes = paramOids.map(oid => oidToInternalType(oid));
+            const execOptions = {
+                returnObject: true,
+                ...(options?.streamCallbacks ? { streamCallbacks: options.streamCallbacks } : {})
+            };
 
-            let result = await executeSql(ast, session, params, paramTypes);
+            let result = await executeSql(ast, session, params, paramTypes, execOptions);
 
             // executeSql returns a null-terminated JSON string (e.g. `{"status":"ok"}\0`)
             if (typeof result === 'string' && result.endsWith('\0')) {
