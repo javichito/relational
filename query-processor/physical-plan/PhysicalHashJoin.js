@@ -1,26 +1,25 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import readline from 'readline';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
-import {
-    isDecimal,
-    isTemporal,
-    serializeKeyValue,
-    toStorageRow,
-    fromStorageRow,
-    toStorageValue,
-    fromStorageValue
-} from '../../execution-engine/ValueUtils.js';
+import { serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
 import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
+import {
+    estimateValueBytes,
+    hashPartitionIndex,
+    serializeSpillValue as serializeSpillRow,
+    deserializeSpillValue as deserializeSpillRow,
+    SpillFileWriter,
+    readSpillRecords,
+    closeAllWriters
+} from './SpillUtils.js';
 
 export { parseWorkMemBytes };
 
 const GRACE_HASH_PARTITIONS = 16;
-const SPILL_WRITE_FLUSH_BYTES = 16 * 1024;
 const ENTRY_OVERHEAD_BYTES = 96;
 
 /**
@@ -70,46 +69,6 @@ function buildNullSideObject(specs, fallbackKey, fallbackColCount) {
 }
 
 /**
- * Approximates in-memory heap footprint of a runtime SQL value or row in bytes
- * for `work_mem` spill threshold tracking.
- *
- * @param {*} val - Runtime SQL value, flat row array, or keyed joined row object
- * @returns {number}
- */
-function estimateValueBytes(val) {
-    if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'number') {
-        return 8;
-    }
-    if (typeof val === 'bigint') {
-        return 24;
-    }
-    if (typeof val === 'string') {
-        return 32 + val.length * 2;
-    }
-    if (isDecimal(val) || isTemporal(val)) {
-        return 64 + String(val).length * 2;
-    }
-    if (Array.isArray(val)) {
-        let bytes = 48;
-        for (let i = 0; i < val.length; i++) {
-            bytes += estimateValueBytes(val[i]);
-        }
-        if (val._meta) {
-            bytes += 64 + String(val._meta.key || '').length * 2;
-        }
-        return bytes;
-    }
-    if (typeof val === 'object') {
-        let bytes = 64;
-        for (const [k, v] of Object.entries(val)) {
-            bytes += k.length * 2 + estimateValueBytes(v);
-        }
-        return bytes;
-    }
-    return 16;
-}
-
-/**
  * Estimates total bytes consumed by a single hash-table build entry and its key.
  *
  * @param {Array|Object} row - Build-side row
@@ -118,155 +77,6 @@ function estimateValueBytes(val) {
  */
 function estimateBuildEntryBytes(row, hashKey) {
     return ENTRY_OVERHEAD_BYTES + (hashKey.length * 2 + 32) + estimateValueBytes(row);
-}
-
-/**
- * Deterministic 32-bit FNV-1a partition hash mapping a canonical hash key to `[0, numPartitions)`.
- *
- * @param {string} key - Canonical serialized join key
- * @param {number} numPartitions - Number of Grace hash partitions
- * @returns {number}
- */
-function hashPartitionIndex(key, numPartitions) {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < key.length; i++) {
-        hash ^= key.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193);
-    }
-    return (hash >>> 0) % numPartitions;
-}
-
-/**
- * Encodes a flat row array or multi-table joined row object for lossless NDJSON spill files,
- * preserving BigInt, Decimal, temporal wrappers, and base-table `_meta` row-lock metadata.
- *
- * @param {Array|Object} row - Runtime row from a child operator
- * @returns {Object} JSON-safe spill payload
- */
-function serializeSpillRow(row) {
-    if (Array.isArray(row)) {
-        return {
-            kind: 'array',
-            values: toStorageRow(row),
-            meta: row._meta ? { key: row._meta.key, txId: row._meta.txId } : null
-        };
-    }
-    const entries = {};
-    for (const [k, subRow] of Object.entries(row)) {
-        if (Array.isArray(subRow)) {
-            entries[k] = {
-                values: toStorageRow(subRow),
-                meta: subRow._meta ? { key: subRow._meta.key, txId: subRow._meta.txId } : null
-            };
-        } else {
-            entries[k] = { raw: toStorageValue(subRow) };
-        }
-    }
-    return { kind: 'object', entries };
-}
-
-/**
- * Restores a runtime row (with original value wrappers and `_meta` properties)
- * from a serialized spill payload.
- *
- * @param {Object} payload - Decoded spill payload
- * @returns {Array|Object}
- */
-function deserializeSpillRow(payload) {
-    if (payload.kind === 'array') {
-        const arr = fromStorageRow(payload.values);
-        if (payload.meta) {
-            arr._meta = { key: payload.meta.key, txId: payload.meta.txId };
-        }
-        return arr;
-    }
-    const obj = {};
-    for (const [k, entry] of Object.entries(payload.entries)) {
-        if (entry.values) {
-            const arr = fromStorageRow(entry.values);
-            if (entry.meta) {
-                arr._meta = { key: entry.meta.key, txId: entry.meta.txId };
-            }
-            obj[k] = arr;
-        } else {
-            obj[k] = fromStorageValue(entry.raw);
-        }
-    }
-    return obj;
-}
-
-/**
- * Buffered lazy NDJSON writer for a single Grace Hash Join spill partition file.
- */
-class SpillFileWriter {
-    constructor(filePath) {
-        this.filePath = filePath;
-        this.handle = null;
-        this.buffer = '';
-        this.hasData = false;
-    }
-
-    async writeRecord(record) {
-        this.hasData = true;
-        this.buffer += `${JSON.stringify(record)}\n`;
-        if (this.buffer.length >= SPILL_WRITE_FLUSH_BYTES) {
-            await this.flush();
-        }
-    }
-
-    async flush() {
-        if (this.buffer.length === 0) return;
-        if (!this.handle) {
-            this.handle = await fs.promises.open(this.filePath, 'w');
-        }
-        const chunk = this.buffer;
-        this.buffer = '';
-        await this.handle.write(chunk, null, 'utf8');
-    }
-
-    async close() {
-        try {
-            await this.flush();
-        } finally {
-            if (this.handle) {
-                const h = this.handle;
-                this.handle = null;
-                await h.close();
-            }
-        }
-    }
-}
-
-/**
- * Streams parsed NDJSON records from a spill partition file, closing the stream
- * deterministically even when the caller terminates iteration early (e.g. LIMIT).
- *
- * @param {string} filePath - Absolute path to the spill file
- * @yields {Object}
- */
-async function* readSpillRecords(filePath) {
-    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-        for await (const line of rl) {
-            if (line.length > 0) {
-                yield JSON.parse(line);
-            }
-        }
-    } finally {
-        rl.close();
-        stream.destroy();
-    }
-}
-
-/**
- * Closes an array of SpillFileWriters safely without masking earlier errors.
- *
- * @param {Array<SpillFileWriter>|null} writers
- */
-async function closeAllWriters(writers) {
-    if (!writers) return;
-    await Promise.allSettled(writers.map(w => w.close()));
 }
 
 /**

@@ -1,0 +1,279 @@
+import fs from 'fs';
+import readline from 'readline';
+import {
+    isDecimal,
+    isTemporal,
+    toStorageRow,
+    fromStorageRow,
+    toStorageValue,
+    fromStorageValue
+} from '../../execution-engine/ValueUtils.js';
+
+export const SPILL_WRITE_FLUSH_BYTES = 16 * 1024;
+
+/**
+ * Approximates in-memory heap footprint of a runtime SQL value, row, or group entry in bytes
+ * for `work_mem` spill threshold tracking.
+ *
+ * @param {*} val - Runtime SQL value, flat row array, group object, or joined row object
+ * @returns {number} Estimated size in bytes
+ */
+export function estimateValueBytes(val) {
+    if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'number') {
+        return 8;
+    }
+    if (typeof val === 'bigint') {
+        return 24;
+    }
+    if (typeof val === 'string') {
+        return 32 + val.length * 2;
+    }
+    if (isDecimal(val) || isTemporal(val)) {
+        return 64 + String(val).length * 2;
+    }
+    if (Array.isArray(val)) {
+        let bytes = 48;
+        for (let i = 0; i < val.length; i++) {
+            bytes += estimateValueBytes(val[i]);
+        }
+        if (val._meta) {
+            bytes += 64 + String(val._meta.key || '').length * 2;
+        }
+        return bytes;
+    }
+    if (val instanceof Set) {
+        let bytes = 48;
+        for (const item of val) {
+            bytes += 16 + estimateValueBytes(item);
+        }
+        return bytes;
+    }
+    if (val instanceof Map) {
+        let bytes = 64;
+        for (const [k, v] of val.entries()) {
+            bytes += 32 + estimateValueBytes(k) + estimateValueBytes(v);
+        }
+        return bytes;
+    }
+    if (typeof val === 'object') {
+        let bytes = 64;
+        for (const [k, v] of Object.entries(val)) {
+            bytes += k.length * 2 + estimateValueBytes(v);
+        }
+        return bytes;
+    }
+    return 16;
+}
+
+/**
+ * Deterministic 32-bit FNV-1a partition hash mapping a canonical serialized key to `[0, numPartitions)`.
+ *
+ * @param {string} key - Canonical serialized partition key
+ * @param {number} numPartitions - Number of spill partitions
+ * @returns {number} Partition index
+ */
+export function hashPartitionIndex(key, numPartitions) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < key.length; i++) {
+        hash ^= key.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0) % numPartitions;
+}
+
+/**
+ * Losslessly encodes a runtime value or row container (`Array`, `_projected` wrapper,
+ * `isGroup` object, joined row object, or scalar) into a JSON-safe payload preserving
+ * BigInt, Decimal, temporal wrappers, and base-table `_meta` row-lock metadata.
+ *
+ * @param {*} val - Runtime row or value
+ * @returns {Object} JSON-safe encoded payload
+ */
+export function serializeSpillValue(val) {
+    if (Array.isArray(val)) {
+        return {
+            kind: 'array',
+            values: toStorageRow(val),
+            meta: val._meta ? { key: val._meta.key, txId: val._meta.txId } : null
+        };
+    }
+    if (val && typeof val === 'object' && !isDecimal(val) && !isTemporal(val)) {
+        if (Object.hasOwn(val, '_projected')) {
+            return {
+                kind: 'projected',
+                projected: toStorageRow(val._projected),
+                sourceRow: val._sourceRow !== undefined ? serializeSpillValue(val._sourceRow) : null
+            };
+        }
+        if (val.isGroup) {
+            const extra = {};
+            for (const [k, v] of Object.entries(val)) {
+                if (k !== 'isGroup' && k !== 'rows' && k !== 'key' && k !== '_aggResults') {
+                    extra[k] = serializeSpillValue(v);
+                }
+            }
+            return {
+                kind: 'group',
+                key: val.key ?? null,
+                rows: Array.isArray(val.rows) ? val.rows.map(r => serializeSpillValue(r)) : [],
+                aggResults: val._aggResults instanceof Map
+                    ? Array.from(val._aggResults.entries()).map(([k, v]) => [k, toStorageValue(v)])
+                    : null,
+                extra
+            };
+        }
+        const entries = {};
+        for (const [k, subVal] of Object.entries(val)) {
+            entries[k] = serializeSpillValue(subVal);
+        }
+        return { kind: 'object', entries };
+    }
+    return { kind: 'scalar', raw: toStorageValue(val) };
+}
+
+/**
+ * Restores a runtime row or value previously encoded by `serializeSpillValue()`.
+ *
+ * @param {Object} payload - Decoded NDJSON spill payload
+ * @returns {*} Restored runtime value, row, or container
+ */
+export function deserializeSpillValue(payload) {
+    if (!payload || typeof payload !== 'object') {
+        return payload;
+    }
+    switch (payload.kind) {
+        case 'array': {
+            const arr = fromStorageRow(payload.values);
+            if (payload.meta) {
+                arr._meta = { key: payload.meta.key, txId: payload.meta.txId };
+            }
+            return arr;
+        }
+        case 'projected': {
+            const out = { _projected: fromStorageRow(payload.projected) };
+            if (payload.sourceRow !== null && payload.sourceRow !== undefined) {
+                out._sourceRow = deserializeSpillValue(payload.sourceRow);
+            }
+            return out;
+        }
+        case 'group': {
+            const group = {};
+            if (payload.extra) {
+                for (const [k, v] of Object.entries(payload.extra)) {
+                    group[k] = deserializeSpillValue(v);
+                }
+            }
+            group.isGroup = true;
+            group.rows = Array.isArray(payload.rows)
+                ? payload.rows.map(r => deserializeSpillValue(r))
+                : [];
+            if (payload.key !== null && payload.key !== undefined) {
+                group.key = payload.key;
+            }
+            if (Array.isArray(payload.aggResults)) {
+                group._aggResults = new Map(
+                    payload.aggResults.map(([k, v]) => [k, fromStorageValue(v)])
+                );
+            }
+            return group;
+        }
+        case 'object': {
+            const obj = {};
+            for (const [k, entry] of Object.entries(payload.entries || {})) {
+                obj[k] = deserializeSpillValue(entry);
+            }
+            return obj;
+        }
+        case 'scalar':
+            return fromStorageValue(payload.raw);
+        default:
+            return payload;
+    }
+}
+
+/**
+ * Buffered lazy NDJSON writer for operator spill partitions and external sort runs.
+ */
+export class SpillFileWriter {
+    /**
+     * @param {string} filePath - Path to the temporary NDJSON spill file
+     */
+    constructor(filePath) {
+        this.filePath = filePath;
+        this.handle = null;
+        this.buffer = '';
+        this.hasData = false;
+    }
+
+    /**
+     * Appends a JSON-serializable record, flushing to disk once buffered chunks exceed 16 KB.
+     * @param {*} record
+     */
+    async writeRecord(record) {
+        this.hasData = true;
+        this.buffer += `${JSON.stringify(record)}\n`;
+        if (this.buffer.length >= SPILL_WRITE_FLUSH_BYTES) {
+            await this.flush();
+        }
+    }
+
+    /**
+     * Flushes any buffered NDJSON text to the underlying file handle, opening it lazily on first write.
+     */
+    async flush() {
+        if (this.buffer.length === 0) return;
+        if (!this.handle) {
+            this.handle = await fs.promises.open(this.filePath, 'w');
+        }
+        const chunk = this.buffer;
+        this.buffer = '';
+        await this.handle.write(chunk, null, 'utf8');
+    }
+
+    /**
+     * Flushes remaining buffered bytes and closes the file descriptor.
+     */
+    async close() {
+        try {
+            await this.flush();
+        } finally {
+            if (this.handle) {
+                const h = this.handle;
+                this.handle = null;
+                await h.close();
+            }
+        }
+    }
+}
+
+/**
+ * Streams parsed NDJSON records from a spill file, closing streams deterministically
+ * even on early iteration termination (e.g., LIMIT or query cancellation).
+ *
+ * @param {string} filePath - Absolute path to the NDJSON spill file
+ * @yields {*} Parsed record
+ */
+export async function* readSpillRecords(filePath) {
+    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+        for await (const line of rl) {
+            if (line.length > 0) {
+                yield JSON.parse(line);
+            }
+        }
+    } finally {
+        rl.close();
+        stream.destroy();
+    }
+}
+
+/**
+ * Safely closes an array of SpillFileWriters without masking earlier errors.
+ *
+ * @param {Array<SpillFileWriter>|null|undefined} writers
+ */
+export async function closeAllWriters(writers) {
+    if (!writers) return;
+    await Promise.allSettled(writers.map(w => w.close()));
+}
