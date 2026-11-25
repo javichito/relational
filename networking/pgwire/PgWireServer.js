@@ -181,4 +181,76 @@ export class PgWireServer {
             console.log('[PgWire] Server closed');
         }
     }
+
+    /**
+     * Stops accepting new connections, terminates idle connections with FATAL 57P01,
+     * waits up to `graceMs` for in-flight queries to complete cleanly, and forcefully
+     * destroys any remaining sockets after the deadline expires.
+     * @param {number} [graceMs=10000] - Grace period in milliseconds before forced termination
+     * @returns {Promise<{ forced: number }>} Number of connections forcefully destroyed after timeout
+     */
+    async drainAndClose(graceMs = 10_000) {
+        if (!this.server) {
+            return { forced: 0 };
+        }
+
+        const closePromise = new Promise((resolve) => {
+            this.server.close(() => resolve());
+        });
+
+        const entries = Array.from(this.activeConnections);
+        const waitPromises = [];
+
+        for (const entry of entries) {
+            entry.handler.beginShutdown();
+            if (!entry.handler.isBusy()) {
+                entry.handler.terminateForShutdown(false);
+                continue;
+            }
+            const drainPromise = entry.handler.waitUntilIdle().then(() => {
+                entry.handler.terminateForShutdown(false);
+            });
+            waitPromises.push(drainPromise);
+        }
+
+        let timedOut = false;
+        const destroyRemaining = () => {
+            let count = 0;
+            for (const entry of entries) {
+                if (entry.handler?.socket && !entry.handler.socket.destroyed) {
+                    count++;
+                    entry.handler.terminateForShutdown(true);
+                } else if (entry.socket && !entry.socket.destroyed) {
+                    count++;
+                    entry.socket.destroy();
+                }
+            }
+            return count;
+        };
+
+        const completion = Promise.allSettled(waitPromises).then(() => closePromise);
+        if (graceMs > 0) {
+            let timer = null;
+            const timeoutPromise = new Promise((resolve) => {
+                timer = setTimeout(() => {
+                    timedOut = true;
+                    resolve();
+                }, graceMs);
+                if (typeof timer.unref === 'function') {
+                    timer.unref();
+                }
+            });
+            await Promise.race([completion, timeoutPromise]);
+            if (timer) {
+                clearTimeout(timer);
+            }
+        } else {
+            timedOut = true;
+        }
+
+        const forced = timedOut ? destroyRemaining() : 0;
+        await closePromise;
+        console.log(`[PgWire] Server closed gracefully (forced: ${forced})`);
+        return { forced };
+    }
 }

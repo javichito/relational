@@ -246,3 +246,16 @@ export function parseAuthRateLimitConfig(env = process.env) {
     }
     return { maxFailures, windowMs };
 }
+
+export const DEFAULT_SHUTDOWN_GRACE_MS = 10_000;
+
+/**
+ * Parses shutdown grace period in milliseconds from an environment variable value.
+ * Returns `defaultMs` when unset or empty; `0` forces immediate connection termination.
+ * @param {string|undefined} rawValue - Raw env string (e.g., process.env.SHUTDOWN_GRACE_MS)
+ * @param {number} [defaultMs=DEFAULT_SHUTDOWN_GRACE_MS] - Default grace period in ms
+ * @returns {number} Grace period in milliseconds (`>= 0`)
+ */
+export function parseShutdownGraceMs(rawValue, defaultMs = DEFAULT_SHUTDOWN_GRACE_MS) {
+    return parseNonNegativeIntSetting(rawValue, defaultMs, 'SHUTDOWN_GRACE_MS', MAX_SOCKET_TIMEOUT_MS);
+}

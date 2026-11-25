@@ -202,6 +202,8 @@ export class ProtocolHandler {
         this.portals = new Map();
         this.discardUntilSync = false;
         this.pendingExecute = false;
+        this.isShuttingDown = false;
+        this._idleWaiters = [];
         // Prevents recursive re-entry when a query callback fires synchronously inside handleData
         this._draining = false;
         this._onDataBound = this.handleData.bind(this);
@@ -227,9 +229,11 @@ export class ProtocolHandler {
         this.socket.on('data', this._onDataBound);
         this.socket.on('close', () => {
             this._clearHandshakeTimer();
+            this._resolveIdleWaiters();
         });
         this.socket.on('error', (err) => {
             this._clearHandshakeTimer();
+            this._resolveIdleWaiters();
             console.error(`Socket error from pgwire handler: ${err.message}`);
         });
     }
@@ -243,6 +247,74 @@ export class ProtocolHandler {
             clearTimeout(this._handshakeTimer);
             this._handshakeTimer = null;
         }
+    }
+
+    /**
+     * Notifies any graceful-shutdown waiters once no query is in flight (or socket closes).
+     * @private
+     */
+    _resolveIdleWaiters() {
+        if (this.pendingExecute || this._idleWaiters.length === 0) {
+            return;
+        }
+        const waiters = this._idleWaiters.splice(0);
+        for (const resolve of waiters) {
+            resolve();
+        }
+    }
+
+    /**
+     * Reports whether a query or portal execution is currently in flight on this connection.
+     * @returns {boolean}
+     */
+    isBusy() {
+        return this.pendingExecute;
+    }
+
+    /**
+     * Resolves immediately if idle or disconnected, otherwise once the current execution finishes.
+     * @returns {Promise<void>}
+     */
+    waitUntilIdle() {
+        if (!this.pendingExecute || !this.socket || this.socket.destroyed) {
+            return Promise.resolve();
+        }
+        return new Promise((resolve) => {
+            this._idleWaiters.push(resolve);
+        });
+    }
+
+    /**
+     * Marks this connection as draining so new queries and incomplete startups are rejected.
+     */
+    beginShutdown() {
+        this.isShuttingDown = true;
+        this._clearHandshakeTimer();
+    }
+
+    /**
+     * Sends PostgreSQL FATAL 57P01 shutdown notice and closes or destroys the underlying socket.
+     * @param {boolean} [forceDestroy=false] - True when grace period elapsed and socket must be destroyed immediately
+     */
+    terminateForShutdown(forceDestroy = false) {
+        this.beginShutdown();
+        if (this.socket && !this.socket.destroyed) {
+            try {
+                this.socket.write(
+                    MessageBuilder.errorResponse('FATAL', '57P01', 'terminating connection due to administrator command')
+                );
+                if (forceDestroy) {
+                    this.socket.destroy();
+                } else {
+                    this.socket.end();
+                }
+            } catch {
+                this.socket.destroy();
+            }
+        }
+        cleanupSession(this.session);
+        this.pendingExecute = false;
+        this._resolveIdleWaiters();
     }
 
     /**
@@ -631,12 +703,14 @@ export class ProtocolHandler {
             tlsSocket.on('close', () => {
                 this._clearHandshakeTimer();
                 cleanupSession(this.session);
+                this._resolveIdleWaiters();
             });
         });
 
         upgradeServer.on('tlsClientError', (err, tlsSocket) => {
             this._clearHandshakeTimer();
             cleanupSession(this.session);
+            this._resolveIdleWaiters();
             console.error(`PGWire TLS handshake error: ${err.message}`);
             if (tlsSocket && !tlsSocket.destroyed) {
                 tlsSocket.destroy();
@@ -656,6 +730,10 @@ export class ProtocolHandler {
         const targetDb = this.resolveStartupDatabase();
         if (targetDb === null) {
             this._clearHandshakeTimer();
+            return false;
+        }
+        if (this.isShuttingDown) {
+            this.terminateForShutdown(false);
             return false;
         }
         const username = this.startupParams.user || 'postgres';
@@ -733,6 +811,10 @@ export class ProtocolHandler {
     }
 
     handleMessage(type, payload) {
+        if (this.isShuttingDown && type !== 'X') {
+            this.terminateForShutdown(false);
+            return;
+        }
         // Extended Query error recovery: discard all messages until Sync
         if (this.discardUntilSync && type !== 'S') {
             return;
@@ -767,6 +849,7 @@ export class ProtocolHandler {
                         } else {
                             this.sendResult(result);
                         }
+                        this._resolveIdleWaiters();
                         this.handleData(Buffer.alloc(0));
                     });
                 } catch (e) {
@@ -775,6 +858,7 @@ export class ProtocolHandler {
                     this.markTransactionFailed();
                     this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
                     this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    this._resolveIdleWaiters();
                 }
                 break;
             }
@@ -1203,6 +1287,7 @@ export class ProtocolHandler {
                 } else {
                     this.sendExecuteResult(result, portal, maxRows);
                 }
+                this._resolveIdleWaiters();
                 // Resume processing buffered messages (e.g. the pending Sync)
                 this.handleData(Buffer.alloc(0));
             };
@@ -1224,6 +1309,7 @@ export class ProtocolHandler {
             this.markTransactionFailed();
             this.discardUntilSync = true;
             this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, e.message || 'Internal server error'));
+            this._resolveIdleWaiters();
         }
     }
 
@@ -1407,6 +1493,7 @@ export class ProtocolHandler {
             if (index >= statements.length) {
                 this.pendingExecute = false;
                 this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                this._resolveIdleWaiters();
                 this.handleData(Buffer.alloc(0));
                 return;
             }
@@ -1419,6 +1506,7 @@ export class ProtocolHandler {
                         const errCode = error.code || classifySqlState(error);
                         this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
                         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                        this._resolveIdleWaiters();
                         this.handleData(Buffer.alloc(0));
                         return;
                     }
@@ -1431,6 +1519,7 @@ export class ProtocolHandler {
                 this.markTransactionFailed();
                 this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
                 this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                this._resolveIdleWaiters();
                 this.handleData(Buffer.alloc(0));
             }
         };
