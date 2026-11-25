@@ -2,7 +2,7 @@ import ValidationError from './errors/ValidationError.js';
 
 export const PUBLIC_GRANTEE = 'PUBLIC';
 
-export const TABLE_PRIVILEGES = Object.freeze(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES']);
+export const TABLE_PRIVILEGES = Object.freeze(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES']);
 export const SCHEMA_PRIVILEGES = Object.freeze(['USAGE', 'CREATE']);
 export const DATABASE_PRIVILEGES = Object.freeze(['CREATE', 'CONNECT', 'TEMPORARY']);
 

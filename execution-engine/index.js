@@ -8,9 +8,16 @@ import { getSessionRegistry } from './SessionRegistry.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 import {
-    toStorageRow, encodeCompositePrimaryKey,
+    toStorageRow, fromStorageRow, encodeCompositePrimaryKey,
     validateAndCastValue
 } from './ValueUtils.js';
+import {
+    CopyStreamParser,
+    coerceCopyFieldValue,
+    formatCopyHeader,
+    formatCopyRow,
+    normalizeCopyOptions
+} from './CopyFormat.js';
 import {
     reservoirSample, buildEquiDepthHistogram, truncateBoundary, compareValues,
     MAX_SAMPLE_SIZE, DEFAULT_NUM_BUCKETS
@@ -556,6 +563,382 @@ async function withStatementSnapshot(txManager, session, fn) {
 }
 
 /**
+ * Evaluate the DEFAULT expression (or SERIAL sequence nextval) for an omitted/DEFAULT INSERT or COPY column.
+ * @param {Object} table - Target TableDescriptor
+ * @param {Object} colDef - Target ColumnDescriptor
+ * @param {string} schemaName - Resolved schema name
+ * @param {import('../catalog/Catalog.js').Catalog} catalog - Database catalog
+ * @param {Map<string, Object>} tables - Catalog tables map
+ * @param {string[]} searchPath - Active search path
+ * @param {Object|null} session - Client session
+ * @returns {Promise<*>}
+ */
+async function evaluateInsertDefault(table, colDef, schemaName, catalog, tables, searchPath, session) {
+    if (colDef && colDef.isSerial && !colDef.hasDefault) {
+        const seqKey = colDef.sequenceName || `${schemaName}.${table.name}_${colDef.name}_seq`;
+        const { key, value } = await catalog.nextval(seqKey, searchPath);
+        if (session) {
+            if (!session.sequenceValues) session.sequenceValues = new Map();
+            session.sequenceValues.set(key, value);
+        }
+        return value;
+    }
+    return evaluateColumnDefault(colDef, tables, session);
+}
+
+/**
+ * Scan all MVCC-visible rows for a single table, merging uncommitted writes/deletes from `overlay`.
+ * @param {Object} params
+ * @returns {Promise<Array<{ key: string, encodedPk: string, row: Array<*>, txId: number|null }>>}
+ */
+async function collectVisibleTableRows({ lsm, schemaName, tableName, readTs, overlay }) {
+    const overlayForTable = new Map();
+    if (overlay && overlay.size > 0) {
+        for (const [storageKey, entry] of overlay.entries()) {
+            if (entry.schemaName === schemaName && entry.tableName === tableName) {
+                overlayForTable.set(storageKey, entry);
+            }
+        }
+    }
+
+    const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
+    const seenKeys = new Set();
+    const rows = [];
+
+    for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+        const keyParts = entry.key.split(':');
+        const encodedPk = keyParts.slice(2).join(':');
+        if (overlayForTable.has(entry.key)) {
+            seenKeys.add(entry.key);
+            const ov = overlayForTable.get(entry.key);
+            if (ov.type === 'put') {
+                rows.push({
+                    key: entry.key,
+                    encodedPk,
+                    row: ov.row,
+                    txId: ov.baseTxId ?? entry.txId
+                });
+            }
+        } else {
+            rows.push({
+                key: entry.key,
+                encodedPk,
+                row: fromStorageRow(entry.value),
+                txId: entry.txId
+            });
+        }
+    }
+
+    for (const [storageKey, ov] of overlayForTable.entries()) {
+        if (!seenKeys.has(storageKey) && ov.type === 'put') {
+            rows.push({
+                key: storageKey,
+                encodedPk: ov.encodedPk,
+                row: ov.row,
+                txId: ov.baseTxId ?? null
+            });
+        }
+    }
+
+    return rows;
+}
+
+/**
+ * Validate PK/UNIQUE/FK constraints and durably commit (or stage into `tx.writeOverlay`)
+ * a batch of fully cast rows for `INSERT` and `COPY ... FROM STDIN`.
+ * @param {Object} params
+ * @returns {Promise<void>}
+ */
+async function insertValidatedRows({
+    rows, table, schemaName, tableName, catalog, lsm, indexManager,
+    unifiedWal, commitMutex, txManager, lockManager, ssiManager, gucs, session
+}) {
+    if (!rows || rows.length === 0) {
+        return;
+    }
+
+    const lockTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+    const pkColNames = table.getPrimaryKeyColumns();
+    const pkColIndices = pkColNames.map(name => table.columns.findIndex(c => c.name === name));
+    const pkColDefs = pkColIndices.map(idx => table.columns[idx]);
+    const hasPk = pkColIndices.length > 0 && pkColIndices.every(idx => idx >= 0);
+    const pkLabel = pkColNames.join(', ');
+
+    if (session && session.transaction) {
+        await withStatementSnapshot(txManager, session, async (readTs) => {
+            const tx = session.transaction;
+            const stagedOverlay = new Map(tx.writeOverlay);
+
+            const collectTableOverlayState = () => {
+                const overlayExcludedPKs = new Set();
+                const overlayAddedRows = [];
+                for (const entry of stagedOverlay.values()) {
+                    if (entry.schemaName === schemaName && entry.tableName === tableName) {
+                        if (!entry.isNew) {
+                            overlayExcludedPKs.add(entry.encodedPk);
+                        }
+                        if (entry.type === 'put') {
+                            overlayAddedRows.push({ encodedPk: entry.encodedPk, row: entry.row });
+                        }
+                    }
+                }
+                return { overlayExcludedPKs, overlayAddedRows };
+            };
+
+            const prepared = [];
+            const lockKeys = new Set();
+            for (const row of rows) {
+                let encodedPk;
+                let storageKey;
+                if (hasPk) {
+                    const pkValues = [];
+                    for (let i = 0; i < pkColIndices.length; i++) {
+                        const pkValue = row[pkColIndices[i]];
+                        if (pkValue === null || pkValue === undefined) {
+                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                        }
+                        pkValues.push(pkValue);
+                    }
+                    encodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
+                    storageKey = buildRowKey(tableName, encodedPk, schemaName);
+                    lockKeys.add(storageKey);
+                } else {
+                    encodedPk = randomUUID();
+                    storageKey = buildRowKey(tableName, encodedPk, schemaName);
+                }
+                prepared.push({ row, encodedPk, storageKey });
+            }
+
+            const sortedLockKeys = [...lockKeys].sort();
+            const signal = session?.activeQueryController?.signal ?? null;
+            for (const lockKey of sortedLockKeys) {
+                // eslint-disable-next-line no-await-in-loop
+                await lockManager.acquire(tx.txId, lockKey, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
+            }
+
+            for (const { row, encodedPk, storageKey } of prepared) {
+                if (hasPk) {
+                    const existingOv = stagedOverlay.get(storageKey);
+                    if (existingOv && existingOv.type === 'put') {
+                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                    }
+                    if (!existingOv) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const existing = await lsm.getVersionedWithMeta(storageKey, Infinity);
+                        if (existing !== null) {
+                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                        }
+                    }
+                    if (tx.isolationLevel === 'serializable' && tx.ssiRegistered && ssiManager) {
+                        ssiManager.recordReadKey(tx.txId, storageKey);
+                    }
+                }
+
+                const { overlayExcludedPKs, overlayAddedRows } = collectTableOverlayState();
+                // eslint-disable-next-line no-await-in-loop
+                const uniqueViolation = await indexManager.checkUniqueConstraints(
+                    row, table, tableName, null, schemaName,
+                    { readTs, overlayExcludedPKs, overlayAddedRows }
+                );
+                if (uniqueViolation.violated) {
+                    throw new ValidationError(
+                        `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
+                        '23505'
+                    );
+                }
+
+                const prevDel = stagedOverlay.get(storageKey);
+                if (prevDel && prevDel.type === 'del') {
+                    stagedOverlay.set(storageKey, {
+                        type: 'put',
+                        schemaName,
+                        tableName,
+                        encodedPk,
+                        row,
+                        baseRow: prevDel.baseRow,
+                        baseTxId: prevDel.baseTxId,
+                        isNew: false
+                    });
+                } else {
+                    stagedOverlay.set(storageKey, {
+                        type: 'put',
+                        schemaName,
+                        tableName,
+                        encodedPk,
+                        row,
+                        baseRow: null,
+                        baseTxId: null,
+                        isNew: true
+                    });
+                }
+
+                if (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0) {
+                    const ssiTxId = (tx.isolationLevel === 'serializable' && tx.ssiRegistered && ssiManager)
+                        ? tx.txId
+                        : null;
+                    // eslint-disable-next-line no-await-in-loop
+                    await ForeignKeyManager.validateChildRow({
+                        childTable: table,
+                        childSchema: schemaName,
+                        childRow: row,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        readTs,
+                        overlay: stagedOverlay,
+                        ssiManager,
+                        ssiTxId,
+                        tx
+                    });
+                }
+            }
+
+            tx.writeOverlay = stagedOverlay;
+        });
+        return;
+    }
+
+    const batchPkSet = hasPk ? new Set() : null;
+    const preparedRows = [];
+
+    for (const row of rows) {
+        let key;
+        let encodedPk;
+        if (hasPk) {
+            const pkValues = [];
+            for (let i = 0; i < pkColIndices.length; i++) {
+                const pkValue = row[pkColIndices[i]];
+                if (pkValue === null || pkValue === undefined) {
+                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                }
+                pkValues.push(pkValue);
+            }
+            encodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
+            key = buildRowKey(tableName, encodedPk, schemaName);
+
+            if (batchPkSet.has(encodedPk)) {
+                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+            }
+            batchPkSet.add(encodedPk);
+        } else {
+            encodedPk = randomUUID();
+            key = buildRowKey(tableName, encodedPk, schemaName);
+        }
+        preparedRows.push({ key, encodedPk, row });
+    }
+
+    const ephemeralTxId = hasPk ? txManager.allocateEphemeralTxId() : null;
+    try {
+        if (ephemeralTxId !== null) {
+            const sortedKeys = preparedRows.map(p => p.key).sort();
+            const signal = session?.activeQueryController?.signal ?? null;
+            for (const key of sortedKeys) {
+                // eslint-disable-next-line no-await-in-loop
+                await lockManager.acquire(ephemeralTxId, key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
+            }
+        }
+
+        const commitResult = await commitMutex.runExclusive(async () => {
+            const batchAddedRows = [];
+            const batchOverlay = (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0)
+                ? new Map()
+                : null;
+
+            for (const { key, encodedPk, row } of preparedRows) {
+                if (hasPk) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const existing = await lsm.getVersionedWithMeta(key, Infinity);
+                    if (existing !== null) {
+                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                    }
+                }
+
+                // eslint-disable-next-line no-await-in-loop
+                const uniqueViolation = await indexManager.checkUniqueConstraints(
+                    row, table, tableName, null, schemaName,
+                    { readTs: Infinity, overlayAddedRows: batchAddedRows }
+                );
+                if (uniqueViolation.violated) {
+                    throw new ValidationError(
+                        `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
+                        '23505'
+                    );
+                }
+
+                batchAddedRows.push({ encodedPk, row });
+                if (batchOverlay) {
+                    batchOverlay.set(key, {
+                        type: 'put',
+                        schemaName,
+                        tableName,
+                        encodedPk,
+                        row,
+                        baseRow: null,
+                        baseTxId: null,
+                        isNew: true
+                    });
+                    // eslint-disable-next-line no-await-in-loop
+                    await ForeignKeyManager.validateChildRow({
+                        childTable: table,
+                        childSchema: schemaName,
+                        childRow: row,
+                        catalog,
+                        lsm,
+                        indexManager,
+                        readTs: Infinity,
+                        overlay: batchOverlay
+                    });
+                }
+            }
+
+            const commitTs = await txManager.allocateCommitTs();
+            const primaryEntries = [];
+            const allIndexEntries = new Map();
+
+            for (const { key, encodedPk, row } of preparedRows) {
+                primaryEntries.push({
+                    type: 'put',
+                    key: encodeVersionedKey(key, commitTs),
+                    value: toStorageRow(row)
+                });
+
+                const rowIndexEntries = indexManager.buildInsertEntriesGrouped(
+                    row, encodedPk, table, tableName, schemaName, commitTs
+                );
+                for (const [indexName, entries] of rowIndexEntries) {
+                    if (!allIndexEntries.has(indexName)) {
+                        allIndexEntries.set(indexName, []);
+                    }
+                    allIndexEntries.get(indexName).push(...entries);
+                }
+            }
+
+            const lsmBatches = new Map();
+            lsmBatches.set('primary', primaryEntries);
+            for (const [indexName, entries] of allIndexEntries) {
+                lsmBatches.set(indexName, entries);
+            }
+            txManager.registerPendingCommit(commitTs);
+            const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches);
+            return { durabilityPromise, commitTs };
+        });
+
+        try {
+            await commitResult.durabilityPromise;
+        } catch (err) {
+            txManager.abortPendingCommit(commitResult.commitTs);
+            throw err;
+        }
+        txManager.publishCommitTs(commitResult.commitTs);
+        catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
+    } finally {
+        if (ephemeralTxId !== null) {
+            lockManager.releaseAll(ephemeralTxId);
+        }
+    }
+}
+
+/**
  * Collects column metadata synchronously from a bound FROM tree (`BoundTable` / `BoundJoin`)
  * without touching storage, used by `describeSql` to compute output field descriptors.
  * @param {Object|null} fromNode - Bound FROM AST node
@@ -690,7 +1073,11 @@ export function describeSql(ast, session = null, paramTypes = []) {
         'SET_SESSION_AUTHORIZATION_STATEMENT',
         'RESET_SESSION_AUTHORIZATION_STATEMENT',
         'RESET_STATEMENT',
-        'USE_DATABASE_STATEMENT'
+        'USE_DATABASE_STATEMENT',
+        'CHECKPOINT_STATEMENT',
+        'BACKUP_STATEMENT',
+        'TRUNCATE_STATEMENT',
+        'COPY_STATEMENT'
     ].includes(ast.type)) {
         return { inferredParamTypes: [], resultColumns: null };
     }
@@ -1142,7 +1529,450 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
     );
     const boundNode = binder.bind(ast);
 
-    if (ast.type === 'BEGIN_TRANSACTION') {
+    if (ast.type === 'TRUNCATE_STATEMENT') {
+        const targetMap = new Map();
+        const queue = [];
+
+        for (const t of ast.targets) {
+            const resolved = resolveRelationWithSchema(catalog, t.schemaName, t.tableName, searchPath, currentUser);
+            if (!resolved) {
+                throw new ValidationError(
+                    `Table ${t.schemaName ? `${t.schemaName}.` : ''}${t.tableName} doesn't exist`,
+                    '42P01'
+                );
+            }
+            if (resolved.kind !== 'TABLE') {
+                throw new ValidationError(`cannot truncate view "${t.tableName}"`, '42809');
+            }
+            assertWritableSchema(resolved.schema);
+            assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'TRUNCATE');
+            const qualified = `${resolved.schema}.${resolved.descriptor.name}`;
+            if (!targetMap.has(qualified)) {
+                const entry = { schemaName: resolved.schema, tableName: resolved.descriptor.name, table: resolved.descriptor };
+                targetMap.set(qualified, entry);
+                queue.push(entry);
+            }
+        }
+
+        // Verify or CASCADE-expand all referencing foreign key child tables transitively.
+        while (queue.length > 0) {
+            const curr = queue.shift();
+            const dependents = ForeignKeyManager.findReferencingForeignKeys(
+                catalog,
+                curr.schemaName,
+                curr.tableName,
+                { excludeSelf: true }
+            );
+            for (const dep of dependents) {
+                const depQualified = `${dep.childSchema}.${dep.childTable.name}`;
+                if (!targetMap.has(depQualified)) {
+                    if (!ast.cascade) {
+                        throw new ValidationError(
+                            `cannot truncate a table referenced in a foreign key constraint (${dep.childTable.name})`,
+                            '0A000'
+                        );
+                    }
+                    assertWritableSchema(dep.childSchema);
+                    assertRelationPrivilege(databaseManager, dep.childTable, currentUser, 'TRUNCATE');
+                    const entry = { schemaName: dep.childSchema, tableName: dep.childTable.name, table: dep.childTable };
+                    targetMap.set(depQualified, entry);
+                    queue.push(entry);
+                }
+            }
+        }
+
+        const targets = [...targetMap.values()];
+        if (session && session.transaction) {
+            const lockTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+            const signal = session?.activeQueryController?.signal ?? null;
+            await withStatementSnapshot(txManager, session, async (readTs) => {
+                const tx = session.transaction;
+                const stagedOverlay = new Map(tx.writeOverlay);
+                const toDelete = [];
+
+                for (const { schemaName, tableName } of targets) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const rows = await collectVisibleTableRows({
+                        lsm,
+                        schemaName,
+                        tableName,
+                        readTs,
+                        overlay: stagedOverlay
+                    });
+                    for (const item of rows) {
+                        toDelete.push({ ...item, schemaName, tableName });
+                    }
+                }
+
+                toDelete.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+                for (const item of toDelete) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await lockManager.acquire(tx.txId, item.key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
+                    const prev = stagedOverlay.get(item.key);
+                    if (prev && prev.isNew) {
+                        stagedOverlay.delete(item.key);
+                    } else if (prev) {
+                        stagedOverlay.set(item.key, {
+                            type: 'del',
+                            schemaName: item.schemaName,
+                            tableName: item.tableName,
+                            encodedPk: item.encodedPk,
+                            row: null,
+                            baseRow: prev.baseRow,
+                            baseTxId: prev.baseTxId,
+                            isNew: false
+                        });
+                    } else {
+                        stagedOverlay.set(item.key, {
+                            type: 'del',
+                            schemaName: item.schemaName,
+                            tableName: item.tableName,
+                            encodedPk: item.encodedPk,
+                            row: null,
+                            baseRow: item.row,
+                            baseTxId: item.txId,
+                            isNew: false
+                        });
+                    }
+                }
+
+                tx.writeOverlay = stagedOverlay;
+            });
+        } else {
+            await commitMutex.runExclusive(async () => {
+                const tableDeletes = [];
+                let totalRows = 0;
+
+                for (const { schemaName, tableName, table } of targets) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const rows = await collectVisibleTableRows({
+                        lsm,
+                        schemaName,
+                        tableName,
+                        readTs: Infinity,
+                        overlay: null
+                    });
+                    if (rows.length > 0) {
+                        totalRows += rows.length;
+                        tableDeletes.push({ schemaName, tableName, table, rows });
+                    }
+                }
+
+                if (totalRows > 0) {
+                    const commitTs = await txManager.allocateCommitTs();
+                    const primaryEntries = [];
+                    const allIndexEntries = new Map();
+
+                    for (const { schemaName, tableName, table, rows } of tableDeletes) {
+                        for (const item of rows) {
+                            primaryEntries.push({
+                                type: 'put',
+                                key: encodeVersionedKey(item.key, commitTs),
+                                value: MVCC_TOMBSTONE
+                            });
+                            const idxGrouped = indexManager.buildDeleteEntriesGrouped(
+                                item.row,
+                                item.encodedPk,
+                                table,
+                                tableName,
+                                schemaName,
+                                commitTs
+                            );
+                            for (const [idxName, entries] of idxGrouped) {
+                                if (!allIndexEntries.has(idxName)) {
+                                    allIndexEntries.set(idxName, []);
+                                }
+                                allIndexEntries.get(idxName).push(...entries);
+                            }
+                        }
+                    }
+
+                    const lsmBatches = new Map();
+                    lsmBatches.set('primary', primaryEntries);
+                    for (const [idxName, entries] of allIndexEntries) {
+                        lsmBatches.set(idxName, entries);
+                    }
+                    txManager.registerPendingCommit(commitTs);
+                    try {
+                        await unifiedWal.multiLSMBatch(lsmBatches);
+                        txManager.publishCommitTs(commitTs);
+                        for (const { schemaName, tableName, rows } of tableDeletes) {
+                            catalog.updateStats(`${schemaName}.${tableName}`, -rows.length);
+                        }
+                    } catch (err) {
+                        txManager.abortPendingCommit(commitTs);
+                        throw err;
+                    }
+                }
+            });
+        }
+
+        if (ast.restartIdentity) {
+            for (const { schemaName, tableName, table } of targets) {
+                for (const col of table.columns) {
+                    if (col.isSerial || col.sequenceName) {
+                        const seqKey = col.sequenceName || `${schemaName}.${tableName}_${col.name}_seq`;
+                        // eslint-disable-next-line no-await-in-loop
+                        await catalog.setval(seqKey, 1n, false, searchPath);
+                    }
+                }
+            }
+        }
+
+        return `{"status":"ok","command":"TRUNCATE TABLE"}\0`;
+    } else if (ast.type === 'COPY_STATEMENT') {
+        if (ast.source === 'FILE') {
+            throw new ValidationError(
+                'COPY to or from server files is not supported; use STDIN or STDOUT',
+                '0A000'
+            );
+        }
+        const copyOptions = normalizeCopyOptions(ast.options || {});
+
+        if (ast.direction === 'TO') {
+            let columnNames;
+            let columnTypes;
+            let resultRows;
+
+            if (ast.targetType === 'QUERY') {
+                const innerBound = binder.bind(ast.query);
+                const selectRes = await withStatementSnapshot(txManager, session, (readTs) =>
+                    planExecutor.executeSelect(innerBound, session, readTs, params, {
+                        ...execOptions,
+                        streamCallbacks: undefined,
+                        returnObject: true
+                    })
+                );
+                columnNames = selectRes.column_names || [];
+                columnTypes = selectRes.column_types || columnNames.map(() => 'TEXT');
+                resultRows = selectRes.rows || [];
+            } else {
+                const resolved = resolveRelationWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                if (!resolved) {
+                    throw new ValidationError(
+                        `Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`,
+                        '42P01'
+                    );
+                }
+                if (resolved.kind !== 'TABLE') {
+                    throw new ValidationError(`cannot copy from view "${ast.tableName}"`, '0A000');
+                }
+                const { schema: schemaName, descriptor: table } = resolved;
+                assertRelationPrivilege(databaseManager, table, currentUser, 'SELECT');
+
+                let colIndices;
+                if (Array.isArray(ast.columns) && ast.columns.length > 0) {
+                    colIndices = [];
+                    const seen = new Set();
+                    for (const colName of ast.columns) {
+                        const idx = table.columns.findIndex(c => c.name === colName);
+                        if (idx === -1) {
+                            throw new ValidationError(
+                                `column "${colName}" of relation "${table.name}" does not exist`,
+                                '42703'
+                            );
+                        }
+                        if (seen.has(idx)) {
+                            throw new ValidationError(`column "${colName}" specified more than once`, '42701');
+                        }
+                        seen.add(idx);
+                        colIndices.push(idx);
+                    }
+                } else {
+                    colIndices = table.columns.map((_, i) => i);
+                }
+
+                columnNames = colIndices.map(i => table.columns[i].name);
+                columnTypes = colIndices.map(i => table.columns[i].dataType || 'TEXT');
+
+                const visibleEntries = await withStatementSnapshot(txManager, session, (readTs) =>
+                    collectVisibleTableRows({
+                        lsm,
+                        schemaName,
+                        tableName: table.name,
+                        readTs,
+                        overlay: session?.transaction?.writeOverlay || null
+                    })
+                );
+                resultRows = visibleEntries.map(entry => colIndices.map(i => entry.row[i]));
+            }
+
+            const rowCount = resultRows.length;
+            const command = `COPY ${rowCount}`;
+            const copyCallbacks = execOptions?.copyCallbacks || null;
+
+            if (copyCallbacks?.onCopyOutStart) {
+                await copyCallbacks.onCopyOutStart(columnNames.length);
+                let chunkBuf = copyOptions.header ? formatCopyHeader(columnNames, copyOptions) : '';
+                const FLUSH_THRESHOLD = 16 * 1024;
+
+                for (const row of resultRows) {
+                    chunkBuf += formatCopyRow(row, columnTypes, copyOptions);
+                    if (chunkBuf.length >= FLUSH_THRESHOLD) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await copyCallbacks.onCopyOutData(Buffer.from(chunkBuf, 'utf8'));
+                        chunkBuf = '';
+                    }
+                }
+                if (chunkBuf.length > 0) {
+                    await copyCallbacks.onCopyOutData(Buffer.from(chunkBuf, 'utf8'));
+                }
+                await copyCallbacks.onCopyOutEnd();
+                return { status: 'ok', copyCompleted: true, command, rowCount };
+            }
+
+            let data = copyOptions.header ? formatCopyHeader(columnNames, copyOptions) : '';
+            for (const row of resultRows) {
+                data += formatCopyRow(row, columnTypes, copyOptions);
+            }
+            if (execOptions?.returnObject) {
+                return { status: 'ok', command, rowCount, data };
+            }
+            return `${JSON.stringify({ status: 'ok', command, rowCount, data })}\0`;
+        }
+
+        // COPY ... FROM STDIN
+        const resolved = resolveRelationWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+        if (!resolved) {
+            throw new ValidationError(
+                `Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`,
+                '42P01'
+            );
+        }
+        if (resolved.kind !== 'TABLE') {
+            throw new ValidationError(`cannot copy to view "${ast.tableName}"`, '0A000');
+        }
+        const { schema: schemaName, descriptor: table } = resolved;
+        assertWritableSchema(schemaName);
+        assertRelationPrivilege(databaseManager, table, currentUser, 'INSERT');
+
+        let targetColIndices;
+        if (Array.isArray(ast.columns) && ast.columns.length > 0) {
+            targetColIndices = [];
+            const seen = new Set();
+            for (const colName of ast.columns) {
+                const idx = table.columns.findIndex(c => c.name === colName);
+                if (idx === -1) {
+                    throw new ValidationError(
+                        `column "${colName}" of relation "${table.name}" does not exist`,
+                        '42703'
+                    );
+                }
+                if (seen.has(idx)) {
+                    throw new ValidationError(`column "${colName}" specified more than once`, '42701');
+                }
+                seen.add(idx);
+                targetColIndices.push(idx);
+            }
+        } else {
+            targetColIndices = table.columns.map((_, i) => i);
+        }
+
+        const copyCallbacks = execOptions?.copyCallbacks || null;
+        let chunkIterable = null;
+        let finishDrain = null;
+
+        if (copyCallbacks?.beginCopyIn) {
+            const copyIn = copyCallbacks.beginCopyIn(targetColIndices.length);
+            chunkIterable = copyIn.chunks;
+            finishDrain = copyIn.finishDrain;
+        } else if (execOptions?.copyInput !== undefined && execOptions?.copyInput !== null) {
+            const buf = Buffer.isBuffer(execOptions.copyInput)
+                ? execOptions.copyInput
+                : Buffer.from(String(execOptions.copyInput), 'utf8');
+            chunkIterable = [buf];
+        } else {
+            throw new ValidationError('COPY FROM STDIN requires a PgWire COPY stream', '0A000');
+        }
+
+        const streamParser = new CopyStreamParser(copyOptions);
+        const parsedRows = [];
+
+        const processDecodedRow = async (rawFields) => {
+            if (rawFields.length !== targetColIndices.length) {
+                throw new ValidationError(
+                    `missing or extra data in COPY input (expected ${targetColIndices.length} column(s), got ${rawFields.length})`,
+                    '22P04'
+                );
+            }
+
+            const fullRow = new Array(table.columns.length).fill(undefined);
+            for (let i = 0; i < targetColIndices.length; i++) {
+                const colIdx = targetColIndices[i];
+                const colDef = table.columns[colIdx];
+                fullRow[colIdx] = coerceCopyFieldValue(rawFields[i], colDef);
+            }
+
+            for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
+                if (fullRow[colIdx] === undefined) {
+                    const colDef = table.columns[colIdx];
+                    // eslint-disable-next-line no-await-in-loop
+                    const defaultVal = await evaluateInsertDefault(table, colDef, schemaName, catalog, tables, searchPath, session);
+                    if (defaultVal === undefined) {
+                        if (colDef.notNull || colDef.primaryKey) {
+                            throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
+                        }
+                        fullRow[colIdx] = null;
+                    } else {
+                        fullRow[colIdx] = validateAndCastValue(defaultVal, colDef);
+                    }
+                }
+            }
+
+            enforceCheckConstraints(table, fullRow, tables, session, catalog);
+            parsedRows.push(fullRow);
+        };
+
+        try {
+            for await (const chunk of chunkIterable) {
+                if (streamParser.eofReached) {
+                    // Drain remaining frames cleanly until client sends CopyDone ('c').
+                    continue;
+                }
+                const batch = streamParser.push(chunk);
+                for (const rawFields of batch) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await processDecodedRow(rawFields);
+                }
+            }
+
+            const trailingBatch = streamParser.finish();
+            for (const rawFields of trailingBatch) {
+                // eslint-disable-next-line no-await-in-loop
+                await processDecodedRow(rawFields);
+            }
+        } finally {
+            if (typeof finishDrain === 'function') {
+                finishDrain();
+            }
+        }
+
+        if (parsedRows.length > 0) {
+            await insertValidatedRows({
+                rows: parsedRows,
+                table,
+                schemaName,
+                tableName: table.name,
+                catalog,
+                lsm,
+                indexManager,
+                unifiedWal,
+                commitMutex,
+                txManager,
+                lockManager,
+                ssiManager,
+                gucs,
+                session
+            });
+        }
+
+        const rowCount = parsedRows.length;
+        const command = `COPY ${rowCount}`;
+        if (execOptions?.returnObject) {
+            return { status: 'ok', copyCompleted: true, command, rowCount };
+        }
+        return `${JSON.stringify({ status: 'ok', copyCompleted: true, command, rowCount })}\0`;
+    } else if (ast.type === 'BEGIN_TRANSACTION') {
         if (session && session.transaction) {
             throw new ValidationError('Transaction already in progress', '25001');
         }
@@ -2115,19 +2945,6 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
         }
 
-        const evaluateInsertDefault = async (colDef) => {
-            if (colDef && colDef.isSerial && !colDef.hasDefault) {
-                const seqKey = colDef.sequenceName || `${schemaName}.${tableName}_${colDef.name}_seq`;
-                const { key, value } = await catalog.nextval(seqKey, searchPath);
-                if (session) {
-                    if (!session.sequenceValues) session.sequenceValues = new Map();
-                    session.sequenceValues.set(key, value);
-                }
-                return value;
-            }
-            return evaluateColumnDefault(colDef, tables, session);
-        };
-
         let rows;
         if (boundNode && boundNode.type === 'BoundInsert') {
             rows = [];
@@ -2137,7 +2954,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     const expr = rowExprs[colIdx];
                     if (expr.type === 'BoundDefault' || expr.type === 'DEFAULT') {
                         // eslint-disable-next-line no-await-in-loop -- sequential allocation preserves deterministic serial order
-                        evaluatedRow.push(await evaluateInsertDefault(table.columns[colIdx]));
+                        evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, catalog, tables, searchPath, session));
                     } else {
                         // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order (e.g. nextval)
                         evaluatedRow.push(await evaluateExpressionAsync(tables, expr, [], [], [], null, null, false, session, params));
@@ -2154,7 +2971,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     const columnExpression = exp.expressions[colIdx];
                     if (columnExpression.type === 'DEFAULT') {
                         // eslint-disable-next-line no-await-in-loop
-                        evaluatedRow.push(await evaluateInsertDefault(table.columns[colIdx]));
+                        evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, catalog, tables, searchPath, session));
                     } else {
                         // eslint-disable-next-line no-await-in-loop
                         evaluatedRow.push(await evaluateExpressionAsync(tables, columnExpression, [], [], [], null, null, false, session, params));
@@ -2190,290 +3007,22 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             enforceCheckConstraints(table, row, tables, session, catalog);
         });
 
-        const lockTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
-        const pkColNames = table.getPrimaryKeyColumns();
-        const pkColIndices = pkColNames.map(name => table.columns.findIndex(c => c.name === name));
-        const pkColDefs = pkColIndices.map(idx => table.columns[idx]);
-        const hasPk = pkColIndices.length > 0 && pkColIndices.every(idx => idx >= 0);
-        const pkLabel = pkColNames.join(', ');
-
-        if (session && session.transaction) {
-            await withStatementSnapshot(txManager, session, async (readTs) => {
-                const tx = session.transaction;
-                const stagedOverlay = new Map(tx.writeOverlay);
-
-                const collectTableOverlayState = () => {
-                    const overlayExcludedPKs = new Set();
-                    const overlayAddedRows = [];
-                    for (const entry of stagedOverlay.values()) {
-                        if (entry.schemaName === schemaName && entry.tableName === tableName) {
-                            if (!entry.isNew) {
-                                overlayExcludedPKs.add(entry.encodedPk);
-                            }
-                            if (entry.type === 'put') {
-                                overlayAddedRows.push({ encodedPk: entry.encodedPk, row: entry.row });
-                            }
-                        }
-                    }
-                    return { overlayExcludedPKs, overlayAddedRows };
-                };
-
-                // Precompute target row keys and acquire PK row locks in sorted key order
-                // so concurrent duplicate-PK inserts serialize cleanly (PostgreSQL unique-index locking).
-                const prepared = [];
-                const lockKeys = new Set();
-                for (const row of rows) {
-                    let encodedPk;
-                    let storageKey;
-                    if (hasPk) {
-                        const pkValues = [];
-                        for (let i = 0; i < pkColIndices.length; i++) {
-                            const pkValue = row[pkColIndices[i]];
-                            if (pkValue === null || pkValue === undefined) {
-                                throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
-                            }
-                            pkValues.push(pkValue);
-                        }
-                        encodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
-                        storageKey = buildRowKey(tableName, encodedPk, schemaName);
-                        lockKeys.add(storageKey);
-                    } else {
-                        encodedPk = randomUUID();
-                        storageKey = buildRowKey(tableName, encodedPk, schemaName);
-                    }
-                    prepared.push({ row, encodedPk, storageKey });
-                }
-
-                const sortedLockKeys = [...lockKeys].sort();
-                const signal = session?.activeQueryController?.signal ?? null;
-                for (const lockKey of sortedLockKeys) {
-                    // eslint-disable-next-line no-await-in-loop
-                    await lockManager.acquire(tx.txId, lockKey, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
-                }
-
-                for (const { row, encodedPk, storageKey } of prepared) {
-                    if (hasPk) {
-                        const existingOv = stagedOverlay.get(storageKey);
-                        if (existingOv && existingOv.type === 'put') {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
-                        }
-                        if (!existingOv) {
-                            // eslint-disable-next-line no-await-in-loop
-                            const existing = await lsm.getVersionedWithMeta(storageKey, Infinity);
-                            if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
-                            }
-                        }
-                        if (tx.isolationLevel === 'serializable' && tx.ssiRegistered && ssiManager) {
-                            ssiManager.recordReadKey(tx.txId, storageKey);
-                        }
-                    }
-
-                    const { overlayExcludedPKs, overlayAddedRows } = collectTableOverlayState();
-                    // eslint-disable-next-line no-await-in-loop
-                    const uniqueViolation = await indexManager.checkUniqueConstraints(
-                        row, table, tableName, null, schemaName,
-                        { readTs, overlayExcludedPKs, overlayAddedRows }
-                    );
-                    if (uniqueViolation.violated) {
-                        throw new ValidationError(
-                            `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                            '23505'
-                        );
-                    }
-
-                    const prevDel = stagedOverlay.get(storageKey);
-                    if (prevDel && prevDel.type === 'del') {
-                        // DELETE followed by INSERT on the same PK replaces the original committed row
-                        stagedOverlay.set(storageKey, {
-                            type: 'put',
-                            schemaName,
-                            tableName,
-                            encodedPk,
-                            row,
-                            baseRow: prevDel.baseRow,
-                            baseTxId: prevDel.baseTxId,
-                            isNew: false
-                        });
-                    } else {
-                        stagedOverlay.set(storageKey, {
-                            type: 'put',
-                            schemaName,
-                            tableName,
-                            encodedPk,
-                            row,
-                            baseRow: null,
-                            baseTxId: null,
-                            isNew: true
-                        });
-                    }
-
-                    // Validate foreign key constraints (parent existence) after staging so self-referential batch inserts work
-                    if (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0) {
-                        const ssiTxId = (tx.isolationLevel === 'serializable' && tx.ssiRegistered && ssiManager)
-                            ? tx.txId
-                            : null;
-                        // eslint-disable-next-line no-await-in-loop
-                        await ForeignKeyManager.validateChildRow({
-                            childTable: table,
-                            childSchema: schemaName,
-                            childRow: row,
-                            catalog,
-                            lsm,
-                            indexManager,
-                            readTs,
-                            overlay: stagedOverlay,
-                            ssiManager,
-                            ssiTxId,
-                            tx
-                        });
-                    }
-                }
-
-                tx.writeOverlay = stagedOverlay;
-            });
-        } else {
-            // Auto-commit mode: acquire PK row locks OUTSIDE commitMutex so we never block
-            // a lock holder's COMMIT, then validate + write durably + publish inside commitMutex.
-            const batchPkSet = hasPk ? new Set() : null;
-            const preparedRows = [];
-
-            for (const row of rows) {
-                let key;
-                let encodedPk;
-                if (hasPk) {
-                    const pkValues = [];
-                    for (let i = 0; i < pkColIndices.length; i++) {
-                        const pkValue = row[pkColIndices[i]];
-                        if (pkValue === null || pkValue === undefined) {
-                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
-                        }
-                        pkValues.push(pkValue);
-                    }
-                    encodedPk = encodeCompositePrimaryKey(pkValues, pkColDefs);
-                    key = buildRowKey(tableName, encodedPk, schemaName);
-
-                    if (batchPkSet.has(encodedPk)) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
-                    }
-                    batchPkSet.add(encodedPk);
-                } else {
-                    encodedPk = randomUUID();
-                    key = buildRowKey(tableName, encodedPk, schemaName);
-                }
-                preparedRows.push({ key, encodedPk, row });
-            }
-
-            const ephemeralTxId = hasPk ? txManager.allocateEphemeralTxId() : null;
-            try {
-                if (ephemeralTxId !== null) {
-                    const sortedKeys = preparedRows.map(p => p.key).sort();
-                    const signal = session?.activeQueryController?.signal ?? null;
-                    for (const key of sortedKeys) {
-                        // eslint-disable-next-line no-await-in-loop
-                        await lockManager.acquire(ephemeralTxId, key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
-                    }
-                }
-
-                const commitResult = await commitMutex.runExclusive(async () => {
-                    const batchAddedRows = [];
-                    const batchOverlay = (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0)
-                        ? new Map()
-                        : null;
-
-                    for (const { key, encodedPk, row } of preparedRows) {
-                        if (hasPk) {
-                            // eslint-disable-next-line no-await-in-loop
-                            const existing = await lsm.getVersionedWithMeta(key, Infinity);
-                            if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
-                            }
-                        }
-
-                        // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await indexManager.checkUniqueConstraints(
-                            row, table, tableName, null, schemaName,
-                            { readTs: Infinity, overlayAddedRows: batchAddedRows }
-                        );
-                        if (uniqueViolation.violated) {
-                            throw new ValidationError(
-                                `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                                '23505'
-                            );
-                        }
-
-                        batchAddedRows.push({ encodedPk, row });
-                        if (batchOverlay) {
-                            batchOverlay.set(key, {
-                                type: 'put',
-                                schemaName,
-                                tableName,
-                                encodedPk,
-                                row,
-                                baseRow: null,
-                                baseTxId: null,
-                                isNew: true
-                            });
-                            // eslint-disable-next-line no-await-in-loop
-                            await ForeignKeyManager.validateChildRow({
-                                childTable: table,
-                                childSchema: schemaName,
-                                childRow: row,
-                                catalog,
-                                lsm,
-                                indexManager,
-                                readTs: Infinity,
-                                overlay: batchOverlay
-                            });
-                        }
-                    }
-
-                    const commitTs = await txManager.allocateCommitTs();
-                    const primaryEntries = [];
-                    const allIndexEntries = new Map();
-
-                    for (const { key, encodedPk, row } of preparedRows) {
-                        primaryEntries.push({
-                            type: 'put',
-                            key: encodeVersionedKey(key, commitTs),
-                            value: toStorageRow(row)
-                        });
-
-                        const rowIndexEntries = indexManager.buildInsertEntriesGrouped(
-                            row, encodedPk, table, tableName, schemaName, commitTs
-                        );
-                        for (const [indexName, entries] of rowIndexEntries) {
-                            if (!allIndexEntries.has(indexName)) {
-                                allIndexEntries.set(indexName, []);
-                            }
-                            allIndexEntries.get(indexName).push(...entries);
-                        }
-                    }
-
-                    const lsmBatches = new Map();
-                    lsmBatches.set('primary', primaryEntries);
-                    for (const [indexName, entries] of allIndexEntries) {
-                        lsmBatches.set(indexName, entries);
-                    }
-                    txManager.registerPendingCommit(commitTs);
-                    const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches);
-                    return { durabilityPromise, commitTs };
-                });
-
-                try {
-                    await commitResult.durabilityPromise;
-                } catch (err) {
-                    txManager.abortPendingCommit(commitResult.commitTs);
-                    throw err;
-                }
-                txManager.publishCommitTs(commitResult.commitTs);
-                catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
-            } finally {
-                if (ephemeralTxId !== null) {
-                    lockManager.releaseAll(ephemeralTxId);
-                }
-            }
-        }
+        await insertValidatedRows({
+            rows,
+            table,
+            schemaName,
+            tableName,
+            catalog,
+            lsm,
+            indexManager,
+            unifiedWal,
+            commitMutex,
+            txManager,
+            lockManager,
+            ssiManager,
+            gucs,
+            session
+        });
         const rowCount = rows.length;
         if (boundNode && boundNode.type === 'BoundInsert' && boundNode.returning) {
             const retCols = table.columns.map(c => ({

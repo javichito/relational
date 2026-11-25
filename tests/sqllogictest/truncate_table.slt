@@ -1,0 +1,198 @@
+# End-to-end tests for TRUNCATE TABLE, identity reset, FK CASCADE/RESTRICT, transactions, and RBAC
+
+# Unreserved identifiers 'truncate' and 'copy'
+statement ok
+CREATE TABLE truncate (id INT PRIMARY KEY, copy TEXT)
+
+statement ok
+INSERT INTO truncate VALUES (1, 'ok')
+
+query IT
+SELECT id, copy FROM truncate
+----
+1 ok
+
+statement ok
+DROP TABLE truncate
+
+# Basic TRUNCATE TABLE + secondary index cleanup and re-insert
+statement ok
+CREATE TABLE t_items (id SERIAL PRIMARY KEY, code TEXT NOT NULL, note TEXT)
+
+statement ok
+CREATE UNIQUE INDEX idx_t_items_code ON t_items (code)
+
+statement ok
+INSERT INTO t_items (code, note) VALUES ('A', 'first'), ('B', 'second'), ('C', 'third')
+
+query I
+SELECT count(*) FROM t_items
+----
+3
+
+statement ok
+TRUNCATE TABLE t_items
+
+query I
+SELECT count(*) FROM t_items
+----
+0
+
+# Index lookup after truncate must find nothing
+query T
+SELECT note FROM t_items WHERE code = 'A'
+----
+
+# CONTINUE IDENTITY (default) advances serial past prior values
+statement ok
+INSERT INTO t_items (code, note) VALUES ('A', 'reinserted')
+
+query ITT
+SELECT id, code, note FROM t_items
+----
+4 A reinserted
+
+# RESTART IDENTITY resets SERIAL sequence back to 1
+statement ok
+TRUNCATE TABLE t_items RESTART IDENTITY
+
+statement ok
+INSERT INTO t_items (code, note) VALUES ('Z', 'fresh')
+
+query ITT
+SELECT id, code, note FROM t_items
+----
+1 Z fresh
+
+# Transactional TRUNCATE rolls back cleanly
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE TABLE t_items
+
+query I
+SELECT count(*) FROM t_items
+----
+0
+
+statement ok
+ROLLBACK
+
+query ITT
+SELECT id, code, note FROM t_items
+----
+1 Z fresh
+
+# Multi-table TRUNCATE and FK RESTRICT / CASCADE
+statement ok
+CREATE TABLE t_parent (id INT PRIMARY KEY, label TEXT)
+
+statement ok
+CREATE TABLE t_child (id INT PRIMARY KEY, pid INT REFERENCES t_parent(id))
+
+statement ok
+CREATE TABLE t_grandchild (id INT PRIMARY KEY, cid INT REFERENCES t_child(id))
+
+statement ok
+INSERT INTO t_parent VALUES (1, 'p1'), (2, 'p2')
+
+statement ok
+INSERT INTO t_child VALUES (10, 1), (20, 2)
+
+statement ok
+INSERT INTO t_grandchild VALUES (100, 10)
+
+# TRUNCATE parent alone without CASCADE fails
+statement error
+TRUNCATE TABLE t_parent
+
+statement error
+TRUNCATE TABLE t_parent RESTRICT
+
+# Explicit multi-table TRUNCATE listing parent, child, grandchild succeeds
+statement ok
+TRUNCATE TABLE t_parent, t_child, t_grandchild
+
+query I
+SELECT count(*) FROM t_parent
+----
+0
+
+query I
+SELECT count(*) FROM t_grandchild
+----
+0
+
+# Repopulate and test TRUNCATE parent CASCADE
+statement ok
+INSERT INTO t_parent VALUES (1, 'p1')
+
+statement ok
+INSERT INTO t_child VALUES (10, 1)
+
+statement ok
+INSERT INTO t_grandchild VALUES (100, 10)
+
+statement ok
+TRUNCATE TABLE t_parent CASCADE
+
+query III
+SELECT (SELECT count(*) FROM t_parent), (SELECT count(*) FROM t_child), (SELECT count(*) FROM t_grandchild)
+----
+0 0 0
+
+# TRUNCATE RBAC privilege checks
+statement ok
+CREATE ROLE trunc_user WITH LOGIN
+
+statement ok
+INSERT INTO t_parent VALUES (9, 'keep')
+
+statement ok
+SET ROLE trunc_user
+
+statement error
+TRUNCATE TABLE t_parent
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT TRUNCATE ON TABLE t_parent, t_child, t_grandchild TO trunc_user
+
+statement ok
+SET ROLE trunc_user
+
+statement ok
+TRUNCATE TABLE t_parent CASCADE
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE TRUNCATE ON TABLE t_parent FROM trunc_user
+
+statement ok
+SET ROLE trunc_user
+
+statement error
+TRUNCATE TABLE t_parent CASCADE
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE t_grandchild
+
+statement ok
+DROP TABLE t_child
+
+statement ok
+DROP TABLE t_parent
+
+statement ok
+DROP TABLE t_items
+
+statement ok
+DROP ROLE trunc_user
