@@ -331,6 +331,7 @@ export class QueryProxy {
                     'CREATE_INDEX_STATEMENT': 'CREATE INDEX',
                     'DROP_INDEX_STATEMENT': 'DROP INDEX',
                     'CHECKPOINT_STATEMENT': 'CHECKPOINT',
+                    'BACKUP_STATEMENT': 'BACKUP',
                     'ANALYZE_STATEMENT': 'ANALYZE',
                     'EXPLAIN_STATEMENT': 'EXPLAIN',
                     'SHOW_STATEMENT': 'SHOW',

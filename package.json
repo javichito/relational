@@ -10,6 +10,10 @@
     ],
     "license": "MIT",
     "exports": "./index.js",
+    "bin": {
+        "relational-backup": "./bin/backup.js",
+        "relational-restore": "./bin/restore.js"
+    },
     "engines": {
         "node": ">=24.11.1"
     },

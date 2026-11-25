@@ -1008,7 +1008,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         'DROP_TABLE_EXPRESSION',
         'CREATE_INDEX_STATEMENT',
         'DROP_INDEX_STATEMENT',
-        'CHECKPOINT_STATEMENT'
+        'CHECKPOINT_STATEMENT',
+        'BACKUP_STATEMENT'
     ].includes(ast.type)) {
         const err = new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
         err.sqlState = '25001';
@@ -1534,6 +1535,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         assertSuperuser(databaseManager, currentUser, 'must be superuser to execute CHECKPOINT');
         await catalog.flushStats();
         await lsm.checkpoint();
+        return `{"status":"ok"}\0`;
+    } else if (ast.type === 'BACKUP_STATEMENT') {
+        assertSuperuser(databaseManager, currentUser, 'must be superuser to execute BACKUP');
+        await databaseManager.backup(ast.targetPath, {
+            scope: ast.scope,
+            database: ast.scope === 'database' ? currentDbName : undefined
+        });
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'CREATE_SCHEMA_STATEMENT') {
         assertDatabasePrivilege(databaseManager, currentDbName, currentUser, 'CREATE');

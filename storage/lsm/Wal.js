@@ -360,15 +360,19 @@ export class Wal {
     }
 
     /**
-     * Replay WAL entries for crash recovery, truncating any corrupt or partial tail.
+     * Replay WAL entries for crash recovery, truncating any corrupt or partial tail
+     * unless `options.readOnly` is set (e.g., during immutable archive replay).
      * @param {Function} callback - Called for single/batch entries: callback(entry)
      * @param {Function|null} [multiLsmCallback=null] - Called for multi-LSM entries: multiLsmCallback(lsmName, entry)
+     * @param {Object} [options]
+     * @param {boolean} [options.readOnly=false] - Open read-only and throw instead of truncating on corruption/partial tail
      * @returns {Promise<number>} Number of valid WAL records replayed
      */
-    async replay(callback, multiLsmCallback = null) {
+    async replay(callback, multiLsmCallback = null, options = {}) {
+        const readOnly = Boolean(options?.readOnly);
         let handle = null;
         try {
-            handle = await fs.open(this.path, 'r+');
+            handle = await fs.open(this.path, readOnly ? 'r' : 'r+');
         } catch (e) {
             if (e.code === 'ENOENT') return 0;
             throw e;
@@ -383,6 +387,9 @@ export class Wal {
             let buffer = Buffer.alloc(0);
 
             const truncateTail = async (reason) => {
+                if (readOnly) {
+                    throw new Error(`WAL corruption in ${this.path} at offset ${offset}: ${reason}`);
+                }
                 console.error(`WAL Corruption (${reason}) detected at offset ${offset}. Truncating remainder.`);
                 await handle.truncate(offset);
                 await handle.sync();
@@ -678,6 +685,9 @@ export class Wal {
             }
 
             if (buffer.length > 0) {
+                if (readOnly) {
+                    throw new Error(`Truncated WAL record in ${this.path}: ${buffer.length} trailing bytes`);
+                }
                 console.warn(`WAL Warning: ${buffer.length} bytes of incomplete data at end of file. Truncating.`);
                 await handle.truncate(offset);
                 await handle.sync();
