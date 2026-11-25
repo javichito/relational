@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import ValidationError from './errors/ValidationError.js';
+import { getCurrentUser, getSessionUser } from './AccessControl.js';
 import { checkCancellation, createUserCancelError } from './QueryCancellation.js';
 import {
     Decimal, isDecimal, isNumeric, compareValues,
@@ -958,12 +959,17 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             }
             return { handled: true, value: `{${active.join(',')}}` };
         }
-        case 'CURRENT_USER':
+        case 'CURRENT_USER': {
+            if (args.length !== 0) {
+                throw new ValidationError(`${functionName} takes no arguments`, '42883');
+            }
+            return { handled: true, value: getCurrentUser(session) };
+        }
         case 'SESSION_USER': {
             if (args.length !== 0) {
                 throw new ValidationError(`${functionName} takes no arguments`, '42883');
             }
-            return { handled: true, value: session?.user || 'postgres' };
+            return { handled: true, value: getSessionUser(session) };
         }
 
         // ==================== Sync Sequence Functions ====================

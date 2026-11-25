@@ -5,6 +5,10 @@ import { TableDescriptor, ColumnDescriptor } from '../../catalog/index.js';
 import { BindingContext } from './BindingContext.js';
 import { ExpressionBinder } from './ExpressionBinder.js';
 import * as TypeSystem from './TypeSystem.js';
+import {
+    hasSchemaPrivilege,
+    assertRelationPrivilege
+} from '../../execution-engine/AccessControl.js';
 
 /**
  * The Binder performs semantic analysis on the AST.
@@ -17,11 +21,13 @@ export class Binder {
      * @param {string[]} [searchPath=['public']] - Schema search path for unqualified table resolution.
      * @param {(string|null|undefined)[]} [paramTypes=[]] - Optional 0-indexed client-specified SQL type names for $1..$N.
      * @param {Map<string, Object>|null} [viewOverlay=null] - Optional uncommitted view DDL overlay for the active transaction.
+     * @param {{ databaseManager: Object, activeRole: string }|null} [authContext=null] - Optional authorization context for RBAC enforcement.
      */
-    constructor(catalog, searchPath = ['public'], paramTypes = [], viewOverlay = null) {
+    constructor(catalog, searchPath = ['public'], paramTypes = [], viewOverlay = null, authContext = null) {
         this.catalog = catalog;
         this.searchPath = Array.isArray(searchPath) ? searchPath : ['public'];
         this.viewOverlay = viewOverlay instanceof Map ? viewOverlay : null;
+        this.authContext = authContext || null;
         this.inferredParamTypes = new Map();
         this.paramNodes = new Map();
         this.maxParamIndex = Array.isArray(paramTypes) ? paramTypes.length : 0;
@@ -120,6 +126,54 @@ export class Binder {
     }
 
     /**
+     * Verifies `USAGE` privilege on `schemaName` when `authContext` is enabled.
+     * Throws SQLSTATE `42501` if the schema exists and the active role lacks `USAGE`.
+     * @param {string} schemaName - Explicit schema name
+     * @private
+     */
+    _assertExplicitSchemaUsage(schemaName) {
+        if (!this.authContext) {
+            return;
+        }
+        const schema = this.catalog.getSchema(schemaName);
+        if (schema && !hasSchemaPrivilege(this.authContext.databaseManager, schema, this.authContext.activeRole, 'USAGE')) {
+            throw new ValidationError(`permission denied for schema ${schemaName}`, '42501');
+        }
+    }
+
+    /**
+     * Returns true if a bound expression references any column or star expression
+     * (used to distinguish blind DML writes from reads requiring `SELECT` privilege).
+     * @param {Object|null|undefined} node - Bound expression node
+     * @returns {boolean}
+     * @private
+     */
+    _boundExprReferencesColumn(node) {
+        if (!node || typeof node !== 'object') {
+            return false;
+        }
+        if (
+            node.type === 'BoundColumn' ||
+            node.type === 'BoundColumnRef' ||
+            node.type === 'BoundStar'
+        ) {
+            return true;
+        }
+        for (const key of Object.keys(node)) {
+            if (key === 'type' || key === 'dataType' || key === 'subquery') continue;
+            const child = node[key];
+            if (Array.isArray(child)) {
+                if (child.some(item => this._boundExprReferencesColumn(item))) {
+                    return true;
+                }
+            } else if (child && typeof child === 'object' && this._boundExprReferencesColumn(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Resolve a table by explicit schema name or by iterating the search path.
      * @param {string|null} schemaName - Explicit schema name, or null for search path resolution.
      * @param {string} tableName - Table name to resolve.
@@ -127,6 +181,7 @@ export class Binder {
      */
     resolveTable(schemaName, tableName) {
         if (schemaName) {
+            this._assertExplicitSchemaUsage(schemaName);
             const table = this.catalog.resolveTable(schemaName, tableName);
             if (!table) {
                 if (this._resolveViewInSchema(schemaName, tableName)) {
@@ -140,6 +195,32 @@ export class Binder {
         const effectiveSearchPath = this.searchPath.includes('pg_catalog')
             ? this.searchPath
             : [...this.searchPath, 'pg_catalog'];
+
+        if (this.authContext) {
+            let firstDeniedSchema = null;
+            for (const s of effectiveSearchPath) {
+                const schemaObj = this.catalog.getSchema(s);
+                if (!schemaObj) continue;
+                const tbl = this.catalog.resolveTable(s, tableName);
+                const vw = !tbl ? this._resolveViewInSchema(s, tableName) : null;
+                if (!tbl && !vw) continue;
+                if (!hasSchemaPrivilege(this.authContext.databaseManager, schemaObj, this.authContext.activeRole, 'USAGE')) {
+                    if (!firstDeniedSchema) {
+                        firstDeniedSchema = s;
+                    }
+                    continue;
+                }
+                if (vw) {
+                    throw new ValidationError(`cannot modify view "${tableName}"`, '55000');
+                }
+                return { schema: s, table: tbl };
+            }
+            if (firstDeniedSchema) {
+                throw new ValidationError(`permission denied for schema ${firstDeniedSchema}`, '42501');
+            }
+            throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
+        }
+
         const resolved = this.catalog.resolveTableBySearchPath(tableName, effectiveSearchPath);
         if (!resolved) {
             if (effectiveSearchPath.some(s => this._resolveViewInSchema(s, tableName))) {
@@ -158,6 +239,7 @@ export class Binder {
      */
     resolveRelation(schemaName, relationName) {
         if (schemaName) {
+            this._assertExplicitSchemaUsage(schemaName);
             const table = this.catalog.resolveTable(schemaName, relationName);
             if (table) return { kind: 'table', schema: schemaName, table };
             const view = this._resolveViewInSchema(schemaName, relationName);
@@ -168,11 +250,25 @@ export class Binder {
         const effectiveSearchPath = this.searchPath.includes('pg_catalog')
             ? this.searchPath
             : [...this.searchPath, 'pg_catalog'];
+        let firstDeniedSchema = null;
         for (const s of effectiveSearchPath) {
             const table = this.catalog.resolveTable(s, relationName);
+            const view = !table ? this._resolveViewInSchema(s, relationName) : null;
+            if (!table && !view) continue;
+            if (this.authContext) {
+                const schemaObj = this.catalog.getSchema(s);
+                if (schemaObj && !hasSchemaPrivilege(this.authContext.databaseManager, schemaObj, this.authContext.activeRole, 'USAGE')) {
+                    if (!firstDeniedSchema) {
+                        firstDeniedSchema = s;
+                    }
+                    continue;
+                }
+            }
             if (table) return { kind: 'table', schema: s, table };
-            const view = this._resolveViewInSchema(s, relationName);
             if (view) return { kind: 'view', schema: s, view };
+        }
+        if (firstDeniedSchema) {
+            throw new ValidationError(`permission denied for schema ${firstDeniedSchema}`, '42501');
         }
         throw new ValidationError(`Table ${relationName} doesn't exist`, '42P01');
     }
@@ -642,6 +738,9 @@ export class Binder {
         if (table.isVirtual) {
             throw new ValidationError(`Cannot insert into virtual system table ${schema}.${table.name}`, '42501');
         }
+        if (this.authContext) {
+            assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'INSERT');
+        }
 
         const hasExplicitColumns = !!node.columns;
         const rawRows = node.values || (node.expressions || []).filter(e => e.type === 'ROW_DEFINITION').map(e => e.expressions);
@@ -747,6 +846,9 @@ export class Binder {
                     });
                 }
             }
+            if (this.authContext && boundReturning.some(r => this._boundExprReferencesColumn(r.boundExpression))) {
+                assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'SELECT');
+            }
         }
 
         return {
@@ -768,6 +870,9 @@ export class Binder {
         const { schema, table } = this.resolveTable(schemaName, name);
         if (table.isVirtual) {
             throw new ValidationError(`Cannot update virtual system table ${schema}.${table.name}`, '42501');
+        }
+        if (this.authContext) {
+            assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'UPDATE');
         }
 
         context.registerTable(alias || name, table, schema);
@@ -810,6 +915,16 @@ export class Binder {
             });
         }
 
+        if (this.authContext) {
+            const needsSelect =
+                boundWhere !== null ||
+                updates.some(u => u.value?.type !== 'DEFAULT' && this._boundExprReferencesColumn(u.value)) ||
+                Boolean(boundReturning && boundReturning.some(r => this._boundExprReferencesColumn(r.boundExpression)));
+            if (needsSelect) {
+                assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'SELECT');
+            }
+        }
+
         return {
             type: 'BoundUpdate',
             schema,
@@ -832,6 +947,9 @@ export class Binder {
         const { schema, table } = this.resolveTable(schemaName, name);
         if (table.isVirtual) {
             throw new ValidationError(`Cannot delete from virtual system table ${schema}.${table.name}`, '42501');
+        }
+        if (this.authContext) {
+            assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'DELETE');
         }
 
         context.registerTable(alias || name, table, schema);
@@ -857,6 +975,15 @@ export class Binder {
                     alias: aliasValue
                 };
             });
+        }
+
+        if (this.authContext) {
+            const needsSelect =
+                boundWhere !== null ||
+                Boolean(boundReturning && boundReturning.some(r => this._boundExprReferencesColumn(r.boundExpression)));
+            if (needsSelect) {
+                assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'SELECT');
+            }
         }
 
         return {
@@ -885,20 +1012,39 @@ export class Binder {
         if (node.type === 'TABLE_REFERENCE') {
             const rel = this.resolveRelation(node.schemaName || null, node.tableName);
             if (rel.kind === 'view') {
+                if (this.authContext) {
+                    assertRelationPrivilege(
+                        this.authContext.databaseManager,
+                        rel.view,
+                        this.authContext.activeRole,
+                        'SELECT'
+                    );
+                }
                 const viewKey = `${rel.schema}.${rel.view.name}`;
                 if (this._viewExpansionStack.has(viewKey)) {
                     throw new ValidationError(`infinite recursion detected in rules for relation "${rel.view.name}"`, '42P17');
                 }
                 this._viewExpansionStack.add(viewKey);
+                const prevRole = this.authContext ? this.authContext.activeRole : null;
+                if (this.authContext) {
+                    // Expand view internals under definer permissions (PostgreSQL view security model)
+                    this.authContext.activeRole = rel.view.owner || 'postgres';
+                }
                 try {
                     const viewQueryAst = parseSql(rel.view.querySql);
                     const alias = node.alias || rel.view.name;
                     return this.bindDerivedTable(viewQueryAst, alias, rel.view.columnAliases || null, context);
                 } finally {
+                    if (this.authContext) {
+                        this.authContext.activeRole = prevRole;
+                    }
                     this._viewExpansionStack.delete(viewKey);
                 }
             }
             const { schema, table } = rel;
+            if (this.authContext) {
+                assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'SELECT');
+            }
             context.registerTable(node.alias || node.tableName, table, schema);
             return {
                 type: 'BoundTable',

@@ -589,12 +589,28 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
 
     switch (key) {
         case 'pg_catalog.pg_namespace': {
+            const resolveSchemaOwnerOid = (schema) => (
+                (typeof catalog.getRole === 'function' ? catalog.getRole(schema.owner)?.oid : null) ?? POSTGRES_ROLE_OID
+            );
+            const formatNamespaceAcl = (schema) => {
+                if (!schema.aclModified) {
+                    return null;
+                }
+                const entries = [];
+                for (const [grantee, privs] of (schema.acl || new Map()).entries()) {
+                    if (privs.size > 0) {
+                        const rolePart = grantee === 'PUBLIC' ? '' : grantee;
+                        entries.push(`${rolePart}=${[...privs].sort().join(',')}/${schema.owner || 'postgres'}`);
+                    }
+                }
+                return entries.length > 0 ? `{${entries.join(',')}}` : '{}';
+            };
             if (hints.oid !== undefined) {
                 const obj = catalog.getObjectByOid(hints.oid);
                 if (obj && obj.type === 'schema') {
                     const s = obj.descriptor;
                     if (hints.nspname === undefined || s.name === hints.nspname) {
-                        yield [s.oid, s.name, 10, null];
+                        yield [s.oid, s.name, resolveSchemaOwnerOid(s), formatNamespaceAcl(s)];
                     }
                 }
                 return;
@@ -602,12 +618,12 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
             if (hints.nspname !== undefined) {
                 const s = catalog.getSchema(hints.nspname);
                 if (s) {
-                    yield [s.oid, s.name, 10, null];
+                    yield [s.oid, s.name, resolveSchemaOwnerOid(s), formatNamespaceAcl(s)];
                 }
                 return;
             }
             for (const s of catalog.schemas.values()) {
-                yield [s.oid, s.name, 10, null];
+                yield [s.oid, s.name, resolveSchemaOwnerOid(s), formatNamespaceAcl(s)];
             }
             return;
         }
@@ -624,7 +640,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                             const s = catalog.getSchema(t.schema ?? 'public');
                             const pkName = _getPkIndexName(t);
                             if (s && !t.indexes.has(pkName) && _matchesClassHints(pkName, s.oid, 'i', hints)) {
-                                yield _buildClassPkIndexRow(s, t, pkName, pkCols.length);
+                                yield _buildClassPkIndexRow(catalog, s, t, pkName, pkCols.length);
                             }
                         }
                     }
@@ -641,13 +657,13 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     const v = obj.descriptor;
                     const s = catalog.getSchema(v.schema ?? 'public');
                     if (s && _matchesClassHints(v.name, s.oid, 'v', hints)) {
-                        yield _buildClassViewRow(s, v);
+                        yield _buildClassViewRow(catalog, s, v);
                     }
                 } else if (obj && obj.type === 'index') {
                     const idx = obj.descriptor;
                     const s = catalog.getSchema(idx.schema ?? 'public');
                     if (s && _matchesClassHints(idx.name, s.oid, 'i', hints)) {
-                        yield _buildClassIndexRow(s, idx);
+                        yield _buildClassIndexRow(catalog, s, idx);
                     }
                 }
                 return;
@@ -673,10 +689,10 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                 if (hints.relkind === undefined || hints.relkind === 'v') {
                     if (hints.relname !== undefined) {
                         const v = s.views?.get(hints.relname);
-                        if (v) yield _buildClassViewRow(s, v);
+                        if (v) yield _buildClassViewRow(catalog, s, v);
                     } else if (s.views) {
                         for (const v of s.views.values()) {
-                            yield _buildClassViewRow(s, v);
+                            yield _buildClassViewRow(catalog, s, v);
                         }
                     }
                 }
@@ -684,7 +700,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     for (const t of s.tables.values()) {
                         for (const idx of t.indexes.values()) {
                             if (hints.relname === undefined || idx.name === hints.relname) {
-                                yield _buildClassIndexRow(s, idx);
+                                yield _buildClassIndexRow(catalog, s, idx, t);
                             }
                         }
                         if (!t.isVirtual) {
@@ -692,7 +708,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                             if (pkCols.length > 0) {
                                 const pkName = _getPkIndexName(t);
                                 if (!t.indexes.has(pkName) && (hints.relname === undefined || pkName === hints.relname)) {
-                                    yield _buildClassPkIndexRow(s, t, pkName, pkCols.length);
+                                    yield _buildClassPkIndexRow(catalog, s, t, pkName, pkCols.length);
                                 }
                             }
                         }
@@ -1247,7 +1263,14 @@ function* _iterateAllTablesAndViews(catalog) {
     }
 }
 
-function _buildClassViewRow(schema, view) {
+function _resolveOwnerOid(catalog, ownerName) {
+    if (!ownerName || ownerName === 'postgres') {
+        return POSTGRES_ROLE_OID;
+    }
+    return (typeof catalog.getRole === 'function' ? catalog.getRole(ownerName)?.oid : null) ?? POSTGRES_ROLE_OID;
+}
+
+function _buildClassViewRow(catalog, schema, view) {
     return [
         view.oid,
         view.name,
@@ -1258,7 +1281,7 @@ function _buildClassViewRow(schema, view) {
         false,
         true,
         'p',
-        POSTGRES_ROLE_OID,
+        _resolveOwnerOid(catalog, view.owner),
         0,
         0
     ];
@@ -1295,13 +1318,14 @@ function _buildClassTableRow(catalog, schema, table) {
         table.indexes.size > 0,
         true,
         'p',
-        POSTGRES_ROLE_OID,
+        _resolveOwnerOid(catalog, table.owner),
         0,
         0
     ];
 }
 
-function _buildClassIndexRow(schema, index) {
+function _buildClassIndexRow(catalog, schema, index, table = null) {
+    const owningTable = table || schema.tables.get(index.tableName);
     return [
         index.oid,
         index.name,
@@ -1312,13 +1336,13 @@ function _buildClassIndexRow(schema, index) {
         false,
         true,
         'p',
-        POSTGRES_ROLE_OID,
+        _resolveOwnerOid(catalog, owningTable?.owner),
         BTREE_AM_OID,
         0
     ];
 }
 
-function _buildClassPkIndexRow(schema, table, pkName, keyCount) {
+function _buildClassPkIndexRow(catalog, schema, table, pkName, keyCount) {
     return [
         getSyntheticPkIndexOid(table.oid),
         pkName,
@@ -1329,7 +1353,7 @@ function _buildClassPkIndexRow(schema, table, pkName, keyCount) {
         false,
         true,
         'p',
-        POSTGRES_ROLE_OID,
+        _resolveOwnerOid(catalog, table.owner),
         BTREE_AM_OID,
         0
     ];

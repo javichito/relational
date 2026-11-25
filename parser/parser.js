@@ -1706,7 +1706,7 @@ export default class Parser {
 
     /**
      * Parses CREATE SCHEMA statement.
-     * Syntax: CREATE SCHEMA [IF NOT EXISTS] schema_name;
+     * Syntax: CREATE SCHEMA [IF NOT EXISTS] (schema_name [AUTHORIZATION role] | AUTHORIZATION role);
      * @returns {Object} AST node for CREATE_SCHEMA_STATEMENT
      */
     parseCreateSchemaStatement() {
@@ -1726,7 +1726,19 @@ export default class Parser {
             ifNotExists = true;
         }
 
-        const schemaName = this.consumeIdentifier().value;
+        let schemaName;
+        let authorization = null;
+        if (this._isContextualWord('AUTHORIZATION') && this.isUnreservedIdentifierToken(this._peekNextToken())) {
+            this.eat(this.currentToken.type); // AUTHORIZATION
+            authorization = this.consumeIdentifier().value;
+            schemaName = authorization;
+        } else {
+            schemaName = this.consumeIdentifier().value;
+            if (this._isContextualWord('AUTHORIZATION')) {
+                this.eat(this.currentToken.type); // AUTHORIZATION
+                authorization = this.consumeIdentifier().value;
+            }
+        }
 
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
@@ -1735,7 +1747,8 @@ export default class Parser {
         return {
             type: 'CREATE_SCHEMA_STATEMENT',
             schemaName,
-            ifNotExists
+            ifNotExists,
+            ...(authorization ? { authorization } : {})
         };
     }
 
@@ -3462,6 +3475,81 @@ export default class Parser {
         }
 
         if (
+            (scope === 'SESSION' && this._isContextualWord('AUTHORIZATION')) ||
+            (scope === 'LOCAL' && this._isContextualWord('SESSION') && this._isContextualWord('AUTHORIZATION', this._peekNextToken()))
+        ) {
+            if (scope === 'LOCAL') {
+                this.eat(this.currentToken.type); // SESSION
+            }
+            this.eat(this.currentToken.type); // AUTHORIZATION
+            if (
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TO') ||
+                (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'to') ||
+                this.currentToken.type === TOKEN_TYPES.EQUAL
+            ) {
+                this.eat(this.currentToken.type);
+            }
+            let isDefault = false;
+            let roleName = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                isDefault = true;
+            } else if (this.currentToken.type === TOKEN_TYPES.STRING) {
+                roleName = this.currentToken.value;
+                this.eat(TOKEN_TYPES.STRING);
+            } else {
+                roleName = this.consumeIdentifier().value;
+            }
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'SET_SESSION_AUTHORIZATION_STATEMENT',
+                roleName,
+                isDefault,
+                ...(scope ? { scope } : {})
+            };
+        }
+
+        if (this._isContextualWord('ROLE')) {
+            this.eat(this.currentToken.type); // ROLE
+            if (
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TO') ||
+                (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'to') ||
+                this.currentToken.type === TOKEN_TYPES.EQUAL
+            ) {
+                this.eat(this.currentToken.type);
+            }
+            let isReset = false;
+            let roleName = null;
+            if (
+                this._isContextualWord('NONE') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT')
+            ) {
+                this.eat(this.currentToken.type);
+                isReset = true;
+            } else if (this.currentToken.type === TOKEN_TYPES.STRING) {
+                if (this.currentToken.value.toLowerCase() === 'none') {
+                    isReset = true;
+                } else {
+                    roleName = this.currentToken.value;
+                }
+                this.eat(TOKEN_TYPES.STRING);
+            } else {
+                roleName = this.consumeIdentifier().value;
+            }
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'SET_ROLE_STATEMENT',
+                roleName,
+                isReset,
+                ...(scope ? { scope } : {})
+            };
+        }
+
+        if (
             scope === 'SESSION' &&
             this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
             this.currentToken.value === 'characteristics'
@@ -3568,7 +3656,7 @@ export default class Parser {
     }
 
     /**
-     * Parses ALTER statements (`TABLE`, `DATABASE`, `USER`, `ROLE`).
+     * Parses ALTER statements (`TABLE`, `SCHEMA`, `VIEW`, `DATABASE`, `USER`, `ROLE`).
      * @returns {Object} AST node
      */
     parseAlterStatement() {
@@ -3577,6 +3665,12 @@ export default class Parser {
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
             return this.parseAlterTableStatement();
         }
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SCHEMA') {
+            return this.parseAlterSchemaStatement();
+        }
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VIEW') {
+            return this.parseAlterViewStatement();
+        }
         if (this._isContextualWord('USER') || this._isContextualWord('ROLE')) {
             return this.parseAlterRoleStatement();
         }
@@ -3584,18 +3678,77 @@ export default class Parser {
             return this.parseAlterDatabaseStatement();
         }
 
-        throw new Error(`Expected 'TABLE', 'DATABASE', 'USER', or 'ROLE' after ALTER, got ${this.currentToken.value}`);
+        throw new Error(`Expected 'TABLE', 'SCHEMA', 'VIEW', 'DATABASE', 'USER', or 'ROLE' after ALTER, got ${this.currentToken.value}`);
     }
 
     /**
-     * Parses ALTER TABLE [schema.]table ADD [CONSTRAINT name] (PRIMARY KEY | FOREIGN KEY ...).
+     * Parses ALTER SCHEMA schema_name OWNER TO role_name.
+     * @returns {Object} AST node for ALTER_SCHEMA_STATEMENT
+     */
+    parseAlterSchemaStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT SCHEMA
+        const schemaName = this.consumeIdentifier().value;
+        this._eatContextualWord('OWNER', "Parser error: Expected 'OWNER' after ALTER SCHEMA <name>");
+        this._eatContextualWord('TO', "Parser error: Expected 'TO' after OWNER");
+        const owner = this.consumeIdentifier().value;
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'ALTER_SCHEMA_STATEMENT',
+            schemaName,
+            action: 'OWNER_TO',
+            owner
+        };
+    }
+
+    /**
+     * Parses ALTER VIEW [schema.]view_name OWNER TO role_name.
+     * @returns {Object} AST node for ALTER_VIEW_STATEMENT
+     */
+    parseAlterViewStatement() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT VIEW
+        const { schemaName, tableName: viewName } = this.parseQualifiedTableName();
+        this._eatContextualWord('OWNER', "Parser error: Expected 'OWNER' after ALTER VIEW <name>");
+        this._eatContextualWord('TO', "Parser error: Expected 'TO' after OWNER");
+        const owner = this.consumeIdentifier().value;
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'ALTER_VIEW_STATEMENT',
+            schemaName,
+            viewName,
+            action: 'OWNER_TO',
+            owner
+        };
+    }
+
+    /**
+     * Parses ALTER TABLE [schema.]table (OWNER TO role | ADD [CONSTRAINT name] (PRIMARY KEY | FOREIGN KEY ...)).
      * @returns {Object} AST node for ALTER_TABLE_STATEMENT
      */
     parseAlterTableStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
         const { schemaName, tableName } = this.parseQualifiedTableName();
 
-        this._eatContextualWord('ADD', "Parser error: Expected 'ADD' in ALTER TABLE");
+        if (this._isContextualWord('OWNER')) {
+            this.eat(this.currentToken.type); // OWNER
+            this._eatContextualWord('TO', "Parser error: Expected 'TO' after OWNER");
+            const owner = this.consumeIdentifier().value;
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return {
+                type: 'ALTER_TABLE_STATEMENT',
+                schemaName,
+                tableName,
+                action: 'OWNER_TO',
+                owner
+            };
+        }
+
+        this._eatContextualWord('ADD', "Parser error: Expected 'ADD' or 'OWNER' in ALTER TABLE");
 
         let constraintName = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
@@ -3727,16 +3880,160 @@ export default class Parser {
     }
 
     /**
-     * Parses GRANT role [, ...] TO grantee [, ...].
-     * @returns {Object} AST node for GRANT_ROLE_STATEMENT
+     * Parses the comma-separated privilege names or role names at the start of GRANT/REVOKE.
+     * @returns {{ items: string[], sawPrivilegeKeyword: boolean }}
+     * @private
+     */
+    _parseGrantOrRevokeItems() {
+        const items = [];
+        let sawPrivilegeKeyword = false;
+        const privKeywords = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES', 'CREATE']);
+
+        const parseOne = () => {
+            if (this._isContextualWord('ALL')) {
+                this.eat(this.currentToken.type);
+                if (this._isContextualWord('PRIVILEGES')) {
+                    this.eat(this.currentToken.type);
+                }
+                sawPrivilegeKeyword = true;
+                return 'ALL PRIVILEGES';
+            }
+            if (
+                this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                privKeywords.has(this.currentToken.value)
+            ) {
+                const kw = this.currentToken.value;
+                this.eat(TOKEN_TYPES.KEYWORD);
+                sawPrivilegeKeyword = true;
+                return kw;
+            }
+            return this.consumeIdentifier().value;
+        };
+
+        items.push(parseOne());
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            items.push(parseOne());
+        }
+        return { items, sawPrivilegeKeyword };
+    }
+
+    /**
+     * Parses the ON <object_target> clause for GRANT/REVOKE privilege statements.
+     * @returns {{ objectType: 'ALL_TABLES_IN_SCHEMA'|'SCHEMA'|'DATABASE'|'TABLE', targets: Array, schemas: string[]|null }}
+     * @private
+     */
+    _parsePrivilegeObjectTarget() {
+        if (this._isContextualWord('ALL')) {
+            this.eat(this.currentToken.type); // ALL
+            this._eatContextualWord('TABLES', "Parser error: Expected 'TABLES' after ALL in GRANT/REVOKE");
+            this._eatContextualWord('IN', "Parser error: Expected 'IN' after ALL TABLES");
+            this._eatContextualWord('SCHEMA', "Parser error: Expected 'SCHEMA' after ALL TABLES IN");
+            const schemas = [this.consumeIdentifier().value];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                schemas.push(this.consumeIdentifier().value);
+            }
+            return { objectType: 'ALL_TABLES_IN_SCHEMA', targets: [], schemas };
+        }
+
+        if (this._isContextualWord('SCHEMA')) {
+            this.eat(this.currentToken.type); // SCHEMA
+            const targets = [this.consumeIdentifier().value];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                targets.push(this.consumeIdentifier().value);
+            }
+            return { objectType: 'SCHEMA', targets, schemas: null };
+        }
+
+        if (this._isContextualWord('DATABASE')) {
+            this.eat(this.currentToken.type); // DATABASE
+            const targets = [this.consumeIdentifier().value];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                targets.push(this.consumeIdentifier().value);
+            }
+            return { objectType: 'DATABASE', targets, schemas: null };
+        }
+
+        if (this._isContextualWord('TABLE')) {
+            this.eat(this.currentToken.type); // TABLE
+        }
+        const targets = [this.parseQualifiedTableName()];
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            targets.push(this.parseQualifiedTableName());
+        }
+        return { objectType: 'TABLE', targets, schemas: null };
+    }
+
+    /**
+     * Parses a comma-separated grantee list (`PUBLIC` or role names).
+     * @returns {string[]}
+     * @private
+     */
+    _parseGranteeList() {
+        const parseOne = () => {
+            if (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+                !this.currentToken.quoted &&
+                this.currentToken.value === 'public'
+            ) {
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+                return 'PUBLIC';
+            }
+            return this.consumeIdentifier().value;
+        };
+
+        const grantees = [parseOne()];
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            grantees.push(parseOne());
+        }
+        return grantees;
+    }
+
+    /**
+     * Parses GRANT role membership or object-level privileges.
+     * @returns {Object} AST node for GRANT_ROLE_STATEMENT or GRANT_PRIVILEGES_STATEMENT
      */
     parseGrantStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT GRANT
 
-        const roles = [this.consumeIdentifier().value];
-        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
-            this.eat(TOKEN_TYPES.COMMA);
-            roles.push(this.consumeIdentifier().value);
+        const { items, sawPrivilegeKeyword } = this._parseGrantOrRevokeItems();
+
+        if (this._isContextualWord('ON')) {
+            this.eat(TOKEN_TYPES.KEYWORD); // ON
+            const { objectType, targets, schemas } = this._parsePrivilegeObjectTarget();
+            this._eatContextualWord('TO', "Parser error: Expected 'TO' in GRANT statement");
+            const grantees = this._parseGranteeList();
+
+            let withGrantOption = false;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                this._eatContextualWord('GRANT', "Parser error: Expected 'GRANT' after WITH");
+                this._eatContextualWord('OPTION', "Parser error: Expected 'OPTION' after WITH GRANT");
+                withGrantOption = true;
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'GRANT_PRIVILEGES_STATEMENT',
+                privileges: items,
+                objectType,
+                targets,
+                schemas,
+                grantees,
+                withGrantOption
+            };
+        }
+
+        if (sawPrivilegeKeyword) {
+            throw new Error(`Parser error: Expected 'ON' after privilege list in GRANT statement`);
         }
 
         this._eatContextualWord('TO', "Parser error: Expected 'TO' in GRANT statement");
@@ -3759,22 +4056,68 @@ export default class Parser {
 
         return {
             type: 'GRANT_ROLE_STATEMENT',
-            roles,
+            roles: items,
             grantees
         };
     }
 
     /**
-     * Parses REVOKE [ADMIN OPTION FOR] role [, ...] FROM grantee [, ...].
-     * @returns {Object} AST node for REVOKE_ROLE_STATEMENT
+     * Parses REVOKE role membership or object-level privileges.
+     * @returns {Object} AST node for REVOKE_ROLE_STATEMENT or REVOKE_PRIVILEGES_STATEMENT
      */
     parseRevokeStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT REVOKE
 
-        const roles = [this.consumeIdentifier().value];
-        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
-            this.eat(TOKEN_TYPES.COMMA);
-            roles.push(this.consumeIdentifier().value);
+        let grantOptionFor = false;
+        let adminOptionFor = false;
+        if (this._isContextualWord('GRANT') && this._isContextualWord('OPTION', this._peekNextToken())) {
+            this.eat(this.currentToken.type); // GRANT
+            this._eatContextualWord('OPTION');
+            this._eatContextualWord('FOR', "Parser error: Expected 'FOR' after GRANT OPTION");
+            grantOptionFor = true;
+        } else if (this._isContextualWord('ADMIN') && this._isContextualWord('OPTION', this._peekNextToken())) {
+            this.eat(this.currentToken.type); // ADMIN
+            this._eatContextualWord('OPTION');
+            this._eatContextualWord('FOR', "Parser error: Expected 'FOR' after ADMIN OPTION");
+            adminOptionFor = true;
+        }
+
+        const { items, sawPrivilegeKeyword } = this._parseGrantOrRevokeItems();
+
+        if (this._isContextualWord('ON')) {
+            if (adminOptionFor) {
+                throw new Error("Parser error: ADMIN OPTION FOR applies only to role membership REVOKE");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // ON
+            const { objectType, targets, schemas } = this._parsePrivilegeObjectTarget();
+
+            if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM')) {
+                throw new Error(`Parser error: Expected 'FROM' in REVOKE statement, got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // FROM
+            const grantees = this._parseGranteeList();
+
+            if (this._isContextualWord('CASCADE') || this._isContextualWord('RESTRICT')) {
+                this.eat(this.currentToken.type);
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'REVOKE_PRIVILEGES_STATEMENT',
+                privileges: items,
+                objectType,
+                targets,
+                schemas,
+                grantees,
+                grantOptionFor
+            };
+        }
+
+        if (sawPrivilegeKeyword || grantOptionFor) {
+            throw new Error(`Parser error: Expected 'ON' after privilege list in REVOKE statement`);
         }
 
         if (!(this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FROM')) {
@@ -3788,15 +4131,54 @@ export default class Parser {
             grantees.push(this.consumeIdentifier().value);
         }
 
+        if (this._isContextualWord('CASCADE') || this._isContextualWord('RESTRICT')) {
+            this.eat(this.currentToken.type);
+        }
+
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
         }
 
         return {
             type: 'REVOKE_ROLE_STATEMENT',
-            roles,
-            grantees
+            roles: items,
+            grantees,
+            adminOptionFor
         };
+    }
+
+    /**
+     * Parses RESET (ROLE | SESSION AUTHORIZATION | ALL | variable_name).
+     * @returns {Object} AST node for RESET_* statement
+     */
+    parseResetStatement() {
+        this.eat(this.currentToken.type); // EAT RESET
+
+        let ast;
+        if (this._isContextualWord('ROLE')) {
+            this.eat(this.currentToken.type); // ROLE
+            ast = { type: 'RESET_ROLE_STATEMENT' };
+        } else if (
+            this._isContextualWord('SESSION') &&
+            this._isContextualWord('AUTHORIZATION', this._peekNextToken())
+        ) {
+            this.eat(this.currentToken.type); // SESSION
+            this.eat(this.currentToken.type); // AUTHORIZATION
+            ast = { type: 'RESET_SESSION_AUTHORIZATION_STATEMENT' };
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ALL') {
+            this.eat(TOKEN_TYPES.KEYWORD); // ALL
+            ast = { type: 'RESET_STATEMENT', all: true, variable: null };
+        } else {
+            const variable = this.consumeIdentifier(
+                `Parse error: Expected configuration parameter name after RESET, got ${this.currentToken.value}`
+            ).value;
+            ast = { type: 'RESET_STATEMENT', all: false, variable };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return ast;
     }
 
     /**
@@ -3878,6 +4260,8 @@ export default class Parser {
             ast = this.parseGrantStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'REVOKE') {
             ast = this.parseRevokeStatement();
+        } else if (this._isContextualWord('RESET')) {
+            ast = this.parseResetStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
             ast = this.parseUseStatement();
         } else {

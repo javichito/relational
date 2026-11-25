@@ -895,11 +895,24 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     throw new ValidationError('CURRENT_TIME takes no arguments', '42883');
                 }
                 return getCurrentTime();
-            case 'PG_GET_USERBYID':
+            case 'PG_GET_USERBYID': {
                 if (argsEvaluated.length !== 1) {
                     throw new ValidationError(`pg_get_userbyid takes 1 argument, got ${argsEvaluated.length}`);
                 }
-                return argsEvaluated[0] === null || argsEvaluated[0] === undefined ? null : 'postgres';
+                if (argsEvaluated[0] === null || argsEvaluated[0] === undefined) {
+                    return null;
+                }
+                const targetOid = Number(argsEvaluated[0]);
+                const roles = tables?.catalog?.listRoles?.();
+                if (Array.isArray(roles)) {
+                    const matched = roles.find(r => r.oid === targetOid);
+                    if (matched) {
+                        return matched.name;
+                    }
+                    return `unknown (OID=${targetOid})`;
+                }
+                return targetOid === 10 ? 'postgres' : `unknown (OID=${targetOid})`;
+            }
             default: {
                 const scalarResult = evaluateScalarFunction(functionName, argsEvaluated, { tables, session });
                 if (scalarResult.handled) {

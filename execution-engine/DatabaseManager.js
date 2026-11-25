@@ -16,6 +16,13 @@ import ValidationError from './errors/ValidationError.js';
 import { DataDirLock } from '../utils/DataDirLock.js';
 import { parseWalCheckpointBytes, parseWalCheckpointIntervalMs, parseWalGroupCommitConfig } from '../utils/config.js';
 import { hashPasswordScramSha256 } from '../networking/pgwire/Authenticator.js';
+import {
+    PUBLIC_GRANTEE,
+    createDefaultDatabaseAcl,
+    serializeAclMap,
+    deserializeAclMap,
+    cloneAclMap
+} from './AccessControl.js';
 
 export const DEFAULT_DATABASE = 'relational';
 
@@ -97,7 +104,12 @@ export class DatabaseManager {
         });
         this.nextRoleOid = ROLE_OID_BASE;
         this.databaseMeta.clear();
-        this.databaseMeta.set(DEFAULT_DATABASE, { owner: 'postgres', tablespace: 'pg_default' });
+        this.databaseMeta.set(DEFAULT_DATABASE, {
+            owner: 'postgres',
+            tablespace: 'pg_default',
+            acl: createDefaultDatabaseAcl(),
+            grantOptions: new Map()
+        });
     }
 
     /**
@@ -116,6 +128,9 @@ export class DatabaseManager {
         }
         if (name.startsWith('rel_') || name.startsWith('pg_')) {
             throw new ValidationError(`Role name '${name}' uses a reserved prefix`, '42939');
+        }
+        if (name.toLowerCase() === 'public') {
+            throw new ValidationError('Role name "public" is reserved', '42939');
         }
     }
 
@@ -223,7 +238,9 @@ export class DatabaseManager {
                         this.persistedDatabases.add(edit.name);
                         this.databaseMeta.set(edit.name, {
                             owner: edit.owner || 'postgres',
-                            tablespace: edit.tablespace || 'pg_default'
+                            tablespace: edit.tablespace || 'pg_default',
+                            acl: edit.acl !== undefined ? deserializeAclMap(edit.acl) : createDefaultDatabaseAcl(),
+                            grantOptions: edit.grantOptions !== undefined ? deserializeAclMap(edit.grantOptions) : new Map()
                         });
                         break;
                     case 'BEGIN_DROP_DATABASE':
@@ -237,11 +254,28 @@ export class DatabaseManager {
                     case 'ALTER_DATABASE': {
                         const existingMeta = this.databaseMeta.get(edit.name) || {
                             owner: 'postgres',
-                            tablespace: 'pg_default'
+                            tablespace: 'pg_default',
+                            acl: createDefaultDatabaseAcl(),
+                            grantOptions: new Map()
                         };
                         this.databaseMeta.set(edit.name, {
                             owner: edit.owner ?? existingMeta.owner,
-                            tablespace: edit.tablespace ?? existingMeta.tablespace
+                            tablespace: edit.tablespace ?? existingMeta.tablespace,
+                            acl: existingMeta.acl ?? createDefaultDatabaseAcl(),
+                            grantOptions: existingMeta.grantOptions ?? new Map()
+                        });
+                        break;
+                    }
+                    case 'UPDATE_DATABASE_ACL': {
+                        const existingMeta = this.databaseMeta.get(edit.name) || {
+                            owner: 'postgres',
+                            tablespace: 'pg_default'
+                        };
+                        this.databaseMeta.set(edit.name, {
+                            owner: existingMeta.owner,
+                            tablespace: existingMeta.tablespace,
+                            acl: deserializeAclMap(edit.acl),
+                            grantOptions: deserializeAclMap(edit.grantOptions)
                         });
                         break;
                     }
@@ -586,10 +620,22 @@ export class DatabaseManager {
                 throw err;
             }
 
-            await this._appendEdit({ type: 'CREATE_DATABASE', name, owner, tablespace });
+            const defaultAcl = createDefaultDatabaseAcl();
+            await this._appendEdit({
+                type: 'CREATE_DATABASE',
+                name,
+                owner,
+                tablespace,
+                acl: serializeAclMap(defaultAcl)
+            });
             this.databases.set(name, ctx);
             this.persistedDatabases.add(name);
-            this.databaseMeta.set(name, { owner, tablespace });
+            this.databaseMeta.set(name, {
+                owner,
+                tablespace,
+                acl: defaultAcl,
+                grantOptions: new Map()
+            });
             return ctx;
         });
     }
@@ -611,7 +657,12 @@ export class DatabaseManager {
                 throw new ValidationError('Tablespace name cannot be empty', '42602');
             }
 
-            const existingMeta = this.databaseMeta.get(name) || { owner: 'postgres', tablespace: 'pg_default' };
+            const existingMeta = this.databaseMeta.get(name) || {
+                owner: 'postgres',
+                tablespace: 'pg_default',
+                acl: createDefaultDatabaseAcl(),
+                grantOptions: new Map()
+            };
             const nextOwner = updates.owner ?? existingMeta.owner;
             const nextTablespace = updates.tablespace ?? existingMeta.tablespace;
 
@@ -621,7 +672,44 @@ export class DatabaseManager {
                 owner: nextOwner,
                 tablespace: nextTablespace
             });
-            this.databaseMeta.set(name, { owner: nextOwner, tablespace: nextTablespace });
+            this.databaseMeta.set(name, {
+                owner: nextOwner,
+                tablespace: nextTablespace,
+                acl: existingMeta.acl ?? createDefaultDatabaseAcl(),
+                grantOptions: existingMeta.grantOptions ?? new Map()
+            });
+        });
+    }
+
+    /**
+     * Persists updated ACL and grant-option maps for a database to DATABASES_MANIFEST.
+     * @param {string} name - Database name
+     * @param {Map<string, Set<string>>} acl - Updated privilege ACL map
+     * @param {Map<string, Set<string>>} grantOptions - Updated grant option map
+     */
+    async updateDatabaseAcl(name, acl, grantOptions) {
+        return this._ddlMutex.runExclusive(async () => {
+            if (!this.databases.has(name)) {
+                throw new ValidationError(`Database ${name} doesn't exist`, '3D000');
+            }
+            const existingMeta = this.databaseMeta.get(name) || {
+                owner: 'postgres',
+                tablespace: 'pg_default'
+            };
+            const nextAcl = cloneAclMap(acl);
+            const nextGrantOpt = cloneAclMap(grantOptions);
+            await this._appendEdit({
+                type: 'UPDATE_DATABASE_ACL',
+                name,
+                acl: serializeAclMap(nextAcl),
+                grantOptions: serializeAclMap(nextGrantOpt)
+            });
+            this.databaseMeta.set(name, {
+                owner: existingMeta.owner,
+                tablespace: existingMeta.tablespace,
+                acl: nextAcl,
+                grantOptions: nextGrantOpt
+            });
         });
     }
 
@@ -787,7 +875,7 @@ export class DatabaseManager {
                 throw new ValidationError(`Role "${name}" does not exist`, '42704');
             }
 
-            // Enforce owner dependency check so dropping a role that owns a database never orphans metadata
+            // Enforce owner dependency check across databases and intra-database objects
             for (const dbName of this.persistedDatabases) {
                 const meta = this.databaseMeta.get(dbName);
                 if (meta && meta.owner === name) {
@@ -795,6 +883,48 @@ export class DatabaseManager {
                         `role "${name}" cannot be dropped because some objects depend on it`,
                         '2BP01'
                     );
+                }
+                const ctx = this.databases.get(dbName);
+                if (ctx?.catalog) {
+                    const owned = ctx.catalog.findObjectsOwnedBy(name);
+                    if (owned.length > 0) {
+                        throw new ValidationError(
+                            `role "${name}" cannot be dropped because some objects depend on it`,
+                            '2BP01'
+                        );
+                    }
+                }
+            }
+
+            // Scrub ACL references across databases and intra-database objects before deleting the role
+            if (name !== PUBLIC_GRANTEE) {
+                for (const dbName of this.persistedDatabases) {
+                    const meta = this.databaseMeta.get(dbName);
+                    if (meta && (meta.acl?.has(name) || meta.grantOptions?.has(name))) {
+                        const nextAcl = cloneAclMap(meta.acl);
+                        const nextGrantOpt = cloneAclMap(meta.grantOptions);
+                        nextAcl.delete(name);
+                        nextGrantOpt.delete(name);
+                        // eslint-disable-next-line no-await-in-loop
+                        await this._appendEdit({
+                            type: 'UPDATE_DATABASE_ACL',
+                            name: dbName,
+                            acl: serializeAclMap(nextAcl),
+                            grantOptions: serializeAclMap(nextGrantOpt)
+                        });
+                        this.databaseMeta.set(dbName, {
+                            owner: meta.owner,
+                            tablespace: meta.tablespace,
+                            acl: nextAcl,
+                            grantOptions: nextGrantOpt
+                        });
+                    }
+                    const ctx = this.databases.get(dbName);
+                    if (ctx?.catalog) {
+                        const removeAcls = () => ctx.catalog.removeRoleFromAcls(name);
+                        // eslint-disable-next-line no-await-in-loop
+                        await (ctx.commitMutex ? ctx.commitMutex.runExclusive(removeAcls) : removeAcls());
+                    }
                 }
             }
 
@@ -918,12 +1048,17 @@ export class DatabaseManager {
     }
 
     /**
-     * Retrieve owner and tablespace metadata for a database.
+     * Retrieve owner, tablespace, and ACL metadata for a database.
      * @param {string} name - Database name
-     * @returns {{ owner: string, tablespace: string }}
+     * @returns {{ owner: string, tablespace: string, acl: Map<string, Set<string>>, grantOptions: Map<string, Set<string>> }}
      */
     getDatabaseMeta(name) {
-        return this.databaseMeta.get(name) ?? { owner: 'postgres', tablespace: 'pg_default' };
+        return this.databaseMeta.get(name) ?? {
+            owner: 'postgres',
+            tablespace: 'pg_default',
+            acl: createDefaultDatabaseAcl(),
+            grantOptions: new Map()
+        };
     }
 
     /**

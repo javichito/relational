@@ -1,4 +1,9 @@
 import { ColumnDescriptor } from './ColumnDescriptor.js';
+import {
+    serializeAclMap,
+    deserializeAclMap,
+    cloneAclMap
+} from '../execution-engine/AccessControl.js';
 
 /**
  * TableDescriptor - Encapsulates table metadata.
@@ -13,7 +18,7 @@ export class TableDescriptor {
      * @param {string} [schema='public'] - Schema name
      * @param {number|null} [oid=null] - Persistent object identifier
      * @param {boolean} [isVirtual=false] - Whether this is a built-in virtual system table
-     * @param {Object} [options={}] - Optional constraint metadata
+     * @param {Object} [options={}] - Optional constraint, owner, and ACL metadata
      * @param {string[]|null} [options.primaryKeyColumns=null] - Ordered primary key column names
      * @param {string|null} [options.primaryKeyConstraintName=null] - Explicit PRIMARY KEY constraint name
      * @param {Array<{name: string, columns: string[], refSchema: string, refTable: string, refColumns: string[], onDelete: string, onUpdate: string}>} [options.foreignKeys=[]] - Foreign key constraints
@@ -34,6 +39,15 @@ export class TableDescriptor {
         this.schema = schema;
         this.oid = oid;
         this.isVirtual = isVirtual;
+        this.owner = options.owner || 'postgres';
+        this.acl = options.acl
+            ? (options.acl instanceof Map ? cloneAclMap(options.acl) : deserializeAclMap(options.acl))
+            : new Map();
+        this.grantOptions = options.grantOptions
+            ? (options.grantOptions instanceof Map
+                ? cloneAclMap(options.grantOptions)
+                : deserializeAclMap(options.grantOptions))
+            : new Map();
         this.primaryKeyConstraintName = options.primaryKeyConstraintName ?? null;
         this.foreignKeys = Array.isArray(options.foreignKeys)
             ? options.foreignKeys.map(fk => ({
@@ -118,6 +132,9 @@ export class TableDescriptor {
             ...(this.primaryKeyColumns.length > 0 && { primaryKeyColumns: [...this.primaryKeyColumns] }),
             schema: this.schema,
             oid: this.oid,
+            owner: this.owner,
+            ...(this.acl.size > 0 && { acl: serializeAclMap(this.acl) }),
+            ...(this.grantOptions.size > 0 && { grantOptions: serializeAclMap(this.grantOptions) }),
             ...(this.primaryKeyConstraintName && { primaryKeyConstraintName: this.primaryKeyConstraintName }),
             ...(this.foreignKeys.length > 0 && { foreignKeys: this.foreignKeys }),
             ...(this.checkConstraints.length > 0 && { checkConstraints: this.checkConstraints })
@@ -146,7 +163,10 @@ export class TableDescriptor {
                 primaryKeyColumns,
                 primaryKeyConstraintName: json.primaryKeyConstraintName ?? null,
                 foreignKeys: json.foreignKeys ?? [],
-                checkConstraints: json.checkConstraints ?? []
+                checkConstraints: json.checkConstraints ?? [],
+                owner: json.owner ?? 'postgres',
+                acl: json.acl ?? null,
+                grantOptions: json.grantOptions ?? null
             }
         );
     }
