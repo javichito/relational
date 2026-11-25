@@ -10,7 +10,8 @@ import {
     parseMaxConnections,
     parseMaxRecvBufferBytes,
     parseHandshakeTimeoutMs,
-    parseAuthRateLimitConfig
+    parseAuthRateLimitConfig,
+    parseShutdownGraceMs
 } from './utils/config.js';
 
 export {
@@ -21,7 +22,8 @@ export {
     parseMaxConnections,
     parseMaxRecvBufferBytes,
     parseHandshakeTimeoutMs,
-    parseAuthRateLimitConfig
+    parseAuthRateLimitConfig,
+    parseShutdownGraceMs
 };
 
 /**
@@ -139,6 +141,7 @@ async function startServerProcess() {
     ]);
 
     let legacyServer = null;
+    const legacySockets = new Set();
     if (isLegacyTcpEnabled(process.env)) {
         legacyServer = createLegacyTcpServer({
             parseSql,
@@ -147,6 +150,13 @@ async function startServerProcess() {
             DivisionByZeroError,
             cleanupSession,
             socketTimeout
+        });
+
+        legacyServer.on('connection', (socket) => {
+            legacySockets.add(socket);
+            socket.on('close', () => {
+                legacySockets.delete(socket);
+            });
         });
 
         legacyServer.listen(port, host, () => {
@@ -196,10 +206,26 @@ async function startServerProcess() {
         shutdownInProgress = true;
 
         console.log(`Received ${signal}, shutting down gracefully...`);
+        const shutdownGraceMs = parseShutdownGraceMs(
+            process.env.SHUTDOWN_GRACE_MS ?? process.env.PG_SHUTDOWN_GRACE_MS
+        );
+
         if (legacyServer) {
             legacyServer.close();
+            for (const socket of legacySockets) {
+                socket.end();
+            }
         }
-        pgWireServer.close();
+        try {
+            await pgWireServer.drainAndClose(shutdownGraceMs);
+        } catch (err) {
+            console.error('Error draining PgWire connections:', err);
+        }
+        for (const socket of legacySockets) {
+            if (!socket.destroyed) {
+                socket.destroy();
+            }
+        }
 
         try {
             await shutdown();
