@@ -286,17 +286,17 @@ export class PlanExecutor {
         this.predicatePushdown = new PredicatePushdown();
     }
 
-    async executeSelect(boundNode, session = null, readTs = Infinity, params = null) {
+    async executeSelect(boundNode, session = null, readTs = Infinity, params = null, options = null) {
         // Set operations are handled by a dedicated path
         if (boundNode.type === 'BoundSetOperation') {
-            return this.executeSetOperation(boundNode, session, readTs, params);
+            return this.executeSetOperation(boundNode, session, readTs, params, options);
         }
 
         const fromClause = boundNode.from;
 
         // No FROM clause (e.g. SELECT 1, SELECT 1+2)
         if (!fromClause) {
-            return this.executeSelectNoFrom(boundNode, session, readTs, params);
+            return this.executeSelectNoFrom(boundNode, session, readTs, params, options);
         }
 
         // Build column metadata via processFromClause (reuses existing column resolution)
@@ -325,8 +325,8 @@ export class PlanExecutor {
             fromClause: boundNode,
             session,
             params,
-            subqueryExecutor: (boundSelect, outerRow, outerColumns, options) =>
-                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, options, subqueryCache),
+            subqueryExecutor: (boundSelect, outerRow, outerColumns, opt) =>
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache),
             derivedExecutor: (boundSubquery) =>
                 this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params, subqueryCache)
         };
@@ -334,6 +334,36 @@ export class PlanExecutor {
         // For JOINs, set up left/right column counts for NULL padding
         if (fromClause.type === 'BoundJoin') {
             this.setupJoinContext(ctx, fromClause);
+        }
+
+        if (options?.streamCallbacks) {
+            const { onMeta, onRow } = options.streamCallbacks;
+            const meta = this.buildSelectColumnMetadata(selectExpressions, columns, fromClause, true);
+            let metaSent = false;
+            let rowCount = 0;
+
+            checkCancellation(session);
+            for await (const row of physicalPlan.execute(ctx)) {
+                if ((++rowCount & 0xff) === 0) {
+                    checkCancellation(session);
+                }
+                const projected = this.projectRowValues(row, selectExpressions, columns, fromClause, session, params);
+                if (!metaSent) {
+                    await onMeta(meta);
+                    metaSent = true;
+                }
+                await onRow(projected);
+            }
+            if (!metaSent) {
+                await onMeta(meta);
+            }
+            return {
+                status: 'ok',
+                streamed: true,
+                rowCount,
+                command: `SELECT ${rowCount}`,
+                ...meta
+            };
         }
 
         // Consume the iterator
@@ -347,7 +377,10 @@ export class PlanExecutor {
             resultRows.push(row);
         }
 
-        return this.formatResult(resultRows, selectExpressions, columns, fromClause, session, null, null, params);
+        return this.formatResult(
+            resultRows, selectExpressions, columns, fromClause, session, null, null, params,
+            Boolean(options?.returnObject)
+        );
     }
 
     /**
@@ -359,13 +392,35 @@ export class PlanExecutor {
      * @param {Object|null} [session] - Session context.
      * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
      * @param {Array<*>|null} [params=null] - Optional bound query parameters.
-     * @returns {Promise<string>} Wire-protocol JSON result string.
+     * @param {{ returnObject?: boolean, streamCallbacks?: { onMeta: Function, onRow: Function } }|null} [options=null] - Delivery options.
+     * @returns {Promise<string|Object>} Wire-protocol JSON result string or structured result object.
      */
-    async executeSetOperation(boundNode, session = null, readTs = Infinity, params = null) {
+    async executeSetOperation(boundNode, session = null, readTs = Infinity, params = null, options = null) {
         const subqueryCache = { full: new Map(), exists: new Map() };
         const resultRows = await this._collectSetOperationRows(boundNode, session, null, [], readTs, params, subqueryCache);
         const leftSelectList = this._getLeftmostSelectList(boundNode);
-        return this.formatSetOperationResult(resultRows, leftSelectList);
+        if (options?.streamCallbacks) {
+            const { onMeta, onRow } = options.streamCallbacks;
+            const meta = this.buildSelectColumnMetadata(leftSelectList, [], null, true, false);
+            await onMeta(meta);
+            let rowCount = 0;
+            for (const row of resultRows) {
+                if ((++rowCount & 0xff) === 0) {
+                    checkCancellation(session);
+                }
+                const outRow = row.map(v => (v === null || v === undefined) ? null : toOutputValue(v));
+                // eslint-disable-next-line no-await-in-loop -- propagate downstream socket backpressure row-by-row
+                await onRow(outRow);
+            }
+            return {
+                status: 'ok',
+                streamed: true,
+                rowCount,
+                command: `SELECT ${rowCount}`,
+                ...meta
+            };
+        }
+        return this.formatSetOperationResult(resultRows, leftSelectList, Boolean(options?.returnObject));
     }
 
     /**
@@ -706,16 +761,8 @@ export class PlanExecutor {
      * @param {Array} selectList - Select list from leftmost operand for column names/types.
      * @returns {string} Wire-protocol JSON string.
      */
-    formatSetOperationResult(resultRows, selectList) {
-        const formattedRows = resultRows.map(row => {
-            return '[' + row.map(value =>
-                (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
-            ).join(', ') + ']';
-        }).join(', ');
-
+    formatSetOperationResult(resultRows, selectList, returnObject = false) {
         const columnNames = selectList.map(exp => resolveSelectColumnName(exp, true));
-        const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
-
         const columnTypes = selectList.map(se => {
             try {
                 return getExpressionDataType(se.boundExpression || se.expression, [], null, selectList, this.tables);
@@ -723,6 +770,26 @@ export class PlanExecutor {
                 return 'unknown';
             }
         });
+
+        if (returnObject) {
+            const rows = resultRows.map(row =>
+                row.map(value => (value === null || value === undefined) ? null : toOutputValue(value))
+            );
+            return {
+                status: 'ok',
+                rows,
+                column_names: columnNames,
+                column_types: columnTypes
+            };
+        }
+
+        const formattedRows = resultRows.map(row => {
+            return '[' + row.map(value =>
+                (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
+            ).join(', ') + ']';
+        }).join(', ');
+
+        const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
         const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
 
         return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
@@ -1005,37 +1072,31 @@ export class PlanExecutor {
         ctx.rightColumns = getColumns(fromClause.right);
     }
 
-    formatResult(resultRows, selectExpressions, columns, fromClause, session = null, command = null, rowCount = null, params = null) {
-        const formattedRows = resultRows.map(row => {
-            // Projected rows already have their values in _projected
-            if (row._projected) {
-                return '[' + row._projected.map(value =>
-                    (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
-                ).join(', ') + ']';
-            }
-            // Fallback: project here (shouldn't normally happen with proper plan)
-            const projectedRow = selectExpressions.map(exp =>
-                evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session, params)
-            );
-            return '[' + projectedRow.map(value =>
-                (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
-            ).join(', ') + ']';
-        }).join(', ');
-
-        const columnNames = selectExpressions.map(exp => resolveSelectColumnName(exp, true));
-        const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
-
-        const columnTypes = selectExpressions.map(se => {
+    /**
+     * Resolves column names, inferred types, table OIDs, and attribute numbers for a SELECT/RETURNING output schema.
+     * @param {Array<Object>} selectExpressions - Bound or unbound projection items
+     * @param {Array<Object>} columns - Input column descriptors
+     * @param {Object|null} fromClause - FROM clause descriptor
+     * @param {boolean} [preserveAlias=true] - Whether unqualified column names preserve aliases via resolveSelectColumnName
+     * @param {boolean} [includeOids=true] - Whether to resolve table OIDs and attribute numbers
+     * @returns {{ column_names: string[], column_types: string[], table_oids?: number[], column_attr_nums?: number[] }}
+     */
+    buildSelectColumnMetadata(selectExpressions, columns, fromClause, preserveAlias = true, includeOids = true) {
+        const column_names = selectExpressions.map(exp => resolveSelectColumnName(exp, preserveAlias));
+        const column_types = selectExpressions.map(se => {
             try {
                 return getExpressionDataType(se.boundExpression || se.expression, columns, fromClause, selectExpressions, this.tables);
             } catch {
                 return 'unknown';
             }
         });
-        const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
 
-        const tableOids = [];
-        const columnAttrNums = [];
+        if (!includeOids) {
+            return { column_names, column_types };
+        }
+
+        const table_oids = [];
+        const column_attr_nums = [];
         for (const se of selectExpressions) {
             const inner = se.boundExpression || se.expression;
             if (inner && inner.type === 'BoundColumn') {
@@ -1047,15 +1108,60 @@ export class PlanExecutor {
                 if (colMeta && colMeta.tableName) {
                     const schemaName = colMeta.schemaName || 'public';
                     const tableDesc = this.catalog.resolveTable(schemaName, colMeta.tableName);
-                    tableOids.push(tableDesc?.oid ?? 0);
+                    table_oids.push(tableDesc?.oid ?? 0);
                     const attrIdx = tableDesc ? tableDesc.columns.findIndex(tc => tc.name === colMeta.name) : -1;
-                    columnAttrNums.push(attrIdx >= 0 ? attrIdx + 1 : 0);
+                    column_attr_nums.push(attrIdx >= 0 ? attrIdx + 1 : 0);
                     continue;
                 }
             }
-            tableOids.push(0);
-            columnAttrNums.push(0);
+            table_oids.push(0);
+            column_attr_nums.push(0);
         }
+
+        return { column_names, column_types, table_oids, column_attr_nums };
+    }
+
+    /**
+     * Projects one execution row into wire-output values without JSON serialization.
+     * @param {Object|Array} row - Raw or `_projected` row
+     * @param {Array<Object>} selectExpressions - SELECT projection expressions
+     * @param {Array<Object>} columns - Input column descriptors
+     * @param {Object|null} fromClause - FROM clause descriptor
+     * @param {Object|null} [session=null] - Client session state
+     * @param {Array<*>|null} [params=null] - Bound query parameters
+     * @returns {Array<*>}
+     */
+    projectRowValues(row, selectExpressions, columns, fromClause, session = null, params = null) {
+        const rawValues = row._projected
+            ? row._projected
+            : selectExpressions.map(exp =>
+                evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session, params)
+            );
+        return rawValues.map(value => (value === null || value === undefined) ? null : toOutputValue(value));
+    }
+
+    formatResult(resultRows, selectExpressions, columns, fromClause, session = null, command = null, rowCount = null, params = null, returnObject = false) {
+        const meta = this.buildSelectColumnMetadata(selectExpressions, columns, fromClause, true, true);
+
+        if (returnObject) {
+            const rows = resultRows.map(row => this.projectRowValues(row, selectExpressions, columns, fromClause, session, params));
+            const resultObj = { status: 'ok', rows, ...meta };
+            if (command) {
+                resultObj.command = command;
+            }
+            if (rowCount !== null) {
+                resultObj.rowCount = rowCount;
+            }
+            return resultObj;
+        }
+
+        const formattedRows = resultRows.map(row => {
+            const outRow = this.projectRowValues(row, selectExpressions, columns, fromClause, session, params);
+            return '[' + outRow.map(value => value === null ? 'null' : JSON.stringify(value)).join(', ') + ']';
+        }).join(', ');
+
+        const colNamesStr = meta.column_names.map(name => JSON.stringify(String(name))).join(', ');
+        const colTypesStr = meta.column_types.map(t => `"${t}"`).join(', ');
 
         const extraFields = [];
         if (command) {
@@ -1066,10 +1172,10 @@ export class PlanExecutor {
         }
         const extraStr = extraFields.length > 0 ? `,${extraFields.join(',')}` : '';
 
-        return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${tableOids.join(', ')}],"column_attr_nums":[${columnAttrNums.join(', ')}]${extraStr}}\0`;
+        return `{"status":"ok","rows":[${formattedRows}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}],"table_oids":[${meta.table_oids.join(', ')}],"column_attr_nums":[${meta.column_attr_nums.join(', ')}]${extraStr}}\0`;
     }
 
-    async executeSelectNoFrom(boundNode, session = null, readTs = Infinity, params = null) {
+    async executeSelectNoFrom(boundNode, session = null, readTs = Infinity, params = null, options = null) {
         const selectExpressions = boundNode.selectList;
         const subqueryCache = { full: new Map(), exists: new Map() };
         const values = [];
@@ -1078,8 +1184,8 @@ export class PlanExecutor {
             // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
             const val = await evaluateExpressionAsync(
                 this.tables, expr, {}, [], [], null,
-                (boundSelect, outerRow, outerColumns, options) =>
-                    this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, options, subqueryCache),
+                (boundSelect, outerRow, outerColumns, opt) =>
+                    this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache),
                 false,
                 session,
                 params
@@ -1087,26 +1193,26 @@ export class PlanExecutor {
             values.push(val);
         }
 
-        const columnNames = selectExpressions.map(exp => resolveSelectColumnName(exp, false));
-        const colNamesStr = columnNames.map(name => JSON.stringify(String(name))).join(', ');
+        const meta = this.buildSelectColumnMetadata(selectExpressions, [], null, false, false);
+        const outputRow = values.map(value => (value === null || value === undefined) ? null : toOutputValue(value));
 
-        const result = values.map(value =>
-            (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
-        ).join(', ');
+        if (options?.returnObject) {
+            return {
+                status: 'ok',
+                rows: [outputRow],
+                column_names: meta.column_names,
+                column_types: meta.column_types
+            };
+        }
 
-        const columnTypes = selectExpressions.map(se => {
-            try {
-                return getExpressionDataType(se.boundExpression || se.expression, [], null, selectExpressions, this.tables);
-            } catch {
-                return 'unknown';
-            }
-        });
-        const colTypesStr = columnTypes.map(t => `"${t}"`).join(', ');
+        const colNamesStr = meta.column_names.map(name => JSON.stringify(String(name))).join(', ');
+        const result = outputRow.map(value => value === null ? 'null' : JSON.stringify(value)).join(', ');
+        const colTypesStr = meta.column_types.map(t => `"${t}"`).join(', ');
 
         return `{"status":"ok","rows":[[${result}]],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
     }
 
-    async executeUpdate(boundNode, session, readTs = Infinity, params = null) {
+    async executeUpdate(boundNode, session, readTs = Infinity, params = null, options = null) {
         const fromClause = boundNode.from;
         const schemaName = boundNode.schema ?? 'public';
 
@@ -1162,13 +1268,16 @@ export class PlanExecutor {
 
         const rowCount = resultRows.length;
         if (boundNode.returning) {
-            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `UPDATE ${rowCount}`, rowCount, params);
+            return this.formatResult(
+                resultRows, boundNode.returning, columns, ctx.fromClause, session,
+                `UPDATE ${rowCount}`, rowCount, params, Boolean(options?.returnObject)
+            );
         }
 
         return `{"status":"ok","command":"UPDATE ${rowCount}","rowCount":${rowCount}}\0`;
     }
 
-    async executeDelete(boundNode, session, readTs = Infinity, params = null) {
+    async executeDelete(boundNode, session, readTs = Infinity, params = null, options = null) {
         const usingClause = boundNode.using;
         const schemaName = boundNode.schema ?? 'public';
 
@@ -1224,7 +1333,10 @@ export class PlanExecutor {
 
         const rowCount = resultRows.length;
         if (boundNode.returning) {
-            return this.formatResult(resultRows, boundNode.returning, columns, ctx.fromClause, session, `DELETE ${rowCount}`, rowCount, params);
+            return this.formatResult(
+                resultRows, boundNode.returning, columns, ctx.fromClause, session,
+                `DELETE ${rowCount}`, rowCount, params, Boolean(options?.returnObject)
+            );
         }
 
         return `{"status":"ok","command":"DELETE ${rowCount}","rowCount":${rowCount}}\0`;

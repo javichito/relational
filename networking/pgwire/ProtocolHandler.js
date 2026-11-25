@@ -13,6 +13,66 @@ import { getDatabaseManager, cleanupSession, markTransactionAborted } from '../.
 export { isPgWireDebugEnabled };
 
 /**
+ * Writes a buffer to a Net/TLS socket while respecting Node.js stream backpressure.
+ * When `socket.write()` returns `false`, waits until `'drain'` before resolving so large
+ * SELECT streams do not buffer unbounded memory on slow clients. Rejects on socket close/error
+ * or `AbortSignal` cancellation and detaches all listeners deterministically.
+ *
+ * @param {import('net').Socket} socket - Active client socket
+ * @param {Buffer} buf - Wire frame buffer to write
+ * @param {AbortSignal|null} [signal=null] - Optional query cancellation signal
+ * @returns {Promise<void>}
+ */
+export function writeWithBackpressure(socket, buf, signal = null) {
+    if (!socket || socket.destroyed) {
+        return Promise.reject(new Error('Client socket closed during result delivery'));
+    }
+    if (signal?.aborted) {
+        return Promise.reject(signal.reason || new Error('canceling statement due to user request'));
+    }
+
+    const ok = socket.write(buf);
+    if (ok) {
+        return Promise.resolve();
+    }
+
+    return new Promise((resolve, reject) => {
+        const cleanup = () => {
+            socket.off('drain', onDrain);
+            socket.off('close', onClose);
+            socket.off('error', onError);
+            if (signal) {
+                signal.removeEventListener('abort', onAbort);
+            }
+        };
+
+        const onDrain = () => {
+            cleanup();
+            resolve();
+        };
+        const onClose = () => {
+            cleanup();
+            reject(new Error('Client socket closed during result delivery'));
+        };
+        const onError = (err) => {
+            cleanup();
+            reject(err);
+        };
+        const onAbort = () => {
+            cleanup();
+            reject(signal.reason || new Error('canceling statement due to user request'));
+        };
+
+        socket.on('drain', onDrain);
+        socket.on('close', onClose);
+        socket.on('error', onError);
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+}
+
+/**
  * Splits a Simple Query (`'Q'`) SQL string on top-level semicolons while ignoring
  * semicolons inside single-quoted strings, double-quoted identifiers, single-line
  * `--` comments, and nested `/* ... *\/` block comments.
@@ -914,26 +974,38 @@ export class ProtocolHandler {
                     break;
                 }
                 try {
-                    this.onQueryHandler(query, (error, result) => {
+                    const execOptions = this.onQueryHandler.length >= 3
+                        ? { streamCallbacks: this._createSimpleQueryStreamCallbacks() }
+                        : undefined;
+                    const cb = (error, result) => {
                         this.pendingExecute = false;
-                        if (error) {
-                            const errCode = error.code || classifySqlState(error);
-                            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
-                            this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                        } else {
-                            this.sendResult(result);
+                        if (this.socket && !this.socket.destroyed) {
+                            if (error) {
+                                const errCode = error.code || classifySqlState(error);
+                                this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
+                                this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                            } else {
+                                this.sendResult(result);
+                            }
+                            this._armIdleInTxTimer();
                         }
-                        this._armIdleInTxTimer();
                         this._resolveIdleWaiters();
                         this.handleData(Buffer.alloc(0));
-                    });
+                    };
+                    if (execOptions) {
+                        this.onQueryHandler(query, cb, execOptions);
+                    } else {
+                        this.onQueryHandler(query, cb);
+                    }
                 } catch (e) {
                     this.pendingExecute = false;
                     console.error('Unhandled query error:', e);
                     this.markTransactionFailed();
-                    this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
-                    this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                    this._armIdleInTxTimer();
+                    if (this.socket && !this.socket.destroyed) {
+                        this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
+                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                        this._armIdleInTxTimer();
+                    }
                     this._resolveIdleWaiters();
                 }
                 break;
@@ -1352,17 +1424,20 @@ export class ProtocolHandler {
 
             const execOptions = {
                 params: portal.params,
-                paramOids: portal.clientParamOids
+                paramOids: portal.clientParamOids,
+                ...(maxRows === 0 ? { streamCallbacks: this._createExtendedQueryStreamCallbacks(portal) } : {})
             };
 
             const onComplete = (error, result) => {
                 this.pendingExecute = false;
-                if (error) {
-                    const errCode = error.code || classifySqlState(error);
-                    this.discardUntilSync = true;
-                    this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
-                } else {
-                    this.sendExecuteResult(result, portal, maxRows);
+                if (this.socket && !this.socket.destroyed) {
+                    if (error) {
+                        const errCode = error.code || classifySqlState(error);
+                        this.discardUntilSync = true;
+                        this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
+                    } else {
+                        this.sendExecuteResult(result, portal, maxRows);
+                    }
                 }
                 this._resolveIdleWaiters();
                 // Resume processing buffered messages (e.g. the pending Sync)
@@ -1513,6 +1588,14 @@ export class ProtocolHandler {
     }
 
     sendExecuteResult(result, portal = null, maxRows = 0) {
+        if (result?.streamed) {
+            if (portal) portal.completed = true;
+            this._writeResultNotice(result);
+            if (this.socket && !this.socket.destroyed) {
+                this.socket.write(MessageBuilder.commandComplete(result.command || 'SELECT 0'));
+            }
+            return;
+        }
         if (Array.isArray(result) && result.length === 0) {
             if (portal) portal.completed = true;
             this.socket.write(MessageBuilder.emptyQueryResponse());
@@ -1579,27 +1662,39 @@ export class ProtocolHandler {
 
             const stmt = statements[index++];
             try {
-                this.onQueryHandler(stmt, (error, result) => {
+                const execOptions = this.onQueryHandler.length >= 3
+                    ? { streamCallbacks: this._createSimpleQueryStreamCallbacks() }
+                    : undefined;
+                const cb = (error, result) => {
                     if (error) {
                         this.pendingExecute = false;
-                        const errCode = error.code || classifySqlState(error);
-                        this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
-                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                        this._armIdleInTxTimer();
+                        if (this.socket && !this.socket.destroyed) {
+                            const errCode = error.code || classifySqlState(error);
+                            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
+                            this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                            this._armIdleInTxTimer();
+                        }
                         this._resolveIdleWaiters();
                         this.handleData(Buffer.alloc(0));
                         return;
                     }
                     this.sendSingleStatementResult(result);
                     runNext();
-                });
+                };
+                if (execOptions) {
+                    this.onQueryHandler(stmt, cb, execOptions);
+                } else {
+                    this.onQueryHandler(stmt, cb);
+                }
             } catch (e) {
                 this.pendingExecute = false;
                 console.error('Unhandled query error:', e);
                 this.markTransactionFailed();
-                this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
-                this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                this._armIdleInTxTimer();
+                if (this.socket && !this.socket.destroyed) {
+                    this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
+                    this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    this._armIdleInTxTimer();
+                }
                 this._resolveIdleWaiters();
                 this.handleData(Buffer.alloc(0));
             }
@@ -1609,11 +1704,66 @@ export class ProtocolHandler {
     }
 
     /**
+     * Builds streaming callbacks for Simple Query execution, writing RowDescription once
+     * before the first row and each DataRow with TCP backpressure.
+     * @returns {{ onMeta: (meta: Object) => Promise<void>, onRow: (values: Array<*>) => Promise<void> }}
+     * @private
+     */
+    _createSimpleQueryStreamCallbacks() {
+        return {
+            onMeta: (meta) => {
+                const fields = this.buildFields(meta);
+                const signal = this.session?.activeQueryController?.signal ?? null;
+                return writeWithBackpressure(this.socket, MessageBuilder.rowDescription(fields), signal);
+            },
+            onRow: (values) => {
+                const signal = this.session?.activeQueryController?.signal ?? null;
+                return writeWithBackpressure(this.socket, MessageBuilder.dataRow(values), signal);
+            }
+        };
+    }
+
+    /**
+     * Builds streaming callbacks for Extended Query Execute (`maxRows === 0`).
+     * Captures portal format codes from `onMeta` without emitting RowDescription and
+     * streams DataRows under socket backpressure.
+     * @param {Object} portal - Bound portal descriptor
+     * @returns {{ onMeta: (meta: Object) => void, onRow: (values: Array<*>) => Promise<void> }}
+     * @private
+     */
+    _createExtendedQueryStreamCallbacks(portal) {
+        let fields = null;
+        return {
+            onMeta: (meta) => {
+                const baseFields = (portal?.resultFields && portal.resultFields.length === meta.column_names.length)
+                    ? portal.resultFields
+                    : this.buildFields(meta);
+                const formatCodes = portal?.resultFormatCodes || [];
+                fields = baseFields.map((field, i) => ({
+                    ...field,
+                    formatCode: resolveFormatCode(formatCodes, i)
+                }));
+            },
+            onRow: (values) => {
+                const signal = this.session?.activeQueryController?.signal ?? null;
+                return writeWithBackpressure(this.socket, MessageBuilder.dataRow(values, fields), signal);
+            }
+        };
+    }
+
+    /**
      * Sends RowDescription/DataRow/CommandComplete for a single Simple Query result
      * without emitting ReadyForQuery.
      * @param {*} result
      */
     sendSingleStatementResult(result) {
+        if (result?.streamed) {
+            this._writeResultNotice(result);
+            if (this.socket && !this.socket.destroyed) {
+                this.socket.write(MessageBuilder.commandComplete(result.command || 'SELECT 0'));
+            }
+            return;
+        }
         let tag = 'SELECT 0';
         if (result && Array.isArray(result.rows) && result.column_names) {
             const fields = this.buildFields(result);
