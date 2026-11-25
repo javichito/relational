@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'path';
 import { Wal } from './Wal.js';
+import { decodeVersionedKey } from './mvccUtils.js';
 import Mutex from '../../utils/Mutex.js';
 
 export const UNIFIED_WAL_FILENAME = 'unified.log';
@@ -23,6 +24,7 @@ export class UnifiedWal {
      * @param {number} [options.maxWalSizeBytes=0] - WAL byte threshold triggering automatic background checkpoints (`0` disables)
      * @param {number} [options.checkpointIntervalMs=0] - Periodic background checkpoint interval in ms (`0` disables)
      * @param {(() => Promise<void>)|null} [options.onAfterCheckpoint=null] - Optional callback invoked after a successful checkpoint truncation
+     * @param {import('./WalArchive.js').WalArchive|null} [options.walArchive=null] - Optional WAL archiver run before WAL truncation
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -36,6 +38,10 @@ export class UnifiedWal {
         this._writeMutex = new Mutex();
         this._checkpointMutex = new Mutex();
         this._writeSeq = 0;
+        /** @type {Map<number, number>} Maps committed MVCC txId -> wall-clock commit ms since last checkpoint */
+        this._txCommitTimes = new Map();
+        /** @type {import('./WalArchive.js').WalArchive|null} */
+        this.walArchive = options.walArchive || null;
         /** @type {((entry: { type: string, key: string, value?: any }) => void)|null} */
         this.onReplayEntry = typeof options.onReplayEntry === 'function' ? options.onReplayEntry : null;
         this.maxWalSizeBytes = options.maxWalSizeBytes ?? 0;
@@ -214,6 +220,50 @@ export class UnifiedWal {
     }
 
     /**
+     * Return the highest archived WAL sequence number recorded by this database, or `0` if none.
+     * @returns {number}
+     */
+    getLastArchivedSeq() {
+        return this.walArchive?.lastArchivedSeq ?? 0;
+    }
+
+    /**
+     * Archive the current `unified.log` segment before truncation when a `WalArchive` is attached.
+     * @returns {Promise<Object|null>}
+     * @private
+     */
+    async _archiveCurrentWalUnlocked() {
+        if (!this.walArchive) {
+            return null;
+        }
+        await this.wal.flushPending();
+
+        const txCommitTimes = [...this._txCommitTimes.entries()].sort((a, b) => a[0] - b[0]);
+        let minTxId = null;
+        let maxTxId = null;
+        let minCommitTimeMs = null;
+        let maxCommitTimeMs = null;
+        if (txCommitTimes.length > 0) {
+            minTxId = txCommitTimes[0][0];
+            maxTxId = txCommitTimes[txCommitTimes.length - 1][0];
+            minCommitTimeMs = Infinity;
+            maxCommitTimeMs = -Infinity;
+            for (const [, commitMs] of txCommitTimes) {
+                if (commitMs < minCommitTimeMs) minCommitTimeMs = commitMs;
+                if (commitMs > maxCommitTimeMs) maxCommitTimeMs = commitMs;
+            }
+        }
+
+        return this.walArchive.archiveWalFile(this.wal.path, {
+            minTxId,
+            maxTxId,
+            minCommitTimeMs,
+            maxCommitTimeMs,
+            txCommitTimes
+        });
+    }
+
+    /**
      * Flush all registered LSM trees to SSTables and truncate `unified.log` ONLY if
      * every registered LSM flush succeeds and no concurrent writes remain unflushed.
      */
@@ -257,7 +307,9 @@ export class UnifiedWal {
                     await this._flushAllTargets(currentTargets);
                 }
 
+                await this._archiveCurrentWalUnlocked();
                 await this.wal.truncate();
+                this._txCommitTimes.clear();
                 this.checkpointCount += 1;
                 this.lastCheckpointAt = Date.now();
                 checkpointCompleted = true;
@@ -330,7 +382,9 @@ export class UnifiedWal {
                 const targets = [...this.lsmRegistry.entries()];
                 try {
                     await this._flushAllTargets(targets);
+                    await this._archiveCurrentWalUnlocked();
                     await this.wal.truncate();
+                    this._txCommitTimes.clear();
                 } catch (err) {
                     // Keep unified.log intact so the next startup recovers unflushed data
                     flushFailure = err;
@@ -433,8 +487,15 @@ export class UnifiedWal {
 
             durabilityPromise = this.wal.appendMultiLSMBatch(lsmBatches);
             this._writeSeq += 1;
+            const batchTimeMs = Date.now();
 
             for (const [lsmName, entries] of lsmBatches) {
+                for (const entry of entries) {
+                    const { txId, isVersioned } = decodeVersionedKey(entry.key);
+                    if (isVersioned && !this._txCommitTimes.has(txId)) {
+                        this._txCommitTimes.set(txId, batchTimeMs);
+                    }
+                }
                 const lsm = this.lsmRegistry.get(lsmName);
                 if (typeof lsm.applyExternalBatchSync === 'function') {
                     lsm.applyExternalBatchSync(entries);
@@ -504,6 +565,10 @@ export class UnifiedWal {
         const missingLsms = new Set();
 
         const applyEntryToLsm = async (lsm, entry) => {
+            const { txId, isVersioned } = decodeVersionedKey(entry.key);
+            if (isVersioned && !this._txCommitTimes.has(txId)) {
+                this._txCommitTimes.set(txId, Date.now());
+            }
             if (this.onReplayEntry) {
                 this.onReplayEntry(entry);
             }

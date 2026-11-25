@@ -4260,6 +4260,8 @@ export default class Parser {
             ast = this.parseGrantStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'REVOKE') {
             ast = this.parseRevokeStatement();
+        } else if (this._isContextualWord('BACKUP')) {
+            ast = this.parseBackupStatement();
         } else if (this._isContextualWord('RESET')) {
             ast = this.parseResetStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
@@ -4273,5 +4275,35 @@ export default class Parser {
         }
 
         return ast;
+    }
+
+    /**
+     * Parses `BACKUP [DATABASE] TO '<target_path>' [;]`.
+     * Uses contextual matching so `backup` remains unreserved for table/column identifiers.
+     * @returns {{ type: 'BACKUP_STATEMENT', scope: 'cluster'|'database', targetPath: string }}
+     */
+    parseBackupStatement() {
+        this._eatContextualWord('BACKUP');
+        let scope = 'cluster';
+        if (this._isContextualWord('DATABASE')) {
+            this.eat(this.currentToken.type);
+            scope = 'database';
+        }
+        this._eatContextualWord('TO', "Parser error: Expected 'TO' in BACKUP statement");
+        if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+            throw new Error(
+                `Parser error: Expected backup destination path string literal, got ${this.currentToken.type}`
+            );
+        }
+        const targetPath = this.currentToken.value;
+        this.eat(TOKEN_TYPES.STRING);
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'BACKUP_STATEMENT',
+            scope,
+            targetPath
+        };
     }
 }

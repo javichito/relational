@@ -14,7 +14,14 @@ import { SsiManager } from './SsiManager.js';
 import { migrateTablePrimaryKey } from './AlterTableManager.js';
 import ValidationError from './errors/ValidationError.js';
 import { DataDirLock } from '../utils/DataDirLock.js';
-import { parseWalCheckpointBytes, parseWalCheckpointIntervalMs, parseWalGroupCommitConfig } from '../utils/config.js';
+import {
+    parseWalCheckpointBytes,
+    parseWalCheckpointIntervalMs,
+    parseWalGroupCommitConfig,
+    parseWalArchiveConfig
+} from '../utils/config.js';
+import { WalArchive } from '../storage/lsm/WalArchive.js';
+import { createBackup } from '../storage/lsm/BackupManager.js';
 import { hashPasswordScramSha256 } from '../networking/pgwire/Authenticator.js';
 import { getSessionRegistry } from './SessionRegistry.js';
 import {
@@ -70,6 +77,12 @@ export class DatabaseManager {
             options.walCheckpointIntervalMs ?? process.env.WAL_CHECKPOINT_INTERVAL_MS
         );
         this.walGroupCommit = options.walGroupCommit ?? parseWalGroupCommitConfig(process.env);
+        const archiveCfg = parseWalArchiveConfig(process.env);
+        this.walArchiveDir = options.walArchiveDir !== undefined ? options.walArchiveDir : archiveCfg.archiveDir;
+        this.walArchiveCommand = options.walArchiveCommand !== undefined ? options.walArchiveCommand : archiveCfg.archiveCommand;
+        if (this.walArchiveCommand && !this.walArchiveDir) {
+            throw new Error('walArchiveCommand requires walArchiveDir to be configured');
+        }
         this.databases = new Map();
         this.persistedDatabases = new Set([DEFAULT_DATABASE]);
         this.databaseMeta = new Map();
@@ -392,10 +405,19 @@ export class DatabaseManager {
 
             const tables = catalog.getTablesView();
 
+            let walArchive = null;
+            if (this.walArchiveDir) {
+                walArchive = new WalArchive(this.walArchiveDir, name, {
+                    archiveCommand: this.walArchiveCommand
+                });
+                await walArchive.open();
+            }
+
             unifiedWal = new UnifiedWal(dbDir, {
                 maxWalSizeBytes: this.walCheckpointBytes,
                 checkpointIntervalMs: this.walCheckpointIntervalMs,
                 walGroupCommit: this.walGroupCommit,
+                walArchive,
                 onAfterCheckpoint: async () => {
                     await catalog.flushStats();
                 },
@@ -554,6 +576,7 @@ export class DatabaseManager {
                 catalog,
                 tables,
                 unifiedWal,
+                walArchive,
                 indexManager,
                 commitMutex,
                 txManager,
@@ -1092,6 +1115,16 @@ export class DatabaseManager {
      */
     listDatabases() {
         return [...this.databases.keys()].sort();
+    }
+
+    /**
+     * Create a hot online backup of the cluster or a single database into `targetDir`.
+     * @param {string} targetDir - Destination directory for the backup
+     * @param {Object} [options={}] - Backup options (`scope`, `database`, `overwrite`)
+     * @returns {Promise<Object>} Backup metadata summary
+     */
+    async backup(targetDir, options = {}) {
+        return createBackup(this, targetDir, options);
     }
 
     /**

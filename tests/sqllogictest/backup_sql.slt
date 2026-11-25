@@ -1,0 +1,49 @@
+# SQL validation & RBAC tests for BACKUP [DATABASE] TO '<path>'
+
+# Verify 'backup' remains unreserved for table and column names
+statement ok
+CREATE TABLE backup (id INT PRIMARY KEY, backup TEXT)
+
+statement ok
+INSERT INTO backup VALUES (1, 'snapshot-label')
+
+query IT
+SELECT id, backup FROM backup
+----
+1 snapshot-label
+
+statement ok
+DROP TABLE backup
+
+# Reject empty backup target path
+statement error
+BACKUP TO ''
+
+# Reject BACKUP inside an explicit transaction block (SQLSTATE 25001)
+statement ok
+BEGIN
+
+statement error
+BACKUP TO '/tmp/unused_tx_backup'
+
+statement ok
+ROLLBACK
+
+# Enforce superuser-only privilege on BACKUP and BACKUP DATABASE
+statement ok
+CREATE ROLE backup_regular WITH LOGIN
+
+statement ok
+SET ROLE backup_regular
+
+statement error
+BACKUP TO '/tmp/unauthorized_backup'
+
+statement error
+BACKUP DATABASE TO '/tmp/unauthorized_db_backup'
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP ROLE backup_regular

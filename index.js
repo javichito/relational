@@ -13,7 +13,8 @@ import {
     parseAuthRateLimitConfig,
     parseShutdownGraceMs,
     parseLogConfig,
-    parseAdminServerConfig
+    parseAdminServerConfig,
+    parseWalArchiveConfig
 } from './utils/config.js';
 import { configureLogger, getLogger } from './utils/Logger.js';
 
@@ -28,7 +29,8 @@ export {
     parseAuthRateLimitConfig,
     parseShutdownGraceMs,
     parseLogConfig,
-    parseAdminServerConfig
+    parseAdminServerConfig,
+    parseWalArchiveConfig
 };
 
 /**

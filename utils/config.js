@@ -349,3 +349,27 @@ export function parseAdminServerConfig(env = process.env) {
     const port = parseNonNegativeIntSetting(rawPort, 0, envName, 65535);
     return { enabled: true, port, host };
 }
+
+/**
+ * Parses WAL archiving configuration (`WAL_ARCHIVE_DIR`, `WAL_ARCHIVE_COMMAND`).
+ * When `WAL_ARCHIVE_COMMAND` is provided, `WAL_ARCHIVE_DIR` must also be configured.
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ archiveDir: string|null, archiveCommand: string|null }}
+ */
+export function parseWalArchiveConfig(env = process.env) {
+    const rawDir = env.WAL_ARCHIVE_DIR !== undefined && env.WAL_ARCHIVE_DIR !== null
+        ? String(env.WAL_ARCHIVE_DIR).trim()
+        : '';
+    const rawCommand = env.WAL_ARCHIVE_COMMAND !== undefined && env.WAL_ARCHIVE_COMMAND !== null
+        ? String(env.WAL_ARCHIVE_COMMAND).trim()
+        : '';
+
+    const archiveDir = rawDir || null;
+    const archiveCommand = rawCommand || null;
+
+    if (archiveCommand && !archiveDir) {
+        throw new Error('WAL_ARCHIVE_COMMAND requires WAL_ARCHIVE_DIR to be configured');
+    }
+
+    return { archiveDir, archiveCommand };
+}
