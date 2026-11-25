@@ -12,6 +12,7 @@ import {
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
 } from "./ValueUtils.js";
 import * as TypeSystem from "../query-processor/binder/TypeSystem.js";
+import { buildAggregateExprKey } from "./AggregateUtils.js";
 import { resolveParameterValue } from "./ParameterUtils.js";
 import {
     evaluateScalarFunction,
@@ -716,6 +717,13 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
             if (!row.isGroup) {
                 throw new ValidationError(`Aggregate function ${functionName} must be used with GROUP BY or in an aggregate query.`);
+            }
+
+            if (row._aggResults instanceof Map) {
+                const aggKey = buildAggregateExprKey(expression);
+                if (row._aggResults.has(aggKey)) {
+                    return row._aggResults.get(aggKey);
+                }
             }
 
             const rows = row.rows;
