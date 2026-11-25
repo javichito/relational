@@ -75,6 +75,7 @@ export class PhysicalLockRows extends PhysicalNode {
         const isolationLevel = tx ? (tx.isolationLevel || 'read committed') : 'read committed';
         const isSnapshotIsolation = isolationLevel === 'repeatable read' || isolationLevel === 'serializable';
         const timeoutMs = parseLockTimeoutMs(ctx.gucs?.getOrNull('lock_timeout'));
+        const signal = ctx.session?.activeQueryController?.signal ?? null;
         const readTs = ctx.readTs ?? Infinity;
         const writeOverlay = tx?.writeOverlay || null;
 
@@ -91,7 +92,8 @@ export class PhysicalLockRows extends PhysicalNode {
 
                     const lockRes = await ctx.lockManager.acquire(lockTxId, key, lockType, {
                         option: this.option,
-                        timeoutMs
+                        timeoutMs,
+                        signal
                     });
                     if (lockRes.skipped) {
                         continue;
@@ -168,7 +170,8 @@ export class PhysicalLockRows extends PhysicalNode {
                         // eslint-disable-next-line no-await-in-loop
                         const lockRes = await ctx.lockManager.acquire(lockTxId, target.key, lockType, {
                             option: this.option,
-                            timeoutMs
+                            timeoutMs,
+                            signal
                         });
                         if (lockRes.skipped) {
                             skipped = true;

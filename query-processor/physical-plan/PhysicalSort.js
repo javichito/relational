@@ -1,5 +1,6 @@
 import { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { compareValues } from '../../execution-engine/ValueUtils.js';
+import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import { PhysicalFilter } from './PhysicalFilter.js';
@@ -11,9 +12,15 @@ export class PhysicalSort extends PhysicalNode {
     }
 
     async *execute(ctx) {
+        let iterCount = 0;
+        checkCancellation(ctx.session);
+
         // Buffer all rows from child
         const rows = [];
         for await (const row of this.children[0].execute(ctx)) {
+            if ((++iterCount & 0xff) === 0) {
+                checkCancellation(ctx.session);
+            }
             rows.push(row);
         }
 
@@ -37,6 +44,9 @@ export class PhysicalSort extends PhysicalNode {
         // Pre-evaluate sort keys asynchronously for all rows to support subqueries and O(N) evaluation
         const evaluatedRows = [];
         for (const row of rows) {
+            if ((++iterCount & 0xff) === 0) {
+                checkCancellation(ctx.session);
+            }
             const sourceRow = row._sourceRow || row;
             const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, sourceRow, ctx);
             const sortKeys = [];
@@ -52,6 +62,9 @@ export class PhysicalSort extends PhysicalNode {
         }
 
         evaluatedRows.sort((a, b) => {
+            if ((++iterCount & 0xff) === 0) {
+                checkCancellation(ctx.session);
+            }
             const keysA = a.sortKeys;
             const keysB = b.sortKeys;
             for (let i = 0; i < resolvedSortExpressions.length; i++) {

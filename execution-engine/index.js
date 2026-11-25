@@ -23,6 +23,7 @@ import { fileURLToPath } from 'url';
 import { Binder } from '../query-processor/binder/Binder.js';
 import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 import { parseLockTimeoutMs } from './LockManager.js';
+import { createStatementTimeoutError, createUserCancelError } from './QueryCancellation.js';
 import { createEmptyWriteSummary } from './SsiManager.js';
 import { ForeignKeyManager, validateAndResolveForeignKeys } from './ForeignKeyManager.js';
 import { migrateTablePrimaryKey, validateExistingForeignKeyRows } from './AlterTableManager.js';
@@ -350,6 +351,9 @@ function rollbackTransactionState(session, gucs) {
  */
 export function cleanupSession(session) {
     if (!session) return;
+    if (session.activeQueryController && !session.activeQueryController.signal.aborted) {
+        session.activeQueryController.abort(createUserCancelError());
+    }
     const gucs = session.gucs instanceof GucRegistry ? session.gucs : null;
     rollbackTransactionState(session, gucs);
 }
@@ -721,6 +725,23 @@ export default async (ast, session = null, params = null, paramTypes = []) => {
         throw abortedErr;
     }
 
+    let controller = null;
+    let statementTimer = null;
+    if (session) {
+        const statementTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('statement_timeout'));
+        controller = new AbortController();
+        session.activeQueryController = controller;
+        session.activeQueryDeadline = statementTimeoutMs > 0 ? Date.now() + statementTimeoutMs : 0;
+        if (statementTimeoutMs > 0) {
+            statementTimer = setTimeout(() => {
+                if (!controller.signal.aborted) {
+                    controller.abort(createStatementTimeoutError());
+                }
+            }, statementTimeoutMs);
+            statementTimer.unref?.();
+        }
+    }
+
     try {
         return await executeStatement(ast, session, gucs, searchPath, params, paramTypes);
     } catch (err) {
@@ -733,6 +754,14 @@ export default async (ast, session = null, params = null, paramTypes = []) => {
             }
         }
         throw err;
+    } finally {
+        if (statementTimer) {
+            clearTimeout(statementTimer);
+        }
+        if (session && session.activeQueryController === controller) {
+            session.activeQueryController = null;
+            session.activeQueryDeadline = 0;
+        }
     }
 };
 
@@ -1735,9 +1764,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
 
                 const sortedLockKeys = [...lockKeys].sort();
+                const signal = session?.activeQueryController?.signal ?? null;
                 for (const lockKey of sortedLockKeys) {
                     // eslint-disable-next-line no-await-in-loop
-                    await lockManager.acquire(tx.txId, lockKey, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs });
+                    await lockManager.acquire(tx.txId, lockKey, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
                 }
 
                 for (const { row, encodedPk, storageKey } of prepared) {
@@ -1857,9 +1887,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             try {
                 if (ephemeralTxId !== null) {
                     const sortedKeys = preparedRows.map(p => p.key).sort();
+                    const signal = session?.activeQueryController?.signal ?? null;
                     for (const key of sortedKeys) {
                         // eslint-disable-next-line no-await-in-loop
-                        await lockManager.acquire(ephemeralTxId, key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs });
+                        await lockManager.acquire(ephemeralTxId, key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
                     }
                 }
 

@@ -90,6 +90,10 @@ export class LockManager {
 
         const option = options.option ?? null;
         const timeoutMs = options.timeoutMs ?? 0;
+        const signal = options.signal ?? null;
+        if (signal?.aborted) {
+            throw signal.reason || new ValidationError('canceling statement due to user request', '57014');
+        }
 
         let entry = this.locks.get(key);
         if (!entry) {
@@ -127,7 +131,7 @@ export class LockManager {
                 throw new ValidationError('deadlock detected', '40P01');
             }
 
-            return this._enqueueWaiter(entry, key, txId, mode, true, insertIdx, timeoutMs);
+            return this._enqueueWaiter(entry, key, txId, mode, true, insertIdx, timeoutMs, signal);
         }
 
         // Non-holder request: must be compatible with every current holder and must not
@@ -150,7 +154,7 @@ export class LockManager {
             throw new ValidationError('deadlock detected', '40P01');
         }
 
-        return this._enqueueWaiter(entry, key, txId, mode, false, insertIdx, timeoutMs);
+        return this._enqueueWaiter(entry, key, txId, mode, false, insertIdx, timeoutMs, signal);
     }
 
     /**
@@ -216,6 +220,10 @@ export class LockManager {
                     if (waiter.timer) {
                         clearTimeout(waiter.timer);
                         waiter.timer = null;
+                    }
+                    if (waiter.signal && waiter.onAbort) {
+                        waiter.signal.removeEventListener('abort', waiter.onAbort);
+                        waiter.onAbort = null;
                     }
                     const entry = this.locks.get(key);
                     if (entry) {
@@ -494,7 +502,7 @@ export class LockManager {
      * @returns {Promise<{ acquired: boolean, skipped: boolean }>}
      * @private
      */
-    _enqueueWaiter(entry, key, txId, mode, isUpgrade, insertIdx, timeoutMs) {
+    _enqueueWaiter(entry, key, txId, mode, isUpgrade, insertIdx, timeoutMs, signal = null) {
         return new Promise((resolve, reject) => {
             const waiter = {
                 txId,
@@ -503,6 +511,8 @@ export class LockManager {
                 resolve,
                 reject,
                 timer: null,
+                signal,
+                onAbort: null,
                 settled: false,
                 blockers: new Set()
             };
@@ -518,6 +528,13 @@ export class LockManager {
             txSet.add(waiterRef);
             this._recomputeBlockers(entry);
 
+            const detachSignal = () => {
+                if (waiter.signal && waiter.onAbort) {
+                    waiter.signal.removeEventListener('abort', waiter.onAbort);
+                    waiter.onAbort = null;
+                }
+            };
+
             if (timeoutMs > 0) {
                 waiter.timer = setTimeout(() => {
                     if (waiter.settled) {
@@ -525,6 +542,7 @@ export class LockManager {
                     }
                     waiter.settled = true;
                     waiter.timer = null;
+                    detachSignal();
 
                     const idx = entry.waitQueue.indexOf(waiter);
                     if (idx !== -1) {
@@ -536,6 +554,30 @@ export class LockManager {
                     reject(new ValidationError('canceling statement due to lock timeout', '55P03'));
                 }, timeoutMs);
                 waiter.timer.unref?.();
+            }
+
+            if (signal) {
+                waiter.onAbort = () => {
+                    if (waiter.settled) {
+                        return;
+                    }
+                    waiter.settled = true;
+                    if (waiter.timer) {
+                        clearTimeout(waiter.timer);
+                        waiter.timer = null;
+                    }
+                    waiter.onAbort = null;
+
+                    const idx = entry.waitQueue.indexOf(waiter);
+                    if (idx !== -1) {
+                        entry.waitQueue.splice(idx, 1);
+                    }
+                    this._removeTxWaiterRef(txId, waiterRef);
+                    this._promoteWaiters(key);
+
+                    reject(signal.reason || new ValidationError('canceling statement due to user request', '57014'));
+                };
+                signal.addEventListener('abort', waiter.onAbort, { once: true });
             }
         });
     }
@@ -603,6 +645,10 @@ export class LockManager {
                         clearTimeout(front.timer);
                         front.timer = null;
                     }
+                    if (front.signal && front.onAbort) {
+                        front.signal.removeEventListener('abort', front.onAbort);
+                        front.onAbort = null;
+                    }
                     entry.holders.set(front.txId, 'EXCLUSIVE');
                     front.settled = true;
                     front.resolve({ acquired: true, skipped: false });
@@ -631,6 +677,10 @@ export class LockManager {
             if (front.timer) {
                 clearTimeout(front.timer);
                 front.timer = null;
+            }
+            if (front.signal && front.onAbort) {
+                front.signal.removeEventListener('abort', front.onAbort);
+                front.onAbort = null;
             }
             this._grantLock(entry, front.txId, key, front.mode);
             front.settled = true;

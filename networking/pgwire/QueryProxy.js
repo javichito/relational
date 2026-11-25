@@ -11,6 +11,7 @@ import { IntrospectionHandler } from './IntrospectionHandler.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 
 const SQLSTATE_PATTERNS = [
+    { pattern: /canceling statement due to (?:statement timeout|user request)/i, code: '57014' },
     { pattern: /deadlock detected/i, code: '40P01' },
     { pattern: /could not obtain lock|canceling statement due to lock timeout/i, code: '55P03' },
     { pattern: /Serialization Error:|could not serialize access/i, code: '40001' },

@@ -1,4 +1,5 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
+import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalNestedLoopJoin extends PhysicalNode {
@@ -14,10 +15,15 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
 
     async *execute(ctx) {
         const [leftChild, rightChild] = this.children;
+        let iterCount = 0;
+        checkCancellation(ctx.session);
 
         // Materialize right side for nested-loop
         const rightRows = [];
         for await (const r of rightChild.execute(ctx)) {
+            if ((++iterCount & 0xff) === 0) {
+                checkCancellation(ctx.session);
+            }
             rightRows.push(r);
         }
 
@@ -41,6 +47,9 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
             let matchFound = false;
 
             for (let i = 0; i < rightRows.length; i++) {
+                if ((++iterCount & 0xff) === 0) {
+                    checkCancellation(ctx.session);
+                }
                 const rightRow = rightRows[i];
                 const combinedRow = {
                     ...(Array.isArray(leftRow) ? { [leftKey]: leftRow } : leftRow),
@@ -97,6 +106,9 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
         // RIGHT / FULL: unmatched right rows
         if (this.joinType === 'RIGHT' || this.joinType === 'FULL') {
             for (let i = 0; i < rightRows.length; i++) {
+                if ((++iterCount & 0xff) === 0) {
+                    checkCancellation(ctx.session);
+                }
                 if (!matchedRightIndices.has(i)) {
                     const nullLeftRow = new Array(ctx.leftColumnCount || 0).fill(null);
                     const rightRow = rightRows[i];

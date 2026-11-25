@@ -1,6 +1,7 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { coerceLimitOffsetValue } from '../../execution-engine/ParameterUtils.js';
 import { fromStorageRow } from '../../execution-engine/ValueUtils.js';
+import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
 import { buildRowScanRange } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
@@ -60,7 +61,12 @@ export class PhysicalSeqScan extends PhysicalNode {
 
         if (overlayEntries.length === 0) {
             let yielded = 0;
+            let iterCount = 0;
+            checkCancellation(ctx.session);
             for await (const entry of ctx.lsm.scanVersioned(startKey, endKey, readTs)) {
+                if ((++iterCount & 0xff) === 0) {
+                    checkCancellation(ctx.session);
+                }
                 if (maxYields !== null && yielded >= maxYields) break;
 
                 if (ssiTxId !== null) {
@@ -83,8 +89,13 @@ export class PhysicalSeqScan extends PhysicalNode {
             let lsmNext = await lsmIter.next();
             let lsmCurr = lsmNext.done ? null : lsmNext.value;
             let ovIdx = 0;
+            let iterCount = 0;
+            checkCancellation(ctx.session);
 
             while (lsmCurr !== null || ovIdx < overlayEntries.length) {
+                if ((++iterCount & 0xff) === 0) {
+                    checkCancellation(ctx.session);
+                }
                 if (maxYields !== null && yielded >= maxYields) break;
 
                 const hasOv = ovIdx < overlayEntries.length;

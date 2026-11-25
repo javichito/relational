@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import net from 'net';
 import tls from 'node:tls';
+import { createUserCancelError } from '../../execution-engine/QueryCancellation.js';
 import { ProtocolHandler } from './ProtocolHandler.js';
 import { MessageBuilder } from './MessageBuilder.js';
 import { QueryProxy, isPgWireDebugEnabled } from './QueryProxy.js';
@@ -39,10 +41,13 @@ export class PgWireServer {
         this.maxRecvBufferBytes = parseMaxRecvBufferBytes(limitsConfig.maxRecvBufferBytes);
         this.handshakeTimeoutMs = parseHandshakeTimeoutMs(limitsConfig.handshakeTimeoutMs);
         this.authRateLimiter = limitsConfig.authRateLimiter ?? new AuthRateLimiter(limitsConfig.authRateLimit || {});
-        /** @type {Set<{ socket: import('net').Socket, handler: ProtocolHandler|null, session: object, roleName: string|null, released: boolean }>} */
+        /** @type {Set<{ socket: import('net').Socket, handler: ProtocolHandler|null, session: object, roleName: string|null, backendPid: number|null, released: boolean }>} */
         this.activeConnections = new Set();
         /** @type {Map<string, number>} */
         this.roleConnectionCounts = new Map();
+        this._nextBackendPid = 1;
+        /** @type {Map<number, { secretKey: number, session: object }>} */
+        this.backendRegistry = new Map();
 
         const authMethod = authConfig.method || ((authConfig.user && authConfig.password) ? 'md5' : 'auto');
         this.authenticator = authMethod === 'trust'
@@ -90,8 +95,12 @@ export class PgWireServer {
             }
 
             const session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
-            const connEntry = { socket, handler: null, session, roleName: null, released: false };
+            const connEntry = { socket, handler: null, session, roleName: null, backendPid: null, released: false };
             this.activeConnections.add(connEntry);
+
+            const backendPid = this._nextBackendPid;
+            this._nextBackendPid = this._nextBackendPid >= 0x7fffffff ? 1 : this._nextBackendPid + 1;
+            const secretKey = crypto.randomInt(1, 2 ** 31);
 
             const releaseConnection = () => {
                 if (connEntry.released) {
@@ -99,6 +108,10 @@ export class PgWireServer {
                 }
                 connEntry.released = true;
                 this.activeConnections.delete(connEntry);
+                if (connEntry.backendPid !== null) {
+                    this.backendRegistry.delete(connEntry.backendPid);
+                    connEntry.backendPid = null;
+                }
                 if (connEntry.roleName !== null) {
                     const prev = this.roleConnectionCounts.get(connEntry.roleName) || 0;
                     if (prev <= 1) {
@@ -137,7 +150,14 @@ export class PgWireServer {
                     handshakeTimeoutMs: this.handshakeTimeoutMs,
                     authRateLimiter: this.authRateLimiter,
                     remoteAddress: socket.remoteAddress || 'unknown',
-                    acquireRoleSlot
+                    acquireRoleSlot,
+                    backendPid,
+                    secretKey,
+                    onRegisterBackend: (pid, key) => {
+                        this.backendRegistry.set(pid, { secretKey: key, session });
+                        connEntry.backendPid = pid;
+                    },
+                    onCancelRequest: (pid, key) => this.handleCancelRequest(pid, key)
                 }
             );
 
@@ -180,6 +200,36 @@ export class PgWireServer {
             this.server.close();
             console.log('[PgWire] Server closed');
         }
+    }
+
+    /**
+     * Handles a PostgreSQL CancelRequest (`BackendKeyData` pid + secretKey verification)
+     * using constant-time secret comparison and aborts the target session's active query if running.
+     * @param {number} pid - Target backend ID from BackendKeyData
+     * @param {number} secretKey - Secret cancellation token from BackendKeyData
+     * @returns {boolean} True when a matching in-flight query was canceled
+     */
+    handleCancelRequest(pid, secretKey) {
+        if (!Number.isInteger(pid) || !Number.isInteger(secretKey)) {
+            return false;
+        }
+        const entry = this.backendRegistry.get(pid);
+        if (!entry) {
+            return false;
+        }
+        const expectedBuf = Buffer.allocUnsafe(4);
+        const providedBuf = Buffer.allocUnsafe(4);
+        expectedBuf.writeInt32BE(entry.secretKey, 0);
+        providedBuf.writeInt32BE(secretKey, 0);
+        if (!crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+            return false;
+        }
+        const controller = entry.session?.activeQueryController;
+        if (controller && !controller.signal.aborted) {
+            controller.abort(createUserCancelError());
+            return true;
+        }
+        return false;
     }
 
     /**
