@@ -1,5 +1,10 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
+import {
+    checkOverlayUniqueConstraints,
+    getDroppedIndexNames,
+    hasCatalogOverlay
+} from '../../execution-engine/TransactionCatalogOverlay.js';
 import { compareValues, encodeCompositePrimaryKey, fromStorageRow, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
@@ -450,6 +455,7 @@ export class PhysicalUpdate extends PhysicalNode {
                         }
                     }
 
+                    const excludedIndexNames = getDroppedIndexNames(tx.catalogOverlay);
                     for (const u of plannedUpdates) {
                         const otherLiveRows = overlayLiveRows.filter(r => r.encodedPk !== u.newEncodedPk);
                         // eslint-disable-next-line no-await-in-loop
@@ -459,13 +465,28 @@ export class PhysicalUpdate extends PhysicalNode {
                             this.tableName,
                             u.newEncodedPk,
                             this.schema,
-                            { readTs: constraintReadTs, overlayExcludedPKs, overlayAddedRows: otherLiveRows }
+                            { readTs: constraintReadTs, overlayExcludedPKs, overlayAddedRows: otherLiveRows, excludedIndexNames }
                         );
                         if (uniqueViolation.violated) {
                             throw new ValidationError(
                                 `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
                                 '23505'
                             );
+                        }
+                        if (hasCatalogOverlay(tx)) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await checkOverlayUniqueConstraints({
+                                row: u.newRow,
+                                table,
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                excludeEncodedPk: u.newEncodedPk,
+                                catalogOverlay: tx.catalogOverlay,
+                                lsm: ctx.lsm,
+                                readTs: constraintReadTs,
+                                txWriteOverlay: stagedOverlay,
+                                additionalRows: otherLiveRows
+                            });
                         }
                     }
 

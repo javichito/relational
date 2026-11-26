@@ -110,9 +110,9 @@ export function enumerateFilterScanPlans(
     if (!hasTopLevelOrFn(condition)) {
         const predicates = extractPredicatesFn(condition);
         if (predicates.length > 0) {
-            const pkColNames = typeof scanNode.tableDescriptor?.getPrimaryKeyColumns === 'function'
+            const pkColNames = (!scanNode.tableDescriptor?.hasUncommittedPk && typeof scanNode.tableDescriptor?.getPrimaryKeyColumns === 'function')
                 ? scanNode.tableDescriptor.getPrimaryKeyColumns()
-                : (scanNode.tableDescriptor?.primaryKey ? [scanNode.tableDescriptor.primaryKey] : []);
+                : ((!scanNode.tableDescriptor?.hasUncommittedPk && scanNode.tableDescriptor?.primaryKey) ? [scanNode.tableDescriptor.primaryKey] : []);
             const pkColDefs = pkColNames
                 .map(name => scanNode.tableDescriptor?.columns?.find(c => c.name.toLowerCase() === name.toLowerCase()))
                 .filter(Boolean);
@@ -209,8 +209,9 @@ export function enumerateFilterScanPlans(
                 }
             }
 
-            const indexes = catalog.getIndexesForTable(tableName, schemaName);
-            for (const indexDesc of (indexes || [])) {
+            const indexes = (catalog.getIndexesForTable(tableName, schemaName) || [])
+                .filter(idx => !idx.isUncommitted);
+            for (const indexDesc of indexes) {
                 const match = matchIndexFn(indexDesc, predicates, scanNode.tableDescriptor);
                 if (!match) continue;
 

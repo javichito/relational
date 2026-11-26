@@ -22,6 +22,9 @@ export class IndexDescriptor {
         this.unique = def.unique ?? false;
         this.schema = def.schema ?? 'public';
         this.oid = def.oid ?? null;
+        if (def.isUncommitted) {
+            this.isUncommitted = true;
+        }
         Object.freeze(this);
     }
 

@@ -451,7 +451,7 @@ export class ForeignKeyManager {
 
         // Fast path 1: O(1) primary key point lookup when refColumns matches parent's full single or composite PK
         const parentPkCols = getTablePkColumns(parentTable);
-        if (columnsMatchAsSet(refColumns, parentPkCols)) {
+        if (!parentTable.hasUncommittedPk && columnsMatchAsSet(refColumns, parentPkCols)) {
             const pkColDefs = parentPkCols.map(name => parentTable.columns.find(c => c.name === name));
             const orderedPkValues = parentPkCols.map(pkName => coercedTargets[refColumns.indexOf(pkName)]);
             let encodedPk;

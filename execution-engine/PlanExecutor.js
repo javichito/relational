@@ -1,6 +1,11 @@
 import evaluateExpression, { evaluateExpressionAsync } from './evaluateExpression.js';
 import getExpressionDataType from './getExpressionDataType.js';
 import { GucRegistry } from './GucRegistry.js';
+import {
+    createOverlayFilteredLsm,
+    createTransactionalCatalogView,
+    hasCatalogOverlay
+} from './TransactionCatalogOverlay.js';
 import { checkCancellation } from './QueryCancellation.js';
 import { compareValues, isDecimal, serializeKeyValue, toOutputValue } from './ValueUtils.js';
 import ValidationError from './errors/ValidationError.js';
@@ -286,6 +291,41 @@ export class PlanExecutor {
         this.predicatePushdown = new PredicatePushdown();
     }
 
+    /**
+     * Resolve effective catalog, tables view, LSM proxy, and optimizer for the current session.
+     * Merges transaction-local `catalogOverlay` / `viewOverlay` when active while incurring zero
+     * overhead for read-only / non-DDL transactions.
+     * @param {Object|null} session - Active client session
+     * @returns {{ catalog: Object, tables: Object, lsm: Object, optimizer: Optimizer }}
+     * @private
+     */
+    _resolveEffectiveContext(session) {
+        const tx = session?.transaction || null;
+        if (hasCatalogOverlay(tx) || (tx?.viewOverlay && tx.viewOverlay.size > 0)) {
+            const effectiveCatalog = createTransactionalCatalogView(
+                this.catalog,
+                tx.catalogOverlay,
+                tx.viewOverlay
+            );
+            const effectiveTables = effectiveCatalog.getTablesView();
+            const effectiveLsm = tx.catalogOverlay?.droppedCommittedTables?.size > 0
+                ? createOverlayFilteredLsm(this.lsm, tx.catalogOverlay.droppedCommittedTables)
+                : this.lsm;
+            return {
+                catalog: effectiveCatalog,
+                tables: effectiveTables,
+                lsm: effectiveLsm,
+                optimizer: new Optimizer(effectiveCatalog)
+            };
+        }
+        return {
+            catalog: this.catalog,
+            tables: this.tables,
+            lsm: this.lsm,
+            optimizer: this.optimizer
+        };
+    }
+
     async executeSelect(boundNode, session = null, readTs = Infinity, params = null, options = null) {
         // Set operations are handled by a dedicated path
         if (boundNode.type === 'BoundSetOperation') {
@@ -299,21 +339,28 @@ export class PlanExecutor {
             return this.executeSelectNoFrom(boundNode, session, readTs, params, options);
         }
 
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm,
+            optimizer: effectiveOptimizer
+        } = this._resolveEffectiveContext(session);
+
         // Build column metadata via processFromClause (reuses existing column resolution)
-        const { columns } = await processFromClause(fromClause, this.tables, this.lsm, null, readTs);
+        const { columns } = await processFromClause(fromClause, effectiveTables, effectiveLsm, null, readTs);
         const selectExpressions = boundNode.selectList;
 
         // Plan and optimize
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
 
         // Build execution context shared by all nodes
         const subqueryCache = { full: new Map(), exists: new Map() };
         const ctx = {
-            catalog: this.catalog,
-            lsm: this.lsm,
-            tables: this.tables,
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
             indexManager: this.indexManager,
             txManager: this.txManager,
             lockManager: this.lockManager,
@@ -347,7 +394,7 @@ export class PlanExecutor {
                 if ((++rowCount & 0xff) === 0) {
                     checkCancellation(session);
                 }
-                const projected = this.projectRowValues(row, selectExpressions, columns, fromClause, session, params);
+                const projected = this.projectRowValues(row, selectExpressions, columns, fromClause, session, params, effectiveTables);
                 if (!metaSent) {
                     await onMeta(meta);
                     metaSent = true;
@@ -459,13 +506,20 @@ export class PlanExecutor {
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
     async _executeSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = [], readTs = Infinity, params = null, subqueryCache = null) {
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm,
+            optimizer: effectiveOptimizer
+        } = this._resolveEffectiveContext(session);
+
         if (!boundSelect.from) {
             const values = [];
             for (const se of boundSelect.selectList) {
                 const expr = se.boundExpression || se.expression;
                 // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                 const val = await evaluateExpressionAsync(
-                    this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
+                    effectiveTables, expr, outerRow || {}, outerColumns, [], boundSelect,
                     (innerBoundSelect, innerRow, innerColumns, innerOptions) =>
                         this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params, innerOptions, subqueryCache),
                     false,
@@ -479,18 +533,18 @@ export class PlanExecutor {
             return this._applyModifierList(rows, boundSelect.outerModifiers, session, params);
         }
 
-        const { columns } = await processFromClause(boundSelect.from, this.tables, this.lsm, null, readTs);
+        const { columns } = await processFromClause(boundSelect.from, effectiveTables, effectiveLsm, null, readTs);
         const mergedColumns = outerColumns.length > 0 ? [...columns, ...outerColumns] : columns;
         const selectExpressions = boundSelect.selectList;
 
         const logicalPlan = this.logicalPlanner.plan(boundSelect);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
 
         const ctx = {
-            catalog: this.catalog,
-            lsm: this.lsm,
-            tables: this.tables,
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
             indexManager: this.indexManager,
             txManager: this.txManager,
             lockManager: this.lockManager,
@@ -524,7 +578,7 @@ export class PlanExecutor {
                 rows.push(row._projected);
             } else {
                 const projected = selectExpressions.map(exp =>
-                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session, params)
+                    evaluateExpression(effectiveTables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session, params)
                 );
                 rows.push(projected);
             }
@@ -836,6 +890,13 @@ export class PlanExecutor {
             return setRows;
         }
 
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm,
+            optimizer: effectiveOptimizer
+        } = this._resolveEffectiveContext(session);
+
         if (!boundSelect.from) {
             // No FROM clause: use async evaluator to support nested subqueries
             // and correlated outer-scope references (e.g. SELECT (SELECT t1.id) FROM t1)
@@ -844,7 +905,7 @@ export class PlanExecutor {
                 const expr = se.boundExpression || se.expression;
                 // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
                 const val = await evaluateExpressionAsync(
-                    this.tables, expr, outerRow || {}, outerColumns, [], boundSelect,
+                    effectiveTables, expr, outerRow || {}, outerColumns, [], boundSelect,
                     (innerBoundSelect, innerRow, innerColumns, innerOptions) =>
                         this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params, innerOptions, subqueryCache),
                     false,
@@ -864,7 +925,7 @@ export class PlanExecutor {
         if (outerRow && boundSelect.where) {
             const substitutedWhere = substituteOuterLevelOneRefs(boundSelect.where, (colNode) =>
                 evaluateExpression(
-                    this.tables,
+                    effectiveTables,
                     { ...colNode, outerLevel: 0 },
                     outerRow,
                     outerColumns,
@@ -880,7 +941,7 @@ export class PlanExecutor {
             }
         }
 
-        const { columns } = await processFromClause(effectiveSelect.from, this.tables, this.lsm, null, readTs);
+        const { columns } = await processFromClause(effectiveSelect.from, effectiveTables, effectiveLsm, null, readTs);
 
         // Merge outer-scope columns so BoundColumn resolution finds outer references
         const mergedColumns = [...columns, ...outerColumns];
@@ -888,12 +949,12 @@ export class PlanExecutor {
 
         const logicalPlan = this.logicalPlanner.plan(effectiveSelect);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
 
         const ctx = {
-            catalog: this.catalog,
-            lsm: this.lsm,
-            tables: this.tables,
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
             indexManager: this.indexManager,
             txManager: this.txManager,
             lockManager: this.lockManager,
@@ -923,7 +984,7 @@ export class PlanExecutor {
             } else {
                 // Evaluate the select list against the row
                 const projected = selectExpressions.map(exp =>
-                    evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, effectiveSelect, false, session, params)
+                    evaluateExpression(effectiveTables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, effectiveSelect, false, session, params)
                 );
                 resultRows.push(projected);
             }
@@ -938,11 +999,12 @@ export class PlanExecutor {
         return resultRows;
     }
 
-    explainStatement(boundNode, params = null) {
+    explainStatement(boundNode, params = null, session = null) {
+        const { optimizer: effectiveOptimizer } = this._resolveEffectiveContext(session);
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
-        this.optimizer.annotatePlanCosts(physicalPlan);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        effectiveOptimizer.annotatePlanCosts(physicalPlan);
         const planText = physicalPlan.explain().trimEnd();
         return this.formatExplainResult(planText);
     }
@@ -952,21 +1014,28 @@ export class PlanExecutor {
 
         if (!fromClause) {
             // No FROM: nothing meaningful to analyze, just show the plan
-            return this.explainStatement(boundNode, params);
+            return this.explainStatement(boundNode, params, session);
         }
 
-        const { columns } = await processFromClause(fromClause, this.tables, this.lsm, null, readTs);
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm,
+            optimizer: effectiveOptimizer
+        } = this._resolveEffectiveContext(session);
+
+        const { columns } = await processFromClause(fromClause, effectiveTables, effectiveLsm, null, readTs);
         const selectExpressions = boundNode.selectList;
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
 
         const subqueryCache = { full: new Map(), exists: new Map() };
         const ctx = {
-            catalog: this.catalog,
-            lsm: this.lsm,
-            tables: this.tables,
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
             indexManager: this.indexManager,
             txManager: this.txManager,
             lockManager: this.lockManager,
@@ -1081,11 +1150,13 @@ export class PlanExecutor {
      * @param {boolean} [includeOids=true] - Whether to resolve table OIDs and attribute numbers
      * @returns {{ column_names: string[], column_types: string[], table_oids?: number[], column_attr_nums?: number[] }}
      */
-    buildSelectColumnMetadata(selectExpressions, columns, fromClause, preserveAlias = true, includeOids = true) {
+    buildSelectColumnMetadata(selectExpressions, columns, fromClause, preserveAlias = true, includeOids = true, effectiveContext = null) {
+        const activeCatalog = effectiveContext?.catalog || this.catalog;
+        const activeTables = effectiveContext?.tables || this.tables;
         const column_names = selectExpressions.map(exp => resolveSelectColumnName(exp, preserveAlias));
         const column_types = selectExpressions.map(se => {
             try {
-                return getExpressionDataType(se.boundExpression || se.expression, columns, fromClause, selectExpressions, this.tables);
+                return getExpressionDataType(se.boundExpression || se.expression, columns, fromClause, selectExpressions, activeTables);
             } catch {
                 return 'unknown';
             }
@@ -1107,7 +1178,7 @@ export class PlanExecutor {
                 );
                 if (colMeta && colMeta.tableName) {
                     const schemaName = colMeta.schemaName || 'public';
-                    const tableDesc = this.catalog.resolveTable(schemaName, colMeta.tableName);
+                    const tableDesc = activeCatalog.resolveTable(schemaName, colMeta.tableName);
                     table_oids.push(tableDesc?.oid ?? 0);
                     const attrIdx = tableDesc ? tableDesc.columns.findIndex(tc => tc.name === colMeta.name) : -1;
                     column_attr_nums.push(attrIdx >= 0 ? attrIdx + 1 : 0);
@@ -1129,22 +1200,25 @@ export class PlanExecutor {
      * @param {Object|null} fromClause - FROM clause descriptor
      * @param {Object|null} [session=null] - Client session state
      * @param {Array<*>|null} [params=null] - Bound query parameters
+     * @param {Object|null} [activeTables=null] - Effective catalog tables map
      * @returns {Array<*>}
      */
-    projectRowValues(row, selectExpressions, columns, fromClause, session = null, params = null) {
+    projectRowValues(row, selectExpressions, columns, fromClause, session = null, params = null, activeTables = null) {
+        const tablesRef = activeTables || this.tables;
         const rawValues = row._projected
             ? row._projected
             : selectExpressions.map(exp =>
-                evaluateExpression(this.tables, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session, params)
+                evaluateExpression(tablesRef, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session, params)
             );
         return rawValues.map(value => (value === null || value === undefined) ? null : toOutputValue(value));
     }
 
     formatResult(resultRows, selectExpressions, columns, fromClause, session = null, command = null, rowCount = null, params = null, returnObject = false) {
-        const meta = this.buildSelectColumnMetadata(selectExpressions, columns, fromClause, true, true);
+        const effectiveCtx = this._resolveEffectiveContext(session);
+        const meta = this.buildSelectColumnMetadata(selectExpressions, columns, fromClause, true, true, effectiveCtx);
 
         if (returnObject) {
-            const rows = resultRows.map(row => this.projectRowValues(row, selectExpressions, columns, fromClause, session, params));
+            const rows = resultRows.map(row => this.projectRowValues(row, selectExpressions, columns, fromClause, session, params, effectiveCtx.tables));
             const resultObj = { status: 'ok', rows, ...meta };
             if (command) {
                 resultObj.command = command;
@@ -1156,7 +1230,7 @@ export class PlanExecutor {
         }
 
         const formattedRows = resultRows.map(row => {
-            const outRow = this.projectRowValues(row, selectExpressions, columns, fromClause, session, params);
+            const outRow = this.projectRowValues(row, selectExpressions, columns, fromClause, session, params, effectiveCtx.tables);
             return '[' + outRow.map(value => value === null ? 'null' : JSON.stringify(value)).join(', ') + ']';
         }).join(', ');
 
@@ -1176,6 +1250,7 @@ export class PlanExecutor {
     }
 
     async executeSelectNoFrom(boundNode, session = null, readTs = Infinity, params = null, options = null) {
+        const effectiveCtx = this._resolveEffectiveContext(session);
         const selectExpressions = boundNode.selectList;
         const subqueryCache = { full: new Map(), exists: new Map() };
         const values = [];
@@ -1183,7 +1258,7 @@ export class PlanExecutor {
             const expr = se.boundExpression || se.expression;
             // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
             const val = await evaluateExpressionAsync(
-                this.tables, expr, {}, [], [], null,
+                effectiveCtx.tables, expr, {}, [], [], null,
                 (boundSelect, outerRow, outerColumns, opt) =>
                     this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache),
                 false,
@@ -1193,7 +1268,7 @@ export class PlanExecutor {
             values.push(val);
         }
 
-        const meta = this.buildSelectColumnMetadata(selectExpressions, [], null, false, false);
+        const meta = this.buildSelectColumnMetadata(selectExpressions, [], null, false, false, effectiveCtx);
         const outputRow = values.map(value => (value === null || value === undefined) ? null : toOutputValue(value));
 
         if (options?.returnObject) {
@@ -1215,23 +1290,29 @@ export class PlanExecutor {
     async executeUpdate(boundNode, session, readTs = Infinity, params = null, options = null) {
         const fromClause = boundNode.from;
         const schemaName = boundNode.schema ?? 'public';
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm,
+            optimizer: effectiveOptimizer
+        } = this._resolveEffectiveContext(session);
 
-        const table = boundNode.tableDescriptor || this.tables.get(`${schemaName}.${boundNode.table}`);
+        const table = boundNode.tableDescriptor || effectiveTables.get(`${schemaName}.${boundNode.table}`);
         let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
         if (fromClause) {
-            const fromData = await processFromClause(fromClause, this.tables, this.lsm, null, readTs);
+            const fromData = await processFromClause(fromClause, effectiveTables, effectiveLsm, null, readTs);
             columns = [...columns, ...fromData.columns];
         }
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
 
         const subqueryCache = { full: new Map(), exists: new Map() };
         const ctx = {
-            catalog: this.catalog,
-            lsm: this.lsm,
-            tables: this.tables,
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
             indexManager: this.indexManager,
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
@@ -1280,23 +1361,29 @@ export class PlanExecutor {
     async executeDelete(boundNode, session, readTs = Infinity, params = null, options = null) {
         const usingClause = boundNode.using;
         const schemaName = boundNode.schema ?? 'public';
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm,
+            optimizer: effectiveOptimizer
+        } = this._resolveEffectiveContext(session);
 
-        const table = boundNode.tableDescriptor || this.tables.get(`${schemaName}.${boundNode.table}`);
+        const table = boundNode.tableDescriptor || effectiveTables.get(`${schemaName}.${boundNode.table}`);
         let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
         if (usingClause) {
-            const usingData = await processFromClause(usingClause, this.tables, this.lsm, null, readTs);
+            const usingData = await processFromClause(usingClause, effectiveTables, effectiveLsm, null, readTs);
             columns = [...columns, ...usingData.columns];
         }
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = this.optimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
 
         const subqueryCache = { full: new Map(), exists: new Map() };
         const ctx = {
-            catalog: this.catalog,
-            lsm: this.lsm,
-            tables: this.tables,
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
             indexManager: this.indexManager,
             unifiedWal: this.unifiedWal,
             commitMutex: this.commitMutex,
