@@ -393,9 +393,9 @@ describe('3. PgWireServer Defaults, Startup 3D000 Validation, SQLSTATEs, and Ses
         await expect(execProxy('DELETE FROM st_users WHERE id = 2;', s1)).rejects.toMatchObject({ code: '40001' });
         await execProxy('ROLLBACK;', s1);
 
-        // DDL inside transaction -> 25001, followed by aborted transaction -> 25P02
+        // Non-transactional command inside transaction -> 25001, followed by aborted transaction -> 25P02
         await execProxy('BEGIN;', s1);
-        await expect(execProxy('CREATE TABLE bad_tx_tbl (id INTEGER);', s1)).rejects.toMatchObject({ code: '25001' });
+        await expect(execProxy('CHECKPOINT;', s1)).rejects.toMatchObject({ code: '25001' });
         await expect(execProxy('SELECT 1;', s1)).rejects.toMatchObject({ code: '25P02' });
         await execProxy('ROLLBACK;', s1);
 

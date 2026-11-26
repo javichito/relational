@@ -288,18 +288,24 @@ describe('Execution Engine Schema Integration Tests (Phase 5)', () => {
         const explainRes = await query('EXPLAIN SELECT * FROM tx_s1.items WHERE val = 20;');
         expect(explainRes.rows.length).toBeGreaterThan(0);
 
-        // Transaction ROLLBACK across schemas discards writes and pkSets
+        // Transaction ROLLBACK across schemas discards writes, pkSets, and uncommitted index DDL
         await query('BEGIN TRANSACTION;');
         await query('INSERT INTO tx_s1.items VALUES (4, 40);');
         await query('INSERT INTO tx_s2.items VALUES (1, 100);');
-        await expect(query('CREATE INDEX idx_bad ON tx_s1.items (id);')).rejects.toThrow(/inside a transaction/);
-        // Once a statement fails inside a transaction, subsequent non-end commands are rejected (25P02)
-        await expect(query('DROP INDEX idx_tx_s1_val;')).rejects.toThrow(/current transaction is aborted/);
+        await query('CREATE INDEX idx_tx_tmp ON tx_s1.items (id);');
+        await query('DROP INDEX tx_s1.idx_tx_s1_val;');
         await query('ROLLBACK TRANSACTION;');
 
-        // Verify DROP INDEX inside a fresh transaction also triggers the transactional DDL guard
+        // Rolled-back CREATE INDEX and DROP INDEX must leave committed indexes untouched
+        const idxsAfterRollback = await query('SHOW INDEXES FROM tx_s1.items;');
+        const idxNamesAfterRollback = idxsAfterRollback.rows.map(r => r[0]);
+        expect(idxNamesAfterRollback).toContain('idx_tx_s1_val');
+        expect(idxNamesAfterRollback).not.toContain('idx_tx_tmp');
+
+        // Verify genuinely non-transactional commands (e.g. CHECKPOINT) still reject inside transactions (25001) and abort tx (25P02)
         await query('BEGIN TRANSACTION;');
-        await expect(query('DROP INDEX idx_tx_s1_val;')).rejects.toThrow(/inside a transaction/);
+        await expect(query('CHECKPOINT;')).rejects.toThrow(/inside a transaction/);
+        await expect(query('SELECT 1;')).rejects.toThrow(/current transaction is aborted/);
         await query('ROLLBACK TRANSACTION;');
 
         const s1AfterRollback = await query('SELECT id FROM tx_s1.items ORDER BY id;');

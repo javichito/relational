@@ -430,7 +430,12 @@ export class IndexManager {
      * @returns {Promise<{violated: boolean, indexName: string|null}>}
      */
     async checkUniqueConstraints(row, table, tableName, excludePK = null, schemaName = table?.schema ?? 'public', options = {}) {
+        const excludedIndexNames = options?.excludedIndexNames || null;
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
+            const idxSchema = index.indexDef.schema ?? schemaName;
+            if (excludedIndexNames && excludedIndexNames.has(`${idxSchema}.${index.indexDef.name}`)) {
+                continue;
+            }
             if (index.indexDef.unique) {
                 // eslint-disable-next-line no-await-in-loop
                 const hasViolation = await index.hasUniqueViolation(row, table, excludePK, options);
