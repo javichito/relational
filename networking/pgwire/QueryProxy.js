@@ -277,7 +277,8 @@ export class QueryProxy {
             const execOptions = {
                 returnObject: true,
                 rawSql: query,
-                ...(options?.streamCallbacks ? { streamCallbacks: options.streamCallbacks } : {})
+                ...(options?.streamCallbacks ? { streamCallbacks: options.streamCallbacks } : {}),
+                ...(options?.copyCallbacks ? { copyCallbacks: options.copyCallbacks } : {})
             };
 
             let result = await executeSql(ast, session, params, paramTypes, execOptions);
@@ -325,6 +326,8 @@ export class QueryProxy {
                     'CREATE_TABLE_EXPRESSION': 'CREATE TABLE',
                     'ALTER_TABLE_STATEMENT': 'ALTER TABLE',
                     'DROP_TABLE_EXPRESSION': 'DROP TABLE',
+                    'TRUNCATE_STATEMENT': 'TRUNCATE TABLE',
+                    'COPY_STATEMENT': 'COPY',
                     'CREATE_VIEW_STATEMENT': 'CREATE VIEW',
                     'ALTER_VIEW_STATEMENT': 'ALTER VIEW',
                     'DROP_VIEW_STATEMENT': 'DROP VIEW',

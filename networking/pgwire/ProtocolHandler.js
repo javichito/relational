@@ -273,6 +273,7 @@ export class ProtocolHandler {
         this.portals = new Map();
         this.discardUntilSync = false;
         this.pendingExecute = false;
+        this._activeCopyIn = null;
         this.isShuttingDown = false;
         this._idleWaiters = [];
         // Prevents recursive re-entry when a query callback fires synchronously inside handleData
@@ -299,11 +300,13 @@ export class ProtocolHandler {
 
         this.socket.on('data', this._onDataBound);
         this.socket.on('close', () => {
+            this._abortActiveCopyIn(new Error('Client socket closed during COPY IN'));
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             this._resolveIdleWaiters();
         });
         this.socket.on('error', (err) => {
+            this._abortActiveCopyIn(err);
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             this._resolveIdleWaiters();
@@ -695,8 +698,9 @@ export class ProtocolHandler {
                             return;
                         }
                     } else {
-                        // Serialize in-flight Simple Query ('Q') and Execute ('E') operations strictly in wire order
-                        if (this.pendingExecute) return;
+                        // Serialize in-flight Simple Query ('Q') and Execute ('E') operations strictly in wire order,
+                        // while allowing COPY IN frames ('d', 'c', 'f') to stream while an active COPY IN runs.
+                        if (this.pendingExecute && !this._activeCopyIn) return;
 
                         // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
                         if (this.buffer.length < 5) return;
@@ -713,6 +717,17 @@ export class ProtocolHandler {
 
                         const payload = this.buffer.subarray(5, 1 + length);
                         this.buffer = this.buffer.subarray(1 + length);
+
+                        if (this._activeCopyIn) {
+                            if (type === 'd' || type === 'c' || type === 'f' || type === 'X') {
+                                this._handleCopyInFrame(type, payload);
+                            } else {
+                                const protoErr = new Error(`Unexpected message type '${type}' during COPY FROM STDIN`);
+                                protoErr.code = '08P01';
+                                this._abortActiveCopyIn(protoErr);
+                            }
+                            continue;
+                        }
 
                         this.handleMessage(type, payload);
                     }
@@ -990,7 +1005,10 @@ export class ProtocolHandler {
                 }
                 try {
                     const execOptions = this.onQueryHandler.length >= 3
-                        ? { streamCallbacks: this._createSimpleQueryStreamCallbacks() }
+                        ? {
+                            streamCallbacks: this._createSimpleQueryStreamCallbacks(),
+                            copyCallbacks: this._createCopyCallbacks()
+                        }
                         : undefined;
                     const cb = (error, result) => {
                         this.pendingExecute = false;
@@ -1051,6 +1069,12 @@ export class ProtocolHandler {
             }
             case 'H': {
                 // Flush: Node.js socket.write pushes data immediately, no buffering to flush
+                break;
+            }
+            case 'd':
+            case 'c':
+            case 'f': {
+                // Discard trailing COPY IN frames arriving after COPY aborted or finished on '\.'.
                 break;
             }
             case 'X': {
@@ -1440,6 +1464,7 @@ export class ProtocolHandler {
             const execOptions = {
                 params: portal.params,
                 paramOids: portal.clientParamOids,
+                copyCallbacks: this._createCopyCallbacks(),
                 ...(maxRows === 0 ? { streamCallbacks: this._createExtendedQueryStreamCallbacks(portal) } : {})
             };
 
@@ -1603,7 +1628,7 @@ export class ProtocolHandler {
     }
 
     sendExecuteResult(result, portal = null, maxRows = 0) {
-        if (result?.streamed) {
+        if (result?.streamed || result?.copyCompleted) {
             if (portal) portal.completed = true;
             this._writeResultNotice(result);
             if (this.socket && !this.socket.destroyed) {
@@ -1678,7 +1703,10 @@ export class ProtocolHandler {
             const stmt = statements[index++];
             try {
                 const execOptions = this.onQueryHandler.length >= 3
-                    ? { streamCallbacks: this._createSimpleQueryStreamCallbacks() }
+                    ? {
+                        streamCallbacks: this._createSimpleQueryStreamCallbacks(),
+                        copyCallbacks: this._createCopyCallbacks()
+                    }
                     : undefined;
                 const cb = (error, result) => {
                     if (error) {
@@ -1767,12 +1795,131 @@ export class ProtocolHandler {
     }
 
     /**
+     * Handle an inbound PgWire frame while `COPY FROM STDIN` is active (`'d'`, `'c'`, `'f'`, or `'X'`).
+     * @param {string} type - Frame type byte
+     * @param {Buffer} payload - Frame payload bytes
+     * @private
+     */
+    _handleCopyInFrame(type, payload) {
+        const copyState = this._activeCopyIn;
+        if (!copyState) return;
+
+        if (type === 'd') {
+            copyState.queue.push(Buffer.from(payload));
+        } else if (type === 'c') {
+            copyState.done = true;
+        } else if (type === 'f') {
+            const msg = this.readCString(payload, 0).value;
+            const err = new Error(msg || 'COPY failed by client');
+            err.code = '57014';
+            copyState.failError = err;
+            copyState.done = true;
+        } else if (type === 'X') {
+            copyState.failError = new Error('Client terminated connection during COPY FROM STDIN');
+            copyState.done = true;
+            cleanupSession(this.session);
+            this.socket.end();
+        }
+
+        if (copyState.waiter) {
+            const { resolve } = copyState.waiter;
+            copyState.waiter = null;
+            resolve();
+        }
+    }
+
+    /**
+     * Reject an active `COPY FROM STDIN` consumer on socket disconnect or framing error.
+     * @param {Error} err - Failure cause
+     * @private
+     */
+    _abortActiveCopyIn(err) {
+        const copyState = this._activeCopyIn;
+        if (!copyState) return;
+        copyState.failError = err || new Error('COPY FROM STDIN aborted');
+        copyState.done = true;
+        this._activeCopyIn = null;
+        if (copyState.waiter) {
+            const { reject } = copyState.waiter;
+            copyState.waiter = null;
+            reject(copyState.failError);
+        }
+    }
+
+    /**
+     * Builds COPY IN / COPY OUT protocol streaming callbacks for PgWire query execution.
+     * @returns {Object}
+     * @private
+     */
+    _createCopyCallbacks() {
+        return {
+            beginCopyIn: (columnCount) => {
+                const copyState = {
+                    queue: [],
+                    done: false,
+                    failError: null,
+                    waiter: null
+                };
+                this._activeCopyIn = copyState;
+                this.socket.write(MessageBuilder.copyInResponse(columnCount, 0));
+
+                // Drain any CopyData/CopyDone frames already buffered in `this.buffer` on the next tick.
+                setImmediate(() => {
+                    if (this._activeCopyIn === copyState && !this.socket?.destroyed) {
+                        this.handleData(Buffer.alloc(0));
+                    }
+                });
+
+                const chunks = (async function* streamCopyInChunks() {
+                    while (true) {
+                        if (copyState.failError) {
+                            throw copyState.failError;
+                        }
+                        if (copyState.queue.length > 0) {
+                            yield copyState.queue.shift();
+                            continue;
+                        }
+                        if (copyState.done) {
+                            break;
+                        }
+                        // eslint-disable-next-line no-await-in-loop
+                        await new Promise((resolve, reject) => {
+                            copyState.waiter = { resolve, reject };
+                        });
+                    }
+                }());
+
+                return {
+                    chunks,
+                    finishDrain: () => {
+                        if (this._activeCopyIn === copyState) {
+                            this._activeCopyIn = null;
+                        }
+                    }
+                };
+            },
+            onCopyOutStart: (columnCount) => {
+                const signal = this.session?.activeQueryController?.signal ?? null;
+                return writeWithBackpressure(this.socket, MessageBuilder.copyOutResponse(columnCount, 0), signal);
+            },
+            onCopyOutData: (chunk) => {
+                const signal = this.session?.activeQueryController?.signal ?? null;
+                return writeWithBackpressure(this.socket, MessageBuilder.copyData(chunk), signal);
+            },
+            onCopyOutEnd: () => {
+                const signal = this.session?.activeQueryController?.signal ?? null;
+                return writeWithBackpressure(this.socket, MessageBuilder.copyDone(), signal);
+            }
+        };
+    }
+
+    /**
      * Sends RowDescription/DataRow/CommandComplete for a single Simple Query result
      * without emitting ReadyForQuery.
      * @param {*} result
      */
     sendSingleStatementResult(result) {
-        if (result?.streamed) {
+        if (result?.streamed || result?.copyCompleted) {
             this._writeResultNotice(result);
             if (this.socket && !this.socket.destroyed) {
                 this.socket.write(MessageBuilder.commandComplete(result.command || 'SELECT 0'));

@@ -3898,6 +3898,11 @@ export default class Parser {
                 sawPrivilegeKeyword = true;
                 return 'ALL PRIVILEGES';
             }
+            if (this._isContextualWord('TRUNCATE')) {
+                this.eat(this.currentToken.type);
+                sawPrivilegeKeyword = true;
+                return 'TRUNCATE';
+            }
             if (
                 this.currentToken.type === TOKEN_TYPES.KEYWORD &&
                 privKeywords.has(this.currentToken.value)
@@ -4262,6 +4267,10 @@ export default class Parser {
             ast = this.parseRevokeStatement();
         } else if (this._isContextualWord('BACKUP')) {
             ast = this.parseBackupStatement();
+        } else if (this._isContextualWord('TRUNCATE')) {
+            ast = this.parseTruncateStatement();
+        } else if (this._isContextualWord('COPY')) {
+            ast = this.parseCopyStatement();
         } else if (this._isContextualWord('RESET')) {
             ast = this.parseResetStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
@@ -4304,6 +4313,323 @@ export default class Parser {
             type: 'BACKUP_STATEMENT',
             scope,
             targetPath
+        };
+    }
+
+    /**
+     * Parses `TRUNCATE [TABLE] [ONLY] table [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT] [;]`.
+     * @returns {{ type: 'TRUNCATE_STATEMENT', targets: Array<{ schemaName: string|null, tableName: string }>, restartIdentity: boolean, cascade: boolean }}
+     */
+    parseTruncateStatement() {
+        this._eatContextualWord('TRUNCATE');
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'TABLE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+        } else if (this._isContextualWord('TABLE')) {
+            this.eat(this.currentToken.type);
+        }
+
+        const targets = [];
+        do {
+            if (targets.length > 0) {
+                this.eat(TOKEN_TYPES.COMMA);
+            }
+            if (this._isContextualWord('ONLY')) {
+                this.eat(this.currentToken.type);
+            }
+            targets.push(this.parseQualifiedTableName());
+        } while (this.currentToken.type === TOKEN_TYPES.COMMA);
+
+        let restartIdentity = false;
+        if (this._isContextualWord('RESTART') || this._isContextualWord('CONTINUE')) {
+            const action = String(this.currentToken.value).toUpperCase();
+            this.eat(this.currentToken.type);
+            this._eatContextualWord('IDENTITY', `Parser error: Expected 'IDENTITY' after ${action} in TRUNCATE`);
+            restartIdentity = action === 'RESTART';
+        }
+
+        let cascade = false;
+        if (this._isContextualWord('CASCADE')) {
+            this.eat(this.currentToken.type);
+            cascade = true;
+        } else if (this._isContextualWord('RESTRICT')) {
+            this.eat(this.currentToken.type);
+            cascade = false;
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'TRUNCATE_STATEMENT',
+            targets,
+            restartIdentity,
+            cascade
+        };
+    }
+
+    /**
+     * Parses a single `COPY` boolean option value (`TRUE`/`FALSE`/`ON`/`OFF`/`1`/`0`, or implicit `true`).
+     * @returns {boolean}
+     * @private
+     */
+    _parseCopyBooleanValue() {
+        if (this.currentToken.type === TOKEN_TYPES.BOOLEAN) {
+            const val = Boolean(this.currentToken.value);
+            this.eat(TOKEN_TYPES.BOOLEAN);
+            return val;
+        }
+        if (this.currentToken.type === TOKEN_TYPES.NUMBER) {
+            const val = Number(this.currentToken.value);
+            if (val === 0 || val === 1) {
+                this.eat(TOKEN_TYPES.NUMBER);
+                return val === 1;
+            }
+        }
+        if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER || this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+            const word = String(this.currentToken.value).toUpperCase();
+            if (word === 'TRUE' || word === 'ON' || word === 'T') {
+                this.eat(this.currentToken.type);
+                return true;
+            }
+            if (word === 'FALSE' || word === 'OFF' || word === 'F') {
+                this.eat(this.currentToken.type);
+                return false;
+            }
+        }
+        if (this.currentToken.type === TOKEN_TYPES.STRING) {
+            const word = String(this.currentToken.value).trim().toLowerCase();
+            if (word === 'true' || word === 'on' || word === 't' || word === '1') {
+                this.eat(TOKEN_TYPES.STRING);
+                return true;
+            }
+            if (word === 'false' || word === 'off' || word === 'f' || word === '0') {
+                this.eat(TOKEN_TYPES.STRING);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Parses parenthesized or legacy COPY option clauses into a normalized option bag.
+     * @returns {{ format?: string, delimiter?: string, nullString?: string, header?: boolean, quote?: string, escape?: string }}
+     * @private
+     */
+    _parseCopyOptions() {
+        const options = {};
+
+        if (this._isContextualWord('WITH')) {
+            this.eat(this.currentToken.type);
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            while (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                if (this._isContextualWord('FORMAT')) {
+                    this.eat(this.currentToken.type);
+                    if (
+                        this.currentToken.type !== TOKEN_TYPES.IDENTIFIER &&
+                        this.currentToken.type !== TOKEN_TYPES.KEYWORD &&
+                        this.currentToken.type !== TOKEN_TYPES.STRING
+                    ) {
+                        throw new Error('Parser error: Expected format name after FORMAT in COPY');
+                    }
+                    options.format = String(this.currentToken.value).toLowerCase();
+                    this.eat(this.currentToken.type);
+                } else if (this._isContextualWord('DELIMITER')) {
+                    this.eat(this.currentToken.type);
+                    if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                        throw new Error('Parser error: Expected string literal after DELIMITER in COPY');
+                    }
+                    options.delimiter = this.currentToken.value;
+                    this.eat(TOKEN_TYPES.STRING);
+                } else if (this._isContextualWord('NULL') || this.currentToken.type === TOKEN_TYPES.NULL) {
+                    this.eat(this.currentToken.type);
+                    if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                        throw new Error('Parser error: Expected string literal after NULL in COPY');
+                    }
+                    options.nullString = this.currentToken.value;
+                    this.eat(TOKEN_TYPES.STRING);
+                } else if (this._isContextualWord('HEADER')) {
+                    this.eat(this.currentToken.type);
+                    if (
+                        this.currentToken.type !== TOKEN_TYPES.COMMA &&
+                        this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE
+                    ) {
+                        options.header = this._parseCopyBooleanValue();
+                    } else {
+                        options.header = true;
+                    }
+                } else if (this._isContextualWord('QUOTE')) {
+                    this.eat(this.currentToken.type);
+                    if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                        throw new Error('Parser error: Expected string literal after QUOTE in COPY');
+                    }
+                    options.quote = this.currentToken.value;
+                    this.eat(TOKEN_TYPES.STRING);
+                } else if (this._isContextualWord('ESCAPE')) {
+                    this.eat(this.currentToken.type);
+                    if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                        throw new Error('Parser error: Expected string literal after ESCAPE in COPY');
+                    }
+                    options.escape = this.currentToken.value;
+                    this.eat(TOKEN_TYPES.STRING);
+                } else {
+                    throw new Error(`Parser error: Unrecognized COPY option '${this.currentToken.value}'`);
+                }
+
+                if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                } else if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                    break;
+                }
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            return options;
+        }
+
+        while (
+            this.currentToken.type !== TOKEN_TYPES.EOF &&
+            this.currentToken.type !== TOKEN_TYPES.SEMICOLON
+        ) {
+            if (this._isContextualWord('BINARY')) {
+                this.eat(this.currentToken.type);
+                options.format = 'binary';
+            } else if (this._isContextualWord('CSV')) {
+                this.eat(this.currentToken.type);
+                options.format = 'csv';
+            } else if (this._isContextualWord('HEADER')) {
+                this.eat(this.currentToken.type);
+                options.header = true;
+            } else if (this._isContextualWord('DELIMITER')) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                }
+                if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                    throw new Error('Parser error: Expected string literal after DELIMITER in COPY');
+                }
+                options.delimiter = this.currentToken.value;
+                this.eat(TOKEN_TYPES.STRING);
+            } else if (this._isContextualWord('NULL')) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                }
+                if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                    throw new Error('Parser error: Expected string literal after NULL in COPY');
+                }
+                options.nullString = this.currentToken.value;
+                this.eat(TOKEN_TYPES.STRING);
+            } else if (this._isContextualWord('QUOTE')) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                }
+                if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                    throw new Error('Parser error: Expected string literal after QUOTE in COPY');
+                }
+                options.quote = this.currentToken.value;
+                this.eat(TOKEN_TYPES.STRING);
+            } else if (this._isContextualWord('ESCAPE')) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                }
+                if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                    throw new Error('Parser error: Expected string literal after ESCAPE in COPY');
+                }
+                options.escape = this.currentToken.value;
+                this.eat(TOKEN_TYPES.STRING);
+            } else {
+                throw new Error(`Parser error: Unexpected token '${this.currentToken.value}' in COPY options`);
+            }
+        }
+        return options;
+    }
+
+    /**
+     * Parses `COPY table [(cols)] FROM STDIN | TO STDOUT ...` and `COPY (query) TO STDOUT ...`.
+     * @returns {Object} COPY_STATEMENT AST node
+     */
+    parseCopyStatement() {
+        this._eatContextualWord('COPY');
+
+        let targetType = 'TABLE';
+        let schemaName = null;
+        let tableName = null;
+        let columns = null;
+        let query = null;
+
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            targetType = 'QUERY';
+            query = this.parseSelectOrSetOperation({ consumeSemicolon: false });
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        } else {
+            const targetRef = this.parseQualifiedTableName();
+            schemaName = targetRef.schemaName;
+            tableName = targetRef.tableName;
+
+            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                columns = [this.consumeIdentifier().value];
+                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    columns.push(this.consumeIdentifier().value);
+                }
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            }
+        }
+
+        let direction;
+        if (this._isContextualWord('FROM')) {
+            this.eat(this.currentToken.type);
+            direction = 'FROM';
+            if (targetType === 'QUERY') {
+                throw new Error('Parser error: COPY (query) only supports TO STDOUT');
+            }
+        } else if (this._isContextualWord('TO')) {
+            this.eat(this.currentToken.type);
+            direction = 'TO';
+        } else {
+            throw new Error(`Parser error: Expected FROM or TO in COPY statement, got ${this.currentToken.value}`);
+        }
+
+        let source;
+        let filePath = null;
+        if (direction === 'FROM' && this._isContextualWord('STDIN')) {
+            this.eat(this.currentToken.type);
+            source = 'STDIN';
+        } else if (direction === 'TO' && this._isContextualWord('STDOUT')) {
+            this.eat(this.currentToken.type);
+            source = 'STDOUT';
+        } else if (this.currentToken.type === TOKEN_TYPES.STRING) {
+            source = 'FILE';
+            filePath = this.currentToken.value;
+            this.eat(TOKEN_TYPES.STRING);
+        } else {
+            const expected = direction === 'FROM' ? 'STDIN' : 'STDOUT';
+            throw new Error(`Parser error: Expected ${expected} in COPY statement, got ${this.currentToken.value}`);
+        }
+
+        const options = this._parseCopyOptions();
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'COPY_STATEMENT',
+            direction,
+            targetType,
+            schemaName,
+            tableName,
+            columns,
+            query,
+            source,
+            filePath,
+            options
         };
     }
 }

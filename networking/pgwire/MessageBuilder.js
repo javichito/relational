@@ -347,4 +347,73 @@ export class MessageBuilder {
         buffer.writeInt32BE(secretKey, 9);
         return buffer;
     }
+
+    /**
+     * Builds a CopyInResponse or CopyOutResponse frame header (`'G'` or `'H'`).
+     * Format: type (1) + int32 len + int8 overallFormat + int16 colCount + colCount * int16 format
+     * @param {string} msgType - `'G'` (CopyInResponse) or `'H'` (CopyOutResponse)
+     * @param {number} columnCount - Number of columns being transferred
+     * @param {number} [overallFormat=0] - Overall format (`0` text, `1` binary)
+     * @param {number[]|null} [columnFormats=null] - Per-column format codes
+     * @returns {Buffer}
+     */
+    static _copyResponse(msgType, columnCount, overallFormat = 0, columnFormats = null) {
+        const len = 4 + 1 + 2 + (columnCount * 2);
+        const buf = Buffer.alloc(1 + len);
+        buf.write(msgType, 0);
+        buf.writeUInt32BE(len, 1);
+        buf.writeUInt8(overallFormat, 5);
+        buf.writeUInt16BE(columnCount, 6);
+        for (let i = 0; i < columnCount; i++) {
+            buf.writeUInt16BE(columnFormats?.[i] ?? overallFormat, 8 + (i * 2));
+        }
+        return buf;
+    }
+
+    /**
+     * Builds a CopyInResponse message (`'G'`) initiating client-to-server streaming.
+     * @param {number} columnCount - Number of target columns
+     * @param {number} [overallFormat=0] - Overall format (`0` text/csv)
+     * @param {number[]|null} [columnFormats=null] - Optional per-column format codes
+     * @returns {Buffer}
+     */
+    static copyInResponse(columnCount, overallFormat = 0, columnFormats = null) {
+        return this._copyResponse('G', columnCount, overallFormat, columnFormats);
+    }
+
+    /**
+     * Builds a CopyOutResponse message (`'H'`) initiating server-to-client streaming.
+     * @param {number} columnCount - Number of exported columns
+     * @param {number} [overallFormat=0] - Overall format (`0` text/csv)
+     * @param {number[]|null} [columnFormats=null] - Optional per-column format codes
+     * @returns {Buffer}
+     */
+    static copyOutResponse(columnCount, overallFormat = 0, columnFormats = null) {
+        return this._copyResponse('H', columnCount, overallFormat, columnFormats);
+    }
+
+    /**
+     * Builds a CopyData message (`'d'`) wrapping a chunk of COPY text/CSV bytes.
+     * @param {Buffer|string} data - Payload bytes
+     * @returns {Buffer}
+     */
+    static copyData(data) {
+        const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+        const len = 4 + dataBuf.length;
+        const header = Buffer.alloc(5);
+        header.write('d', 0);
+        header.writeUInt32BE(len, 1);
+        return Buffer.concat([header, dataBuf]);
+    }
+
+    /**
+     * Builds a CopyDone message (`'c'`) terminating a COPY stream.
+     * @returns {Buffer}
+     */
+    static copyDone() {
+        const buf = Buffer.alloc(5);
+        buf.write('c', 0);
+        buf.writeUInt32BE(4, 1);
+        return buf;
+    }
 }
