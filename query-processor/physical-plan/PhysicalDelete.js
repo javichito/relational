@@ -363,11 +363,15 @@ export class PhysicalDelete extends PhysicalNode {
 
                     if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
                         ctx.txManager.registerPendingCommit(commitTs);
-                        const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches);
+                        const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                            syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
+                        });
                         return { deferred: true, durabilityPromise, commitTs };
                     }
 
-                    await ctx.unifiedWal.multiLSMBatch(lsmBatches);
+                    await ctx.unifiedWal.multiLSMBatch(lsmBatches, {
+                        syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
+                    });
                     if (ctx.txManager && commitTs !== null) {
                         ctx.txManager.publishCommitTs(commitTs);
                     }

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import ValidationError from './errors/ValidationError.js';
 import { getCurrentUser, getSessionUser } from './AccessControl.js';
 import { checkCancellation, createUserCancelError } from './QueryCancellation.js';
+import { formatLsn, diffLsn, ZERO_LSN } from '../storage/replication/lsn.js';
 import {
     Decimal, isDecimal, isNumeric, compareValues,
     TimestampValue, TimestampTZValue, IntervalValue,
@@ -12,7 +13,7 @@ import {
     getCurrentDate, toDateFromFormat, toTimestampFromFormat
 } from './ValueUtils.js';
 
-const ASYNC_SCALAR_FUNCTIONS = new Set(['NEXTVAL', 'SETVAL', 'SLEEP', 'PG_SLEEP']);
+const ASYNC_SCALAR_FUNCTIONS = new Set(['NEXTVAL', 'SETVAL', 'SLEEP', 'PG_SLEEP', 'PG_PROMOTE']);
 
 /**
  * Checks whether a scalar function requires asynchronous execution (e.g. MANIFEST persistence or timer).
@@ -1350,6 +1351,56 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             const elems = rawParts.map(p => (hasNullStr && p === nullStr ? null : p));
             return { handled: true, value: new ArrayValue(elems, 'TEXT') };
         }
+        case 'PG_IS_IN_RECOVERY': {
+            if (args.length !== 0) {
+                throw new ValidationError(`pg_is_in_recovery takes 0 arguments, got ${args.length}`, '42883');
+            }
+            const replMgr = tables?.catalog?.getReplicationManager?.();
+            return { handled: true, value: Boolean(replMgr?.isInRecovery?.()) };
+        }
+        case 'PG_CURRENT_WAL_LSN': {
+            if (args.length !== 0) {
+                throw new ValidationError(`pg_current_wal_lsn takes 0 arguments, got ${args.length}`, '42883');
+            }
+            const replMgr = tables?.catalog?.getReplicationManager?.();
+            if (replMgr?.isInRecovery?.()) {
+                throw new ValidationError(
+                    'recovery is in progress: WAL control functions cannot be executed during recovery',
+                    '55000'
+                );
+            }
+            return { handled: true, value: formatLsn(replMgr ? replMgr.getCurrentLsn() : ZERO_LSN) };
+        }
+        case 'PG_LAST_WAL_RECEIVE_LSN': {
+            if (args.length !== 0) {
+                throw new ValidationError(`pg_last_wal_receive_lsn takes 0 arguments, got ${args.length}`, '42883');
+            }
+            const replMgr = tables?.catalog?.getReplicationManager?.();
+            if (!replMgr?.isStandby?.()) {
+                return { handled: true, value: null };
+            }
+            const lsn = replMgr.walReceiver?.receivedLsn ?? replMgr.getFlushedLsn();
+            return { handled: true, value: formatLsn(lsn) };
+        }
+        case 'PG_LAST_WAL_REPLAY_LSN': {
+            if (args.length !== 0) {
+                throw new ValidationError(`pg_last_wal_replay_lsn takes 0 arguments, got ${args.length}`, '42883');
+            }
+            const replMgr = tables?.catalog?.getReplicationManager?.();
+            if (!replMgr?.isStandby?.()) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: formatLsn(replMgr.getReplayedLsn()) };
+        }
+        case 'PG_WAL_LSN_DIFF': {
+            if (args.length !== 2) {
+                throw new ValidationError(`pg_wal_lsn_diff takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[1] === null || args[0] === undefined || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: diffLsn(valueToString(args[0]), valueToString(args[1])) };
+        }
 
         default:
             return { handled: false };
@@ -1444,6 +1495,24 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
                 });
             }
             return null;
+        }
+        case 'PG_PROMOTE': {
+            if (args.length > 2) {
+                throw new ValidationError(`pg_promote takes at most 2 arguments, got ${args.length}`, '42883');
+            }
+            const user = getCurrentUser(session);
+            if (typeof catalog?.getRole === 'function') {
+                const role = catalog.getRole(user);
+                if (!role?.isSuperuser) {
+                    throw new ValidationError('permission denied for function pg_promote', '42501');
+                }
+            }
+            const replMgr = catalog?.getReplicationManager?.();
+            if (!replMgr) {
+                return false;
+            }
+            const res = await replMgr.promote();
+            return Boolean(res?.promoted);
         }
         default: {
             const syncRes = evaluateScalarFunction(functionName, args, ctx);

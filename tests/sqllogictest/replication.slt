@@ -1,0 +1,89 @@
+# Streaming replication metadata, GUCs, LSN utilities, and system views on primary
+
+query B
+SELECT pg_is_in_recovery()
+----
+false
+
+query TT
+SELECT pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()
+----
+NULL	NULL
+
+query B
+SELECT pg_promote()
+----
+false
+
+statement error
+PROMOTE
+
+query III
+SELECT pg_wal_lsn_diff('0/10', '0/4'), pg_wal_lsn_diff('1/0', '0/0'), pg_wal_lsn_diff(NULL, '0/0')
+----
+12	4294967296	NULL
+
+statement error
+SELECT pg_wal_lsn_diff('not-an-lsn', '0/0')
+
+# LSN advances deterministically on DDL/DML writes
+statement ok
+CREATE TABLE repl_slt_t (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+INSERT INTO repl_slt_t VALUES (1, 'one'), (2, 'two')
+
+query B
+SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') > 0
+----
+true
+
+# System views exist and are queryable
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_stat_replication
+----
+0
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_stat_wal_receiver
+----
+0
+
+# Replication GUCs
+query T
+SHOW synchronous_commit
+----
+on
+
+query T
+SHOW default_transaction_read_only
+----
+off
+
+statement ok
+SET synchronous_commit = 'local'
+
+query T
+SHOW synchronous_commit
+----
+local
+
+statement error
+SET synchronous_commit = 'invalid_level'
+
+statement ok
+SET synchronous_standby_names = '*'
+
+query T
+SHOW synchronous_standby_names
+----
+*
+
+statement ok
+RESET synchronous_standby_names
+
+statement ok
+RESET synchronous_commit
+
+statement ok
+DROP TABLE repl_slt_t

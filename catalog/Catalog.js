@@ -62,6 +62,16 @@ export class Catalog {
         this._manifestHandle = null;
         this._manifestMutex = new Mutex();
         this._sequenceMutex = new Mutex();
+        this._onManifestEdit = null;
+    }
+
+    /**
+     * Registers an optional hook invoked whenever a catalog edit is durably appended
+     * (used to emit primary replication frames without coupling Catalog to ReplicationManager).
+     * @param {((edit: Object) => Promise<void>)|null} hook
+     */
+    setManifestEditHook(hook) {
+        this._onManifestEdit = typeof hook === 'function' ? hook : null;
     }
 
     get state() {
@@ -535,13 +545,28 @@ export class Catalog {
     /**
      * Append a version edit to manifest with fsync for durability.
      * @param {Object} edit - Version edit object
+     * @param {Object} [options={}]
+     * @param {boolean} [options.skipReplication=false] - Skip emitting edit to primary replication log
      */
-    async _appendEdit(edit) {
-        return this._manifestMutex.runExclusive(async () => {
+    async _appendEdit(edit, options = {}) {
+        await this._manifestMutex.runExclusive(async () => {
             const line = JSON.stringify(edit) + '\n';
             await this._manifestHandle.write(line);
             await this._manifestHandle.sync();
         });
+        if (!options.skipReplication && this._onManifestEdit) {
+            await this._onManifestEdit(edit);
+        }
+    }
+
+    /**
+     * Applies a replicated catalog version edit received from a primary on a standby
+     * and persists it locally without re-emitting a replication event.
+     * @param {Object} edit - Version edit object
+     */
+    async applyReplicatedEdit(edit) {
+        this._applyEdit(edit);
+        await this._appendEdit(edit, { skipReplication: true });
     }
 
     /**

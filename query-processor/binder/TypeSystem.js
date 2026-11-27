@@ -289,5 +289,10 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
         return 'ANY[]';
     }
 
+    // Streaming Replication / WAL Inspection
+    if (name === 'PG_IS_IN_RECOVERY' || name === 'PG_PROMOTE') return 'BOOLEAN';
+    if (name === 'PG_CURRENT_WAL_LSN' || name === 'PG_LAST_WAL_RECEIVE_LSN' || name === 'PG_LAST_WAL_REPLAY_LSN') return 'TEXT';
+    if (name === 'PG_WAL_LSN_DIFF') return 'BIGINT';
+
     return 'ANY';
 }

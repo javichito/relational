@@ -304,6 +304,21 @@ export class MetricsRegistry {
             }
         }
 
+        if (databaseManager?.replicationManager) {
+            const repl = databaseManager.replicationManager;
+            addHelpType('relational_replication_role', 'Replication node role (0 = primary, 1 = standby).', 'gauge');
+            addSample('relational_replication_role', {}, repl.isStandby() ? 1 : 0);
+
+            addHelpType('relational_replication_timeline', 'Current WAL replication timeline ID.', 'gauge');
+            addSample('relational_replication_timeline', {}, repl.getTimeline());
+
+            addHelpType('relational_replication_current_lsn', 'Current cluster WAL LSN position.', 'gauge');
+            addSample('relational_replication_current_lsn', {}, Number(repl.getCurrentLsn()));
+
+            addHelpType('relational_replication_connected_standbys', 'Number of currently streaming standby replicas.', 'gauge');
+            addSample('relational_replication_connected_standbys', {}, repl.standbys?.size ?? 0);
+        }
+
         const mem = process.memoryUsage();
         addHelpType('relational_nodejs_heap_used_bytes', 'Node.js V8 used heap size in bytes.', 'gauge');
         addSample('relational_nodejs_heap_used_bytes', {}, mem.heapUsed);
