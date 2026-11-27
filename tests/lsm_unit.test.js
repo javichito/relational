@@ -239,7 +239,7 @@ describe('LSM Tree Unit Tests', () => {
         lsm = new LSMTree(TEST_DIR);
         await lsm.open();
 
-        // Should throw on read due to invalid binary format
-        await expect(lsm.get('valid')).rejects.toThrow(/Failed to decode value|Unknown type tag/);
+        // Should throw on read due to CRC32 corruption detection (or invalid binary format on legacy files)
+        await expect(lsm.get('valid')).rejects.toThrow(/SSTable corruption detected|Failed to decode value|Unknown type tag/);
     });
 });

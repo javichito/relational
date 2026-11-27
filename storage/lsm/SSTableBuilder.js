@@ -6,10 +6,14 @@ import { BlobFileBuilder } from './BlobFile.js';
 import { fsyncDirectory } from './VersionSet.js';
 import { isMvccTombstone } from './mvccUtils.js';
 import {
+    SSTABLE_FORMAT_V3,
     SSTABLE_CURRENT_FORMAT_VERSION,
     SSTABLE_MIN_SUPPORTED_VERSION,
     SSTABLE_MAX_SUPPORTED_VERSION,
+    SSTABLE_BLOCK_TYPE_UNCOMPRESSED,
     encodeSstableFooter,
+    frameSstableDataBlock,
+    appendSectionChecksum,
     UnsupportedFormatVersionError
 } from './FormatVersion.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
@@ -117,7 +121,10 @@ export class SSTableBuilder {
             const flushBlock = async () => {
                 if (currentBlock.length === 0) return;
 
-                const blockBuf = SSTableBuilder.serializeBlock(currentBlock);
+                const rawBlockBuf = SSTableBuilder.serializeBlock(currentBlock);
+                const blockBuf = formatVersion >= SSTABLE_FORMAT_V3
+                    ? frameSstableDataBlock(rawBlockBuf, SSTABLE_BLOCK_TYPE_UNCOMPRESSED)
+                    : rawBlockBuf;
                 await writeAll(fd, blockBuf);
 
                 const lastKey = currentBlock[currentBlock.length - 1].key;
@@ -176,12 +183,18 @@ export class SSTableBuilder {
             await flushBlock();
 
             const indexOffset = fileOffset;
-            const indexBuf = SSTableBuilder.serializeIndex(index);
+            const rawIndexBuf = SSTableBuilder.serializeIndex(index);
+            const indexBuf = formatVersion >= SSTABLE_FORMAT_V3
+                ? appendSectionChecksum(rawIndexBuf)
+                : rawIndexBuf;
             await writeAll(fd, indexBuf);
             fileOffset += indexBuf.length;
 
             const bloomOffset = fileOffset;
-            const bloomBuf = bloom.serialize();
+            const rawBloomBuf = bloom.serialize();
+            const bloomBuf = formatVersion >= SSTABLE_FORMAT_V3
+                ? appendSectionChecksum(rawBloomBuf)
+                : rawBloomBuf;
             await writeAll(fd, bloomBuf);
             fileOffset += bloomBuf.length;
 

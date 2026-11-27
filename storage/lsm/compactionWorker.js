@@ -4,6 +4,7 @@ import { SSTableBuilder } from './SSTableBuilder.js';
 import { BlobFile } from './BlobFile.js';
 import { Merger } from './Merger.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
+import { CorruptionError } from './FormatVersion.js';
 
 if (!parentPort) throw new Error('Must be run as a worker');
 
@@ -78,7 +79,22 @@ parentPort.on('message', async (task) => {
             referencedBlobBytes: buildResult.referencedBlobBytes
         });
     } catch (err) {
-        parentPort.postMessage({ status: 'error', error: err.message });
+        if (err instanceof CorruptionError) {
+            parentPort.postMessage({
+                status: 'error',
+                error: err.message,
+                errorName: 'CorruptionError',
+                corruption: {
+                    file: err.file,
+                    blockOffset: err.blockOffset,
+                    expected: err.expected,
+                    actual: err.actual,
+                    section: err.section
+                }
+            });
+        } else {
+            parentPort.postMessage({ status: 'error', error: err.message });
+        }
     } finally {
         for (const sst of sstables) {
             // eslint-disable-next-line no-await-in-loop
