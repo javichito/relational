@@ -5,6 +5,13 @@ import { encode as binaryEncode, isBlobRef } from './BinaryCodec.js';
 import { BlobFileBuilder } from './BlobFile.js';
 import { fsyncDirectory } from './VersionSet.js';
 import { isMvccTombstone } from './mvccUtils.js';
+import {
+    SSTABLE_CURRENT_FORMAT_VERSION,
+    SSTABLE_MIN_SUPPORTED_VERSION,
+    SSTABLE_MAX_SUPPORTED_VERSION,
+    encodeSstableFooter,
+    UnsupportedFormatVersionError
+} from './FormatVersion.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 /**
@@ -51,6 +58,7 @@ export class SSTableBuilder {
      * @param {boolean} [options.enableBlobCompression=true] - Compress separated values when beneficial
      * @param {(() => { id: number, filePath: string })|null} [options.allocateBlobFile=null] - Lazy allocator invoked only when a value is externalized
      * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.gcBlobFiles=null] - Fragmented blob files being rewritten during GC
+     * @param {number} [options.formatVersion] - SSTable on-disk format version (defaults to current version)
      * @returns {Promise<{ blobId: number|null, blobPath: string|null, blobSize: number, referencedBlobBytes: Object<number, number> }>}
      */
     static async build(iterator, filePath, options = {}) {
@@ -59,8 +67,23 @@ export class SSTableBuilder {
             minBlobSize = DEFAULT_MIN_BLOB_SIZE,
             enableBlobCompression = true,
             allocateBlobFile = null,
-            gcBlobFiles = null
+            gcBlobFiles = null,
+            formatVersion = SSTABLE_CURRENT_FORMAT_VERSION
         } = options;
+
+        if (
+            !Number.isInteger(formatVersion) ||
+            formatVersion < SSTABLE_MIN_SUPPORTED_VERSION ||
+            formatVersion > SSTABLE_MAX_SUPPORTED_VERSION
+        ) {
+            throw new UnsupportedFormatVersionError(
+                'SSTable',
+                filePath,
+                formatVersion,
+                SSTABLE_MIN_SUPPORTED_VERSION,
+                SSTABLE_MAX_SUPPORTED_VERSION
+            );
+        }
 
         const tmpPath = `${filePath}.tmp`;
         let fd = null;
@@ -162,11 +185,11 @@ export class SSTableBuilder {
             await writeAll(fd, bloomBuf);
             fileOffset += bloomBuf.length;
 
-            // Footer layout: [IndexOffset: 8][BloomOffset: 8][Magic: 8]
-            const footer = Buffer.alloc(24);
-            footer.writeBigUInt64BE(BigInt(indexOffset), 0);
-            footer.writeBigUInt64BE(BigInt(bloomOffset), 8);
-            footer.writeBigUInt64BE(0x1234567890ABCDEfn, 16);
+            const footer = encodeSstableFooter({
+                indexOffset,
+                bloomOffset,
+                version: formatVersion
+            });
 
             await writeAll(fd, footer);
 
