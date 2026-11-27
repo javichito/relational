@@ -16,7 +16,7 @@ import {
 import { getLogger } from '../../utils/Logger.js';
 import { getMetricsRegistry } from '../../utils/MetricsRegistry.js';
 import { getSessionRegistry } from '../../execution-engine/SessionRegistry.js';
-import { cleanupSession } from '../../execution-engine/index.js';
+import { cleanupSession, runWithDatabaseManager } from '../../execution-engine/index.js';
 
 export { parseSocketTimeoutMs };
 
@@ -44,6 +44,7 @@ export class PgWireServer {
         this.maxRecvBufferBytes = parseMaxRecvBufferBytes(limitsConfig.maxRecvBufferBytes);
         this.handshakeTimeoutMs = parseHandshakeTimeoutMs(limitsConfig.handshakeTimeoutMs);
         this.authRateLimiter = limitsConfig.authRateLimiter ?? new AuthRateLimiter(limitsConfig.authRateLimit || {});
+        this.databaseManager = limitsConfig.databaseManager || null;
         /** @type {Set<{ socket: import('net').Socket, handler: ProtocolHandler|null, session: object, roleName: string|null, backendPid: number|null, released: boolean }>} */
         this.activeConnections = new Set();
         /** @type {Map<string, number>} */
@@ -105,7 +106,12 @@ export class PgWireServer {
                 });
             }
 
-            const session = { transaction: null, searchPath: ['public'], currentDatabase: 'relational' };
+            const session = {
+                transaction: null,
+                searchPath: ['public'],
+                currentDatabase: 'relational',
+                ...(this.databaseManager ? { databaseManager: this.databaseManager } : {})
+            };
             const connEntry = { socket, handler: null, session, roleName: null, backendPid: null, released: false };
             this.activeConnections.add(connEntry);
 
@@ -152,12 +158,15 @@ export class PgWireServer {
             connEntry.handler = new ProtocolHandler(
                 socket,
                 (query, callback, options) => {
-                    QueryProxy.execute(query, session, callback, options);
+                    runWithDatabaseManager(this.databaseManager, () => {
+                        QueryProxy.execute(query, session, callback, options);
+                    });
                 },
                 session,
                 this.authenticator,
                 this.tlsConfig,
                 {
+                    databaseManager: this.databaseManager,
                     maxRecvBufferBytes: this.maxRecvBufferBytes,
                     handshakeTimeoutMs: this.handshakeTimeoutMs,
                     authRateLimiter: this.authRateLimiter,

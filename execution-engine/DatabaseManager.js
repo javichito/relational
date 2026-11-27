@@ -1,4 +1,4 @@
-import { open, mkdir, rm } from 'node:fs/promises';
+import { open, mkdir, rm, readdir, cp } from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../utils/Mutex.js';
 import { LSMTree } from '../storage/lsm/LSMTree.js';
@@ -7,18 +7,21 @@ import { POSTGRES_ROLE_OID, ROLE_OID_BASE } from '../catalog/oid.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
 import { decodeVersionedKey } from '../storage/lsm/mvccUtils.js';
+import { ReplicationManager } from '../storage/replication/ReplicationManager.js';
+import { REPLICATION_DIRNAME } from '../storage/replication/ReplicationLog.js';
 import { PlanExecutor } from './PlanExecutor.js';
 import { TransactionManager } from './TransactionManager.js';
 import { LockManager } from './LockManager.js';
 import { SsiManager } from './SsiManager.js';
 import { migrateTablePrimaryKey } from './AlterTableManager.js';
 import ValidationError from './errors/ValidationError.js';
-import { DataDirLock } from '../utils/DataDirLock.js';
+import { DataDirLock, LOCK_FILENAME } from '../utils/DataDirLock.js';
 import {
     parseWalCheckpointBytes,
     parseWalCheckpointIntervalMs,
     parseWalGroupCommitConfig,
-    parseWalArchiveConfig
+    parseWalArchiveConfig,
+    parseReplicationConfig
 } from '../utils/config.js';
 import { WalArchive } from '../storage/lsm/WalArchive.js';
 import { createBackup } from '../storage/lsm/BackupManager.js';
@@ -93,6 +96,15 @@ export class DatabaseManager {
         this._manifestMutex = new Mutex();
         this._ddlMutex = new Mutex();
         this._dirLock = new DataDirLock(rootDataDir);
+        const replCfg = options.replication !== undefined
+            ? { ...parseReplicationConfig(process.env), ...options.replication }
+            : parseReplicationConfig(process.env);
+        replCfg.walGroupCommit = this.walGroupCommit;
+        this.replicationManager = new ReplicationManager({
+            databaseManager: this,
+            rootDataDir,
+            config: replCfg
+        });
         this._seedDefaultClusterMetadata();
     }
 
@@ -221,9 +233,128 @@ export class DatabaseManager {
                 const ctx = await this._initDatabaseContext(dbName, dbDir);
                 this.databases.set(dbName, ctx);
             }
+
+            await this.replicationManager.open();
         } catch (err) {
             await this.closeAll().catch(() => {});
             throw err;
+        }
+    }
+
+    /**
+     * Apply a single parsed DATABASES_MANIFEST edit record in memory.
+     * Shared between startup recovery and standby replication replay.
+     * @param {Object} edit - Cluster manifest edit record
+     * @private
+     */
+    _applyManifestEditInMemory(edit) {
+        switch (edit.type) {
+            case 'BEGIN_CREATE_DATABASE':
+                this.pendingOps.set(edit.name, 'CREATE');
+                break;
+            case 'CREATE_DATABASE':
+                this.pendingOps.delete(edit.name);
+                this.persistedDatabases.add(edit.name);
+                this.databaseMeta.set(edit.name, {
+                    owner: edit.owner || 'postgres',
+                    tablespace: edit.tablespace || 'pg_default',
+                    acl: edit.acl !== undefined ? deserializeAclMap(edit.acl) : createDefaultDatabaseAcl(),
+                    grantOptions: edit.grantOptions !== undefined ? deserializeAclMap(edit.grantOptions) : new Map()
+                });
+                break;
+            case 'BEGIN_DROP_DATABASE':
+                this.pendingOps.set(edit.name, 'DROP');
+                break;
+            case 'DROP_DATABASE':
+                this.pendingOps.delete(edit.name);
+                this.persistedDatabases.delete(edit.name);
+                this.databaseMeta.delete(edit.name);
+                break;
+            case 'ALTER_DATABASE': {
+                const existingMeta = this.databaseMeta.get(edit.name) || {
+                    owner: 'postgres',
+                    tablespace: 'pg_default',
+                    acl: createDefaultDatabaseAcl(),
+                    grantOptions: new Map()
+                };
+                this.databaseMeta.set(edit.name, {
+                    owner: edit.owner ?? existingMeta.owner,
+                    tablespace: edit.tablespace ?? existingMeta.tablespace,
+                    acl: existingMeta.acl ?? createDefaultDatabaseAcl(),
+                    grantOptions: existingMeta.grantOptions ?? new Map()
+                });
+                break;
+            }
+            case 'UPDATE_DATABASE_ACL': {
+                const existingMeta = this.databaseMeta.get(edit.name) || {
+                    owner: 'postgres',
+                    tablespace: 'pg_default'
+                };
+                this.databaseMeta.set(edit.name, {
+                    owner: existingMeta.owner,
+                    tablespace: existingMeta.tablespace,
+                    acl: deserializeAclMap(edit.acl),
+                    grantOptions: deserializeAclMap(edit.grantOptions)
+                });
+                break;
+            }
+            case 'CREATE_ROLE': {
+                const oid = typeof edit.oid === 'number' ? edit.oid : this.nextRoleOid++;
+                if (oid >= this.nextRoleOid) {
+                    this.nextRoleOid = oid + 1;
+                }
+                this.roles.set(edit.name, {
+                    oid,
+                    name: edit.name,
+                    isSuperuser: Boolean(edit.isSuperuser),
+                    canInherit: edit.canInherit !== undefined ? Boolean(edit.canInherit) : true,
+                    canCreateRole: Boolean(edit.canCreateRole),
+                    canCreateDb: Boolean(edit.canCreateDb),
+                    canLogin: edit.canLogin !== undefined ? Boolean(edit.canLogin) : true,
+                    canReplication: Boolean(edit.canReplication),
+                    connLimit: edit.connLimit ?? -1,
+                    bypassRls: Boolean(edit.bypassRls),
+                    passwordHash: edit.passwordHash ?? null,
+                    memberOf: new Set()
+                });
+                break;
+            }
+            case 'ALTER_ROLE': {
+                const existingRole = this.roles.get(edit.name);
+                if (existingRole) {
+                    if (edit.isSuperuser !== undefined) existingRole.isSuperuser = Boolean(edit.isSuperuser);
+                    if (edit.canInherit !== undefined) existingRole.canInherit = Boolean(edit.canInherit);
+                    if (edit.canCreateRole !== undefined) existingRole.canCreateRole = Boolean(edit.canCreateRole);
+                    if (edit.canCreateDb !== undefined) existingRole.canCreateDb = Boolean(edit.canCreateDb);
+                    if (edit.canLogin !== undefined) existingRole.canLogin = Boolean(edit.canLogin);
+                    if (edit.canReplication !== undefined) existingRole.canReplication = Boolean(edit.canReplication);
+                    if (edit.connLimit !== undefined) existingRole.connLimit = edit.connLimit;
+                    if (edit.bypassRls !== undefined) existingRole.bypassRls = Boolean(edit.bypassRls);
+                    if (edit.passwordHash !== undefined) existingRole.passwordHash = edit.passwordHash;
+                }
+                break;
+            }
+            case 'DROP_ROLE': {
+                this.roles.delete(edit.name);
+                for (const r of this.roles.values()) {
+                    r.memberOf.delete(edit.name);
+                }
+                break;
+            }
+            case 'GRANT_ROLE': {
+                const grantee = this.roles.get(edit.grantee);
+                if (grantee && this.roles.has(edit.role)) {
+                    grantee.memberOf.add(edit.role);
+                }
+                break;
+            }
+            case 'REVOKE_ROLE': {
+                const grantee = this.roles.get(edit.grantee);
+                if (grantee) {
+                    grantee.memberOf.delete(edit.role);
+                }
+                break;
+            }
         }
     }
 
@@ -242,115 +373,7 @@ export class DatabaseManager {
         for (const line of content.trim().split('\n')) {
             if (!line.trim()) continue;
             try {
-                const edit = JSON.parse(line);
-                switch (edit.type) {
-                    case 'BEGIN_CREATE_DATABASE':
-                        this.pendingOps.set(edit.name, 'CREATE');
-                        break;
-                    case 'CREATE_DATABASE':
-                        this.pendingOps.delete(edit.name);
-                        this.persistedDatabases.add(edit.name);
-                        this.databaseMeta.set(edit.name, {
-                            owner: edit.owner || 'postgres',
-                            tablespace: edit.tablespace || 'pg_default',
-                            acl: edit.acl !== undefined ? deserializeAclMap(edit.acl) : createDefaultDatabaseAcl(),
-                            grantOptions: edit.grantOptions !== undefined ? deserializeAclMap(edit.grantOptions) : new Map()
-                        });
-                        break;
-                    case 'BEGIN_DROP_DATABASE':
-                        this.pendingOps.set(edit.name, 'DROP');
-                        break;
-                    case 'DROP_DATABASE':
-                        this.pendingOps.delete(edit.name);
-                        this.persistedDatabases.delete(edit.name);
-                        this.databaseMeta.delete(edit.name);
-                        break;
-                    case 'ALTER_DATABASE': {
-                        const existingMeta = this.databaseMeta.get(edit.name) || {
-                            owner: 'postgres',
-                            tablespace: 'pg_default',
-                            acl: createDefaultDatabaseAcl(),
-                            grantOptions: new Map()
-                        };
-                        this.databaseMeta.set(edit.name, {
-                            owner: edit.owner ?? existingMeta.owner,
-                            tablespace: edit.tablespace ?? existingMeta.tablespace,
-                            acl: existingMeta.acl ?? createDefaultDatabaseAcl(),
-                            grantOptions: existingMeta.grantOptions ?? new Map()
-                        });
-                        break;
-                    }
-                    case 'UPDATE_DATABASE_ACL': {
-                        const existingMeta = this.databaseMeta.get(edit.name) || {
-                            owner: 'postgres',
-                            tablespace: 'pg_default'
-                        };
-                        this.databaseMeta.set(edit.name, {
-                            owner: existingMeta.owner,
-                            tablespace: existingMeta.tablespace,
-                            acl: deserializeAclMap(edit.acl),
-                            grantOptions: deserializeAclMap(edit.grantOptions)
-                        });
-                        break;
-                    }
-                    case 'CREATE_ROLE': {
-                        const oid = typeof edit.oid === 'number' ? edit.oid : this.nextRoleOid++;
-                        if (oid >= this.nextRoleOid) {
-                            this.nextRoleOid = oid + 1;
-                        }
-                        this.roles.set(edit.name, {
-                            oid,
-                            name: edit.name,
-                            isSuperuser: Boolean(edit.isSuperuser),
-                            canInherit: edit.canInherit !== undefined ? Boolean(edit.canInherit) : true,
-                            canCreateRole: Boolean(edit.canCreateRole),
-                            canCreateDb: Boolean(edit.canCreateDb),
-                            canLogin: edit.canLogin !== undefined ? Boolean(edit.canLogin) : true,
-                            canReplication: Boolean(edit.canReplication),
-                            connLimit: edit.connLimit ?? -1,
-                            bypassRls: Boolean(edit.bypassRls),
-                            passwordHash: edit.passwordHash ?? null,
-                            memberOf: new Set()
-                        });
-                        break;
-                    }
-                    case 'ALTER_ROLE': {
-                        const existingRole = this.roles.get(edit.name);
-                        if (existingRole) {
-                            if (edit.isSuperuser !== undefined) existingRole.isSuperuser = Boolean(edit.isSuperuser);
-                            if (edit.canInherit !== undefined) existingRole.canInherit = Boolean(edit.canInherit);
-                            if (edit.canCreateRole !== undefined) existingRole.canCreateRole = Boolean(edit.canCreateRole);
-                            if (edit.canCreateDb !== undefined) existingRole.canCreateDb = Boolean(edit.canCreateDb);
-                            if (edit.canLogin !== undefined) existingRole.canLogin = Boolean(edit.canLogin);
-                            if (edit.canReplication !== undefined) existingRole.canReplication = Boolean(edit.canReplication);
-                            if (edit.connLimit !== undefined) existingRole.connLimit = edit.connLimit;
-                            if (edit.bypassRls !== undefined) existingRole.bypassRls = Boolean(edit.bypassRls);
-                            if (edit.passwordHash !== undefined) existingRole.passwordHash = edit.passwordHash;
-                        }
-                        break;
-                    }
-                    case 'DROP_ROLE': {
-                        this.roles.delete(edit.name);
-                        for (const r of this.roles.values()) {
-                            r.memberOf.delete(edit.name);
-                        }
-                        break;
-                    }
-                    case 'GRANT_ROLE': {
-                        const grantee = this.roles.get(edit.grantee);
-                        if (grantee && this.roles.has(edit.role)) {
-                            grantee.memberOf.add(edit.role);
-                        }
-                        break;
-                    }
-                    case 'REVOKE_ROLE': {
-                        const grantee = this.roles.get(edit.grantee);
-                        if (grantee) {
-                            grantee.memberOf.delete(edit.role);
-                        }
-                        break;
-                    }
-                }
+                this._applyManifestEditInMemory(JSON.parse(line));
             } catch {
                 // Skip truncated/corrupt tail lines for crash tolerance
                 console.error('DatabaseManager: skipping malformed manifest line');
@@ -361,14 +384,23 @@ export class DatabaseManager {
     /**
      * Append a durable edit to DATABASES_MANIFEST with fsync.
      * @param {Object} edit - Manifest edit record
+     * @param {Object} [options={}]
+     * @param {boolean} [options.skipReplication=false] - Skip recording to ReplicationLog (used on standby replay)
      * @private
      */
-    async _appendEdit(edit) {
-        return this._manifestMutex.runExclusive(async () => {
+    async _appendEdit(edit, options = {}) {
+        await this._manifestMutex.runExclusive(async () => {
             const line = JSON.stringify(edit) + '\n';
             await this._manifestHandle.write(line);
             await this._manifestHandle.sync();
         });
+        if (!options.skipReplication && this.replicationManager?.opened && this.replicationManager.isPrimary()) {
+            const rec = this.replicationManager.recordClusterEdit(edit);
+            if (rec?.flushPromise) {
+                await rec.flushPromise;
+                await this.replicationManager.waitForSyncReplication(rec.lsn);
+            }
+        }
     }
 
     /**
@@ -421,11 +453,27 @@ export class DatabaseManager {
                 onAfterCheckpoint: async () => {
                     await catalog.flushStats();
                 },
+                onStageBatch: (lsmBatches, maxCommitTs) => {
+                    return this.replicationManager.recordWalBatch(name, lsmBatches, maxCommitTs);
+                },
+                onWaitSync: (lsn, syncCommitMode) => {
+                    return this.replicationManager.waitForSyncReplication(lsn, syncCommitMode);
+                },
                 onReplayEntry: (entry) => {
                     const { txId, isVersioned } = decodeVersionedKey(entry.key);
                     if (isVersioned) {
                         txManager.observeReplayedTs(txId);
                     }
+                }
+            });
+            catalog.setManifestEditHook(async (edit) => {
+                if (edit.type === 'STATS_SNAPSHOT' || edit.type === 'COLUMN_STATS_SNAPSHOT') {
+                    return;
+                }
+                const rec = this.replicationManager.recordCatalogEdit(name, edit);
+                if (rec?.flushPromise) {
+                    await rec.flushPromise;
+                    await this.replicationManager.waitForSyncReplication(rec.lsn);
                 }
             });
             unifiedWal.register('primary', lsm);
@@ -565,6 +613,9 @@ export class DatabaseManager {
             catalog.findPidByTxId = (txId) => sessionRegistry.findPidByTxId(txId);
             catalog.getLockSnapshot = () => lockManager.getLocksSnapshot();
             catalog.isTxWaitingOnLock = (txId) => lockManager.isWaiting(txId);
+            catalog.getReplicationStandbys = () => this.replicationManager.getStandbyStats();
+            catalog.getWalReceiverStats = () => this.replicationManager.getWalReceiverStats();
+            catalog.getReplicationManager = () => this.replicationManager;
             const planExecutor = new PlanExecutor(
                 catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager, lockManager, ssiManager
             );
@@ -1118,6 +1169,127 @@ export class DatabaseManager {
     }
 
     /**
+     * Returns whether this cluster node is running in read-only standby recovery mode.
+     * @returns {boolean}
+     */
+    isStandby() {
+        return this.replicationManager?.isStandby() ?? false;
+    }
+
+    /**
+     * Promotes a read-only standby node to a writable primary.
+     * @returns {Promise<{ promoted: boolean, timeline: number, promotedLsn: string }>}
+     */
+    async promote() {
+        return this.replicationManager.promote();
+    }
+
+    /**
+     * Applies a replicated cluster-level `DATABASES_MANIFEST` edit on a standby node idempotently.
+     * @param {Object} edit - Parsed cluster manifest edit
+     */
+    async applyClusterEditFromReplication(edit) {
+        return this._ddlMutex.runExclusive(async () => {
+            await this._appendEdit(edit, { skipReplication: true });
+            this._applyManifestEditInMemory(edit);
+
+            if (edit.type === 'CREATE_DATABASE' && !this.databases.has(edit.name)) {
+                const dbDir = edit.name === DEFAULT_DATABASE
+                    ? this.rootDataDir
+                    : path.join(this.databasesDir, edit.name);
+                const ctx = await this._initDatabaseContext(edit.name, dbDir);
+                this.databases.set(edit.name, ctx);
+            } else if (edit.type === 'DROP_DATABASE' && this.databases.has(edit.name)) {
+                const ctx = this.databases.get(edit.name);
+                this.databases.delete(edit.name);
+                ctx.lockManager?.close();
+                ctx.ssiManager?.close();
+                ctx.txManager?.close();
+                await ctx.unifiedWal.close();
+                await ctx.indexManager.close();
+                await ctx.lsm.close();
+                await ctx.catalog.close();
+                if (edit.name !== DEFAULT_DATABASE) {
+                    await rm(ctx.dataDir, { recursive: true, force: true });
+                }
+            } else if (edit.type === 'DROP_ROLE') {
+                for (const ctx of this.databases.values()) {
+                    if (ctx?.catalog) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await ctx.catalog.removeRoleFromAcls(edit.name);
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * Replaces all cluster data and database contexts on a standby from a validated
+     * `BASE_BACKUP` staging directory while retaining `postmaster.pid` and `replication/`.
+     * @param {string} stagingDir - Validated staging directory containing a cluster backup
+     */
+    async reloadFromStagingDir(stagingDir) {
+        return this._ddlMutex.runExclusive(async () => {
+            for (const ctx of this.databases.values()) {
+                ctx.lockManager?.close();
+                ctx.ssiManager?.close();
+                ctx.txManager?.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.unifiedWal.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.indexManager.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.lsm.close();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.catalog.close();
+            }
+            this.databases.clear();
+
+            if (this._manifestHandle) {
+                await this._manifestHandle.close();
+                this._manifestHandle = null;
+            }
+
+            const existingEntries = await readdir(this.rootDataDir);
+            for (const entry of existingEntries) {
+                if (entry === LOCK_FILENAME || entry === REPLICATION_DIRNAME || entry === 'wal_archive') {
+                    continue;
+                }
+                // eslint-disable-next-line no-await-in-loop
+                await rm(path.join(this.rootDataDir, entry), { recursive: true, force: true });
+            }
+
+            const stagedEntries = await readdir(stagingDir);
+            for (const entry of stagedEntries) {
+                if (entry === 'BACKUP_META.json' || entry === LOCK_FILENAME || entry === REPLICATION_DIRNAME) {
+                    continue;
+                }
+                // eslint-disable-next-line no-await-in-loop
+                await cp(path.join(stagingDir, entry), path.join(this.rootDataDir, entry), {
+                    recursive: true,
+                    force: true
+                });
+            }
+
+            await mkdir(this.databasesDir, { recursive: true });
+            this._manifestHandle = await open(this.manifestPath, 'a+');
+            await this._replayManifest();
+            this.persistedDatabases.add(DEFAULT_DATABASE);
+
+            const defaultCtx = await this._initDatabaseContext(DEFAULT_DATABASE, this.rootDataDir);
+            this.databases.set(DEFAULT_DATABASE, defaultCtx);
+
+            for (const dbName of this.persistedDatabases) {
+                if (dbName === DEFAULT_DATABASE) continue;
+                const dbDir = path.join(this.databasesDir, dbName);
+                // eslint-disable-next-line no-await-in-loop
+                const ctx = await this._initDatabaseContext(dbName, dbDir);
+                this.databases.set(dbName, ctx);
+            }
+        });
+    }
+
+    /**
      * Create a hot online backup of the cluster or a single database into `targetDir`.
      * @param {string} targetDir - Destination directory for the backup
      * @param {Object} [options={}] - Backup options (`scope`, `database`, `overwrite`)
@@ -1132,6 +1304,9 @@ export class DatabaseManager {
      */
     async closeAll() {
         try {
+            if (this.replicationManager) {
+                await this.replicationManager.close();
+            }
             for (const ctx of this.databases.values()) {
                 ctx.lockManager?.close();
                 ctx.ssiManager?.close();

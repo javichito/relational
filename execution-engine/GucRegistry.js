@@ -16,6 +16,14 @@ const ISOLATION_LEVELS = new Set([
     'serializable'
 ]);
 
+const SYNCHRONOUS_COMMIT_LEVELS = new Set([
+    'off',
+    'local',
+    'remote_write',
+    'on',
+    'remote_apply'
+]);
+
 const INTERVAL_STYLES = new Set([
     'postgres',
     'postgres_verbose',
@@ -582,6 +590,30 @@ export const GUC_DEFINITIONS = Object.freeze({
         readOnly: false,
         description: 'Sets the minimum execution time (in ms) above which statements are logged (-1 disables).',
         validate: (raw) => validateLogMinDuration(raw, 'log_min_duration_statement')
+    },
+    synchronous_commit: {
+        name: 'synchronous_commit',
+        type: 'enum',
+        defaultValue: 'on',
+        readOnly: false,
+        description: "Sets the current transaction's synchronization level.",
+        validate: (raw) => validateEnum(raw, SYNCHRONOUS_COMMIT_LEVELS, 'synchronous_commit')
+    },
+    synchronous_standby_names: {
+        name: 'synchronous_standby_names',
+        type: 'string',
+        defaultValue: '',
+        readOnly: false,
+        description: 'List of names of potential synchronous standbys.',
+        validate: (raw) => validateBoundedString(raw, 'synchronous_standby_names', 1024)
+    },
+    default_transaction_read_only: {
+        name: 'default_transaction_read_only',
+        type: 'boolean',
+        defaultValue: 'off',
+        readOnly: false,
+        description: 'Sets the default read-only status of new transactions.',
+        validate: (raw) => validateBoolean(raw, 'default_transaction_read_only')
     }
 });
 

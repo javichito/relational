@@ -46,6 +46,7 @@ import {
 } from './TransactionCatalogOverlay.js';
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -89,24 +90,53 @@ export { ValidationError, DivisionByZeroError };
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const absoluteDataPath = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 
-const databaseManager = new DatabaseManager(absoluteDataPath);
-await databaseManager.open();
+const databaseManagerContext = new AsyncLocalStorage();
+const _defaultDatabaseManager = new DatabaseManager(absoluteDataPath);
+await _defaultDatabaseManager.open();
 
 /**
- * Return the cluster DatabaseManager instance.
+ * Runs an async/sync callback scoped to a specific `DatabaseManager` instance
+ * so multi-node servers in the same process remain strictly isolated.
+ * @param {DatabaseManager} dbMgr - Scoped DatabaseManager instance
+ * @param {Function} fn - Callback to execute
+ * @returns {*}
+ */
+export function runWithDatabaseManager(dbMgr, fn) {
+    if (!dbMgr) {
+        return fn();
+    }
+    return databaseManagerContext.run(dbMgr, fn);
+}
+
+/**
+ * Return the active cluster DatabaseManager instance for the current async context.
  * @returns {DatabaseManager}
  */
 export function getDatabaseManager() {
-    return databaseManager;
+    return databaseManagerContext.getStore() || _defaultDatabaseManager;
 }
+
+const databaseManager = new Proxy({}, {
+    get(_target, prop) {
+        const active = getDatabaseManager();
+        const val = active[prop];
+        return typeof val === 'function' ? val.bind(active) : val;
+    },
+    set(_target, prop, value) {
+        const active = getDatabaseManager();
+        active[prop] = value;
+        return true;
+    }
+});
 
 /**
  * Read-only catalog view for PgWire introspection (avoids exposing mutable Catalog methods).
  * @param {string} [databaseName=DEFAULT_DATABASE] - Target database name
  * @returns {Object} Read-only catalog introspection interface
  */
-export function getCatalogReader(databaseName = DEFAULT_DATABASE) {
-    const db = databaseManager.getDatabase(databaseName) || databaseManager.getDatabase(DEFAULT_DATABASE);
+export function getCatalogReader(databaseName = DEFAULT_DATABASE, explicitDbManager = null) {
+    const activeMgr = explicitDbManager || getDatabaseManager();
+    const db = activeMgr.getDatabase(databaseName) || activeMgr.getDatabase(DEFAULT_DATABASE);
     const catalog = db.catalog;
     return {
         getSchema: (name) => catalog.getSchema(name),
@@ -1476,7 +1506,9 @@ async function insertValidatedRows({
                 lsmBatches.set(indexName, entries);
             }
             txManager.registerPendingCommit(commitTs);
-            const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches);
+            const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                syncCommitMode: gucs.getOrNull('synchronous_commit')
+            });
             return { durabilityPromise, commitTs };
         });
 
@@ -1634,6 +1666,7 @@ export function describeSql(ast, session = null, paramTypes = []) {
         'USE_DATABASE_STATEMENT',
         'CHECKPOINT_STATEMENT',
         'BACKUP_STATEMENT',
+        'PROMOTE_STATEMENT',
         'TRUNCATE_STATEMENT',
         'COPY_STATEMENT'
     ].includes(ast.type)) {
@@ -1946,11 +1979,50 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         'REVOKE_PRIVILEGES_STATEMENT',
         'USE_DATABASE_STATEMENT',
         'CHECKPOINT_STATEMENT',
-        'BACKUP_STATEMENT'
+        'BACKUP_STATEMENT',
+        'PROMOTE_STATEMENT'
     ].includes(ast.type)) {
         const err = new ValidationError(`Cannot execute ${ast.type} inside a transaction`);
         err.sqlState = '25001';
         throw err;
+    }
+
+    if (databaseManager.isStandby()) {
+        const READ_ONLY_STANDBY_ALLOWED_TYPES = new Set([
+            'SELECT_STATEMENT',
+            'SET_OPERATION',
+            'EXPLAIN_STATEMENT',
+            'SHOW_STATEMENT',
+            'DESCRIBE_STATEMENT',
+            'BEGIN_TRANSACTION',
+            'COMMIT_TRANSACTION',
+            'ROLLBACK_TRANSACTION',
+            'SAVEPOINT_STATEMENT',
+            'ROLLBACK_TO_SAVEPOINT_STATEMENT',
+            'RELEASE_SAVEPOINT_STATEMENT',
+            'USE_DATABASE_STATEMENT',
+            'SET_STATEMENT',
+            'RESET_STATEMENT',
+            'SET_ROLE_STATEMENT',
+            'RESET_ROLE_STATEMENT',
+            'SET_SESSION_AUTHORIZATION_STATEMENT',
+            'RESET_SESSION_AUTHORIZATION_STATEMENT',
+            'PROMOTE_STATEMENT'
+        ]);
+        const blockedByStandby = !READ_ONLY_STANDBY_ALLOWED_TYPES.has(ast.type) ||
+            (ast.type === 'COPY_STATEMENT' && ast.direction === 'FROM') ||
+            ((ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION') && Boolean(ast.forLock || ast.outerModifiers?.forLock)) ||
+            (ast.type === 'EXPLAIN_STATEMENT' && ast.analyze && ast.statement && (
+                !READ_ONLY_STANDBY_ALLOWED_TYPES.has(ast.statement.type) ||
+                Boolean(ast.statement.forLock || ast.statement.outerModifiers?.forLock)
+            ));
+        if (blockedByStandby) {
+            const cmdLabel = ast.type.replace(/_STATEMENT$/, '').replace(/_/g, ' ');
+            throw new ValidationError(
+                `cannot execute ${cmdLabel} in a read-only transaction`,
+                '25006'
+            );
+        }
     }
 
     const currentUser = getCurrentUser(session);
@@ -2245,7 +2317,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     }
                     txManager.registerPendingCommit(commitTs);
                     try {
-                        await unifiedWal.multiLSMBatch(lsmBatches);
+                        await unifiedWal.multiLSMBatch(lsmBatches, {
+                            syncCommitMode: gucs.getOrNull('synchronous_commit')
+                        });
                         txManager.publishCommitTs(commitTs);
                         for (const { schemaName, tableName, rows } of tableDeletes) {
                             catalog.updateStats(`${schemaName}.${tableName}`, -rows.length);
@@ -2975,7 +3049,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                     if (lsmBatches.size > 0 && !hasViewOverlayWrites && !hasCatalogOverlayWrites) {
                         txManager.registerPendingCommit(commitTs);
-                        const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches);
+                        const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                            syncCommitMode: gucs.getOrNull('synchronous_commit')
+                        });
                         if (trackSsi) {
                             ssiManager.finalizeCommit(tx.txId, ssiWriteSummary, commitTs, ssiValidatedEdges);
                         }
@@ -2988,7 +3064,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     }
 
                     if (lsmBatches.size > 0) {
-                        await unifiedWal.multiLSMBatch(lsmBatches);
+                        await unifiedWal.multiLSMBatch(lsmBatches, {
+                            syncCommitMode: gucs.getOrNull('synchronous_commit')
+                        });
                     }
                     txManager.publishCommitTs(commitTs);
                     publishedCommitTs = commitTs;
@@ -3022,6 +3100,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             unifiedWal.register(`idx:${indexDef.schema}.${indexDef.name}`, index.lsm);
                             // eslint-disable-next-line no-await-in-loop
                             await catalog.createIndex(indexDef);
+                            const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, idxCommitTs);
+                            if (replRec?.flushPromise) {
+                                // eslint-disable-next-line no-await-in-loop
+                                await replRec.flushPromise;
+                                // eslint-disable-next-line no-await-in-loop
+                                await databaseManager.replicationManager.waitForSyncReplication(replRec.lsn, gucs.getOrNull('synchronous_commit'));
+                            }
                             txManager.publishCommitTs(idxCommitTs);
                         } catch (idxErr) {
                             unifiedWal.unregister(`idx:${indexDef.schema}.${indexDef.name}`);
@@ -3191,6 +3276,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             database: ast.scope === 'database' ? currentDbName : undefined
         });
         return `{"status":"ok"}\0`;
+    } else if (ast.type === 'PROMOTE_STATEMENT') {
+        assertSuperuser(databaseManager, currentUser, 'must be superuser to execute PROMOTE');
+        if (!databaseManager.isStandby()) {
+            throw new ValidationError('Server is not in recovery / standby mode', '55000');
+        }
+        const promo = await databaseManager.promote();
+        return `${JSON.stringify({ status: 'ok', command: 'PROMOTE', timeline: promo.timeline, promotedLsn: promo.promotedLsn })}\0`;
     } else if (ast.type === 'CREATE_SCHEMA_STATEMENT') {
         assertDatabasePrivilege(databaseManager, currentDbName, currentUser, 'CREATE');
         if (ast.schemaName.startsWith('rel_')) {
@@ -3522,6 +3614,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 unifiedWal.register(`idx:${targetSchema}.${indexDef.name}`, index.lsm);
                 // eslint-disable-next-line no-await-in-loop
                 await catalog.createIndex(indexDef);
+                const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, commitTs);
+                if (replRec?.flushPromise) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await replRec.flushPromise;
+                    // eslint-disable-next-line no-await-in-loop
+                    await databaseManager.replicationManager.waitForSyncReplication(replRec.lsn, gucs.getOrNull('synchronous_commit'));
+                }
                 txManager.publishCommitTs(commitTs);
             }
 
@@ -4404,6 +4503,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                 // Persist to catalog (clears pending) and publish the new commitTs
                 await catalog.createIndex(indexDef);
+                const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, commitTs);
+                if (replRec?.flushPromise) {
+                    await replRec.flushPromise;
+                    await databaseManager.replicationManager.waitForSyncReplication(replRec.lsn, gucs.getOrNull('synchronous_commit'));
+                }
                 txManager.publishCommitTs(commitTs);
             } catch (err) {
                 // Cleanup orphaned index files, WAL registration, and catalog pending marker
@@ -4785,17 +4889,33 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             for (const item of gucs.getAll()) {
                 const def = gucs.getDefinition(item.name);
                 if (!def.readOnly) {
+                    if (def.name === 'synchronous_standby_names' && !isSuperuser(databaseManager, currentUser)) {
+                        continue;
+                    }
                     gucs.reset(def.name);
                 }
             }
             if (session) {
                 session.searchPath = gucs.getSearchPathArray();
             }
+            if (!session?.transaction && isSuperuser(databaseManager, currentUser)) {
+                databaseManager.replicationManager?.setSynchronousStandbyNames(gucs.get('synchronous_standby_names'));
+                databaseManager.replicationManager?.setSynchronousCommit(gucs.get('synchronous_commit'));
+            }
             syncSessionRoleState(session, gucs, databaseManager);
             return `{"status":"ok"}\0`;
         }
         const paramName = ast.variable.toLowerCase();
+        if (paramName === 'synchronous_standby_names') {
+            assertSuperuser(databaseManager, currentUser, 'permission denied to set parameter "synchronous_standby_names"');
+        }
         gucs.reset(paramName);
+        if (paramName === 'synchronous_standby_names' && !session?.transaction) {
+            databaseManager.replicationManager?.setSynchronousStandbyNames(gucs.get('synchronous_standby_names'));
+        }
+        if (paramName === 'synchronous_commit' && !session?.transaction && isSuperuser(databaseManager, currentUser)) {
+            databaseManager.replicationManager?.setSynchronousCommit(gucs.get('synchronous_commit'));
+        }
         if (paramName === 'search_path' && session) {
             session.searchPath = gucs.getSearchPathArray();
         }
@@ -4809,12 +4929,21 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         if (tx && paramName === 'transaction_isolation' && tx.hasExecutedStatement) {
             throw new ValidationError('SET TRANSACTION ISOLATION LEVEL must be called before any query', '25001');
         }
+        if (paramName === 'synchronous_standby_names') {
+            assertSuperuser(databaseManager, currentUser, 'permission denied to set parameter "synchronous_standby_names"');
+        }
         const prevVal = tx ? (gucs.has(paramName) ? gucs.get(paramName) : undefined) : undefined;
         if (ast.isDefault) {
             gucs.reset(paramName);
         } else {
             const rawValue = paramName === 'search_path' ? ast.schemas : ast.value;
             gucs.set(paramName, rawValue, { catalog });
+        }
+        if (paramName === 'synchronous_standby_names' && !tx) {
+            databaseManager.replicationManager?.setSynchronousStandbyNames(gucs.get('synchronous_standby_names'));
+        }
+        if (paramName === 'synchronous_commit' && !tx && isSuperuser(databaseManager, currentUser)) {
+            databaseManager.replicationManager?.setSynchronousCommit(gucs.get('synchronous_commit'));
         }
         if (tx && paramName === 'transaction_isolation') {
             tx.isolationLevel = gucs.get('transaction_isolation');
@@ -4853,7 +4982,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             case 'GUC': {
                 syncSessionRoleState(session, gucs, databaseManager);
                 const def = gucs.getDefinition(ast.variable);
-                const value = gucs.get(ast.variable);
+                let value = gucs.get(ast.variable);
+                if (def.name === 'default_transaction_read_only' && databaseManager.isStandby()) {
+                    value = 'on';
+                }
                 result = {
                     rows: [[value]],
                     columnNames: [def.name],
@@ -4864,8 +4996,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             case 'ALL': {
                 syncSessionRoleState(session, gucs, databaseManager);
                 const all = gucs.getAll();
+                const inRecovery = databaseManager.isStandby();
                 result = {
-                    rows: all.map(item => [item.name, item.setting, item.description]),
+                    rows: all.map(item => [
+                        item.name,
+                        item.name === 'default_transaction_read_only' && inRecovery ? 'on' : item.setting,
+                        item.description
+                    ]),
                     columnNames: ['name', 'setting', 'description'],
                     columnTypes: ['TEXT', 'TEXT', 'TEXT']
                 };
@@ -5074,5 +5211,5 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
  * Called by the server's signal handler on SIGTERM/SIGINT.
  */
 export async function shutdown() {
-    await databaseManager.closeAll();
+    await _defaultDatabaseManager.closeAll();
 }

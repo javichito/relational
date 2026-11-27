@@ -373,3 +373,73 @@ export function parseWalArchiveConfig(env = process.env) {
 
     return { archiveDir, archiveCommand };
 }
+
+export const VALID_REPLICATION_ROLES = new Set(['primary', 'standby']);
+export const VALID_SYNCHRONOUS_COMMIT_MODES = new Set(['off', 'local', 'remote_write', 'on', 'remote_apply']);
+
+/**
+ * Parses streaming replication configuration from environment variables
+ * (`REPL_ROLE`, `PRIMARY_HOST`, `PRIMARY_PORT`, `PRIMARY_USER`, `PRIMARY_PASSWORD`,
+ * `REPL_APP_NAME`, `SYNCHRONOUS_COMMIT`, `SYNCHRONOUS_STANDBY_NAMES`, `REPL_SYNC_TIMEOUT_MS`).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ role: 'primary'|'standby'|null, primaryConnInfo: Object|null, synchronousCommit: string, synchronousStandbyNames: string[], syncTimeoutMs: number }}
+ */
+export function parseReplicationConfig(env = process.env) {
+    const rawRole = env.REPL_ROLE !== undefined && env.REPL_ROLE !== null
+        ? String(env.REPL_ROLE).trim().toLowerCase()
+        : '';
+    if (rawRole && !VALID_REPLICATION_ROLES.has(rawRole)) {
+        throw new Error(`Invalid REPL_ROLE value "${env.REPL_ROLE}": expected 'primary' or 'standby'`);
+    }
+    const role = rawRole || null;
+
+    const primaryHost = env.PRIMARY_HOST ? String(env.PRIMARY_HOST).trim() : '';
+    const rawPrimaryPort = env.PRIMARY_PORT;
+    let primaryConnInfo = null;
+    if (primaryHost) {
+        const primaryPort = parseNonNegativeIntSetting(rawPrimaryPort, 5432, 'PRIMARY_PORT', 65535);
+        if (primaryPort < 1) {
+            throw new Error(`Invalid PRIMARY_PORT value "${rawPrimaryPort}": expected 1..65535`);
+        }
+        primaryConnInfo = {
+            host: primaryHost,
+            port: primaryPort,
+            user: env.PRIMARY_USER ? String(env.PRIMARY_USER).trim() : 'postgres',
+            password: env.PRIMARY_PASSWORD !== undefined ? String(env.PRIMARY_PASSWORD) : '',
+            applicationName: env.REPL_APP_NAME ? String(env.REPL_APP_NAME).trim() : 'standby'
+        };
+    }
+
+    const rawSyncCommit = env.SYNCHRONOUS_COMMIT !== undefined && env.SYNCHRONOUS_COMMIT !== null
+        ? String(env.SYNCHRONOUS_COMMIT).trim().toLowerCase()
+        : 'on';
+    const synchronousCommit = rawSyncCommit || 'on';
+    if (!VALID_SYNCHRONOUS_COMMIT_MODES.has(synchronousCommit)) {
+        throw new Error(
+            `Invalid SYNCHRONOUS_COMMIT value "${env.SYNCHRONOUS_COMMIT}": expected one of ${[...VALID_SYNCHRONOUS_COMMIT_MODES].join(', ')}`
+        );
+    }
+
+    const rawStandbyNames = env.SYNCHRONOUS_STANDBY_NAMES !== undefined && env.SYNCHRONOUS_STANDBY_NAMES !== null
+        ? String(env.SYNCHRONOUS_STANDBY_NAMES)
+        : '';
+    const synchronousStandbyNames = rawStandbyNames
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+    const syncTimeoutMs = parseNonNegativeIntSetting(
+        env.REPL_SYNC_TIMEOUT_MS,
+        30_000,
+        'REPL_SYNC_TIMEOUT_MS',
+        MAX_SOCKET_TIMEOUT_MS
+    );
+
+    return {
+        role,
+        primaryConnInfo,
+        synchronousCommit,
+        synchronousStandbyNames,
+        syncTimeoutMs
+    };
+}

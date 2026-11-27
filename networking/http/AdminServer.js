@@ -80,8 +80,14 @@ export class AdminServer {
             const dbOpen = !this.databaseManager || this.databaseManager.databases.size > 0;
             if (this.ready && !this.shuttingDown && dbOpen) {
                 const databases = this.databaseManager ? this.databaseManager.listDatabases() : [];
+                const replMgr = this.databaseManager?.replicationManager;
+                const payload = {
+                    status: 'ready',
+                    databases,
+                    ...(replMgr ? { role: replMgr.role, timeline: replMgr.getTimeline() } : {})
+                };
                 res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({ status: 'ready', databases }));
+                res.end(JSON.stringify(payload));
                 return;
             }
             const reason = this.shuttingDown ? 'shutting_down' : 'initializing';

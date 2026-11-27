@@ -5,10 +5,11 @@ import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
 import { QueryProxy, classifySqlState, isPgWireDebugEnabled } from './QueryProxy.js';
+import { ReplicationHandler } from './ReplicationHandler.js';
 import { ScramSha256Session } from './Authenticator.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
-import { getDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
+import { getDatabaseManager, runWithDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
 import {
     hasDatabasePrivilege,
     syncSessionRoleState
@@ -256,6 +257,9 @@ export class ProtocolHandler {
         this.secretKey = options.secretKey ?? crypto.randomInt(1, 2 ** 31);
         this.onRegisterBackend = typeof options.onRegisterBackend === 'function' ? options.onRegisterBackend : null;
         this.onCancelRequest = typeof options.onCancelRequest === 'function' ? options.onCancelRequest : null;
+        this.databaseManager = options.databaseManager || null;
+        this.isReplicationSession = false;
+        this.replicationHandler = null;
         this.isTlsUpgraded = false;
         this.state = STATE_STARTUP;
         this.buffer = Buffer.alloc(0);
@@ -298,14 +302,16 @@ export class ProtocolHandler {
             }
         }
 
-        this.socket.on('data', this._onDataBound);
+        this.socket.on('data', (chunk) => runWithDatabaseManager(this.databaseManager, () => this._onDataBound(chunk)));
         this.socket.on('close', () => {
+            this.replicationHandler?.stop();
             this._abortActiveCopyIn(new Error('Client socket closed during COPY IN'));
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             this._resolveIdleWaiters();
         });
         this.socket.on('error', (err) => {
+            this.replicationHandler?.stop();
             this._abortActiveCopyIn(err);
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
@@ -699,8 +705,8 @@ export class ProtocolHandler {
                         }
                     } else {
                         // Serialize in-flight Simple Query ('Q') and Execute ('E') operations strictly in wire order,
-                        // while allowing COPY IN frames ('d', 'c', 'f') to stream while an active COPY IN runs.
-                        if (this.pendingExecute && !this._activeCopyIn) return;
+                        // while allowing COPY IN frames ('d', 'c', 'f') or streaming replication feedback ('d', 'c') to flow.
+                        if (this.pendingExecute && !this._activeCopyIn && !this.replicationHandler?.streaming) return;
 
                         // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
                         if (this.buffer.length < 5) return;
@@ -726,6 +732,11 @@ export class ProtocolHandler {
                                 protoErr.code = '08P01';
                                 this._abortActiveCopyIn(protoErr);
                             }
+                            continue;
+                        }
+
+                        if (this.replicationHandler?.streaming && (type === 'd' || type === 'c')) {
+                            this.replicationHandler.handleCopyMessage(type, payload);
                             continue;
                         }
 
@@ -891,8 +902,46 @@ export class ProtocolHandler {
             this.terminateForShutdown(false);
             return false;
         }
+        const replParam = this.startupParams.replication ? String(this.startupParams.replication).trim().toLowerCase() : '';
+        const wantsReplication = replParam === 'true' || replParam === 'on' || replParam === 'yes' || replParam === '1' || replParam === 'database';
+
         const username = this.startupParams.user || 'postgres';
         const databaseManager = getDatabaseManager();
+        if (wantsReplication) {
+            const roleRecord = databaseManager.getRole(username);
+            if (!roleRecord || (!roleRecord.isSuperuser && !roleRecord.canReplication)) {
+                getMetricsRegistry().recordConnectionRejected('connect_denied');
+                this._clearHandshakeTimer();
+                this.socket.write(
+                    MessageBuilder.errorResponse('FATAL', '42501', `must be superuser or replication role to start walsender`)
+                );
+                this.socket.end();
+                return false;
+            }
+            this._clearHandshakeTimer();
+            this.isReplicationSession = true;
+            this.replicationHandler = new ReplicationHandler({
+                socket: this.socket,
+                databaseManager,
+                writeWithBackpressure,
+                backendPid: this.backendPid,
+                usename: username,
+                applicationName: this.startupParams.application_name || 'standby',
+                clientAddr: this.remoteAddress
+            });
+            if (this.session) {
+                this.session.currentDatabase = targetDb;
+                this.session.user = username;
+                this.session.authenticatedUser = username;
+                this.session.currentRole = null;
+            }
+            this.state = STATE_AUTHENTICATED;
+            this.socket.write(MessageBuilder.authenticationOk());
+            this.sendStartupMessages();
+            this.state = STATE_READY;
+            this.socket.write(MessageBuilder.readyForQuery('I'));
+            return true;
+        }
         if (!hasDatabasePrivilege(databaseManager, targetDb, username, 'CONNECT')) {
             getMetricsRegistry().recordConnectionRejected('connect_denied');
             this._clearHandshakeTimer();
@@ -996,6 +1045,23 @@ export class ProtocolHandler {
                 const query = payload.toString('utf8', 0, payload.length - 1);
                 debugLog(`PGWire Query: ${query}`);
 
+                if (this.isReplicationSession && this.replicationHandler) {
+                    this.pendingExecute = true;
+                    runWithDatabaseManager(this.databaseManager, () => this.replicationHandler.handleQuery(query))
+                        .catch((err) => {
+                            if (this.socket && !this.socket.destroyed) {
+                                this.socket.write(MessageBuilder.errorResponse('ERROR', err.code || err.sqlState || 'XX000', err.message));
+                                this.socket.write(MessageBuilder.readyForQuery('I'));
+                            }
+                        })
+                        .finally(() => {
+                            this.pendingExecute = false;
+                            this._resolveIdleWaiters();
+                            this.handleData(Buffer.alloc(0));
+                        });
+                    break;
+                }
+
                 // Pause draining buffered messages so pipelined Simple Queries execute strictly in FIFO order
                 this.pendingExecute = true;
                 const statements = splitSimpleQueryStatements(query);
@@ -1078,6 +1144,7 @@ export class ProtocolHandler {
                 break;
             }
             case 'X': {
+                this.replicationHandler?.stop();
                 cleanupSession(this.session);
                 debugLog('PGWire: Terminate requested');
                 this.socket.end();

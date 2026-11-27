@@ -4381,6 +4381,8 @@ export default class Parser {
             ast = this.parseRevokeStatement();
         } else if (this._isContextualWord('BACKUP')) {
             ast = this.parseBackupStatement();
+        } else if (this._isContextualWord('PROMOTE')) {
+            ast = this.parsePromoteStatement();
         } else if (this._isContextualWord('TRUNCATE')) {
             ast = this.parseTruncateStatement();
         } else if (this._isContextualWord('COPY')) {
@@ -4428,6 +4430,18 @@ export default class Parser {
             scope,
             targetPath
         };
+    }
+
+    /**
+     * Parses `PROMOTE [;]`. Uses contextual matching so `promote` remains an unreserved identifier.
+     * @returns {{ type: 'PROMOTE_STATEMENT' }}
+     */
+    parsePromoteStatement() {
+        this._eatContextualWord('PROMOTE');
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'PROMOTE_STATEMENT' };
     }
 
     /**

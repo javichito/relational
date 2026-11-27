@@ -14,7 +14,8 @@ import {
     parseShutdownGraceMs,
     parseLogConfig,
     parseAdminServerConfig,
-    parseWalArchiveConfig
+    parseWalArchiveConfig,
+    parseReplicationConfig
 } from './utils/config.js';
 import { configureLogger, getLogger } from './utils/Logger.js';
 
@@ -30,7 +31,8 @@ export {
     parseShutdownGraceMs,
     parseLogConfig,
     parseAdminServerConfig,
-    parseWalArchiveConfig
+    parseWalArchiveConfig,
+    parseReplicationConfig
 };
 
 /**

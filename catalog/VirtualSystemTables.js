@@ -546,6 +546,53 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'granted', dataType: 'BOOLEAN', notNull: true },
                     { name: 'fastpath', dataType: 'BOOLEAN', notNull: true }
                 ]
+            },
+            {
+                name: 'pg_stat_replication',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_replication'],
+                columns: [
+                    { name: 'pid', dataType: 'INTEGER', notNull: true },
+                    { name: 'usesysid', dataType: 'INTEGER' },
+                    { name: 'usename', dataType: 'TEXT' },
+                    { name: 'application_name', dataType: 'TEXT' },
+                    { name: 'client_addr', dataType: 'TEXT' },
+                    { name: 'client_hostname', dataType: 'TEXT' },
+                    { name: 'client_port', dataType: 'INTEGER' },
+                    { name: 'backend_start', dataType: 'TIMESTAMPTZ' },
+                    { name: 'backend_xmin', dataType: 'TEXT' },
+                    { name: 'state', dataType: 'TEXT' },
+                    { name: 'sent_lsn', dataType: 'TEXT' },
+                    { name: 'write_lsn', dataType: 'TEXT' },
+                    { name: 'flush_lsn', dataType: 'TEXT' },
+                    { name: 'replay_lsn', dataType: 'TEXT' },
+                    { name: 'write_lag', dataType: 'TEXT' },
+                    { name: 'flush_lag', dataType: 'TEXT' },
+                    { name: 'replay_lag', dataType: 'TEXT' },
+                    { name: 'sync_priority', dataType: 'INTEGER' },
+                    { name: 'sync_state', dataType: 'TEXT' },
+                    { name: 'reply_time', dataType: 'TIMESTAMPTZ' }
+                ]
+            },
+            {
+                name: 'pg_stat_wal_receiver',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stat_wal_receiver'],
+                columns: [
+                    { name: 'pid', dataType: 'INTEGER', notNull: true },
+                    { name: 'status', dataType: 'TEXT', notNull: true },
+                    { name: 'receive_start_lsn', dataType: 'TEXT' },
+                    { name: 'receive_start_tli', dataType: 'INTEGER' },
+                    { name: 'written_lsn', dataType: 'TEXT' },
+                    { name: 'flushed_lsn', dataType: 'TEXT' },
+                    { name: 'received_tli', dataType: 'INTEGER' },
+                    { name: 'last_msg_send_time', dataType: 'TIMESTAMPTZ' },
+                    { name: 'last_msg_receipt_time', dataType: 'TIMESTAMPTZ' },
+                    { name: 'latest_end_lsn', dataType: 'TEXT' },
+                    { name: 'latest_end_time', dataType: 'TIMESTAMPTZ' },
+                    { name: 'slot_name', dataType: 'TEXT' },
+                    { name: 'sender_host', dataType: 'TEXT' },
+                    { name: 'sender_port', dataType: 'INTEGER' },
+                    { name: 'conninfo', dataType: 'TEXT' }
+                ]
             }
         ]
     },
@@ -1246,6 +1293,67 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     s.state,
                     s.query,
                     s.backendType
+                ];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_replication': {
+            const standbys = typeof catalog.getReplicationStandbys === 'function'
+                ? catalog.getReplicationStandbys()
+                : [];
+            const toTs = (iso) => (iso ? new TimestampTZValue(iso) : null);
+            for (const sb of standbys) {
+                if (hints.application_name !== undefined && sb.application_name !== hints.application_name) continue;
+                if (hints.state !== undefined && sb.state !== hints.state) continue;
+                yield [
+                    sb.pid,
+                    sb.usesysid,
+                    sb.usename,
+                    sb.application_name,
+                    sb.client_addr,
+                    sb.client_hostname,
+                    sb.client_port,
+                    toTs(sb.backend_start),
+                    sb.backend_xmin,
+                    sb.state,
+                    sb.sent_lsn,
+                    sb.write_lsn,
+                    sb.flush_lsn,
+                    sb.replay_lsn,
+                    sb.write_lag,
+                    sb.flush_lag,
+                    sb.replay_lag,
+                    sb.sync_priority,
+                    sb.sync_state,
+                    toTs(sb.reply_time)
+                ];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_stat_wal_receiver': {
+            const rows = typeof catalog.getWalReceiverStats === 'function'
+                ? catalog.getWalReceiverStats()
+                : [];
+            const toTs = (iso) => (iso ? new TimestampTZValue(iso) : null);
+            for (const wr of rows) {
+                yield [
+                    wr.pid,
+                    wr.status,
+                    wr.receive_start_lsn,
+                    wr.receive_start_tli,
+                    wr.written_lsn,
+                    wr.flushed_lsn,
+                    wr.received_tli,
+                    toTs(wr.last_msg_send_time),
+                    toTs(wr.last_msg_receipt_time),
+                    wr.latest_end_lsn,
+                    toTs(wr.latest_end_time),
+                    wr.slot_name,
+                    wr.sender_host,
+                    wr.sender_port,
+                    wr.conninfo
                 ];
             }
             return;

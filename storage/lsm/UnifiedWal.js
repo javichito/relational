@@ -53,6 +53,10 @@ export class UnifiedWal {
         this._autoCheckpointPending = false;
         this.checkpointCount = 0;
         this.lastCheckpointAt = null;
+        /** @type {((lsmBatches: Map, maxCommitTs: number) => ({ lsn: bigint, flushPromise: Promise<void> }|null))|null} */
+        this.onStageBatch = typeof options.onStageBatch === 'function' ? options.onStageBatch : null;
+        /** @type {((lsn: bigint, syncCommitMode?: string|null) => Promise<void>)|null} */
+        this.onWaitSync = typeof options.onWaitSync === 'function' ? options.onWaitSync : null;
     }
 
     /**
@@ -449,15 +453,18 @@ export class UnifiedWal {
      * `durabilityPromise` resolves.
      *
      * @param {Map<string, Array<{type: 'put'|'del', key: string, value?: any}>>} lsmBatches
-     * @returns {Promise<{ durabilityPromise: Promise<void> }>}
+     * @param {Object} [options={}]
+     * @param {boolean} [options.skipReplication=false] - Skip recording into primary replication stream (used on standby replay)
+     * @param {string|null} [options.syncCommitMode=null] - Per-statement `synchronous_commit` level override
+     * @returns {Promise<{ durabilityPromise: Promise<void>, replicationLsn: bigint }>}
      */
-    async stageMultiLSMBatch(lsmBatches) {
+    async stageMultiLSMBatch(lsmBatches, options = {}) {
         if (this.#state !== 'OPEN') {
             throw new Error(`Cannot write: UnifiedWal state is ${this.#state}`);
         }
 
         if (lsmBatches.size === 0) {
-            return { durabilityPromise: Promise.resolve() };
+            return { durabilityPromise: Promise.resolve(), replicationLsn: 0n };
         }
 
         // Enforce backpressure before acquiring _writeMutex so flushes can drain freely
@@ -473,7 +480,8 @@ export class UnifiedWal {
         }
 
         const lsmsToCheck = [];
-        let durabilityPromise = null;
+        let localDurabilityPromise = null;
+        let replResult = null;
         await this._writeMutex.runExclusive(async () => {
             if (this.#state !== 'OPEN') {
                 throw new Error(`Cannot write: UnifiedWal state is ${this.#state}`);
@@ -485,15 +493,21 @@ export class UnifiedWal {
                 }
             }
 
-            durabilityPromise = this.wal.appendMultiLSMBatch(lsmBatches);
+            localDurabilityPromise = this.wal.appendMultiLSMBatch(lsmBatches);
             this._writeSeq += 1;
             const batchTimeMs = Date.now();
+            let maxCommitTs = 0;
 
             for (const [lsmName, entries] of lsmBatches) {
                 for (const entry of entries) {
                     const { txId, isVersioned } = decodeVersionedKey(entry.key);
-                    if (isVersioned && !this._txCommitTimes.has(txId)) {
-                        this._txCommitTimes.set(txId, batchTimeMs);
+                    if (isVersioned) {
+                        if (txId > maxCommitTs) {
+                            maxCommitTs = txId;
+                        }
+                        if (!this._txCommitTimes.has(txId)) {
+                            this._txCommitTimes.set(txId, batchTimeMs);
+                        }
                     }
                 }
                 const lsm = this.lsmRegistry.get(lsmName);
@@ -505,7 +519,24 @@ export class UnifiedWal {
                 }
                 lsmsToCheck.push([lsmName, lsm]);
             }
+
+            if (!options.skipReplication && this.onStageBatch) {
+                replResult = this.onStageBatch(lsmBatches, maxCommitTs);
+            }
         });
+
+        const replicationLsn = replResult?.lsn ?? 0n;
+        const syncCommitMode = options.syncCommitMode ?? null;
+        const durabilityPromise = (async () => {
+            if (replResult?.flushPromise) {
+                await Promise.all([localDurabilityPromise, replResult.flushPromise]);
+            } else {
+                await localDurabilityPromise;
+            }
+            if (!options.skipReplication && replicationLsn > 0n && this.onWaitSync) {
+                await this.onWaitSync(replicationLsn, syncCommitMode);
+            }
+        })();
 
         durabilityPromise.then(() => {
             if (this.#state !== 'OPEN') {
@@ -528,19 +559,22 @@ export class UnifiedWal {
             // Rejection propagates cleanly through returned durabilityPromise
         });
 
-        return { durabilityPromise };
+        return { durabilityPromise, replicationLsn };
     }
 
     /**
      * Perform an atomic multi-LSM batch write and await WAL fsync durability.
      *
      * @param {Map<string, Array<{type: 'put'|'del', key: string, value?: any}>>} lsmBatches
+     * @param {Object} [options={}]
+     * @returns {Promise<{ replicationLsn: bigint }>}
      */
-    async multiLSMBatch(lsmBatches) {
-        const res = await this.stageMultiLSMBatch(lsmBatches);
+    async multiLSMBatch(lsmBatches, options = {}) {
+        const res = await this.stageMultiLSMBatch(lsmBatches, options);
         if (res?.durabilityPromise) {
             await res.durabilityPromise;
         }
+        return { replicationLsn: res?.replicationLsn ?? 0n };
     }
 
     /**

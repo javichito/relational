@@ -393,6 +393,17 @@ export class MessageBuilder {
     }
 
     /**
+     * Builds a CopyBothResponse message (`'W'`) initiating bidirectional replication streaming.
+     * @param {number} [columnCount=0] - Number of columns
+     * @param {number} [overallFormat=0] - Overall format code (`0` = text, `1` = binary)
+     * @param {number[]|null} [columnFormats=null] - Optional per-column format codes
+     * @returns {Buffer}
+     */
+    static copyBothResponse(columnCount = 0, overallFormat = 0, columnFormats = null) {
+        return this._copyResponse('W', columnCount, overallFormat, columnFormats);
+    }
+
+    /**
      * Builds a CopyData message (`'d'`) wrapping a chunk of COPY text/CSV bytes.
      * @param {Buffer|string} data - Payload bytes
      * @returns {Buffer}
