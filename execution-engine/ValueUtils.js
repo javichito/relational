@@ -72,6 +72,468 @@ export class IntervalValue {
     }
 }
 
+/**
+ * Wrapper for RFC 4122 UUID type values stored in canonical lowercase hyphenated form.
+ */
+export class UuidValue {
+    /** @param {string} value - Canonical 36-char lowercase UUID string */
+    constructor(value) {
+        this.value = value;
+    }
+
+    /** @returns {string} */
+    toString() {
+        return this.value;
+    }
+
+    /**
+     * Converts this UUID into its 16-byte raw binary representation.
+     * @returns {Buffer}
+     */
+    toBytes() {
+        return Buffer.from(this.value.replace(/-/g, ''), 'hex');
+    }
+}
+
+/**
+ * Wrapper for PostgreSQL BYTEA binary byte-string values.
+ */
+export class ByteaValue {
+    /** @param {Buffer|Uint8Array} buffer - Raw binary bytes */
+    constructor(buffer) {
+        this.buffer = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    }
+
+    /**
+     * Formats binary bytes using PostgreSQL default hex output (`\x...`).
+     * @returns {string}
+     */
+    toString() {
+        return `\\x${this.buffer.toString('hex')}`;
+    }
+}
+
+/**
+ * Recursively serializes a parsed JSON value into a deterministic canonical string
+ * with lexicographically sorted object keys so structurally equal JSONB values match.
+ * @param {*} val - Parsed JSON value
+ * @returns {string}
+ */
+export function canonicalJsonStringify(val) {
+    if (val === null || typeof val === 'boolean' || typeof val === 'string') {
+        return JSON.stringify(val);
+    }
+    if (typeof val === 'number') {
+        return Object.is(val, -0) ? '0' : JSON.stringify(val);
+    }
+    if (Array.isArray(val)) {
+        return `[${val.map(canonicalJsonStringify).join(',')}]`;
+    }
+    if (typeof val === 'object') {
+        const keys = Object.keys(val).sort();
+        return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJsonStringify(val[k])}`).join(',')}}`;
+    }
+    return JSON.stringify(val);
+}
+
+/**
+ * Recursively compares two parsed JSON values using PostgreSQL JSONB total ordering:
+ * null < string < number < boolean < array < object.
+ * @param {*} a - First parsed JSON value
+ * @param {*} b - Second parsed JSON value
+ * @returns {number} -1, 0, or 1
+ */
+export function compareJsonValues(a, b) {
+    const rank = (v) => {
+        if (v === null) return 0;
+        if (typeof v === 'string') return 1;
+        if (typeof v === 'number') return 2;
+        if (typeof v === 'boolean') return 3;
+        if (Array.isArray(v)) return 4;
+        return 5;
+    };
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra < rb ? -1 : 1;
+
+    switch (ra) {
+        case 0:
+            return 0;
+        case 1:
+            return a < b ? -1 : (a > b ? 1 : 0);
+        case 2:
+            return a < b ? -1 : (a > b ? 1 : 0);
+        case 3:
+            return a === b ? 0 : (a ? 1 : -1);
+        case 4: {
+            const minLen = Math.min(a.length, b.length);
+            for (let i = 0; i < minLen; i++) {
+                const cmp = compareJsonValues(a[i], b[i]);
+                if (cmp !== 0) return cmp;
+            }
+            return a.length - b.length;
+        }
+        default: {
+            const ka = Object.keys(a).sort();
+            const kb = Object.keys(b).sort();
+            if (ka.length !== kb.length) {
+                return ka.length - kb.length;
+            }
+            for (let i = 0; i < ka.length; i++) {
+                if (ka[i] !== kb[i]) {
+                    return ka[i] < kb[i] ? -1 : 1;
+                }
+                const cmp = compareJsonValues(a[ka[i]], b[kb[i]]);
+                if (cmp !== 0) return cmp;
+            }
+            return 0;
+        }
+    }
+}
+
+/**
+ * Wrapper for PostgreSQL JSON values (preserves input JSON text formatting).
+ */
+export class JsonValue {
+    /**
+     * @param {string} raw - Validated JSON string
+     * @param {*} [parsed] - Optional pre-parsed JS value
+     */
+    constructor(raw, parsed = JSON.parse(raw)) {
+        this.value = raw;
+        this.parsed = parsed;
+    }
+
+    /** @returns {string} */
+    toString() {
+        return this.value;
+    }
+}
+
+/**
+ * Wrapper for PostgreSQL JSONB values (canonical sorted-key JSON storage and comparisons).
+ */
+export class JsonbValue {
+    /**
+     * @param {*} parsed - Pre-parsed JS value (string values remain JSON strings, not raw JSON text)
+     * @param {string} [canonicalText] - Optional pre-computed canonical JSON representation
+     */
+    constructor(parsed, canonicalText = canonicalJsonStringify(parsed)) {
+        this.parsed = parsed;
+        this.value = canonicalText;
+    }
+
+    /** @returns {string} */
+    toString() {
+        return this.value;
+    }
+}
+
+/**
+ * Wrapper for PostgreSQL typed ARRAY column values. Uses a dedicated class instead of
+ * raw JavaScript Arrays because execution-engine rows themselves are represented as JS Arrays.
+ */
+export class ArrayValue {
+    /**
+     * @param {Array<*>} elements - Coerced array elements (`null` for SQL NULL entries)
+     * @param {string} [elementType='ANY'] - Canonical element SQL type name
+     */
+    constructor(elements, elementType = 'ANY') {
+        this.elements = elements;
+        this.elementType = (elementType || 'ANY').toUpperCase();
+    }
+
+    /** @returns {string} PostgreSQL `{...}` text representation */
+    toString() {
+        return formatArrayText(this);
+    }
+}
+
+// ============================================================================
+// Extended Core Type Guards & Parsers
+// ============================================================================
+
+/** @param {*} val @returns {boolean} */
+export const isUuid = (val) => val instanceof UuidValue;
+
+/** @param {*} val @returns {boolean} */
+export const isBytea = (val) => val instanceof ByteaValue;
+
+/** @param {*} val @returns {boolean} */
+export const isJson = (val) => val instanceof JsonValue;
+
+/** @param {*} val @returns {boolean} */
+export const isJsonb = (val) => val instanceof JsonbValue;
+
+/** @param {*} val @returns {boolean} */
+export const isJsonOrJsonb = (val) => isJson(val) || isJsonb(val);
+
+/** @param {*} val @returns {boolean} */
+export const isArrayValue = (val) => val instanceof ArrayValue;
+
+/**
+ * Checks whether a SQL type name denotes an array type (`INTEGER[]`, `TEXT[]`, etc.).
+ * @param {string|null|undefined} typeName
+ * @returns {boolean}
+ */
+export function isArrayTypeName(typeName) {
+    return typeof typeName === 'string' && typeName.trim().endsWith('[]');
+}
+
+/**
+ * Strips the trailing `[]` from an array type name to obtain its element SQL type.
+ * @param {string|null|undefined} typeName
+ * @returns {string|null}
+ */
+export function getArrayBaseType(typeName) {
+    if (!isArrayTypeName(typeName)) return null;
+    return typeName.trim().slice(0, -2).trim().toUpperCase();
+}
+
+/**
+ * Parses a UUID string into canonical lowercase RFC 4122 `UuidValue`.
+ * Accepts hyphenated 36-char, compact 32-hex, and `{...}` braced forms.
+ * @param {*} input - Input UUID string or wrapper
+ * @returns {UuidValue}
+ */
+export function parseUuid(input) {
+    if (isUuid(input)) return input;
+    if (typeof input !== 'string') {
+        throw valueError(`Invalid input syntax for type uuid: "${input}"`, '22P02');
+    }
+    let trimmed = input.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        trimmed = trimmed.slice(1, -1);
+    }
+    let hex;
+    if (/^[0-9a-fA-F]{32}$/.test(trimmed)) {
+        hex = trimmed.toLowerCase();
+    } else if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(trimmed)) {
+        hex = trimmed.replace(/-/g, '').toLowerCase();
+    } else {
+        throw valueError(`invalid input syntax for type uuid: "${input}"`, '22P02');
+    }
+    return new UuidValue(
+        `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+    );
+}
+
+/**
+ * Builds a `UuidValue` from a 16-byte raw Buffer.
+ * @param {Buffer} buf - 16-byte buffer
+ * @returns {UuidValue}
+ */
+export function uuidFromBytes(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length !== 16) {
+        throw valueError('Invalid 16-byte UUID binary value', '22P03');
+    }
+    const hex = buf.toString('hex');
+    return new UuidValue(
+        `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+    );
+}
+
+/**
+ * Parses a PostgreSQL `bytea` literal (`\x...` hex or escape format) or raw Buffer into `ByteaValue`.
+ * @param {*} input - Bytea literal string, Buffer, or ByteaValue
+ * @returns {ByteaValue}
+ */
+export function parseBytea(input) {
+    if (isBytea(input)) return input;
+    if (Buffer.isBuffer(input) || input instanceof Uint8Array) {
+        return new ByteaValue(Buffer.from(input));
+    }
+    if (typeof input !== 'string') {
+        throw valueError(`Cannot cast ${typeof input} to bytea`, '42804');
+    }
+    if (input.startsWith('\\x') || input.startsWith('\\X')) {
+        const hex = input.slice(2).replace(/\s+/g, '');
+        if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+            throw valueError('invalid hexadecimal data for type bytea', '22P02');
+        }
+        return new ByteaValue(Buffer.from(hex, 'hex'));
+    }
+
+    const bytes = [];
+    for (let i = 0; i < input.length; i++) {
+        const ch = input[i];
+        if (ch === '\\') {
+            if (i + 1 >= input.length) {
+                throw valueError('invalid input syntax for type bytea', '22P02');
+            }
+            const next = input[i + 1];
+            if (next === '\\') {
+                bytes.push(0x5c);
+                i += 1;
+            } else if (/^[0-3][0-7]{2}$/.test(input.slice(i + 1, i + 4))) {
+                bytes.push(parseInt(input.slice(i + 1, i + 4), 8));
+                i += 3;
+            } else {
+                throw valueError('invalid input syntax for type bytea', '22P02');
+            }
+        } else {
+            const charBuf = Buffer.from(ch, 'utf8');
+            for (const b of charBuf) {
+                bytes.push(b);
+            }
+        }
+    }
+    return new ByteaValue(Buffer.from(bytes));
+}
+
+/**
+ * Validates and wraps a JSON input string or value into `JsonValue`.
+ * @param {*} input - JSON string, JsonValue, or JsonbValue
+ * @returns {JsonValue}
+ */
+export function parseJson(input) {
+    if (isJson(input)) return input;
+    if (isJsonb(input)) return new JsonValue(input.value, input.parsed);
+    if (typeof input !== 'string') {
+        throw valueError(`Cannot cast ${getValueType(input)} to json`, '42804');
+    }
+    try {
+        const parsed = JSON.parse(input);
+        return new JsonValue(input.trim(), parsed);
+    } catch {
+        throw valueError(`invalid input syntax for type json: "${input}"`, '22P02');
+    }
+}
+
+/**
+ * Validates and canonicalizes a JSONB input string or value into `JsonbValue`.
+ * @param {*} input - JSON string, JsonValue, JsonbValue, or JS primitive/object
+ * @returns {JsonbValue}
+ */
+export function parseJsonb(input) {
+    if (isJsonb(input)) return input;
+    if (isJson(input)) return new JsonbValue(input.parsed);
+    if (typeof input !== 'string') {
+        throw valueError(`Cannot cast ${getValueType(input)} to jsonb`, '42804');
+    }
+    try {
+        const parsed = JSON.parse(input);
+        return new JsonbValue(parsed);
+    } catch {
+        throw valueError(`invalid input syntax for type jsonb: "${input}"`, '22P02');
+    }
+}
+
+/**
+ * Formats an `ArrayValue` using PostgreSQL's canonical `{elem1,elem2,...}` text representation.
+ * Quotes elements that are empty, equal case-insensitively to `NULL`, or contain delimiters/whitespace.
+ * @param {ArrayValue} arrVal - Array wrapper instance
+ * @returns {string}
+ */
+export function formatArrayText(arrVal) {
+    const parts = (arrVal.elements || []).map((elem) => {
+        if (elem === null || elem === undefined) {
+            return 'NULL';
+        }
+        if (isArrayValue(elem)) {
+            return formatArrayText(elem);
+        }
+        const s = String(elem);
+        const needsQuote = s.length === 0 ||
+            s.toUpperCase() === 'NULL' ||
+            /[\s{},;"\\]/.test(s);
+        if (!needsQuote) {
+            return s;
+        }
+        return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    });
+    return `{${parts.join(',')}}`;
+}
+
+/**
+ * Parses a PostgreSQL `{...}` array literal string into an `ArrayValue`,
+ * validating and casting non-NULL elements to `elementType`.
+ * @param {string} input - Raw `{...}` array literal string
+ * @param {string} [elementType='TEXT'] - Target element SQL type name
+ * @param {Object} [elemColDefOptions={}] - Optional column modifiers (`maxLength`, etc.)
+ * @returns {ArrayValue}
+ */
+export function parseArrayLiteral(input, elementType = 'TEXT', elemColDefOptions = {}) {
+    if (typeof input !== 'string') {
+        throw valueError(`malformed array literal: "${input}"`, '22P02');
+    }
+    const trimmed = input.trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+        throw valueError(`malformed array literal: "${input}"`, '22P02');
+    }
+    const inner = trimmed.slice(1, -1);
+    const items = [];
+    if (inner.trim().length > 0) {
+        let i = 0;
+        const len = inner.length;
+        while (i < len) {
+            while (i < len && /\s/.test(inner[i])) i++;
+            if (i >= len) {
+                throw valueError(`malformed array literal: "${input}"`, '22P02');
+            }
+            if (inner[i] === '"') {
+                i++;
+                let val = '';
+                let closed = false;
+                while (i < len) {
+                    if (inner[i] === '\\') {
+                        if (i + 1 >= len) {
+                            throw valueError(`malformed array literal: "${input}"`, '22P02');
+                        }
+                        val += inner[i + 1];
+                        i += 2;
+                    } else if (inner[i] === '"') {
+                        closed = true;
+                        i++;
+                        break;
+                    } else {
+                        val += inner[i];
+                        i++;
+                    }
+                }
+                if (!closed) {
+                    throw valueError(`malformed array literal: "${input}"`, '22P02');
+                }
+                items.push({ raw: val, quoted: true });
+                while (i < len && /\s/.test(inner[i])) i++;
+            } else {
+                const start = i;
+                while (i < len && inner[i] !== ',') {
+                    if (inner[i] === '{' || inner[i] === '}' || inner[i] === '"' || inner[i] === '\\') {
+                        throw valueError(`malformed array literal: "${input}"`, '22P02');
+                    }
+                    i++;
+                }
+                const rawToken = inner.slice(start, i).trim();
+                if (rawToken.length === 0) {
+                    throw valueError(`malformed array literal: "${input}"`, '22P02');
+                }
+                items.push({ raw: rawToken, quoted: false });
+            }
+
+            if (i < len) {
+                if (inner[i] !== ',') {
+                    throw valueError(`malformed array literal: "${input}"`, '22P02');
+                }
+                i++;
+                if (i === len) {
+                    throw valueError(`malformed array literal: "${input}"`, '22P02');
+                }
+            }
+        }
+    }
+
+    const baseType = (elementType || 'TEXT').toUpperCase();
+    const elemColDef = { name: 'element', dataType: baseType, notNull: false, ...elemColDefOptions };
+    const coerced = items.map(({ raw, quoted }) => {
+        if (!quoted && raw.toUpperCase() === 'NULL') {
+            return null;
+        }
+        return baseType === 'ANY' ? raw : validateAndCastValue(raw, elemColDef);
+    });
+    return new ArrayValue(coerced, baseType);
+}
+
 // ============================================================================
 // Date/Time Type Guards
 // ============================================================================
@@ -1077,6 +1539,24 @@ export const toStorageValue = (val) => {
     if (isInterval(val)) {
         return { __interval: val.value };
     }
+    if (isUuid(val)) {
+        return { __uuid: val.value };
+    }
+    if (isBytea(val)) {
+        return { __bytea: val.buffer.toString('base64') };
+    }
+    if (isJson(val)) {
+        return { __json: val.value };
+    }
+    if (isJsonb(val)) {
+        return { __jsonb: val.value };
+    }
+    if (isArrayValue(val)) {
+        return {
+            __array: val.elements.map(elem => (elem === null || elem === undefined ? null : toStorageValue(elem))),
+            elementType: val.elementType
+        };
+    }
     return val;
 };
 
@@ -1095,6 +1575,16 @@ export const fromStorageValue = (val) => {
         if ('__timestamp' in val) return new TimestampValue(val.__timestamp);
         if ('__timestamptz' in val) return new TimestampTZValue(val.__timestamptz);
         if ('__interval' in val) return new IntervalValue(val.__interval);
+        if ('__uuid' in val) return new UuidValue(val.__uuid);
+        if ('__bytea' in val) return new ByteaValue(Buffer.from(val.__bytea, 'base64'));
+        if ('__json' in val) return new JsonValue(val.__json);
+        if ('__jsonb' in val) return new JsonbValue(JSON.parse(val.__jsonb), val.__jsonb);
+        if ('__array' in val) {
+            return new ArrayValue(
+                val.__array.map(elem => (elem === null || elem === undefined ? null : fromStorageValue(elem))),
+                val.elementType || 'ANY'
+            );
+        }
     }
     return val;
 };
@@ -1135,6 +1625,7 @@ export const toOutputValue = (val) => {
     }
     if (typeof val === 'bigint') return val.toString();
     if (isTemporal(val)) return val.toString();
+    if (isUuid(val) || isBytea(val) || isJsonOrJsonb(val) || isArrayValue(val)) return val.toString();
     return val;
 };
 
@@ -1197,6 +1688,11 @@ export const getValueType = (val) => {
     if (isTimestamp(val)) return 'TIMESTAMP';
     if (isTimestampTZ(val)) return 'TIMESTAMPTZ';
     if (isInterval(val)) return 'INTERVAL';
+    if (isUuid(val)) return 'UUID';
+    if (isBytea(val)) return 'BYTEA';
+    if (isJson(val)) return 'JSON';
+    if (isJsonb(val)) return 'JSONB';
+    if (isArrayValue(val)) return `${val.elementType}[]`;
     return 'UNKNOWN';
 };
 
@@ -1252,6 +1748,29 @@ export const compareValues = (a, b) => {
         if (strA > strB) return 1;
         return 0;
     }
+    // Extended core types
+    if (isBytea(a) && isBytea(b)) {
+        return Buffer.compare(a.buffer, b.buffer);
+    }
+    if (isUuid(a) && isUuid(b)) {
+        return a.value < b.value ? -1 : (a.value > b.value ? 1 : 0);
+    }
+    if ((isUuid(a) && typeof b === 'string') || (typeof a === 'string' && isUuid(b))) {
+        const ua = isUuid(a) ? a.value : parseUuid(a).value;
+        const ub = isUuid(b) ? b.value : parseUuid(b).value;
+        return ua < ub ? -1 : (ua > ub ? 1 : 0);
+    }
+    if (isJsonOrJsonb(a) && isJsonOrJsonb(b)) {
+        return compareJsonValues(a.parsed, b.parsed);
+    }
+    if (isArrayValue(a) && isArrayValue(b)) {
+        const minLen = Math.min(a.elements.length, b.elements.length);
+        for (let i = 0; i < minLen; i++) {
+            const cmp = compareValues(a.elements[i], b.elements[i]);
+            if (cmp !== 0) return cmp;
+        }
+        return a.elements.length - b.elements.length;
+    }
     // Standard JavaScript comparison for other types
     if (a < b) return -1;
     if (a > b) return 1;
@@ -1302,6 +1821,11 @@ export function serializeKeyValue(value) {
     if (isTimestamp(value)) return `timestamp:${value.value}`;
     if (isTimestampTZ(value)) return `timestamptz:${value.value}`;
     if (isInterval(value)) return `interval:${value.value}`;
+    if (isUuid(value)) return `uuid:${value.value}`;
+    if (isBytea(value)) return `bytea:${value.buffer.toString('hex')}`;
+    if (isJson(value)) return `json:${canonicalJsonStringify(value.parsed)}`;
+    if (isJsonb(value)) return `jsonb:${value.value}`;
+    if (isArrayValue(value)) return `arr:${value.elementType}:[${value.elements.map(serializeKeyValue).join(',')}]`;
     if (value instanceof Date) return `jsdate:${value.toISOString()}`;
 
     if (Array.isArray(value)) {
@@ -1467,7 +1991,8 @@ export function validateAndCastValue(value, colDef) {
         if (
             valueType !== 'STRING' &&
             valueType !== 'NULL' &&
-            (isInteger(value) || isNumeric(value) || typeof value === 'boolean' || isTemporal(value))
+            (isInteger(value) || isNumeric(value) || typeof value === 'boolean' || isTemporal(value) ||
+                isUuid(value) || isBytea(value) || isJsonOrJsonb(value) || isArrayValue(value))
         ) {
             // PostgreSQL allows assignment coercion from scalar/temporal values into character columns
             strVal = String(value);
@@ -1555,6 +2080,54 @@ export function validateAndCastValue(value, colDef) {
         } else {
             throw valueError(`Cannot store ${valueType} into INTERVAL column ${colDef.name}`, '42804');
         }
+    } else if (columnType === 'UUID') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isUuid(value) || valueType === 'STRING') {
+            return parseUuid(value);
+        } else {
+            throw valueError(`Cannot store ${valueType} into UUID column ${colDef.name}`, '42804');
+        }
+    } else if (columnType === 'BYTEA') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isBytea(value) || Buffer.isBuffer(value) || valueType === 'STRING') {
+            return parseBytea(value);
+        } else {
+            throw valueError(`Cannot store ${valueType} into BYTEA column ${colDef.name}`, '42804');
+        }
+    } else if (columnType === 'JSON') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isJsonOrJsonb(value) || valueType === 'STRING') {
+            return parseJson(value);
+        } else {
+            throw valueError(`Cannot store ${valueType} into JSON column ${colDef.name}`, '42804');
+        }
+    } else if (columnType === 'JSONB') {
+        if (valueType === 'NULL') {
+            return null;
+        } else if (isJsonOrJsonb(value) || valueType === 'STRING') {
+            return parseJsonb(value);
+        } else {
+            throw valueError(`Cannot store ${valueType} into JSONB column ${colDef.name}`, '42804');
+        }
+    } else if (isArrayTypeName(columnType)) {
+        if (valueType === 'NULL') {
+            return null;
+        }
+        const elemType = getArrayBaseType(columnType);
+        const elemColDef = { name: colDef.name, dataType: elemType, notNull: false, maxLength: colDef.maxLength ?? null };
+        if (isArrayValue(value)) {
+            const coerced = value.elements.map(elem =>
+                (elem === null || elem === undefined) ? null : validateAndCastValue(elem, elemColDef)
+            );
+            return new ArrayValue(coerced, elemType);
+        }
+        if (valueType === 'STRING') {
+            return parseArrayLiteral(value, elemType, { maxLength: colDef.maxLength ?? null });
+        }
+        throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
     }
 
     return value;
@@ -1684,8 +2257,40 @@ function encodeCompositePKComponent(value, dataType) {
         case 'TIMESTAMP':
         case 'TIMESTAMPTZ':
             return encodeTemporalPK(val, normalizedType);
-        default:
+        case 'UUID': {
+            const u = parseUuid(val);
+            return 'u' + u.value.replace(/-/g, '');
+        }
+        case 'BYTEA': {
+            const b = parseBytea(val);
+            const hex = b.buffer.toString('hex');
+            if (b.buffer.length > MAX_PK_LENGTH) {
+                throw new Error(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
+            }
+            return 'x' + hex;
+        }
+        case 'JSON':
+        case 'JSONB': {
+            const jb = normalizedType === 'JSONB' ? parseJsonb(val) : new JsonbValue(parseJson(val).parsed);
+            const bytes = Buffer.from(jb.value, 'utf8');
+            if (bytes.length > MAX_PK_LENGTH) {
+                throw new Error(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
+            }
+            return 'j' + bytes.toString('hex');
+        }
+        default: {
+            if (isArrayTypeName(normalizedType)) {
+                const elemType = getArrayBaseType(normalizedType);
+                const arrVal = isArrayValue(val) ? val : parseArrayLiteral(String(val), elemType);
+                const canon = serializeKeyValue(arrVal);
+                const bytes = Buffer.from(canon, 'utf8');
+                if (bytes.length > MAX_PK_LENGTH) {
+                    throw new Error(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
+                }
+                return 'a' + bytes.toString('hex');
+            }
             return encodeStringPK(val);
+        }
     }
 }
 

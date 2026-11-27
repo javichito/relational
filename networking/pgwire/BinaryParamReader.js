@@ -13,8 +13,14 @@ import {
     parseDate,
     parseTime,
     parseTimestamp,
-    parseTimestampTZ
+    parseTimestampTZ,
+    ByteaValue,
+    ArrayValue,
+    parseJson,
+    parseJsonb,
+    uuidFromBytes
 } from '../../execution-engine/ValueUtils.js';
+import { getArrayElementOid, oidToInternalType } from './PgTypeOids.js';
 
 // PostgreSQL epoch: 2000-01-01T00:00:00Z (days/microseconds are relative to this)
 const PG_EPOCH_MS = Date.UTC(2000, 0, 1);
@@ -233,7 +239,86 @@ const BINARY_DECODERS = new Map([
         assertLen(buf, 8, 'TIMESTAMPTZ');
         return parseTimestampTZ(readTimestampIso(buf) + 'Z');
     }],
+    [17,   (buf) => new ByteaValue(Buffer.from(buf))],
+    [114,  (buf) => parseJson(buf.toString('utf8'))],
+    [3802, (buf) => {
+        if (buf.length < 1 || buf[0] !== 1) {
+            const err = new Error('Invalid JSONB binary parameter: unsupported version byte');
+            err.code = '22P03';
+            throw err;
+        }
+        return parseJsonb(buf.subarray(1).toString('utf8'));
+    }],
+    [2950, (buf) => {
+        assertLen(buf, 16, 'UUID');
+        return uuidFromBytes(buf);
+    }],
 ]);
+
+/**
+ * Decodes a PostgreSQL binary 1-dimensional array payload into an `ArrayValue`.
+ * Header format: int32 ndim, int32 hasNull, int32 elementOid, followed (if ndim > 0)
+ * by int32 dimLength, int32 lowerBound, and int32 length-prefixed elements (-1 = NULL).
+ * @param {Buffer} buf - Raw binary array payload
+ * @param {number} expectedElemOid - Element PostgreSQL OID derived from array OID
+ * @returns {ArrayValue}
+ */
+function readBinaryArray(buf, expectedElemOid) {
+    if (buf.length < 12) {
+        const err = new Error(`Invalid ARRAY binary parameter: truncated header (${buf.length} bytes)`);
+        err.code = '22P03';
+        throw err;
+    }
+    const ndim = buf.readInt32BE(0);
+    // bytes 4..8 are hasNull flag
+    const wireElemOid = buf.readInt32BE(8);
+    const elemOid = expectedElemOid || wireElemOid;
+    const elemType = oidToInternalType(elemOid) || 'TEXT';
+
+    if (ndim === 0) {
+        return new ArrayValue([], elemType);
+    }
+    if (ndim !== 1) {
+        const err = new Error(`Unsupported multidimensional binary array (${ndim} dimensions)`);
+        err.code = '0A000';
+        throw err;
+    }
+    if (buf.length < 20) {
+        const err = new Error('Invalid ARRAY binary parameter: truncated dimension header');
+        err.code = '22P03';
+        throw err;
+    }
+    const count = buf.readInt32BE(12);
+    if (count < 0) {
+        const err = new Error(`Invalid ARRAY binary element count: ${count}`);
+        err.code = '22P03';
+        throw err;
+    }
+    let offset = 20;
+    const elements = new Array(count);
+    for (let i = 0; i < count; i++) {
+        if (offset + 4 > buf.length) {
+            const err = new Error('Invalid ARRAY binary parameter: truncated element length');
+            err.code = '22P03';
+            throw err;
+        }
+        const elemLen = buf.readInt32BE(offset);
+        offset += 4;
+        if (elemLen === -1) {
+            elements[i] = null;
+        } else {
+            if (elemLen < 0 || offset + elemLen > buf.length) {
+                const err = new Error('Invalid ARRAY binary parameter: truncated element payload');
+                err.code = '22P03';
+                throw err;
+            }
+            const slice = buf.subarray(offset, offset + elemLen);
+            offset += elemLen;
+            elements[i] = readBinaryParam(slice, elemOid);
+        }
+    }
+    return new ArrayValue(elements, elemType);
+}
 
 /**
  * Deserializes a binary-format parameter value into its native execution-engine value.
@@ -245,5 +330,7 @@ const BINARY_DECODERS = new Map([
 export function readBinaryParam(buf, oid) {
     const decoder = BINARY_DECODERS.get(oid);
     if (decoder) return decoder(buf);
+    const elemOid = getArrayElementOid(oid);
+    if (elemOid !== null) return readBinaryArray(buf, elemOid);
     return buf.toString('utf8');
 }

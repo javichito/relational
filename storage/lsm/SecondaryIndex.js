@@ -6,7 +6,17 @@ import {
     isDecimal,
     fromStorageValue,
     toStorageValue,
-    encodeTemporalKeyString
+    encodeTemporalKeyString,
+    parseUuid,
+    parseBytea,
+    parseJson,
+    parseJsonb,
+    JsonbValue,
+    isArrayTypeName,
+    getArrayBaseType,
+    isArrayValue,
+    parseArrayLiteral,
+    serializeKeyValue
 } from '../../execution-engine/ValueUtils.js';
 
 // ASCII ordering invariants for lexicographically sortable index keys:
@@ -233,7 +243,23 @@ export class SecondaryIndex {
                 const bytes = Buffer.from(str, 'utf8');
                 return 't' + bytes.toString('hex');
             }
+            case 'UUID': {
+                return 'u' + parseUuid(val).value.replace(/-/g, '');
+            }
+            case 'BYTEA': {
+                return 'x' + parseBytea(val).buffer.toString('hex');
+            }
+            case 'JSON':
+            case 'JSONB': {
+                const jb = normalizedType === 'JSONB' ? parseJsonb(val) : new JsonbValue(parseJson(val).parsed);
+                return 'j' + Buffer.from(jb.value, 'utf8').toString('hex');
+            }
             default: {
+                if (isArrayTypeName(normalizedType)) {
+                    const elemType = getArrayBaseType(normalizedType);
+                    const arrVal = isArrayValue(val) ? val : parseArrayLiteral(String(val), elemType);
+                    return 'a' + Buffer.from(serializeKeyValue(arrVal), 'utf8').toString('hex');
+                }
                 const bytes = Buffer.from(String(val), 'utf8');
                 return 's' + bytes.toString('hex');
             }

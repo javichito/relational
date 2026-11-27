@@ -19,10 +19,12 @@ import {
 
 const BUILTIN_TYPE_METADATA = Object.freeze([
     { oid: BUILTIN_TYPE_OIDS.BOOLEAN,          typname: 'bool',        typlen: 1,  typcategory: 'B', sqlNames: ['BOOLEAN', 'BOOL'] },
+    { oid: BUILTIN_TYPE_OIDS.BYTEA,            typname: 'bytea',       typlen: -1, typcategory: 'U', sqlNames: ['BYTEA'] },
     { oid: BUILTIN_TYPE_OIDS.BIGINT,           typname: 'int8',        typlen: 8,  typcategory: 'N', sqlNames: ['BIGINT', 'INT8'] },
     { oid: BUILTIN_TYPE_OIDS.SMALLINT,         typname: 'int2',        typlen: 2,  typcategory: 'N', sqlNames: ['SMALLINT', 'INT2'] },
     { oid: BUILTIN_TYPE_OIDS.INTEGER,          typname: 'int4',        typlen: 4,  typcategory: 'N', sqlNames: ['INTEGER', 'INT', 'INT4'] },
     { oid: BUILTIN_TYPE_OIDS.TEXT,             typname: 'text',        typlen: -1, typcategory: 'S', sqlNames: ['TEXT', 'STRING'] },
+    { oid: BUILTIN_TYPE_OIDS.JSON,             typname: 'json',        typlen: -1, typcategory: 'U', sqlNames: ['JSON'] },
     { oid: BUILTIN_TYPE_OIDS.REAL,             typname: 'float4',      typlen: 4,  typcategory: 'N', sqlNames: ['REAL', 'FLOAT4'] },
     { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION, typname: 'float8',      typlen: 8,  typcategory: 'N', sqlNames: ['DOUBLE PRECISION', 'FLOAT8', 'FLOAT', 'DOUBLE'] },
     { oid: BUILTIN_TYPE_OIDS.CHAR,             typname: 'bpchar',      typlen: -1, typcategory: 'S', sqlNames: ['CHAR', 'BPCHAR', 'CHARACTER'] },
@@ -32,7 +34,28 @@ const BUILTIN_TYPE_METADATA = Object.freeze([
     { oid: BUILTIN_TYPE_OIDS.TIMESTAMP,        typname: 'timestamp',   typlen: 8,  typcategory: 'D', sqlNames: ['TIMESTAMP'] },
     { oid: BUILTIN_TYPE_OIDS.TIMESTAMPTZ,      typname: 'timestamptz', typlen: 8,  typcategory: 'D', sqlNames: ['TIMESTAMPTZ'] },
     { oid: BUILTIN_TYPE_OIDS.INTERVAL,         typname: 'interval',    typlen: 16, typcategory: 'T', sqlNames: ['INTERVAL'] },
-    { oid: BUILTIN_TYPE_OIDS.NUMERIC,          typname: 'numeric',     typlen: -1, typcategory: 'N', sqlNames: ['NUMERIC', 'DECIMAL'] }
+    { oid: BUILTIN_TYPE_OIDS.NUMERIC,          typname: 'numeric',     typlen: -1, typcategory: 'N', sqlNames: ['NUMERIC', 'DECIMAL'] },
+    { oid: BUILTIN_TYPE_OIDS.UUID,             typname: 'uuid',        typlen: 16, typcategory: 'U', sqlNames: ['UUID'] },
+    { oid: BUILTIN_TYPE_OIDS.JSONB,            typname: 'jsonb',       typlen: -1, typcategory: 'U', sqlNames: ['JSONB'] },
+    { oid: BUILTIN_TYPE_OIDS.INTEGER_ARRAY,    typname: '_int4',       typlen: -1, typcategory: 'A', sqlNames: ['INTEGER[]', 'INT[]', 'INT4[]'] },
+    { oid: BUILTIN_TYPE_OIDS.BIGINT_ARRAY,     typname: '_int8',       typlen: -1, typcategory: 'A', sqlNames: ['BIGINT[]', 'INT8[]'] },
+    { oid: BUILTIN_TYPE_OIDS.SMALLINT_ARRAY,   typname: '_int2',       typlen: -1, typcategory: 'A', sqlNames: ['SMALLINT[]', 'INT2[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TEXT_ARRAY,       typname: '_text',       typlen: -1, typcategory: 'A', sqlNames: ['TEXT[]', 'STRING[]'] },
+    { oid: BUILTIN_TYPE_OIDS.VARCHAR_ARRAY,    typname: '_varchar',    typlen: -1, typcategory: 'A', sqlNames: ['VARCHAR[]', 'CHARACTER VARYING[]'] },
+    { oid: BUILTIN_TYPE_OIDS.CHAR_ARRAY,       typname: '_bpchar',     typlen: -1, typcategory: 'A', sqlNames: ['CHAR[]', 'BPCHAR[]', 'CHARACTER[]'] },
+    { oid: BUILTIN_TYPE_OIDS.BOOLEAN_ARRAY,    typname: '_bool',       typlen: -1, typcategory: 'A', sqlNames: ['BOOLEAN[]', 'BOOL[]'] },
+    { oid: BUILTIN_TYPE_OIDS.BYTEA_ARRAY,      typname: '_bytea',      typlen: -1, typcategory: 'A', sqlNames: ['BYTEA[]'] },
+    { oid: BUILTIN_TYPE_OIDS.UUID_ARRAY,       typname: '_uuid',       typlen: -1, typcategory: 'A', sqlNames: ['UUID[]'] },
+    { oid: BUILTIN_TYPE_OIDS.JSON_ARRAY,       typname: '_json',       typlen: -1, typcategory: 'A', sqlNames: ['JSON[]'] },
+    { oid: BUILTIN_TYPE_OIDS.JSONB_ARRAY,      typname: '_jsonb',      typlen: -1, typcategory: 'A', sqlNames: ['JSONB[]'] },
+    { oid: BUILTIN_TYPE_OIDS.NUMERIC_ARRAY,    typname: '_numeric',    typlen: -1, typcategory: 'A', sqlNames: ['NUMERIC[]', 'DECIMAL[]'] },
+    { oid: BUILTIN_TYPE_OIDS.REAL_ARRAY,       typname: '_float4',     typlen: -1, typcategory: 'A', sqlNames: ['REAL[]', 'FLOAT4[]'] },
+    { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION_ARRAY, typname: '_float8', typlen: -1, typcategory: 'A', sqlNames: ['DOUBLE PRECISION[]', 'FLOAT8[]', 'FLOAT[]', 'DOUBLE[]'] },
+    { oid: BUILTIN_TYPE_OIDS.DATE_ARRAY,       typname: '_date',       typlen: -1, typcategory: 'A', sqlNames: ['DATE[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TIME_ARRAY,       typname: '_time',       typlen: -1, typcategory: 'A', sqlNames: ['TIME[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TIMESTAMP_ARRAY,  typname: '_timestamp',  typlen: -1, typcategory: 'A', sqlNames: ['TIMESTAMP[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TIMESTAMPTZ_ARRAY, typname: '_timestamptz', typlen: -1, typcategory: 'A', sqlNames: ['TIMESTAMPTZ[]'] },
+    { oid: BUILTIN_TYPE_OIDS.INTERVAL_ARRAY,   typname: '_interval',   typlen: -1, typcategory: 'A', sqlNames: ['INTERVAL[]'] }
 ]);
 
 const SQL_TYPE_TO_PG_META = new Map();

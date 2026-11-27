@@ -1514,11 +1514,12 @@ function collectBoundFromColumns(fromNode) {
             tableAlias
         }));
     }
-    if (fromNode.type === 'BoundDerivedTable') {
+    if (fromNode.type === 'BoundDerivedTable' || fromNode.type === 'BoundTableFunction') {
         const tableName = fromNode.alias;
+        const schemaName = fromNode.type === 'BoundTableFunction' ? '__func__' : '__derived__';
         return (fromNode.tableDescriptor?.columns || []).map(col => ({
             ...col,
-            schemaName: '__derived__',
+            schemaName,
             tableName,
             tableAlias: tableName
         }));

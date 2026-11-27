@@ -91,6 +91,21 @@ export class LogicalDerivedScan extends LogicalNode {
     }
 }
 
+export class LogicalTableFunctionScan extends LogicalNode {
+    constructor(functionName, args, alias, tableDescriptor) {
+        super('LogicalTableFunctionScan', []);
+        this.functionName = functionName;
+        this.args = args;
+        this.alias = alias;
+        this.tableName = alias;
+        this.tableDescriptor = tableDescriptor;
+    }
+
+    toString() {
+        return `LogicalTableFunctionScan (${this.functionName}) [AS ${this.alias}]`;
+    }
+}
+
 export class LogicalJoin extends LogicalNode {
     constructor(left, right, joinType, condition) {
         super('LogicalJoin', [left, right]);

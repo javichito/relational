@@ -1,13 +1,15 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import ValidationError from './errors/ValidationError.js';
 import { getCurrentUser, getSessionUser } from './AccessControl.js';
 import { checkCancellation, createUserCancelError } from './QueryCancellation.js';
 import {
     Decimal, isDecimal, isNumeric, compareValues,
     TimestampValue, TimestampTZValue, IntervalValue,
+    UuidValue, ByteaValue, JsonValue, JsonbValue, ArrayValue,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
-    parseDate, parseTime, parseTimestamp, parseTimestampTZ, getCurrentDate,
-    toDateFromFormat, toTimestampFromFormat
+    isUuid, isBytea, isJsonOrJsonb, isArrayValue,
+    parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseBytea, parseJson, parseJsonb,
+    getCurrentDate, toDateFromFormat, toTimestampFromFormat
 } from './ValueUtils.js';
 
 const ASYNC_SCALAR_FUNCTIONS = new Set(['NEXTVAL', 'SETVAL', 'SLEEP', 'PG_SLEEP']);
@@ -27,10 +29,64 @@ export function isAsyncScalarFunction(functionName) {
  * @returns {string}
  */
 export function valueToString(val) {
-    if (isTemporal(val) || isDecimal(val) || typeof val === 'bigint') {
+    if (
+        isTemporal(val) || isDecimal(val) || typeof val === 'bigint' ||
+        isUuid(val) || isBytea(val) || isJsonOrJsonb(val) || isArrayValue(val)
+    ) {
         return val.toString();
     }
     return String(val);
+}
+
+/**
+ * Converts a runtime SQL value into a plain JS JSON-compatible value for `to_json`/`to_jsonb`.
+ * @param {*} val - Runtime SQL value
+ * @returns {*} JSON-compatible JavaScript value
+ */
+function sqlValueToJsonCompatible(val) {
+    if (val === null || val === undefined) return null;
+    if (isJsonOrJsonb(val)) return val.parsed;
+    if (isArrayValue(val)) return val.elements.map(sqlValueToJsonCompatible);
+    if (isDecimal(val)) return Number(val.toString());
+    if (typeof val === 'bigint') return Number.isSafeInteger(Number(val)) ? Number(val) : val.toString();
+    if (isTemporal(val) || isUuid(val) || isBytea(val)) return val.toString();
+    return val;
+}
+
+/**
+ * Converts a parsed JS JSON value into PostgreSQL's `json_typeof` / `jsonb_typeof` label.
+ * @param {*} parsed - Parsed JS JSON value
+ * @returns {string}
+ */
+function jsonTypeName(parsed) {
+    if (parsed === null) return 'null';
+    if (Array.isArray(parsed)) return 'array';
+    if (typeof parsed === 'object') return 'object';
+    if (typeof parsed === 'string') return 'string';
+    if (typeof parsed === 'number') return 'number';
+    if (typeof parsed === 'boolean') return 'boolean';
+    return 'null';
+}
+
+/**
+ * Recursively strips keys with `null` values from JSON objects (preserving array nulls per PostgreSQL).
+ * @param {*} parsed - Parsed JSON value
+ * @returns {*} Stripped JSON value
+ */
+function stripJsonNulls(parsed) {
+    if (Array.isArray(parsed)) {
+        return parsed.map(stripJsonNulls);
+    }
+    if (parsed !== null && typeof parsed === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(parsed)) {
+            if (v !== null) {
+                out[k] = stripJsonNulls(v);
+            }
+        }
+        return out;
+    }
+    return parsed;
 }
 
 /**
@@ -1005,6 +1061,294 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
                 throw new ValidationError(`currval of sequence "${seqName}" is not yet defined in this session`, '55000');
             }
             return { handled: true, value: seq.value };
+        }
+
+        // ==================== UUID Functions ====================
+        case 'GEN_RANDOM_UUID': {
+            if (args.length !== 0) {
+                throw new ValidationError('gen_random_uuid takes no arguments', '42883');
+            }
+            return { handled: true, value: new UuidValue(randomUUID()) };
+        }
+
+        // ==================== BYTEA Functions ====================
+        case 'OCTET_LENGTH': {
+            if (args.length !== 1) {
+                throw new ValidationError(`octet_length takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (isBytea(args[0])) return { handled: true, value: args[0].buffer.length };
+            return { handled: true, value: Buffer.byteLength(valueToString(args[0]), 'utf8') };
+        }
+        case 'GET_BYTE': {
+            if (args.length !== 2) {
+                throw new ValidationError(`get_byte takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[1] === null || args[0] === undefined || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            const b = parseBytea(args[0]);
+            const idx = requireInteger(args[1], 'GET_BYTE');
+            if (idx < 0 || idx >= b.buffer.length) {
+                throw new ValidationError(`index ${idx} out of valid range, 0..${b.buffer.length - 1}`, '2202E');
+            }
+            return { handled: true, value: b.buffer[idx] };
+        }
+        case 'ENCODE': {
+            if (args.length !== 2) {
+                throw new ValidationError(`encode takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[1] === null || args[0] === undefined || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            const b = parseBytea(args[0]);
+            const fmt = valueToString(args[1]).toLowerCase();
+            if (fmt === 'hex') return { handled: true, value: b.buffer.toString('hex') };
+            if (fmt === 'base64') return { handled: true, value: b.buffer.toString('base64') };
+            if (fmt === 'escape') {
+                let out = '';
+                for (const byte of b.buffer) {
+                    if (byte === 0x5c) out += '\\\\';
+                    else if (byte >= 0x20 && byte <= 0x7e) out += String.fromCharCode(byte);
+                    else out += `\\${byte.toString(8).padStart(3, '0')}`;
+                }
+                return { handled: true, value: out };
+            }
+            throw new ValidationError(`unrecognized encoding: "${fmt}"`, '22023');
+        }
+        case 'DECODE': {
+            if (args.length !== 2) {
+                throw new ValidationError(`decode takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[1] === null || args[0] === undefined || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            const raw = valueToString(args[0]);
+            const fmt = valueToString(args[1]).toLowerCase();
+            if (fmt === 'hex') {
+                const clean = raw.replace(/\s+/g, '');
+                if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+                    throw new ValidationError('invalid hexadecimal data for decode', '22P02');
+                }
+                return { handled: true, value: new ByteaValue(Buffer.from(clean, 'hex')) };
+            }
+            if (fmt === 'base64') {
+                return { handled: true, value: new ByteaValue(Buffer.from(raw, 'base64')) };
+            }
+            if (fmt === 'escape') {
+                return { handled: true, value: parseBytea(raw) };
+            }
+            throw new ValidationError(`unrecognized encoding: "${fmt}"`, '22023');
+        }
+
+        // ==================== JSON / JSONB Functions ====================
+        case 'JSON_TYPEOF':
+        case 'JSONB_TYPEOF': {
+            if (args.length !== 1) {
+                throw new ValidationError(`${functionName.toLowerCase()} takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const parsed = isJsonOrJsonb(args[0]) ? args[0].parsed : parseJson(args[0]).parsed;
+            return { handled: true, value: jsonTypeName(parsed) };
+        }
+        case 'JSON_ARRAY_LENGTH':
+        case 'JSONB_ARRAY_LENGTH': {
+            if (args.length !== 1) {
+                throw new ValidationError(`${functionName.toLowerCase()} takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const parsed = isJsonOrJsonb(args[0]) ? args[0].parsed : parseJson(args[0]).parsed;
+            if (!Array.isArray(parsed)) {
+                throw new ValidationError('cannot get array length of a non-array', '22023');
+            }
+            return { handled: true, value: parsed.length };
+        }
+        case 'TO_JSON': {
+            if (args.length !== 1) {
+                throw new ValidationError(`to_json takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const compat = sqlValueToJsonCompatible(args[0]);
+            return { handled: true, value: new JsonValue(JSON.stringify(compat), compat) };
+        }
+        case 'TO_JSONB': {
+            if (args.length !== 1) {
+                throw new ValidationError(`to_jsonb takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            return { handled: true, value: new JsonbValue(sqlValueToJsonCompatible(args[0])) };
+        }
+        case 'JSONB_BUILD_OBJECT': {
+            if (args.length % 2 !== 0) {
+                throw new ValidationError('argument list must have even number of elements', '22023');
+            }
+            const obj = {};
+            for (let i = 0; i < args.length; i += 2) {
+                if (args[i] === null || args[i] === undefined) {
+                    throw new ValidationError('key value must not be null', '22004');
+                }
+                obj[valueToString(args[i])] = sqlValueToJsonCompatible(args[i + 1]);
+            }
+            return { handled: true, value: new JsonbValue(obj) };
+        }
+        case 'JSONB_BUILD_ARRAY': {
+            const arr = args.map(sqlValueToJsonCompatible);
+            return { handled: true, value: new JsonbValue(arr) };
+        }
+        case 'JSONB_STRIP_NULLS': {
+            if (args.length !== 1) {
+                throw new ValidationError(`jsonb_strip_nulls takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const jb = parseJsonb(args[0]);
+            return { handled: true, value: new JsonbValue(stripJsonNulls(jb.parsed)) };
+        }
+
+        // ==================== ARRAY Functions ====================
+        case 'CARDINALITY': {
+            if (args.length !== 1) {
+                throw new ValidationError(`cardinality takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (!isArrayValue(args[0])) {
+                throw new ValidationError('cardinality argument must be an array', '42883');
+            }
+            return { handled: true, value: args[0].elements.length };
+        }
+        case 'ARRAY_LENGTH': {
+            if (args.length !== 2) {
+                throw new ValidationError(`array_length takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[1] === null || args[0] === undefined || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            if (!isArrayValue(args[0])) {
+                throw new ValidationError('array_length first argument must be an array', '42883');
+            }
+            const dim = requireInteger(args[1], 'ARRAY_LENGTH');
+            if (dim !== 1 || args[0].elements.length === 0) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: args[0].elements.length };
+        }
+        case 'ARRAY_APPEND': {
+            if (args.length !== 2) {
+                throw new ValidationError(`array_append takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: new ArrayValue([args[1] ?? null], 'ANY') };
+            }
+            if (!isArrayValue(args[0])) {
+                throw new ValidationError('array_append first argument must be an array', '42883');
+            }
+            return { handled: true, value: new ArrayValue([...args[0].elements, args[1] ?? null], args[0].elementType) };
+        }
+        case 'ARRAY_PREPEND': {
+            if (args.length !== 2) {
+                throw new ValidationError(`array_prepend takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[1] === null || args[1] === undefined) {
+                return { handled: true, value: new ArrayValue([args[0] ?? null], 'ANY') };
+            }
+            if (!isArrayValue(args[1])) {
+                throw new ValidationError('array_prepend second argument must be an array', '42883');
+            }
+            return { handled: true, value: new ArrayValue([args[0] ?? null, ...args[1].elements], args[1].elementType) };
+        }
+        case 'ARRAY_CAT': {
+            if (args.length !== 2) {
+                throw new ValidationError(`array_cat takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: args[1] ?? null };
+            if (args[1] === null || args[1] === undefined) return { handled: true, value: args[0] };
+            if (!isArrayValue(args[0]) || !isArrayValue(args[1])) {
+                throw new ValidationError('array_cat arguments must be arrays', '42883');
+            }
+            const elemType = args[0].elementType !== 'ANY' ? args[0].elementType : args[1].elementType;
+            return { handled: true, value: new ArrayValue([...args[0].elements, ...args[1].elements], elemType) };
+        }
+        case 'ARRAY_REMOVE': {
+            if (args.length !== 2) {
+                throw new ValidationError(`array_remove takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (!isArrayValue(args[0])) {
+                throw new ValidationError('array_remove first argument must be an array', '42883');
+            }
+            const target = args[1] ?? null;
+            const kept = args[0].elements.filter(el =>
+                target === null ? (el !== null && el !== undefined) : (el === null || el === undefined || compareValues(el, target) !== 0)
+            );
+            return { handled: true, value: new ArrayValue(kept, args[0].elementType) };
+        }
+        case 'ARRAY_POSITION': {
+            if (args.length < 2 || args.length > 3) {
+                throw new ValidationError(`array_position takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            if (!isArrayValue(args[0])) {
+                throw new ValidationError('array_position first argument must be an array', '42883');
+            }
+            const startOneBased = args.length === 3
+                ? (args[2] === null || args[2] === undefined ? null : requireInteger(args[2], 'ARRAY_POSITION'))
+                : 1;
+            if (startOneBased === null) return { handled: true, value: null };
+            const target = args[1] ?? null;
+            const startIdx = Math.max(0, startOneBased - 1);
+            for (let i = startIdx; i < args[0].elements.length; i++) {
+                const el = args[0].elements[i];
+                if (target === null) {
+                    if (el === null || el === undefined) return { handled: true, value: i + 1 };
+                } else if (el !== null && el !== undefined && compareValues(el, target) === 0) {
+                    return { handled: true, value: i + 1 };
+                }
+            }
+            return { handled: true, value: null };
+        }
+        case 'ARRAY_TO_STRING': {
+            if (args.length < 2 || args.length > 3) {
+                throw new ValidationError(`array_to_string takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[1] === null || args[0] === undefined || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            if (!isArrayValue(args[0])) {
+                throw new ValidationError('array_to_string first argument must be an array', '42883');
+            }
+            const delim = valueToString(args[1]);
+            const hasNullRepl = args.length === 3 && args[2] !== null && args[2] !== undefined;
+            const nullRepl = hasNullRepl ? valueToString(args[2]) : null;
+            const out = [];
+            for (const el of args[0].elements) {
+                if (el === null || el === undefined) {
+                    if (hasNullRepl) out.push(nullRepl);
+                } else {
+                    out.push(valueToString(el));
+                }
+            }
+            return { handled: true, value: out.join(delim) };
+        }
+        case 'STRING_TO_ARRAY': {
+            if (args.length < 2 || args.length > 3) {
+                throw new ValidationError(`string_to_array takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) return { handled: true, value: null };
+            const str = valueToString(args[0]);
+            const delim = (args[1] === null || args[1] === undefined) ? null : valueToString(args[1]);
+            const hasNullStr = args.length === 3 && args[2] !== null && args[2] !== undefined;
+            const nullStr = hasNullStr ? valueToString(args[2]) : null;
+            let rawParts;
+            if (str.length === 0) {
+                rawParts = [];
+            } else if (delim === null) {
+                rawParts = [...str];
+            } else if (delim.length === 0) {
+                rawParts = [str];
+            } else {
+                rawParts = str.split(delim);
+            }
+            const elems = rawParts.map(p => (hasNullStr && p === nullStr ? null : p));
+            return { handled: true, value: new ArrayValue(elems, 'TEXT') };
         }
 
         default:

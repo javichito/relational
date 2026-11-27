@@ -2,6 +2,7 @@ import {
     PhysicalSeqScan,
     PhysicalVirtualScan,
     PhysicalDerivedScan,
+    PhysicalTableFunctionScan,
     PhysicalFilter,
     PhysicalProject,
     PhysicalNestedLoopJoin,
@@ -169,6 +170,14 @@ export class Optimizer {
                     subPhysPlan
                 );
             }
+
+            case 'LogicalTableFunctionScan':
+                return new PhysicalTableFunctionScan(
+                    logicalNode.functionName,
+                    logicalNode.args,
+                    logicalNode.alias,
+                    logicalNode.tableDescriptor
+                );
 
             case 'LogicalFilter': {
                 const child = logicalNode.children[0];

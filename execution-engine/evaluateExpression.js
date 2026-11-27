@@ -9,7 +9,11 @@ import {
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
     addIntervalToTemporal, addDaysToDate, diffDatesInDays, diffTimestampsToInterval,
     getCurrentDate, getCurrentTime, getCurrentTimestamp, serializeKeyValue,
-    isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal
+    isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
+    JsonValue, JsonbValue, ArrayValue,
+    isUuid, isBytea, isJson, isJsonb, isJsonOrJsonb, isArrayValue, isArrayTypeName, getArrayBaseType,
+    parseUuid, parseBytea, parseJson, parseJsonb, parseArrayLiteral,
+    canonicalJsonStringify, compareJsonValues, validateAndCastValue
 } from "./ValueUtils.js";
 import * as TypeSystem from "../query-processor/binder/TypeSystem.js";
 import { buildAggregateExprKey } from "./AggregateUtils.js";
@@ -227,8 +231,46 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         if (expression.dataType === 'TIMESTAMP') return isTimestamp(expression.value) ? expression.value : parseTimestamp(expression.value);
         if (expression.dataType === 'TIMESTAMPTZ') return isTimestampTZ(expression.value) ? expression.value : parseTimestampTZ(expression.value);
         if (expression.dataType === 'INTERVAL') return isInterval(expression.value) ? expression.value : parseInterval(expression.value);
+        if (expression.dataType === 'UUID') return isUuid(expression.value) ? expression.value : parseUuid(expression.value);
+        if (expression.dataType === 'BYTEA') return isBytea(expression.value) ? expression.value : parseBytea(expression.value);
+        if (expression.dataType === 'JSON') return isJson(expression.value) ? expression.value : parseJson(expression.value);
+        if (expression.dataType === 'JSONB') return isJsonb(expression.value) ? expression.value : parseJsonb(expression.value);
+        if (isArrayTypeName(expression.dataType)) {
+            return isArrayValue(expression.value)
+                ? expression.value
+                : parseArrayLiteral(expression.value, getArrayBaseType(expression.dataType));
+        }
 
         return expression.value;
+    }
+
+    if (expression.type === 'ARRAY_LITERAL' || expression.type === 'BoundArrayLiteral') {
+        const elementType = expression.elementType || 'ANY';
+        const elemColDef = (elementType !== 'ANY' && elementType !== 'UNKNOWN' && elementType !== 'NULL')
+            ? { name: 'element', dataType: elementType, notNull: false }
+            : null;
+        const elems = (expression.elements || []).map(el => {
+            const v = evalChild(el);
+            if (v === null || v === undefined) return null;
+            return elemColDef ? validateAndCastValue(v, elemColDef) : v;
+        });
+        return new ArrayValue(elems, elementType);
+    }
+
+    if (expression.type === 'SUBSCRIPT_EXPRESSION' || expression.type === 'BoundSubscriptExpression') {
+        const target = evalChild(expression.target);
+        const idxVal = evalChild(expression.index);
+        if (target === null || target === undefined || idxVal === null || idxVal === undefined) {
+            return null;
+        }
+        if (isArrayValue(target)) {
+            const pos = isDecimal(idxVal) ? Number(idxVal.trunc().toString()) : Number(idxVal);
+            if (!Number.isInteger(pos) || pos < 1 || pos > target.elements.length) {
+                return null;
+            }
+            return target.elements[pos - 1];
+        }
+        return extractJsonField(target, idxVal, false);
     }
 
     // Handle typed date/time literals: DATE '2024-01-15', TIME '14:30:00', etc.
@@ -582,10 +624,16 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers.`);
             }
         } else if (isRelationalOperation) {
-            // Allow numeric, boolean, string, or matching temporal types for comparison
+            // Allow numeric, boolean, string, matching temporal, UUID, BYTEA, JSON/JSONB, or ARRAY comparisons
             const bothNumeric = (isNumeric(left) || left === null) && (isNumeric(right) || right === null);
             const bothBoolean = (typeof left === 'boolean' || left === null) && (typeof right === 'boolean' || right === null);
             const bothString = (typeof left === 'string' || left === null) && (typeof right === 'string' || right === null);
+            const bothUuid = (isUuid(left) || typeof left === 'string' || left === null) &&
+                (isUuid(right) || typeof right === 'string' || right === null) &&
+                (isUuid(left) || isUuid(right));
+            const bothBytea = (isBytea(left) || left === null) && (isBytea(right) || right === null);
+            const bothJson = (isJsonOrJsonb(left) || left === null) && (isJsonOrJsonb(right) || right === null);
+            const bothArray = (isArrayValue(left) || left === null) && (isArrayValue(right) || right === null);
 
             // For temporal types, enforce compatible comparison (same type or DATE/TIMESTAMP/TIMESTAMPTZ)
             const leftTemporalType = getTemporalType(left);
@@ -596,7 +644,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
             }
 
-            if (!(bothNumeric || bothBoolean || bothString || bothTemporal)) {
+            if (!(bothNumeric || bothBoolean || bothString || bothTemporal || bothUuid || bothBytea || bothJson || bothArray)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers, booleans, strings, or matching temporal types.`);
             }
         } else if (isLogicalOperation) {
@@ -616,6 +664,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     if (!TypeSystem.isComparableTemporalPair(leftTemporalType, rightTemporalType)) {
                         throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
                     }
+                } else if ((isUuid(left) && typeof right === 'string') || (typeof left === 'string' && isUuid(right))) {
+                    // Runtime string vs UuidValue comparison parses via parseUuid in compareValues
                 } else if (typeof left !== typeof right) {
                     // Type mismatch for other cases (e.g. string vs boolean)
                     throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be of the same type.`);
@@ -635,9 +685,47 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
         switch (expression.operator) {
             case '||':
-            case TOKEN_TYPES.CONCAT:
+            case TOKEN_TYPES.CONCAT: {
+                if (isArrayValue(left) && isArrayValue(right)) {
+                    const elemType = left.elementType !== 'ANY' ? left.elementType : right.elementType;
+                    return new ArrayValue([...left.elements, ...right.elements], elemType);
+                }
+                if (isArrayValue(left)) {
+                    return right === null ? null : new ArrayValue([...left.elements, right], left.elementType);
+                }
+                if (isArrayValue(right)) {
+                    return left === null ? null : new ArrayValue([left, ...right.elements], right.elementType);
+                }
+                if (isJsonOrJsonb(left) || isJsonOrJsonb(right)) {
+                    if (left === null || right === null) return null;
+                    return concatJsonValues(left, right);
+                }
                 if (left === null || right === null) return null;
                 return valueToString(left) + valueToString(right);
+            }
+            case '->':
+                return extractJsonField(left, right, false);
+            case '->>':
+                return extractJsonField(left, right, true);
+            case '#>':
+                return extractJsonPath(left, right, false);
+            case '#>>':
+                return extractJsonPath(left, right, true);
+            case '@>':
+                if (left === null || right === null) return null;
+                return evaluateContains(left, right);
+            case '<@':
+                if (left === null || right === null) return null;
+                return evaluateContains(right, left);
+            case '?':
+                if (left === null || right === null) return null;
+                return evaluateJsonHasKey(left, valueToString(right));
+            case '?|':
+                if (left === null || right === null) return null;
+                return evaluateJsonHasKeys(left, right, false);
+            case '?&':
+                if (left === null || right === null) return null;
+                return evaluateJsonHasKeys(left, right, true);
             case TOKEN_TYPES.PLUS:
                 return doArithmetic(left, right, '+');
             case TOKEN_TYPES.MINUS:
@@ -1250,6 +1338,37 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         return applyCast(inner, expression.targetType);
     }
 
+    if (expression.type === 'ARRAY_LITERAL' || expression.type === 'BoundArrayLiteral') {
+        const elementType = expression.elementType || 'ANY';
+        const elemColDef = (elementType !== 'ANY' && elementType !== 'UNKNOWN' && elementType !== 'NULL')
+            ? { name: 'element', dataType: elementType, notNull: false }
+            : null;
+        const elems = [];
+        for (const el of expression.elements || []) {
+            // eslint-disable-next-line no-await-in-loop
+            const v = await evaluateExpressionAsync(tables, el, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+            if (v === null || v === undefined) elems.push(null);
+            else elems.push(elemColDef ? validateAndCastValue(v, elemColDef) : v);
+        }
+        return new ArrayValue(elems, elementType);
+    }
+
+    if (expression.type === 'SUBSCRIPT_EXPRESSION' || expression.type === 'BoundSubscriptExpression') {
+        const target = await evaluateExpressionAsync(tables, expression.target, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const idxVal = await evaluateExpressionAsync(tables, expression.index, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        if (target === null || target === undefined || idxVal === null || idxVal === undefined) {
+            return null;
+        }
+        if (isArrayValue(target)) {
+            const pos = isDecimal(idxVal) ? Number(idxVal.trunc().toString()) : Number(idxVal);
+            if (!Number.isInteger(pos) || pos < 1 || pos > target.elements.length) {
+                return null;
+            }
+            return target.elements[pos - 1];
+        }
+        return extractJsonField(target, idxVal, false);
+    }
+
     if (expression.type === 'IN_LIST_EXPRESSION' || expression.type === 'BoundInListExpression') {
         const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         const values = expression.values || [];
@@ -1470,9 +1589,219 @@ function applyCast(value, targetType) {
             }
             throw new ValidationError(`Cannot cast to INTERVAL`);
         }
-        default:
+        case 'UUID': {
+            return parseUuid(value);
+        }
+        case 'BYTEA': {
+            return parseBytea(value);
+        }
+        case 'JSON': {
+            return parseJson(value);
+        }
+        case 'JSONB': {
+            return parseJsonb(value);
+        }
+        default: {
+            if (isArrayTypeName(target)) {
+                return validateAndCastValue(value, {
+                    name: 'cast',
+                    dataType: target,
+                    maxLength: targetType.maxLength ?? null,
+                    notNull: false
+                });
+            }
             throw new ValidationError(`Unsupported cast target type: ${target}`);
+        }
     }
+}
+
+/**
+ * Extracts a field or array index from a JSON/JSONB runtime value (`->` and `->>` operators).
+ * @param {*} doc - JSON, JSONB, or string value
+ * @param {*} key - Field name or integer array index
+ * @param {boolean} asText - True for `->>`, false for `->`
+ * @returns {*}
+ */
+function extractJsonField(doc, key, asText) {
+    if (doc === null || doc === undefined || key === null || key === undefined) {
+        return null;
+    }
+    const isRawJson = isJson(doc);
+    let parsed;
+    if (isJsonOrJsonb(doc)) {
+        parsed = doc.parsed;
+    } else if (typeof doc === 'string') {
+        try {
+            parsed = JSON.parse(doc);
+        } catch {
+            throw new ValidationError(`invalid input syntax for type json: "${doc}"`, '22P02');
+        }
+    } else {
+        return null;
+    }
+
+    let found = false;
+    let subVal = null;
+    if (Array.isArray(parsed)) {
+        const idxNum = typeof key === 'bigint' ? Number(key) : Number(key);
+        if (Number.isInteger(idxNum)) {
+            const actual = idxNum < 0 ? parsed.length + idxNum : idxNum;
+            if (actual >= 0 && actual < parsed.length) {
+                found = true;
+                subVal = parsed[actual];
+            }
+        }
+    } else if (parsed !== null && typeof parsed === 'object') {
+        const k = String(key);
+        if (Object.hasOwn(parsed, k)) {
+            found = true;
+            subVal = parsed[k];
+        }
+    }
+
+    if (!found) return null;
+    if (asText) {
+        if (subVal === null) return null;
+        return typeof subVal === 'string' ? subVal : canonicalJsonStringify(subVal);
+    }
+    return isRawJson ? new JsonValue(JSON.stringify(subVal), subVal) : new JsonbValue(subVal);
+}
+
+/**
+ * Extracts a nested value via a path array (`#>` and `#>>` operators).
+ * @param {*} doc - JSON, JSONB, or string value
+ * @param {*} pathArg - `TEXT[]` ArrayValue or `{a,b}` string literal
+ * @param {boolean} asText - True for `#>>`, false for `#>`
+ * @returns {*}
+ */
+function extractJsonPath(doc, pathArg, asText) {
+    if (doc === null || doc === undefined || pathArg === null || pathArg === undefined) {
+        return null;
+    }
+    const pathElems = isArrayValue(pathArg)
+        ? pathArg.elements
+        : parseArrayLiteral(String(pathArg), 'TEXT').elements;
+    if (pathElems.some(e => e === null || e === undefined)) {
+        return null;
+    }
+    const isRawJson = isJson(doc);
+    let curr = isJsonOrJsonb(doc) ? doc.parsed : JSON.parse(String(doc));
+    for (const step of pathElems) {
+        if (Array.isArray(curr)) {
+            const idx = Number(step);
+            if (!Number.isInteger(idx)) return null;
+            const actual = idx < 0 ? curr.length + idx : idx;
+            if (actual < 0 || actual >= curr.length) return null;
+            curr = curr[actual];
+        } else if (curr !== null && typeof curr === 'object') {
+            const k = String(step);
+            if (!Object.hasOwn(curr, k)) return null;
+            curr = curr[k];
+        } else {
+            return null;
+        }
+    }
+    if (asText) {
+        if (curr === null) return null;
+        return typeof curr === 'string' ? curr : canonicalJsonStringify(curr);
+    }
+    return isRawJson ? new JsonValue(JSON.stringify(curr), curr) : new JsonbValue(curr);
+}
+
+/**
+ * Recursive PostgreSQL JSONB `@>` structural containment check.
+ * @param {*} container - Parsed left JSONB value
+ * @param {*} candidate - Parsed right JSONB value
+ * @returns {boolean}
+ */
+function jsonbContains(container, candidate) {
+    if (Array.isArray(container) && Array.isArray(candidate)) {
+        return candidate.every(candEl => container.some(contEl => jsonbContains(contEl, candEl)));
+    }
+    if (Array.isArray(container) && (!Array.isArray(candidate) && (candidate === null || typeof candidate !== 'object'))) {
+        return container.some(contEl => jsonbContains(contEl, candidate));
+    }
+    if (
+        container !== null && typeof container === 'object' && !Array.isArray(container) &&
+        candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)
+    ) {
+        return Object.keys(candidate).every(k =>
+            Object.hasOwn(container, k) && jsonbContains(container[k], candidate[k])
+        );
+    }
+    return compareJsonValues(container, candidate) === 0;
+}
+
+/**
+ * Evaluates `@>` (and swapped `<@`) for both typed arrays and JSONB values.
+ * @param {*} container - Left container value
+ * @param {*} candidate - Right candidate value
+ * @returns {boolean}
+ */
+function evaluateContains(container, candidate) {
+    if (isArrayValue(container) || isArrayValue(candidate)) {
+        const leftArr = isArrayValue(container) ? container : parseArrayLiteral(String(container), candidate.elementType);
+        const rightArr = isArrayValue(candidate) ? candidate : parseArrayLiteral(String(candidate), leftArr.elementType);
+        return rightArr.elements.every(s =>
+            s !== null && s !== undefined &&
+            leftArr.elements.some(c => c !== null && c !== undefined && compareValues(c, s) === 0)
+        );
+    }
+    const leftParsed = isJsonOrJsonb(container) ? container.parsed : parseJsonb(String(container)).parsed;
+    const rightParsed = isJsonOrJsonb(candidate) ? candidate.parsed : parseJsonb(String(candidate)).parsed;
+    return jsonbContains(leftParsed, rightParsed);
+}
+
+/**
+ * Checks whether a JSONB object has top-level key `key` or array contains string element `key` (`?`).
+ * @param {*} doc - JSONB or JSON document
+ * @param {string} key - Key string to check
+ * @returns {boolean}
+ */
+function evaluateJsonHasKey(doc, key) {
+    const parsed = isJsonOrJsonb(doc) ? doc.parsed : parseJsonb(String(doc)).parsed;
+    if (Array.isArray(parsed)) {
+        return parsed.some(el => typeof el === 'string' && el === key);
+    }
+    if (parsed !== null && typeof parsed === 'object') {
+        return Object.hasOwn(parsed, key);
+    }
+    return false;
+}
+
+/**
+ * Evaluates JSONB `?|'` (any key) and `?&` (all keys) operators against a `TEXT[]` key array.
+ * @param {*} doc - JSONB or JSON document
+ * @param {*} keysArg - `TEXT[]` ArrayValue or `{...}` literal string
+ * @param {boolean} requireAll - True for `?&`, false for `?|`
+ * @returns {boolean}
+ */
+function evaluateJsonHasKeys(doc, keysArg, requireAll) {
+    const arr = isArrayValue(keysArg) ? keysArg.elements : parseArrayLiteral(String(keysArg), 'TEXT').elements;
+    const nonNull = arr.filter(k => k !== null && k !== undefined).map(String);
+    if (requireAll) {
+        return nonNull.every(k => evaluateJsonHasKey(doc, k));
+    }
+    return nonNull.some(k => evaluateJsonHasKey(doc, k));
+}
+
+/**
+ * Concatenates two JSON/JSONB values following PostgreSQL JSONB `||` semantics.
+ * @param {*} left - Left JSON/JSONB/string operand
+ * @param {*} right - Right JSON/JSONB/string operand
+ * @returns {JsonbValue}
+ */
+function concatJsonValues(left, right) {
+    const lp = isJsonOrJsonb(left) ? left.parsed : parseJsonb(String(left)).parsed;
+    const rp = isJsonOrJsonb(right) ? right.parsed : parseJsonb(String(right)).parsed;
+    const lObj = lp !== null && typeof lp === 'object' && !Array.isArray(lp);
+    const rObj = rp !== null && typeof rp === 'object' && !Array.isArray(rp);
+    if (lObj && rObj) {
+        return new JsonbValue({ ...lp, ...rp });
+    }
+    const lArr = Array.isArray(lp) ? lp : [lp];
+    const rArr = Array.isArray(rp) ? rp : [rp];
+    return new JsonbValue([...lArr, ...rArr]);
 }
 
 export default evaluateExpression;

@@ -16,9 +16,9 @@ const processFromClause = async (node, tables, lsm, indexAccess = null, readTs =
     const fromNode = node.from || node;
     const type = fromNode.type;
 
-    if (type === 'BoundDerivedTable') {
+    if (type === 'BoundDerivedTable' || type === 'BoundTableFunction') {
         const tableDesc = fromNode.tableDescriptor;
-        const schemaName = tableDesc?.schema ?? '__derived__';
+        const schemaName = tableDesc?.schema ?? (type === 'BoundTableFunction' ? '__func__' : '__derived__');
         const tableName = fromNode.alias;
         const tableAlias = fromNode.alias;
         return {

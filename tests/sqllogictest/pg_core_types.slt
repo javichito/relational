@@ -1,0 +1,256 @@
+# Core PostgreSQL Data Types: UUID, JSON, JSONB, BYTEA, and Typed ARRAYs
+
+# ============================================================================
+# 1. UUID Type: canonicalization, casts, gen_random_uuid(), PK & Index Scans
+# ============================================================================
+
+statement ok
+CREATE TABLE uuid_items (
+    id UUID PRIMARY KEY,
+    tag UUID UNIQUE,
+    label TEXT
+)
+
+statement ok
+INSERT INTO uuid_items VALUES
+    ('550E8400-E29B-41D4-A716-446655440000', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'upper'),
+    ('550e8400e29b41d4a716446655440001', '{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}', 'compact'),
+    ('{550e8400-e29b-41d4-a716-446655440002}', NULL, 'braced')
+
+# Invalid UUID literals rejected
+statement error
+INSERT INTO uuid_items VALUES ('not-a-uuid', NULL, 'bad')
+
+# Duplicate canonical UUID rejected (PK)
+statement error
+INSERT INTO uuid_items VALUES ('{550e8400e29b41d4a716446655440000}', NULL, 'dup')
+
+query TTT
+SELECT id, tag, label FROM uuid_items ORDER BY id
+----
+550e8400-e29b-41d4-a716-446655440000	aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee	upper
+550e8400-e29b-41d4-a716-446655440001	bbbbbbbb-cccc-dddd-eeee-ffffffffffff	compact
+550e8400-e29b-41d4-a716-446655440002	NULL	braced
+
+query T
+SELECT label FROM uuid_items WHERE id = UUID '550e8400-e29b-41d4-a716-446655440001'
+----
+compact
+
+query T
+SELECT label FROM uuid_items WHERE tag = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'::uuid
+----
+upper
+
+query I
+SELECT LENGTH(gen_random_uuid()::text)
+----
+36
+
+# ============================================================================
+# 2. BYTEA Type: hex & escape literals, functions, PK/Index/ORDER BY
+# ============================================================================
+
+statement ok
+CREATE TABLE bytea_items (
+    id BYTEA PRIMARY KEY,
+    raw BYTEA,
+    note TEXT
+)
+
+statement ok
+INSERT INTO bytea_items VALUES
+    ('\x0001', 'abc\\def', 'escape_slash'),
+    ('\xDEADBEEF', '\x7f80ff', 'hex_upper'),
+    ('\x0102', 'A\102C', 'octal')
+
+statement error
+INSERT INTO bytea_items VALUES ('\xabc', NULL, 'odd_hex')
+
+query TTT
+SELECT id, raw, note FROM bytea_items ORDER BY id
+----
+\x0001	\x6162635c646566	escape_slash
+\x0102	\x414243	octal
+\xdeadbeef	\x7f80ff	hex_upper
+
+query ITII
+SELECT octet_length(id), encode(id, 'hex'), get_byte(id, 0), get_byte(id, 1) FROM bytea_items WHERE id = '\xdeadbeef'::bytea
+----
+4	deadbeef	222	173
+
+query T
+SELECT encode(decode('aGVsbG8=', 'base64'), 'hex')
+----
+68656c6c6f
+
+# ============================================================================
+# 3. JSON and JSONB: parsing, canonicalization, operators, containment, functions
+# ============================================================================
+
+statement ok
+CREATE TABLE json_docs (
+    id INTEGER PRIMARY KEY,
+    raw_json JSON,
+    doc JSONB
+)
+
+statement ok
+CREATE INDEX idx_json_docs_doc ON json_docs (doc)
+
+statement ok
+INSERT INTO json_docs VALUES
+    (1, '{ "z": 2, "a": 1 }', '{"b":2,"a":{"x":10,"y":["k1","k2"]},"tags":["db","sql"]}'),
+    (2, '[10, 20, 30]', '{"a":{"x":99},"b":1,"flag":null}')
+
+statement error
+INSERT INTO json_docs VALUES (3, '{bad json', '{}')
+
+statement error
+INSERT INTO json_docs VALUES (3, '{}', '{"unclosed": ')
+
+query ITT
+SELECT id, raw_json, doc FROM json_docs ORDER BY id
+----
+1	{ "z": 2, "a": 1 }	{"a":{"x":10,"y":["k1","k2"]},"b":2,"tags":["db","sql"]}
+2	[10, 20, 30]	{"a":{"x":99},"b":1,"flag":null}
+
+# JSON extraction operators: ->, ->>, #>, #>>
+query TTTTT
+SELECT
+    doc -> 'b',
+    doc ->> 'b',
+    doc -> 'a' ->> 'x',
+    doc #> '{a,y,1}',
+    doc #>> '{tags,0}'
+FROM json_docs
+WHERE id = 1
+----
+2	2	10	"k2"	db
+
+query TT
+SELECT doc -> 'flag', doc ->> 'flag' FROM json_docs WHERE id = 2
+----
+null	NULL
+
+query TT
+SELECT doc -> 'missing', raw_json -> 1 FROM json_docs WHERE id = 2
+----
+NULL	20
+
+# Containment & key existence operators: @>, <@, ?, ?|, ?&, ||
+query BBBBBBB
+SELECT
+    doc @> '{"a":{"x":10}}'::jsonb,
+    doc @> '{"a":{"x":99}}'::jsonb,
+    '{"b":2}'::jsonb <@ doc,
+    doc ? 'tags',
+    doc ?| ARRAY['missing', 'tags'],
+    doc ?& ARRAY['a', 'b'],
+    doc ?& ARRAY['a', 'missing']
+FROM json_docs
+WHERE id = 1
+----
+true	false	true	true	true	true	false
+
+query T
+SELECT '{"a":1,"b":2}'::jsonb || '{"b":20,"c":3}'::jsonb
+----
+{"a":1,"b":20,"c":3}
+
+# JSON / JSONB scalar functions
+query TITT
+SELECT
+    json_typeof(raw_json),
+    jsonb_array_length(doc -> 'tags'),
+    jsonb_build_object('k', 42, 'nested', jsonb_build_array(1, 'two')),
+    jsonb_strip_nulls(JSONB '{"a":null,"b":1,"c":{"x":null,"y":2},"arr":[1,null]}')
+FROM json_docs
+WHERE id = 1
+----
+object	2	{"k":42,"nested":[1,"two"]}	{"arr":[1,null],"b":1,"c":{"y":2}}
+
+query T
+SELECT to_jsonb(ARRAY[10, 20])::text
+----
+[10,20]
+
+# ============================================================================
+# 4. Typed ARRAY Columns & Operations: literals, indexing, operators, UNNEST
+# ============================================================================
+
+statement ok
+CREATE TABLE arr_items (
+    id INTEGER PRIMARY KEY,
+    nums INTEGER[],
+    tags TEXT[],
+    ids UUID[]
+)
+
+statement ok
+CREATE INDEX idx_arr_nums ON arr_items (nums)
+
+statement ok
+INSERT INTO arr_items VALUES
+    (1, ARRAY[10, 20, 30], '{alpha,NULL,"a,b"}', ARRAY['550E8400-E29B-41D4-A716-446655440000'::uuid]),
+    (2, '{10,NULL,40}', ARRAY['beta', 'gamma'], '{}'::uuid[]),
+    (3, ARRAY[]::INTEGER[], '{delta}', NULL)
+
+query ITTT
+SELECT id, nums, tags, ids FROM arr_items ORDER BY nums, id
+----
+3	{}	{delta}	NULL
+1	{10,20,30}	{alpha,NULL,"a,b"}	{550e8400-e29b-41d4-a716-446655440000}
+2	{10,NULL,40}	{beta,gamma}	{}
+
+# 1-based subscripting (out-of-bounds returns NULL) and concatenation ||
+query IITT
+SELECT nums[1], nums[4], tags || 'zeta', nums || ARRAY[40, 50] FROM arr_items WHERE id = 1
+----
+10	NULL	{alpha,NULL,"a,b",zeta}	{10,20,30,40,50}
+
+# Array containment & equality
+query BBB
+SELECT nums @> ARRAY[10, 30], ARRAY[20, 30] <@ nums, nums = '{10,20,30}'::integer[] FROM arr_items WHERE id = 1
+----
+true	true	true
+
+# Array functions: cardinality, array_length, array_append/prepend/cat/remove/position, string_to_array, array_to_string
+query IIIITTTT
+SELECT
+    cardinality(nums),
+    array_length(nums, 1),
+    array_position(nums, 20),
+    cardinality(ARRAY[]::integer[]),
+    array_append(nums, 99),
+    array_prepend(5, nums),
+    array_remove(ARRAY[1, 2, 1, 3], 1),
+    array_to_string(tags, '|', 'missing')
+FROM arr_items
+WHERE id = 1
+----
+3	3	2	0	{10,20,30,99}	{5,10,20,30}	{2,3}	alpha|missing|a,b
+
+query T
+SELECT string_to_array('a,N,c', ',', 'N')
+----
+{a,NULL,c}
+
+# UNNEST in FROM clause with WHERE and ORDER BY
+query I
+SELECT u.val FROM unnest(ARRAY[30, 10, 20, 10]) AS u(val) WHERE u.val > 10 ORDER BY u.val
+----
+20
+30
+
+statement ok
+DROP TABLE uuid_items
+
+statement ok
+DROP TABLE bytea_items
+
+statement ok
+DROP TABLE json_docs
+
+statement ok
+DROP TABLE arr_items

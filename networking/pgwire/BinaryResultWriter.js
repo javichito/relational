@@ -6,7 +6,19 @@
  * payloads matching the column's declared OID.
  */
 
-import { Decimal } from '../../execution-engine/ValueUtils.js';
+import {
+    Decimal,
+    isArrayValue,
+    isBytea,
+    isJsonOrJsonb,
+    isUuid,
+    parseArrayLiteral,
+    parseBytea,
+    parseJson,
+    parseJsonb,
+    parseUuid
+} from '../../execution-engine/ValueUtils.js';
+import { getArrayElementOid, oidToInternalType } from './PgTypeOids.js';
 
 const PG_EPOCH_MS = Date.UTC(2000, 0, 1);
 
@@ -214,7 +226,72 @@ export function writeBinaryValue(val, typeOid) {
             return writeTimestampTz(val);
         case 1700:
             return writeNumeric(val);
-        default:
+        case 17: // BYTEA
+            if (isBytea(val)) return Buffer.from(val.buffer);
+            if (Buffer.isBuffer(val)) return Buffer.from(val);
+            return parseBytea(String(val)).buffer;
+        case 2950: // UUID
+            return isUuid(val) ? val.toBytes() : parseUuid(String(val)).toBytes();
+        case 114: // JSON
+            return Buffer.from(isJsonOrJsonb(val) ? val.value : parseJson(String(val)).value, 'utf8');
+        case 3802: { // JSONB: 1-byte version prefix (0x01) + UTF-8 JSON text
+            const jsonText = isJsonOrJsonb(val) ? val.value : parseJsonb(String(val)).value;
+            const textBuf = Buffer.from(jsonText, 'utf8');
+            const out = Buffer.alloc(1 + textBuf.length);
+            out.writeUInt8(1, 0);
+            textBuf.copy(out, 1);
+            return out;
+        }
+        default: {
+            const elemOid = getArrayElementOid(typeOid);
+            if (elemOid !== null) {
+                return writeBinaryArray(val, elemOid);
+            }
             return Buffer.from(String(val), 'utf8');
+        }
     }
+}
+
+/**
+ * Encodes an array value (wrapper or `{...}` wire string) into PostgreSQL's 1-D binary array payload.
+ * @param {*} val - ArrayValue or canonical text array literal
+ * @param {number} elemOid - Element PostgreSQL type OID
+ * @returns {Buffer}
+ */
+function writeBinaryArray(val, elemOid) {
+    const elemType = oidToInternalType(elemOid) || 'TEXT';
+    const elements = isArrayValue(val)
+        ? val.elements
+        : parseArrayLiteral(String(val), elemType).elements;
+
+    if (elements.length === 0) {
+        const emptyHdr = Buffer.alloc(12);
+        emptyHdr.writeInt32BE(0, 0); // ndim = 0
+        emptyHdr.writeInt32BE(0, 4); // hasNull = 0
+        emptyHdr.writeInt32BE(elemOid, 8);
+        return emptyHdr;
+    }
+
+    const hasNull = elements.some(e => e === null || e === undefined) ? 1 : 0;
+    const header = Buffer.alloc(20);
+    header.writeInt32BE(1, 0);               // ndim = 1
+    header.writeInt32BE(hasNull, 4);         // hasNull
+    header.writeInt32BE(elemOid, 8);         // element OID
+    header.writeInt32BE(elements.length, 12); // dimension 1 size
+    header.writeInt32BE(1, 16);              // lower bound = 1
+
+    const chunks = [header];
+    for (const elem of elements) {
+        if (elem === null || elem === undefined) {
+            const nullLen = Buffer.alloc(4);
+            nullLen.writeInt32BE(-1, 0);
+            chunks.push(nullLen);
+        } else {
+            const payload = writeBinaryValue(elem, elemOid);
+            const lenBuf = Buffer.alloc(4);
+            lenBuf.writeInt32BE(payload.length, 0);
+            chunks.push(lenBuf, payload);
+        }
+    }
+    return Buffer.concat(chunks);
 }
