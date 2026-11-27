@@ -2,6 +2,18 @@ import fs from 'node:fs/promises';
 import path from 'path';
 import { encode as binaryEncode, decode as binaryDecode } from './BinaryCodec.js';
 import Mutex from '../../utils/Mutex.js';
+import {
+    crc32,
+    WAL_FORMAT_V1,
+    WAL_FORMAT_V2,
+    WAL_CURRENT_FORMAT_VERSION,
+    WAL_MIN_SUPPORTED_VERSION,
+    WAL_MAX_SUPPORTED_VERSION,
+    WAL_HEADER_SIZE,
+    encodeWalHeader,
+    inspectWalHeader,
+    UnsupportedFormatVersionError
+} from './FormatVersion.js';
 
 // Hard caps prevent corrupt length prefixes from triggering unbounded buffering or OOM during replay.
 export const MAX_WAL_RECORD_SIZE = 64 * 1024 * 1024; // 64 MB
@@ -9,23 +21,6 @@ const MAX_KEY_LENGTH = 16 * 1024 * 1024; // 16 MB
 const MAX_VALUE_LENGTH = 64 * 1024 * 1024; // 64 MB
 const MAX_BATCH_ENTRIES = 1_000_000;
 const MAX_LSM_GROUPS = 4096;
-
-const crcTable = new Int32Array(256);
-for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-        c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    crcTable[i] = c;
-}
-
-function crc32(buffer) {
-    let crc = -1;
-    for (let i = 0; i < buffer.length; i++) {
-        crc = (crc >>> 8) ^ crcTable[(crc ^ buffer[i]) & 0xFF];
-    }
-    return (crc ^ -1) >>> 0;
-}
 
 /**
  * Append-only, CRC32-protected Write-Ahead Log supporting single entries,
@@ -35,15 +30,34 @@ export class Wal {
     /**
      * @param {string} directory - Directory containing the WAL file
      * @param {string} [filename='memtable.log'] - WAL file name within directory
-     * @param {Object} [options={}] - Group commit configuration options
+     * @param {Object} [options={}] - Group commit and format configuration options
      * @param {number} [options.groupCommitDelayMs=0] - Coalescing wait window in ms (0 = microtask batching only)
      * @param {number} [options.groupCommitMaxBatchSize=64] - Maximum WAL records coalesced into one fsync batch
      * @param {number} [options.groupCommitMaxBatchBytes=4194304] - Maximum buffered bytes per fsync batch
+     * @param {number} [options.formatVersion] - WAL format version for newly written files
      */
     constructor(directory, filename = 'memtable.log', options = {}) {
         this.directory = directory;
         this.filename = filename;
         this.path = path.join(directory, filename);
+        const requestedVersion = options.formatVersion ?? WAL_CURRENT_FORMAT_VERSION;
+        if (
+            !Number.isInteger(requestedVersion) ||
+            requestedVersion < WAL_MIN_SUPPORTED_VERSION ||
+            requestedVersion > WAL_MAX_SUPPORTED_VERSION
+        ) {
+            throw new UnsupportedFormatVersionError(
+                'WAL',
+                this.path,
+                requestedVersion,
+                WAL_MIN_SUPPORTED_VERSION,
+                WAL_MAX_SUPPORTED_VERSION
+            );
+        }
+        this._targetFormatVersion = requestedVersion;
+        this.formatVersion = requestedVersion;
+        this._headerWritten = (requestedVersion === WAL_FORMAT_V1);
+
         /** @type {fs.FileHandle|null} */
         this.fd = null;
         this.bytesWritten = 0;
@@ -88,13 +102,44 @@ export class Wal {
     }
 
     /**
-     * Open (or create) the WAL file in append+read mode.
+     * Open (or create) the WAL file in append+read mode and inspect any existing format header.
      */
     async open() {
         await fs.mkdir(this.directory, { recursive: true });
         this.fd = await fs.open(this.path, 'a+');
-        const stats = await this.fd.stat();
-        this.bytesWritten = stats.size;
+        try {
+            const stats = await this.fd.stat();
+            this.bytesWritten = stats.size;
+            if (stats.size === 0) {
+                this.formatVersion = this._targetFormatVersion;
+                this._headerWritten = (this.formatVersion === WAL_FORMAT_V1);
+                return;
+            }
+
+            const probeLen = Math.min(stats.size, WAL_HEADER_SIZE);
+            const probeBuf = Buffer.alloc(probeLen);
+            let readTotal = 0;
+            while (readTotal < probeLen) {
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead } = await this.fd.read(probeBuf, readTotal, probeLen - readTotal, readTotal);
+                if (bytesRead === 0) break;
+                readTotal += bytesRead;
+            }
+
+            const headerInfo = inspectWalHeader(probeBuf.subarray(0, readTotal), this.path);
+            if (headerInfo.hasHeader) {
+                this.formatVersion = headerInfo.version;
+                this._headerWritten = true;
+            } else {
+                // Preserve non-empty legacy or unheadered files in v1 mode so appends never split the file.
+                this.formatVersion = WAL_FORMAT_V1;
+                this._headerWritten = true;
+            }
+        } catch (err) {
+            await this.fd.close().catch(() => {});
+            this.fd = null;
+            throw err;
+        }
     }
 
     /**
@@ -296,9 +341,15 @@ export class Wal {
                         if (!this.fd) {
                             throw new Error(`Cannot write to closed WAL: ${this.path}`);
                         }
-                        const combined = batch.length === 1
+                        // Defer writing the v2 header until the first append so empty/truncated WALs stay 0 bytes.
+                        const prependHeader = !this._headerWritten && this.bytesWritten === 0 && this.formatVersion >= WAL_FORMAT_V2;
+                        const headerBuf = prependHeader ? encodeWalHeader(this.formatVersion) : null;
+                        const combined = batch.length === 1 && !headerBuf
                             ? batch[0].buf
-                            : Buffer.concat(batch.map((item) => item.buf), batchBytes);
+                            : Buffer.concat(
+                                headerBuf ? [headerBuf, ...batch.map((item) => item.buf)] : batch.map((item) => item.buf),
+                                batchBytes + (headerBuf ? headerBuf.length : 0)
+                            );
 
                         let written = 0;
                         while (written < combined.length) {
@@ -313,6 +364,9 @@ export class Wal {
                         // eslint-disable-next-line no-await-in-loop
                         await this.fd.sync();
 
+                        if (prependHeader) {
+                            this._headerWritten = true;
+                        }
                         this.bytesWritten += combined.length;
                         this.totalWrites += batch.length;
                         this.syncCount += 1;
@@ -380,6 +434,7 @@ export class Wal {
 
         let recordCount = 0;
         let offset = 0;
+        let versionRejected = false;
 
         try {
             const CHUNK_SIZE = 64 * 1024;
@@ -395,12 +450,49 @@ export class Wal {
                 await handle.sync();
             };
 
+            let headerParsed = false;
+            let detectedVersion = WAL_FORMAT_V1;
+
             while (true) {
                 // eslint-disable-next-line no-await-in-loop
                 const { bytesRead } = await handle.read(readBuf, 0, CHUNK_SIZE, null);
                 if (bytesRead === 0) break;
 
                 buffer = Buffer.concat([buffer, readBuf.subarray(0, bytesRead)]);
+
+                if (!headerParsed && buffer.length > 0) {
+                    let headerInfo;
+                    try {
+                        headerInfo = inspectWalHeader(buffer, this.path);
+                    } catch (err) {
+                        if (err instanceof UnsupportedFormatVersionError) {
+                            versionRejected = true;
+                        }
+                        throw err;
+                    }
+                    if (headerInfo.incomplete) {
+                        continue;
+                    }
+                    headerParsed = true;
+                    detectedVersion = headerInfo.version;
+                    this.formatVersion = detectedVersion;
+                    this._headerWritten = true;
+                    if (headerInfo.hasHeader) {
+                        buffer = buffer.subarray(headerInfo.headerSize);
+                        offset += headerInfo.headerSize;
+                    }
+                }
+
+                if (detectedVersion !== WAL_FORMAT_V1 && detectedVersion !== WAL_FORMAT_V2) {
+                    versionRejected = true;
+                    throw new UnsupportedFormatVersionError(
+                        'WAL',
+                        this.path,
+                        detectedVersion,
+                        WAL_MIN_SUPPORTED_VERSION,
+                        WAL_MAX_SUPPORTED_VERSION
+                    );
+                }
 
                 while (buffer.length > 0) {
                     const type = buffer.readUInt8(0);
@@ -695,7 +787,13 @@ export class Wal {
 
             return recordCount;
         } finally {
-            this.bytesWritten = offset;
+            if (!versionRejected) {
+                this.bytesWritten = offset;
+                if (offset === 0) {
+                    this.formatVersion = this._targetFormatVersion;
+                    this._headerWritten = (this.formatVersion === WAL_FORMAT_V1);
+                }
+            }
             if (handle) await handle.close();
         }
     }
@@ -735,6 +833,9 @@ export class Wal {
             await this.fd.close();
             this.fd = await fs.open(this.path, 'a+');
             this.bytesWritten = 0;
+            // Allow empty/upgraded WAL to adopt the target format version on its next write.
+            this.formatVersion = this._targetFormatVersion;
+            this._headerWritten = (this.formatVersion === WAL_FORMAT_V1);
         }
     }
 

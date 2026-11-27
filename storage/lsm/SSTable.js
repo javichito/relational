@@ -3,6 +3,16 @@ import path from 'path';
 import { BloomFilter } from './BloomFilter.js';
 import { decode as binaryDecode, isBlobRef } from './BinaryCodec.js';
 import { parseSstId } from './VersionSet.js';
+import {
+    SSTABLE_LEGACY_FOOTER_SIZE,
+    SSTABLE_VERSIONED_FOOTER_SIZE,
+    SSTABLE_FORMAT_V1,
+    SSTABLE_FORMAT_V2,
+    SSTABLE_MIN_SUPPORTED_VERSION,
+    SSTABLE_MAX_SUPPORTED_VERSION,
+    decodeSstableFooter,
+    UnsupportedFormatVersionError
+} from './FormatVersion.js';
 
 /**
  * Immutable sorted string table on disk with reference-counted reader safety
@@ -22,6 +32,9 @@ export class SSTable {
         this.fd = null;
         this.index = [];
         this.bloom = null;
+        /** @type {number|null} */
+        this.formatVersion = null;
+        this.formatFlags = 0;
         this.refCount = 0;
         this.markedForDeletion = false;
         this._deletionPromise = null;
@@ -41,33 +54,37 @@ export class SSTable {
         try {
             const stats = await this.fd.stat();
             const fileSize = stats.size;
-            if (fileSize < 24) {
+            if (fileSize < SSTABLE_LEGACY_FOOTER_SIZE) {
                 throw new Error(`SSTable too small/corrupt: ${this.filePath}`);
             }
 
-            const footerBuf = await this._readExact(24, fileSize - 24);
+            // Read enough trailing bytes to cover either legacy v1 (24B) or versioned v2 (32B) footers.
+            const tailLen = Math.min(fileSize, SSTABLE_VERSIONED_FOOTER_SIZE);
+            const tailBuf = await this._readExact(tailLen, fileSize - tailLen);
+            const {
+                version,
+                flags,
+                indexOffset,
+                bloomOffset,
+                footerSize
+            } = decodeSstableFooter(tailBuf, fileSize, this.filePath);
 
-            const indexOffset = Number(footerBuf.readBigUInt64BE(0));
-            const bloomOffset = Number(footerBuf.readBigUInt64BE(8));
-            const magic = footerBuf.readBigUInt64BE(16);
-
-            if (magic !== 0x1234567890ABCDEfn) {
-                throw new Error('Invalid SSTable magic number');
-            }
+            this.formatVersion = version;
+            this.formatFlags = flags;
 
             if (
                 indexOffset < 0 ||
                 bloomOffset < indexOffset ||
-                bloomOffset > fileSize - 24
+                bloomOffset > fileSize - footerSize
             ) {
                 throw new Error(`Corrupt SSTable footer offsets in ${this.filePath}`);
             }
 
             const indexLen = bloomOffset - indexOffset;
             const indexBuf = await this._readExact(indexLen, indexOffset);
-            this.index = SSTable.deserializeIndex(indexBuf);
+            this.index = SSTable._decodeIndexForVersion(version, indexBuf, this.filePath);
 
-            const bloomLen = fileSize - 24 - bloomOffset;
+            const bloomLen = fileSize - footerSize - bloomOffset;
             const bloomBuf = await this._readExact(bloomLen, bloomOffset);
             this.bloom = BloomFilter.deserialize(bloomBuf);
         } catch (err) {
@@ -266,17 +283,29 @@ export class SSTable {
         return match.value;
     }
 
-    /**
-     * Read and decode a full data block at the given file offset and byte length.
-     * @param {number} offset
-     * @param {number} length
-     * @returns {Promise<Array<{ key: string, value: any }>>}
-     */
-    async readBlock(offset, length) {
-        if (length < 4) {
-            throw new Error(`Corrupt SSTable block length ${length} in ${this.filePath}`);
+    static _decodeIndexForVersion(version, buffer, filePath = '<sstable>') {
+        if (version === SSTABLE_FORMAT_V1 || version === SSTABLE_FORMAT_V2) {
+            return SSTable.deserializeIndex(buffer);
         }
-        const buffer = await this._readExact(length, offset);
+        throw new UnsupportedFormatVersionError(
+            'SSTable',
+            filePath,
+            version,
+            SSTABLE_MIN_SUPPORTED_VERSION,
+            SSTABLE_MAX_SUPPORTED_VERSION
+        );
+    }
+
+    static _decodeBlockForVersion(version, buffer, filePath) {
+        if (version !== SSTABLE_FORMAT_V1 && version !== SSTABLE_FORMAT_V2) {
+            throw new UnsupportedFormatVersionError(
+                'SSTable',
+                filePath,
+                version,
+                SSTABLE_MIN_SUPPORTED_VERSION,
+                SSTABLE_MAX_SUPPORTED_VERSION
+            );
+        }
 
         const entries = [];
         let pos = 0;
@@ -285,14 +314,14 @@ export class SSTable {
 
         for (let i = 0; i < count; i++) {
             if (pos + 8 > buffer.length) {
-                throw new Error(`Corrupt SSTable block in ${this.filePath}: truncated entry header at pos ${pos}`);
+                throw new Error(`Corrupt SSTable block in ${filePath}: truncated entry header at pos ${pos}`);
             }
             const keyLen = buffer.readUInt32BE(pos);
             const valLen = buffer.readUInt32BE(pos + 4);
             pos += 8;
 
             if (pos + keyLen + valLen > buffer.length) {
-                throw new Error(`Corrupt SSTable block in ${this.filePath}: entry exceeds block bounds at pos ${pos}`);
+                throw new Error(`Corrupt SSTable block in ${filePath}: entry exceeds block bounds at pos ${pos}`);
             }
 
             const key = buffer.subarray(pos, pos + keyLen).toString();
@@ -304,12 +333,27 @@ export class SSTable {
             try {
                 value = binaryDecode(valBuf);
             } catch (e) {
-                throw new Error(`CRITICAL: Failed to decode value in SSTable ${this.filePath} at pos ${pos}. Data corruption possible. Error: ${e.message}`);
+                throw new Error(`CRITICAL: Failed to decode value in SSTable ${filePath} at pos ${pos}. Data corruption possible. Error: ${e.message}`);
             }
 
             entries.push({ key, value });
         }
         return entries;
+    }
+
+    /**
+     * Read and decode a full data block at the given file offset and byte length.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Array<{ key: string, value: any }>>}
+     */
+    async readBlock(offset, length) {
+        if (length < 4) {
+            throw new Error(`Corrupt SSTable block length ${length} in ${this.filePath}`);
+        }
+        const buffer = await this._readExact(length, offset);
+        const version = this.formatVersion ?? SSTABLE_FORMAT_V1;
+        return SSTable._decodeBlockForVersion(version, buffer, this.filePath);
     }
 
     /**

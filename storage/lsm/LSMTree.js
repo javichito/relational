@@ -16,6 +16,7 @@ import {
     isBlobRef
 } from './BlobFile.js';
 import { decodeVersionedKey, isMvccTombstone, buildVersionScanRange } from './mvccUtils.js';
+import { SSTABLE_CURRENT_FORMAT_VERSION } from './FormatVersion.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 const MEMTABLE_THRESHOLD = 4 * 1024 * 1024; // 4MB flush threshold
@@ -672,7 +673,10 @@ export class LSMTree {
             await this._compactionPromise;
         }
         const hasFragmentedBlobs = forceBlobGc || this._getFragmentedBlobIds().length > 0;
-        const minTables = (this.getSafeGcTs || hasFragmentedBlobs) ? 1 : 2;
+        const hasLegacySstables = this.sstables.some(
+            (t) => (t.formatVersion ?? 1) < SSTABLE_CURRENT_FORMAT_VERSION
+        );
+        const minTables = (this.getSafeGcTs || hasFragmentedBlobs || hasLegacySstables) ? 1 : 2;
         if (this.sstables.length < minTables) {
             return;
         }
