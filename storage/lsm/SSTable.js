@@ -4,15 +4,23 @@ import { BloomFilter } from './BloomFilter.js';
 import { decode as binaryDecode, isBlobRef } from './BinaryCodec.js';
 import { parseSstId } from './VersionSet.js';
 import {
+    crc32,
+    CorruptionError,
     SSTABLE_LEGACY_FOOTER_SIZE,
     SSTABLE_VERSIONED_FOOTER_SIZE,
     SSTABLE_FORMAT_V1,
     SSTABLE_FORMAT_V2,
+    SSTABLE_FORMAT_V3,
     SSTABLE_MIN_SUPPORTED_VERSION,
     SSTABLE_MAX_SUPPORTED_VERSION,
+    SSTABLE_BLOCK_TYPE_UNCOMPRESSED,
+    SSTABLE_DATA_BLOCK_TRAILER_SIZE,
     decodeSstableFooter,
+    verifySectionChecksum,
     UnsupportedFormatVersionError
 } from './FormatVersion.js';
+
+export { CorruptionError };
 
 /**
  * Immutable sorted string table on disk with reference-counted reader safety
@@ -81,11 +89,17 @@ export class SSTable {
             }
 
             const indexLen = bloomOffset - indexOffset;
-            const indexBuf = await this._readExact(indexLen, indexOffset);
+            const rawIndexBuf = await this._readExact(indexLen, indexOffset);
+            const indexBuf = version >= SSTABLE_FORMAT_V3
+                ? verifySectionChecksum(rawIndexBuf, this.filePath, indexOffset, 'index block')
+                : rawIndexBuf;
             this.index = SSTable._decodeIndexForVersion(version, indexBuf, this.filePath);
 
             const bloomLen = fileSize - footerSize - bloomOffset;
-            const bloomBuf = await this._readExact(bloomLen, bloomOffset);
+            const rawBloomBuf = await this._readExact(bloomLen, bloomOffset);
+            const bloomBuf = version >= SSTABLE_FORMAT_V3
+                ? verifySectionChecksum(rawBloomBuf, this.filePath, bloomOffset, 'bloom filter')
+                : rawBloomBuf;
             this.bloom = BloomFilter.deserialize(bloomBuf);
         } catch (err) {
             if (this.fd) {
@@ -284,7 +298,7 @@ export class SSTable {
     }
 
     static _decodeIndexForVersion(version, buffer, filePath = '<sstable>') {
-        if (version === SSTABLE_FORMAT_V1 || version === SSTABLE_FORMAT_V2) {
+        if (version === SSTABLE_FORMAT_V1 || version === SSTABLE_FORMAT_V2 || version === SSTABLE_FORMAT_V3) {
             return SSTable.deserializeIndex(buffer);
         }
         throw new UnsupportedFormatVersionError(
@@ -296,8 +310,8 @@ export class SSTable {
         );
     }
 
-    static _decodeBlockForVersion(version, buffer, filePath) {
-        if (version !== SSTABLE_FORMAT_V1 && version !== SSTABLE_FORMAT_V2) {
+    static _decodeBlockForVersion(version, buffer, filePath, blockOffset = 0) {
+        if (version !== SSTABLE_FORMAT_V1 && version !== SSTABLE_FORMAT_V2 && version !== SSTABLE_FORMAT_V3) {
             throw new UnsupportedFormatVersionError(
                 'SSTable',
                 filePath,
@@ -307,26 +321,66 @@ export class SSTable {
             );
         }
 
+        let payload = buffer;
+        if (version >= SSTABLE_FORMAT_V3) {
+            if (buffer.length < 4 + SSTABLE_DATA_BLOCK_TRAILER_SIZE) {
+                const err = new CorruptionError(
+                    filePath,
+                    blockOffset,
+                    null,
+                    null,
+                    'data block',
+                    `truncated v3 block (${buffer.length} bytes)`
+                );
+                console.error(err.message);
+                throw err;
+            }
+
+            const expectedCrc = buffer.readUInt32BE(buffer.length - 4);
+            const actualCrc = crc32(buffer.subarray(0, buffer.length - 4));
+            if (expectedCrc !== actualCrc) {
+                const err = new CorruptionError(filePath, blockOffset, expectedCrc, actualCrc, 'data block');
+                console.error(err.message);
+                throw err;
+            }
+
+            const blockType = buffer.readUInt8(buffer.length - SSTABLE_DATA_BLOCK_TRAILER_SIZE);
+            if (blockType !== SSTABLE_BLOCK_TYPE_UNCOMPRESSED) {
+                const err = new CorruptionError(
+                    filePath,
+                    blockOffset,
+                    null,
+                    null,
+                    'data block',
+                    `unsupported block type 0x${blockType.toString(16)}`
+                );
+                console.error(err.message);
+                throw err;
+            }
+
+            payload = buffer.subarray(0, buffer.length - SSTABLE_DATA_BLOCK_TRAILER_SIZE);
+        }
+
         const entries = [];
         let pos = 0;
-        const count = buffer.readUInt32BE(pos);
+        const count = payload.readUInt32BE(pos);
         pos += 4;
 
         for (let i = 0; i < count; i++) {
-            if (pos + 8 > buffer.length) {
+            if (pos + 8 > payload.length) {
                 throw new Error(`Corrupt SSTable block in ${filePath}: truncated entry header at pos ${pos}`);
             }
-            const keyLen = buffer.readUInt32BE(pos);
-            const valLen = buffer.readUInt32BE(pos + 4);
+            const keyLen = payload.readUInt32BE(pos);
+            const valLen = payload.readUInt32BE(pos + 4);
             pos += 8;
 
-            if (pos + keyLen + valLen > buffer.length) {
+            if (pos + keyLen + valLen > payload.length) {
                 throw new Error(`Corrupt SSTable block in ${filePath}: entry exceeds block bounds at pos ${pos}`);
             }
 
-            const key = buffer.subarray(pos, pos + keyLen).toString();
+            const key = payload.subarray(pos, pos + keyLen).toString();
             pos += keyLen;
-            const valBuf = buffer.subarray(pos, pos + valLen);
+            const valBuf = payload.subarray(pos, pos + valLen);
             pos += valLen;
 
             let value = null;
@@ -353,7 +407,20 @@ export class SSTable {
         }
         const buffer = await this._readExact(length, offset);
         const version = this.formatVersion ?? SSTABLE_FORMAT_V1;
-        return SSTable._decodeBlockForVersion(version, buffer, this.filePath);
+        return SSTable._decodeBlockForVersion(version, buffer, this.filePath, offset);
+    }
+
+    /**
+     * Read and verify checksums of every data block in this SSTable.
+     * Throws `CorruptionError` on the first corrupted block encountered.
+     * @returns {Promise<number>} Number of verified data blocks
+     */
+    async verifyChecksums() {
+        for (const entry of this.index) {
+            // eslint-disable-next-line no-await-in-loop
+            await this.readBlock(entry.offset, entry.length);
+        }
+        return this.index.length;
     }
 
     /**

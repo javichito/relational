@@ -47,15 +47,48 @@ export class UnsupportedFormatVersionError extends Error {
     }
 }
 
+/**
+ * Error thrown when an SSTable checksum mismatch or structural corruption is detected.
+ */
+export class CorruptionError extends Error {
+    /**
+     * @param {string} file - SSTable file path
+     * @param {number} blockOffset - Byte offset of the corrupted section/block
+     * @param {number|null} expected - Expected unsigned 32-bit CRC (or null if structural)
+     * @param {number|null} actual - Computed unsigned 32-bit CRC (or null if structural)
+     * @param {string} [section='data block'] - Corrupted SSTable section name
+     * @param {string|null} [detail=null] - Additional structural error context
+     */
+    constructor(file, blockOffset, expected, actual, section = 'data block', detail = null) {
+        const crcPart = expected !== null && expected !== undefined && actual !== null && actual !== undefined
+            ? `expected CRC ${expected.toString(16).padStart(8, '0')}, got ${actual.toString(16).padStart(8, '0')}`
+            : (detail || 'truncated or structurally corrupt block');
+        const detailSuffix = detail && expected !== null && expected !== undefined && actual !== null && actual !== undefined
+            ? ` (${detail})`
+            : '';
+        super(`SSTable corruption detected in ${file} (${section}) at offset ${blockOffset}: ${crcPart}${detailSuffix}`);
+        this.name = 'CorruptionError';
+        this.file = file;
+        this.blockOffset = blockOffset;
+        this.expected = expected ?? null;
+        this.actual = actual ?? null;
+        this.section = section;
+    }
+}
+
 export const SSTABLE_LEGACY_MAGIC = 0x1234567890ABCDEfn;
 export const SSTABLE_VERSIONED_MAGIC = 0x52454C5353544142n; // "RELSSTAB"
 export const SSTABLE_LEGACY_FOOTER_SIZE = 24;
 export const SSTABLE_VERSIONED_FOOTER_SIZE = 32;
 export const SSTABLE_FORMAT_V1 = 1;
 export const SSTABLE_FORMAT_V2 = 2;
-export const SSTABLE_CURRENT_FORMAT_VERSION = SSTABLE_FORMAT_V2;
+export const SSTABLE_FORMAT_V3 = 3;
+export const SSTABLE_CURRENT_FORMAT_VERSION = SSTABLE_FORMAT_V3;
 export const SSTABLE_MIN_SUPPORTED_VERSION = SSTABLE_FORMAT_V1;
 export const SSTABLE_MAX_SUPPORTED_VERSION = SSTABLE_CURRENT_FORMAT_VERSION;
+export const SSTABLE_BLOCK_TYPE_UNCOMPRESSED = 0x00;
+export const SSTABLE_DATA_BLOCK_TRAILER_SIZE = 5; // [BlockType: 1][CRC32: 4 BE]
+export const SSTABLE_SECTION_CRC_SIZE = 4; // [CRC32: 4 BE]
 
 /**
  * Serialize an SSTable footer for the requested format version.
@@ -131,9 +164,13 @@ export function decodeSstableFooter(tailBuf, fileSize, filePath = '<sstable>') {
         const expectedCrc = footer.readUInt32BE(20);
         const actualCrc = crc32(footer.subarray(0, 20));
         if (expectedCrc !== actualCrc) {
-            throw new Error(
-                `Corrupt SSTable footer checksum in ${filePath}: ` +
-                `expected ${expectedCrc.toString(16)}, got ${actualCrc.toString(16)}`
+            throw new CorruptionError(
+                filePath,
+                fileSize - SSTABLE_VERSIONED_FOOTER_SIZE,
+                expectedCrc,
+                actualCrc,
+                'footer',
+                'Corrupt SSTable footer checksum'
             );
         }
 
@@ -173,6 +210,67 @@ export function decodeSstableFooter(tailBuf, fileSize, filePath = '<sstable>') {
     }
 
     throw new Error('Invalid SSTable magic number');
+}
+
+/**
+ * Append a 1-byte block type tag and 4-byte CRC32 checksum trailer to an SSTable data block payload.
+ * @param {Buffer} payloadBuf - Serialized block payload
+ * @param {number} [blockType=SSTABLE_BLOCK_TYPE_UNCOMPRESSED] - Block encoding/compression byte
+ * @returns {Buffer}
+ */
+export function frameSstableDataBlock(payloadBuf, blockType = SSTABLE_BLOCK_TYPE_UNCOMPRESSED) {
+    const framed = Buffer.allocUnsafe(payloadBuf.length + SSTABLE_DATA_BLOCK_TRAILER_SIZE);
+    payloadBuf.copy(framed, 0);
+    framed.writeUInt8(blockType & 0xFF, payloadBuf.length);
+    const checksum = crc32(framed.subarray(0, payloadBuf.length + 1));
+    framed.writeUInt32BE(checksum, payloadBuf.length + 1);
+    return framed;
+}
+
+/**
+ * Append a trailing 4-byte CRC32 checksum to an SSTable section buffer (index or bloom filter).
+ * @param {Buffer} payloadBuf - Serialized section payload
+ * @returns {Buffer}
+ */
+export function appendSectionChecksum(payloadBuf) {
+    const out = Buffer.allocUnsafe(payloadBuf.length + SSTABLE_SECTION_CRC_SIZE);
+    payloadBuf.copy(out, 0);
+    out.writeUInt32BE(crc32(payloadBuf), payloadBuf.length);
+    return out;
+}
+
+/**
+ * Verify the trailing 4-byte CRC32 checksum of an SSTable section buffer and return the payload slice.
+ * Logs full context to stderr and throws `CorruptionError` on truncation or checksum mismatch.
+ * @param {Buffer} buf - Section buffer including trailing CRC32
+ * @param {string} filePath - SSTable file path for diagnostics
+ * @param {number} sectionOffset - Starting byte offset of this section in the file
+ * @param {string} sectionName - Human-readable section identifier
+ * @returns {Buffer}
+ */
+export function verifySectionChecksum(buf, filePath, sectionOffset, sectionName) {
+    if (buf.length < SSTABLE_SECTION_CRC_SIZE) {
+        const err = new CorruptionError(
+            filePath,
+            sectionOffset,
+            null,
+            null,
+            sectionName,
+            `truncated section (${buf.length} bytes)`
+        );
+        console.error(err.message);
+        throw err;
+    }
+
+    const payload = buf.subarray(0, buf.length - SSTABLE_SECTION_CRC_SIZE);
+    const expected = buf.readUInt32BE(buf.length - SSTABLE_SECTION_CRC_SIZE);
+    const actual = crc32(payload);
+    if (expected !== actual) {
+        const err = new CorruptionError(filePath, sectionOffset, expected, actual, sectionName);
+        console.error(err.message);
+        throw err;
+    }
+    return payload;
 }
 
 export const WAL_HEADER_MAGIC = Buffer.from('RWAL', 'ascii');

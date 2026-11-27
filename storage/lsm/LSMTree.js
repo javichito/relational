@@ -16,7 +16,7 @@ import {
     isBlobRef
 } from './BlobFile.js';
 import { decodeVersionedKey, isMvccTombstone, buildVersionScanRange } from './mvccUtils.js';
-import { SSTABLE_CURRENT_FORMAT_VERSION } from './FormatVersion.js';
+import { SSTABLE_CURRENT_FORMAT_VERSION, CorruptionError } from './FormatVersion.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 const MEMTABLE_THRESHOLD = 4 * 1024 * 1024; // 4MB flush threshold
@@ -893,6 +893,16 @@ export class LSMTree {
             worker.on('message', (msg) => {
                 if (msg && msg.status === 'done') {
                     finish(null, msg);
+                } else if (msg?.errorName === 'CorruptionError' && msg.corruption) {
+                    const c = msg.corruption;
+                    console.error(
+                        `[LSMTree] Compaction aborted due to SSTable corruption in ${c.file} ` +
+                        `(${c.section} at offset ${c.blockOffset}): ${msg.error}. ` +
+                        'Manual recovery required: restore from backup or isolate corrupted SSTable.'
+                    );
+                    const err = new CorruptionError(c.file, c.blockOffset, c.expected, c.actual, c.section);
+                    err.message = msg.error;
+                    finish(err);
                 } else {
                     finish(new Error(msg?.error || 'Compaction worker failed'));
                 }

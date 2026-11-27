@@ -61,13 +61,13 @@ describe('File-Level Format Versioning for SSTable and WAL (#37)', () => {
             expect(footer.readUInt8(17)).toBe(0);
 
             const decoded = decodeSstableFooter(footer, raw.length, sstPath);
-            expect(decoded.version).toBe(SSTABLE_FORMAT_V2);
+            expect(decoded.version).toBe(SSTABLE_CURRENT_FORMAT_VERSION);
             expect(decoded.footerSize).toBe(SSTABLE_VERSIONED_FOOTER_SIZE);
 
             const sst = new SSTable(sstPath, 1);
             await sst.open();
             try {
-                expect(sst.formatVersion).toBe(SSTABLE_FORMAT_V2);
+                expect(sst.formatVersion).toBe(SSTABLE_CURRENT_FORMAT_VERSION);
                 expect(await sst.get('alpha')).toEqual({ v: 1 });
                 expect(await sst.get('beta')).toBe('two');
                 expect(await sst.get('gamma')).toBe(42);
@@ -178,20 +178,20 @@ describe('File-Level Format Versioning for SSTable and WAL (#37)', () => {
                 expect(await lsm.get('b')).toBe('v1_only');
                 expect(await lsm.get('c')).toBe('v2_only');
 
-                // Compaction upgrades legacy v1 SSTables into v2
+                // Compaction upgrades legacy v1 SSTables into current format version
                 await lsm.compact();
                 expect(lsm.sstables).toHaveLength(1);
-                expect(lsm.sstables[0].formatVersion).toBe(SSTABLE_FORMAT_V2);
+                expect(lsm.sstables[0].formatVersion).toBe(SSTABLE_CURRENT_FORMAT_VERSION);
             } finally {
                 await lsm.close();
             }
 
-            // Reopen and verify post-compaction v2 SSTable persists
+            // Reopen and verify post-compaction SSTable persists in current format version
             const lsm2 = new LSMTree(dir);
             await lsm2.open();
             try {
                 expect(lsm2.sstables).toHaveLength(1);
-                expect(lsm2.sstables[0].formatVersion).toBe(SSTABLE_FORMAT_V2);
+                expect(lsm2.sstables[0].formatVersion).toBe(SSTABLE_CURRENT_FORMAT_VERSION);
                 expect(await lsm2.get('a')).toBe('v2_new');
                 expect(await lsm2.get('b')).toBe('v1_only');
                 expect(await lsm2.get('c')).toBe('v2_only');
@@ -217,7 +217,7 @@ describe('File-Level Format Versioning for SSTable and WAL (#37)', () => {
 
                 await lsm.compact();
                 expect(lsm.sstables).toHaveLength(1);
-                expect(lsm.sstables[0].formatVersion).toBe(SSTABLE_FORMAT_V2);
+                expect(lsm.sstables[0].formatVersion).toBe(SSTABLE_CURRENT_FORMAT_VERSION);
                 expect(await lsm.get('solo')).toBe(123);
             } finally {
                 await lsm.close();
