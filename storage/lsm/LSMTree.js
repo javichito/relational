@@ -5,6 +5,7 @@ import { MemTable } from './MemTable.js';
 import { Wal } from './Wal.js';
 import { SSTableBuilder } from './SSTableBuilder.js';
 import { SSTable } from './SSTable.js';
+import { BlockCache, DEFAULT_BLOCK_CACHE_BYTES } from './BlockCache.js';
 import { Merger } from './Merger.js';
 import { VersionSet, formatSstFilename, parseSstId } from './VersionSet.js';
 import {
@@ -39,6 +40,8 @@ export class LSMTree {
      * @param {boolean} [options.enableBlobCompression=true] - Adaptively deflate separated blob values when beneficial
      * @param {number} [options.blobGcGarbageRatio=0.5] - Dead-byte fraction threshold triggering `.blob` rewrite GC
      * @param {number} [options.blobGcMinDeadBytes=65536] - Minimum dead bytes before `.blob` rewrite GC triggers
+     * @param {BlockCache|null} [options.blockCache=null] - Shared LRU block cache instance
+     * @param {number} [options.blockCacheSize] - Block cache size in bytes when creating a tree-local cache (0 disables)
      */
     constructor(directory, options = {}) {
         this.directory = directory;
@@ -52,6 +55,14 @@ export class LSMTree {
         this.enableBlobCompression = options.enableBlobCompression !== false;
         this.blobGcGarbageRatio = options.blobGcGarbageRatio ?? 0.5;
         this.blobGcMinDeadBytes = options.blobGcMinDeadBytes ?? (64 * 1024);
+        if (options.blockCache !== undefined) {
+            this.blockCache = options.blockCache;
+            this._ownsBlockCache = false;
+        } else {
+            const cacheBytes = options.blockCacheSize ?? DEFAULT_BLOCK_CACHE_BYTES;
+            this.blockCache = cacheBytes > 0 ? new BlockCache(cacheBytes) : null;
+            this._ownsBlockCache = Boolean(this.blockCache);
+        }
         this._standaloneWal = this.useExternalWal ? null : new Wal(directory);
         this.activeMemtable = this._createActiveMemtable();
         /** @type {MemTable[]} Ordered oldest (index 0) to newest (last) */
@@ -154,6 +165,14 @@ export class LSMTree {
                 imm.disableLocalWal();
             }
         }
+    }
+
+    /**
+     * Return snapshot statistics from the attached `BlockCache`, or `null` when caching is disabled.
+     * @returns {{ hits: number, misses: number, evictions: number, hitRate: number, sizeBytes: number, capacityBytes: number, blockCount: number }|null}
+     */
+    getBlockCacheStats() {
+        return this.blockCache ? this.blockCache.getStats() : null;
     }
 
     /**
@@ -264,7 +283,7 @@ export class LSMTree {
 
                 for (const id of liveIds) {
                     const filename = diskSstFiles.get(id) ?? formatSstFilename(id);
-                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore);
+                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore, this.blockCache);
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
                     this.sstables.push(sst);
@@ -292,7 +311,7 @@ export class LSMTree {
                 const adoptedIds = [];
 
                 for (const [id, filename] of sortedEntries) {
-                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore);
+                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore, this.blockCache);
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
                     this.sstables.push(sst);
@@ -545,7 +564,7 @@ export class LSMTree {
                 await newBlob.open();
             }
 
-            sst = new SSTable(sstPath, id, this.blobStore);
+            sst = new SSTable(sstPath, id, this.blobStore, this.blockCache);
             await sst.open();
 
             await this.versionSet.recordAdd(id, blobId);
@@ -750,7 +769,7 @@ export class LSMTree {
                 }
 
                 let newBlob = null;
-                const newSst = new SSTable(output, id, this.blobStore);
+                const newSst = new SSTable(output, id, this.blobStore, this.blockCache);
                 try {
                     if (workerResult?.blobId !== null && workerResult?.blobPath) {
                         newBlob = new BlobFile(workerResult.blobPath, workerResult.blobId);
@@ -1163,6 +1182,9 @@ export class LSMTree {
 
         await this.blobStore.close();
         this._blobLiveBytes.clear();
+        if (this._ownsBlockCache && this.blockCache) {
+            this.blockCache.clear();
+        }
 
         await this.versionSet.close();
     }
