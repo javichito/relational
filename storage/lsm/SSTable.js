@@ -14,12 +14,14 @@ import {
     SSTABLE_FORMAT_V3,
     SSTABLE_MIN_SUPPORTED_VERSION,
     SSTABLE_MAX_SUPPORTED_VERSION,
-    SSTABLE_BLOCK_TYPE_UNCOMPRESSED,
     SSTABLE_DATA_BLOCK_TRAILER_SIZE,
     decodeSstableFooter,
     verifySectionChecksum,
     UnsupportedFormatVersionError
 } from './FormatVersion.js';
+import { decompressBlock } from './BlockCompression.js';
+
+const UNCOMPRESSED_BYTES_SYM = Symbol('uncompressedBytes');
 
 export { CorruptionError };
 
@@ -348,20 +350,8 @@ export class SSTable {
             }
 
             const blockType = buffer.readUInt8(buffer.length - SSTABLE_DATA_BLOCK_TRAILER_SIZE);
-            if (blockType !== SSTABLE_BLOCK_TYPE_UNCOMPRESSED) {
-                const err = new CorruptionError(
-                    filePath,
-                    blockOffset,
-                    null,
-                    null,
-                    'data block',
-                    `unsupported block type 0x${blockType.toString(16)}`
-                );
-                console.error(err.message);
-                throw err;
-            }
-
-            payload = buffer.subarray(0, buffer.length - SSTABLE_DATA_BLOCK_TRAILER_SIZE);
+            const rawPayload = buffer.subarray(0, buffer.length - SSTABLE_DATA_BLOCK_TRAILER_SIZE);
+            payload = decompressBlock(rawPayload, blockType, filePath, blockOffset);
         }
 
         const entries = [];
@@ -395,6 +385,7 @@ export class SSTable {
 
             entries.push({ key, value });
         }
+        entries[UNCOMPRESSED_BYTES_SYM] = payload.length;
         return entries;
     }
 
@@ -420,7 +411,8 @@ export class SSTable {
 
         // Guard against populating the cache after close() or retirement began during disk I/O.
         if (this.blockCache && !skipCache && this.fd !== null && !this.markedForDeletion) {
-            const sizeBytes = BlockCache.estimateBlockSize(entries, length);
+            const uncompressedBytes = entries[UNCOMPRESSED_BYTES_SYM] ?? length;
+            const sizeBytes = BlockCache.estimateBlockSize(entries, uncompressedBytes);
             this.blockCache.put(this.filePath, offset, entries, sizeBytes);
         }
 
