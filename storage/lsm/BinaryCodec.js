@@ -1,7 +1,9 @@
 import Decimal from 'decimal.js';
 import {
     DateValue, TimeValue, TimestampValue, TimestampTZValue, IntervalValue,
-    isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isDecimal
+    UuidValue, ByteaValue, JsonValue, JsonbValue, ArrayValue,
+    isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isDecimal,
+    isUuid, isBytea, isJson, isJsonb, isArrayValue
 } from '../../execution-engine/ValueUtils.js';
 
 // Type tags for binary encoding
@@ -20,6 +22,11 @@ const TYPE_TIMESTAMP = 0x0B;
 const TYPE_TIMESTAMPTZ = 0x0C;
 const TYPE_INTERVAL = 0x0D;
 const TYPE_BLOB_REF = 0x0E;
+const TYPE_UUID = 0x0F;
+const TYPE_BYTEA = 0x10;
+const TYPE_JSON = 0x11;
+const TYPE_JSONB = 0x12;
+const TYPE_ARRAY = 0x13;
 
 // Security limits - generous but bounded
 const MAX_RECURSION_DEPTH = 50;
@@ -113,6 +120,42 @@ export function encode(value) {
     }
     if (isInterval(value)) {
         return encodeTemporalString(TYPE_INTERVAL, value.value);
+    }
+
+    // Extended core PostgreSQL types (must check before generic object)
+    if (isUuid(value)) {
+        const buf = Buffer.alloc(17);
+        buf.writeUInt8(TYPE_UUID, 0);
+        value.toBytes().copy(buf, 1);
+        return buf;
+    }
+    if (isBytea(value) || Buffer.isBuffer(value)) {
+        const raw = isBytea(value) ? value.buffer : value;
+        const buf = Buffer.alloc(1 + 4 + raw.length);
+        buf.writeUInt8(TYPE_BYTEA, 0);
+        buf.writeUInt32BE(raw.length, 1);
+        raw.copy(buf, 5);
+        return buf;
+    }
+    if (isJson(value)) {
+        return encodeTemporalString(TYPE_JSON, value.value);
+    }
+    if (isJsonb(value)) {
+        return encodeTemporalString(TYPE_JSONB, value.value);
+    }
+    if (isArrayValue(value)) {
+        const typeBuf = Buffer.from(value.elementType || 'ANY', 'utf8');
+        const header = Buffer.alloc(4 + typeBuf.length + 4);
+        header.writeUInt32BE(typeBuf.length, 0);
+        typeBuf.copy(header, 4);
+        header.writeUInt32BE(value.elements.length, 4 + typeBuf.length);
+        const parts = [header, ...value.elements.map(elem => encode(elem))];
+        const payload = Buffer.concat(parts);
+        const buf = Buffer.alloc(1 + 4 + payload.length);
+        buf.writeUInt8(TYPE_ARRAY, 0);
+        buf.writeUInt32BE(payload.length, 1);
+        payload.copy(buf, 5);
+        return buf;
     }
 
     // Decimal type
@@ -358,6 +401,80 @@ function decodeAt(buffer, offset, bufLen, depth) {
             }
             const str = buffer.subarray(offset + 4, offset + 4 + len).toString();
             return { value: new IntervalValue(str), bytesRead: 1 + 4 + len };
+        }
+
+        case TYPE_UUID: {
+            if (offset + 16 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading UUID');
+            }
+            const hex = buffer.subarray(offset, offset + 16).toString('hex');
+            const canonical = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+            return { value: new UuidValue(canonical), bytesRead: 17 };
+        }
+
+        case TYPE_BYTEA: {
+            if (offset + 4 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading BYTEA length');
+            }
+            const len = buffer.readUInt32BE(offset);
+            if (offset + 4 + len > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading BYTEA data');
+            }
+            return { value: new ByteaValue(Buffer.from(buffer.subarray(offset + 4, offset + 4 + len))), bytesRead: 1 + 4 + len };
+        }
+
+        case TYPE_JSON: {
+            if (offset + 4 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading JSON length');
+            }
+            const len = buffer.readUInt32BE(offset);
+            if (offset + 4 + len > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading JSON data');
+            }
+            const str = buffer.subarray(offset + 4, offset + 4 + len).toString();
+            return { value: new JsonValue(str), bytesRead: 1 + 4 + len };
+        }
+
+        case TYPE_JSONB: {
+            if (offset + 4 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading JSONB length');
+            }
+            const len = buffer.readUInt32BE(offset);
+            if (offset + 4 + len > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading JSONB data');
+            }
+            const str = buffer.subarray(offset + 4, offset + 4 + len).toString();
+            return { value: new JsonbValue(JSON.parse(str), str), bytesRead: 1 + 4 + len };
+        }
+
+        case TYPE_ARRAY: {
+            if (offset + 4 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading ARRAY length');
+            }
+            const payloadLen = buffer.readUInt32BE(offset);
+            if (offset + 4 + payloadLen > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading ARRAY data');
+            }
+            let pos = offset + 4;
+            if (pos + 4 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading ARRAY element type length');
+            }
+            const typeLen = buffer.readUInt32BE(pos);
+            pos += 4;
+            if (pos + typeLen + 4 > bufLen) {
+                throw new Error('BinaryCodec: Buffer underrun reading ARRAY header');
+            }
+            const elementType = buffer.subarray(pos, pos + typeLen).toString();
+            pos += typeLen;
+            const count = buffer.readUInt32BE(pos);
+            pos += 4;
+            const elements = [];
+            for (let i = 0; i < count; i++) {
+                const { value, bytesRead } = decodeAt(buffer, pos, bufLen, depth + 1);
+                elements.push(value);
+                pos += bytesRead;
+            }
+            return { value: new ArrayValue(elements, elementType), bytesRead: 1 + 4 + payloadLen };
         }
 
         case TYPE_BLOB_REF: {

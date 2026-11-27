@@ -384,8 +384,29 @@ export default class Lexer {
             }
 
             if (this.currentChar === '-') {
+                if (this.input[this.position + 1] === '>') {
+                    if (this.input[this.position + 2] === '>') {
+                        this.advance();
+                        this.advance();
+                        this.advance();
+                        return finish(new Token(TOKEN_TYPES.ARROW_TEXT, '->>'));
+                    }
+                    this.advance();
+                    this.advance();
+                    return finish(new Token(TOKEN_TYPES.ARROW, '->'));
+                }
                 this.advance();
                 return finish(new Token(TOKEN_TYPES.MINUS, '-'));
+            }
+
+            if (this.currentChar === '[') {
+                this.advance();
+                return finish(new Token(TOKEN_TYPES.BRACKET_OPEN, '['));
+            }
+
+            if (this.currentChar === ']') {
+                this.advance();
+                return finish(new Token(TOKEN_TYPES.BRACKET_CLOSE, ']'));
             }
 
             if (this.currentChar === '*') {
@@ -443,9 +464,46 @@ export default class Lexer {
                     this.advance();
                     this.advance();
                     return finish(new Token(TOKEN_TYPES.LESS_THAN_OR_EQUAL, '<='));
+                } else if (this.input[this.position + 1] === '@') {
+                    this.advance();
+                    this.advance();
+                    return finish(new Token(TOKEN_TYPES.LT_AT, '<@'));
                 }
                 this.advance();
                 return finish(new Token(TOKEN_TYPES.LESS_THAN, '<'));
+            }
+
+            if (this.currentChar === '@' && this.input[this.position + 1] === '>') {
+                this.advance();
+                this.advance();
+                return finish(new Token(TOKEN_TYPES.AT_GT, '@>'));
+            }
+
+            if (this.currentChar === '#' && this.input[this.position + 1] === '>') {
+                if (this.input[this.position + 2] === '>') {
+                    this.advance();
+                    this.advance();
+                    this.advance();
+                    return finish(new Token(TOKEN_TYPES.HASH_ARROW_TEXT, '#>>'));
+                }
+                this.advance();
+                this.advance();
+                return finish(new Token(TOKEN_TYPES.HASH_ARROW, '#>'));
+            }
+
+            if (this.currentChar === '?') {
+                if (this.input[this.position + 1] === '|') {
+                    this.advance();
+                    this.advance();
+                    return finish(new Token(TOKEN_TYPES.QUESTION_PIPE, '?|'));
+                }
+                if (this.input[this.position + 1] === '&') {
+                    this.advance();
+                    this.advance();
+                    return finish(new Token(TOKEN_TYPES.QUESTION_AMP, '?&'));
+                }
+                this.advance();
+                return finish(new Token(TOKEN_TYPES.QUESTION, '?'));
             }
 
             if (this.currentChar === '>') {

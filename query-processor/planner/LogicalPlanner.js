@@ -5,6 +5,7 @@ import {
     LogicalScan,
     LogicalVirtualScan,
     LogicalDerivedScan,
+    LogicalTableFunctionScan,
     LogicalJoin,
     LogicalLimit,
     LogicalSort,
@@ -142,6 +143,10 @@ export class LogicalPlanner {
         if (node.type === 'BoundDerivedTable') {
             const subqueryPlan = this.plan(node.subquery);
             return new LogicalDerivedScan(subqueryPlan, node.alias, node.tableDescriptor, node.subquery);
+        }
+
+        if (node.type === 'BoundTableFunction') {
+            return new LogicalTableFunctionScan(node.functionName, node.args, node.alias, node.tableDescriptor);
         }
 
         if (node.type === 'BoundJoin') {

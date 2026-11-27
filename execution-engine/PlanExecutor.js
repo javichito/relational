@@ -99,6 +99,7 @@ export function isSubqueryCacheable(boundNode, depth = 0) {
         if (!fromNode) return true;
         if (fromNode.type === 'BoundTable') return true;
         if (fromNode.type === 'BoundDerivedTable') return isSubqueryCacheable(fromNode.subquery, depth);
+        if (fromNode.type === 'BoundTableFunction') return (fromNode.args || []).every(a => isExprCacheable(a, depth));
         if (fromNode.type === 'BoundJoin') {
             return checkFrom(fromNode.left) && checkFrom(fromNode.right) && isExprCacheable(fromNode.condition, depth);
         }
@@ -1119,7 +1120,7 @@ export class PlanExecutor {
     setupJoinContext(ctx, fromClause) {
         // Count columns per side for NULL padding in outer joins
         const countColumns = (node) => {
-            if (node.type === 'BoundTable' || node.type === 'BoundDerivedTable') {
+            if (node.type === 'BoundTable' || node.type === 'BoundDerivedTable' || node.type === 'BoundTableFunction') {
                 return node.tableDescriptor?.columns?.length || 0;
             }
             if (node.type === 'BoundJoin') {
@@ -1132,7 +1133,7 @@ export class PlanExecutor {
 
         // For USING/NATURAL join conditions that need left/right columns
         const getColumns = (node) => {
-            if (node.type === 'BoundTable' || node.type === 'BoundDerivedTable') {
+            if (node.type === 'BoundTable' || node.type === 'BoundDerivedTable' || node.type === 'BoundTableFunction') {
                 return node.tableDescriptor?.columns || [];
             }
             return [];

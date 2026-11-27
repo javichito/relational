@@ -19,6 +19,38 @@ export const isText = (type) => TypeCategories.STRING.includes(type?.toUpperCase
 export const isTemporal = (type) => TypeCategories.TEMPORAL.includes(type?.toUpperCase());
 export const isBoolean = (type) => TypeCategories.BOOLEAN.includes(type?.toUpperCase());
 
+/** @param {string|null|undefined} type @returns {boolean} */
+export const isUuid = (type) => type?.toUpperCase() === 'UUID';
+
+/** @param {string|null|undefined} type @returns {boolean} */
+export const isBytea = (type) => type?.toUpperCase() === 'BYTEA';
+
+/** @param {string|null|undefined} type @returns {boolean} */
+export const isJson = (type) => {
+    const u = type?.toUpperCase();
+    return u === 'JSON' || u === 'JSONB';
+};
+
+/** @param {string|null|undefined} type @returns {boolean} */
+export const isArrayType = (type) => typeof type === 'string' && type.trim().endsWith('[]');
+
+/**
+ * Extracts the element type name from an array SQL type (`INTEGER[]` -> `INTEGER`).
+ * @param {string|null|undefined} type - Array SQL type name
+ * @returns {string|null}
+ */
+export const getArrayElementType = (type) => {
+    if (!isArrayType(type)) return null;
+    return type.trim().slice(0, -2).trim().toUpperCase();
+};
+
+/**
+ * Wraps an element SQL type name into its corresponding array type (`INTEGER` -> `INTEGER[]`).
+ * @param {string|null|undefined} elemType - Element SQL type name
+ * @returns {string}
+ */
+export const makeArrayType = (elemType) => `${(elemType || 'ANY').toUpperCase()}[]`;
+
 const DATE_TIMESTAMP_TYPES = new Set(['DATE', 'TIMESTAMP', 'TIMESTAMPTZ']);
 const INTEGER_DAY_OFFSET_TYPES = new Set(['INTEGER', 'INT', 'SMALLINT', 'BIGINT']);
 
@@ -110,6 +142,20 @@ export function isCompatible(targetType, sourceType) {
     // String to Temporal (Implicit Cast)
     if (isTemporal(target) && isText(source)) return true;
 
+    // Extended core types: UUID, BYTEA, JSON/JSONB, and typed ARRAY compatibility
+    if ((isUuid(target) || isBytea(target) || isJson(target) || isArrayType(target)) && isText(source)) {
+        return true;
+    }
+    if ((target === 'JSON' || target === 'JSONB') && (source === 'JSON' || source === 'JSONB')) {
+        return true;
+    }
+    if (isArrayType(target) && isArrayType(source)) {
+        const te = getArrayElementType(target);
+        const se = getArrayElementType(source);
+        if (se === 'ANY' || te === 'ANY' || se === 'NULL' || se === 'UNKNOWN') return true;
+        return isCompatible(te, se);
+    }
+
     // TIMESTAMP <-> TIMESTAMPTZ and DATE -> TIMESTAMP/TIMESTAMPTZ compatibility (PostgreSQL semantics)
     if (
         (target === 'TIMESTAMP' && source === 'TIMESTAMPTZ') ||
@@ -137,7 +183,16 @@ export function isAssignable(targetType, sourceType) {
     if (!targetType || !sourceType) return true;
     const target = targetType.toUpperCase();
     const source = sourceType.toUpperCase();
-    return isText(target) && (isNumeric(source) || isBoolean(source) || isTemporal(source));
+    if (isArrayType(target) && isArrayType(source)) {
+        const te = getArrayElementType(target);
+        const se = getArrayElementType(source);
+        if (se === 'ANY' || te === 'ANY' || se === 'NULL' || se === 'UNKNOWN') return true;
+        return isAssignable(te, se);
+    }
+    return isText(target) && (
+        isNumeric(source) || isBoolean(source) || isTemporal(source) ||
+        isUuid(source) || isBytea(source) || isJson(source) || isArrayType(source)
+    );
 }
 
 /**
@@ -202,6 +257,36 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
         'CURRENT_USER', 'SESSION_USER'
     ].includes(name)) {
         return 'TEXT';
+    }
+
+    // UUID
+    if (name === 'GEN_RANDOM_UUID') return 'UUID';
+
+    // BYTEA
+    if (name === 'OCTET_LENGTH' || name === 'GET_BYTE') return 'INTEGER';
+    if (name === 'ENCODE') return 'TEXT';
+    if (name === 'DECODE') return 'BYTEA';
+
+    // JSON / JSONB
+    if (name === 'JSON_TYPEOF' || name === 'JSONB_TYPEOF') return 'TEXT';
+    if (name === 'JSON_ARRAY_LENGTH' || name === 'JSONB_ARRAY_LENGTH') return 'INTEGER';
+    if (name === 'TO_JSON') return 'JSON';
+    if (['TO_JSONB', 'JSONB_BUILD_OBJECT', 'JSONB_BUILD_ARRAY', 'JSONB_STRIP_NULLS'].includes(name)) return 'JSONB';
+
+    // ARRAY
+    if (['CARDINALITY', 'ARRAY_LENGTH', 'ARRAY_POSITION'].includes(name)) return 'INTEGER';
+    if (name === 'ARRAY_TO_STRING') return 'TEXT';
+    if (name === 'STRING_TO_ARRAY') return 'TEXT[]';
+    if (name === 'ARRAY_APPEND' || name === 'ARRAY_PREPEND' || name === 'ARRAY_REMOVE') {
+        const arrType = argTypes[0];
+        if (isArrayType(arrType)) return arrType.toUpperCase();
+        const elemType = argTypes[1];
+        return elemType && elemType !== 'NULL' && elemType !== 'UNKNOWN' ? makeArrayType(elemType) : 'ANY[]';
+    }
+    if (name === 'ARRAY_CAT') {
+        if (isArrayType(argTypes[0]) && getArrayElementType(argTypes[0]) !== 'ANY') return argTypes[0].toUpperCase();
+        if (isArrayType(argTypes[1])) return argTypes[1].toUpperCase();
+        return 'ANY[]';
     }
 
     return 'ANY';

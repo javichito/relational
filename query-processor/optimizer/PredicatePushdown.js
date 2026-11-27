@@ -4,11 +4,13 @@ const SCAN_NODE_TYPES = new Set([
     'LogicalScan',
     'LogicalVirtualScan',
     'LogicalDerivedScan',
+    'LogicalTableFunctionScan',
     'PhysicalSeqScan',
     'PhysicalIndexScan',
     'PhysicalPkScan',
     'PhysicalVirtualScan',
-    'PhysicalDerivedScan'
+    'PhysicalDerivedScan',
+    'PhysicalTableFunctionScan'
 ]);
 
 const VOLATILE_FUNCTIONS = new Set([

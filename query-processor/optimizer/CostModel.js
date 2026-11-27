@@ -162,6 +162,10 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             }
             break;
         }
+        case 'PhysicalTableFunctionScan': {
+            ownCost = 10 * CPU_TUPLE_COST;
+            break;
+        }
         case 'PhysicalIndexScan': {
             const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
             const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);

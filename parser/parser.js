@@ -638,6 +638,42 @@ export default class Parser {
     }
 
     parseFromTable() {
+        if (
+            this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+            String(this.currentToken.value).toLowerCase() === 'unnest' &&
+            this._peekNextToken().type === TOKEN_TYPES.PARENTHESIS_OPEN
+        ) {
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const argExpr = this.parseExpression();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+            let alias = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                alias = this.consumeAnyIdentifierOrKeyword().value;
+            } else if (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                    UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                    !CLAUSE_KEYWORDS.has(this.currentToken.value))
+            ) {
+                alias = this.consumeIdentifier().value;
+            }
+
+            let columnAliases = null;
+            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                columnAliases = this._parseParenthesizedColumnList();
+            }
+
+            return {
+                type: 'TABLE_FUNCTION',
+                functionName: 'UNNEST',
+                arguments: [argExpr],
+                alias: alias || 'unnest',
+                columnAliases
+            };
+        }
         if (this.isUnreservedIdentifierToken()) {
             const { schemaName, tableName } = this.parseQualifiedTableName();
             let alias = null;
@@ -875,9 +911,21 @@ export default class Parser {
                 TOKEN_TYPES.REGEX_MATCH,
                 TOKEN_TYPES.REGEX_NOT_MATCH,
                 TOKEN_TYPES.REGEX_IMATCH,
-                TOKEN_TYPES.REGEX_NOT_IMATCH
+                TOKEN_TYPES.REGEX_NOT_IMATCH,
+                TOKEN_TYPES.AT_GT,
+                TOKEN_TYPES.LT_AT,
+                TOKEN_TYPES.QUESTION,
+                TOKEN_TYPES.QUESTION_PIPE,
+                TOKEN_TYPES.QUESTION_AMP
             ].includes(token.type)) {
                 this.eat(token.type);
+                const mappedOperator = [
+                    TOKEN_TYPES.AT_GT,
+                    TOKEN_TYPES.LT_AT,
+                    TOKEN_TYPES.QUESTION,
+                    TOKEN_TYPES.QUESTION_PIPE,
+                    TOKEN_TYPES.QUESTION_AMP
+                ].includes(token.type) ? token.value : token.type;
 
                 // Check for quantified subquery: operator ANY/SOME/ALL (subquery)
                 if (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['ANY', 'SOME', 'ALL'].includes(this.currentToken.value)) {
@@ -887,9 +935,9 @@ export default class Parser {
                     const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                     this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                     const nodeType = quantifier === 'ALL' ? 'SUBQUERY_ALL' : 'SUBQUERY_ANY';
-                    node = { type: nodeType, left: node, operator: token.type, subquery };
+                    node = { type: nodeType, left: node, operator: mappedOperator, subquery };
                 } else {
-                    node = { type: 'BINARY_EXPRESSION', left: node, operator: token.type, right: this.parseConcat() };
+                    node = { type: 'BINARY_EXPRESSION', left: node, operator: mappedOperator, right: this.parseConcat() };
                 }
             } else if (token.type === TOKEN_TYPES.KEYWORD && (token.value === 'LIKE' || token.value === 'ILIKE')) {
                 const op = token.value;
@@ -997,9 +1045,17 @@ export default class Parser {
      */
     parseConcat() {
         let node = this.parseAdditive();
-        while (this.currentToken.type === TOKEN_TYPES.CONCAT) {
-            this.eat(TOKEN_TYPES.CONCAT);
-            node = { type: 'BINARY_EXPRESSION', left: node, operator: '||', right: this.parseAdditive() };
+        while ([
+            TOKEN_TYPES.CONCAT,
+            TOKEN_TYPES.ARROW,
+            TOKEN_TYPES.ARROW_TEXT,
+            TOKEN_TYPES.HASH_ARROW,
+            TOKEN_TYPES.HASH_ARROW_TEXT
+        ].includes(this.currentToken.type)) {
+            const tok = this.currentToken;
+            this.eat(tok.type);
+            const op = tok.type === TOKEN_TYPES.CONCAT ? '||' : tok.value;
+            node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseAdditive() };
         }
         return node;
     }
@@ -1031,10 +1087,17 @@ export default class Parser {
      */
     parsePostfixCast() {
         let node = this.parseFactor();
-        while (this.currentToken.type === TOKEN_TYPES.DOUBLE_COLON) {
-            this.eat(TOKEN_TYPES.DOUBLE_COLON);
-            const targetType = this.parseColumnType();
-            node = { type: 'CAST_EXPRESSION', expression: node, targetType };
+        while (this.currentToken.type === TOKEN_TYPES.DOUBLE_COLON || this.currentToken.type === TOKEN_TYPES.BRACKET_OPEN) {
+            if (this.currentToken.type === TOKEN_TYPES.DOUBLE_COLON) {
+                this.eat(TOKEN_TYPES.DOUBLE_COLON);
+                const targetType = this.parseColumnType();
+                node = { type: 'CAST_EXPRESSION', expression: node, targetType };
+            } else {
+                this.eat(TOKEN_TYPES.BRACKET_OPEN);
+                const index = this.parseExpression();
+                this.eat(TOKEN_TYPES.BRACKET_CLOSE);
+                node = { type: 'SUBSCRIPT_EXPRESSION', target: node, index };
+            }
         }
         return node;
     }
@@ -1194,6 +1257,37 @@ export default class Parser {
             }
             // If no string follows, treat as identifier (for column references)
             return { type: 'IDENTIFIER', value: typeName.toLowerCase() };
+        }
+
+        // Handle PostgreSQL ARRAY[...] constructor and typed UUID/JSON/JSONB/BYTEA '...' literals
+        if (token.type === TOKEN_TYPES.IDENTIFIER && String(token.value).toLowerCase() === 'array' &&
+            this._peekNextToken().type === TOKEN_TYPES.BRACKET_OPEN) {
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            this.eat(TOKEN_TYPES.BRACKET_OPEN);
+            const elements = [];
+            if (this.currentToken.type !== TOKEN_TYPES.BRACKET_CLOSE) {
+                elements.push(this.parseExpression());
+                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    elements.push(this.parseExpression());
+                }
+            }
+            this.eat(TOKEN_TYPES.BRACKET_CLOSE);
+            return { type: 'ARRAY_LITERAL', elements };
+        }
+
+        if (token.type === TOKEN_TYPES.IDENTIFIER &&
+            ['uuid', 'json', 'jsonb', 'bytea'].includes(String(token.value).toLowerCase()) &&
+            this._peekNextToken().type === TOKEN_TYPES.STRING) {
+            const typeName = String(token.value).toUpperCase();
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            const rawVal = this.currentToken.value;
+            this.eat(TOKEN_TYPES.STRING);
+            return {
+                type: 'CAST_EXPRESSION',
+                expression: { type: 'LITERAL', value: rawVal, dataType: 'STRING' },
+                targetType: { dataType: typeName, maxLength: null }
+            };
         }
 
         if (token.type === TOKEN_TYPES.NUMBER) {
@@ -1925,7 +2019,11 @@ export default class Parser {
             this.eat(TOKEN_TYPES.KEYWORD);
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
             const lowerType = columnType.toLowerCase();
-            if (lowerType === 'int4' || lowerType === 'int8' || lowerType === 'int2' || lowerType === 'float4' || lowerType === 'float8' || lowerType === 'regclass') {
+            if (
+                lowerType === 'int4' || lowerType === 'int8' || lowerType === 'int2' ||
+                lowerType === 'float4' || lowerType === 'float8' || lowerType === 'regclass' ||
+                lowerType === 'uuid' || lowerType === 'json' || lowerType === 'jsonb' || lowerType === 'bytea'
+            ) {
                 this.eat(TOKEN_TYPES.IDENTIFIER);
             } else {
                 throw new Error(`Parser error: Unknown column type: ${columnType}`);
@@ -2061,6 +2159,19 @@ export default class Parser {
         // CHAR without length defaults to CHAR(1) per PostgreSQL spec
         if (columnType === 'CHAR' && maxLength === null) {
             maxLength = 1;
+        }
+
+        // Optional array type suffix: TYPE[] or TYPE ARRAY (single-dimensional array)
+        if (this.currentToken.type === TOKEN_TYPES.BRACKET_OPEN) {
+            this.eat(TOKEN_TYPES.BRACKET_OPEN);
+            this.eat(TOKEN_TYPES.BRACKET_CLOSE);
+            columnType = `${columnType}[]`;
+        } else if (
+            this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+            String(this.currentToken.value).toLowerCase() === 'array'
+        ) {
+            this.eat(TOKEN_TYPES.IDENTIFIER);
+            columnType = `${columnType}[]`;
         }
 
         const result = { dataType: columnType, maxLength };
@@ -2287,7 +2398,10 @@ export default class Parser {
             'VARCHAR',
             'CHAR',
             'NUMERIC',
-            'DECIMAL'
+            'DECIMAL',
+            'UUID',
+            'BYTEA',
+            'JSONB'
         ];
         const validCompositePKTypes = [
             ...validPKTypes,

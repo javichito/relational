@@ -22,10 +22,10 @@ export class ExpressionBinder {
     }
 
     /**
-     * Coerces an untyped SQL string literal to match a sibling temporal operand type,
-     * following PostgreSQL unknown-literal rules without coercing typed text columns.
+     * Coerces an untyped SQL string literal to match a sibling temporal or extended
+     * core type (UUID, BYTEA, JSON/JSONB, or ARRAY), without coercing typed text columns.
      * @param {Object} node - Bound operand expression node
-     * @param {string|null|undefined} targetType - Sibling temporal SQL type
+     * @param {string|null|undefined} targetType - Sibling SQL type
      */
     _coerceUntypedStringLiteral(node, targetType) {
         if (
@@ -33,7 +33,13 @@ export class ExpressionBinder {
             node.type === 'BoundLiteral' &&
             node.dataType === 'STRING' &&
             targetType &&
-            TypeSystem.isTemporal(targetType)
+            (
+                TypeSystem.isTemporal(targetType) ||
+                TypeSystem.isUuid(targetType) ||
+                TypeSystem.isBytea(targetType) ||
+                TypeSystem.isJson(targetType) ||
+                TypeSystem.isArrayType(targetType)
+            )
         ) {
             node.dataType = targetType.toUpperCase();
         }
@@ -255,6 +261,14 @@ export class ExpressionBinder {
             return this.bindCastExpression(expr, context, aliases);
         }
 
+        if (expr.type === 'ARRAY_LITERAL') {
+            return this.bindArrayLiteral(expr, context, aliases, expectedType);
+        }
+
+        if (expr.type === 'SUBSCRIPT_EXPRESSION') {
+            return this.bindSubscriptExpression(expr, context, aliases);
+        }
+
         if (expr.type === 'COALESCE_EXPRESSION') {
             return this.bindCoalesceExpression(expr, context, aliases, expectedType);
         }
@@ -276,33 +290,72 @@ export class ExpressionBinder {
             '~', '!~', '~*', '!~*',
             'REGEX_MATCH', 'REGEX_NOT_MATCH', 'REGEX_IMATCH', 'REGEX_NOT_IMATCH'
         ];
-        const booleanOps = [...comparisonOps, ...patternOps];
+        const containmentOps = ['@>', '<@', '?', '?|', '?&'];
+        const jsonExtractOps = ['->', '#>'];
+        const jsonExtractTextOps = ['->>', '#>>'];
+        const booleanOps = [...comparisonOps, ...patternOps, ...containmentOps];
         const numericOps = ['+', '-', '*', '/', 'PLUS', 'MINUS', 'MULTIPLY', 'DIVIDE', 'ASTERISK', 'SLASH'];
         const logicalOps = ['AND', 'OR'];
         const isConcatOp = expr.operator === '||' || expr.operator === 'CONCAT';
+        const isJsonExtractOp = jsonExtractOps.includes(expr.operator) || jsonExtractTextOps.includes(expr.operator);
 
         const operandHint = logicalOps.includes(expr.operator)
             ? 'BOOLEAN'
-            : ((patternOps.includes(expr.operator) || isConcatOp) ? 'TEXT' : null);
+            : (patternOps.includes(expr.operator) ? 'TEXT' : null);
 
         const left = this.bindExpression(expr.left, context, aliases, operandHint);
-        const right = this.bindExpression(expr.right, context, aliases, operandHint);
+        const rightHint = isConcatOp && TypeSystem.isArrayType(left.dataType)
+            ? TypeSystem.getArrayElementType(left.dataType)
+            : (['#>', '#>>', '?|', '?&'].includes(expr.operator) ? 'TEXT[]' : (expr.operator === '?' ? 'TEXT' : operandHint));
+        const right = this.bindExpression(expr.right, context, aliases, rightHint);
 
         const isAdditiveOp = ['+', '-', 'PLUS', 'MINUS'].includes(expr.operator);
         const hasTemporalOperand = TypeSystem.isTemporal(left.dataType) || TypeSystem.isTemporal(right.dataType);
 
         // Propagate concrete operand types to unconstrained sibling parameters
-        if (isConcatOp) {
+        if (isJsonExtractOp) {
             if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
-                this.binder.inferParameterType(left.index, 'TEXT');
+                this.binder.inferParameterType(left.index, 'JSONB');
             }
             if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType)) {
-                this.binder.inferParameterType(right.index, 'TEXT');
+                const pathType = (expr.operator === '#>' || expr.operator === '#>>') ? 'TEXT[]' : 'TEXT';
+                this.binder.inferParameterType(right.index, pathType);
+            }
+        } else if (containmentOps.includes(expr.operator)) {
+            if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
+                this.binder.inferParameterType(left.index, this._isConcreteType(right.dataType) ? right.dataType : 'JSONB');
+            }
+            if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType)) {
+                const rType = ['?|', '?&'].includes(expr.operator)
+                    ? 'TEXT[]'
+                    : (expr.operator === '?' ? 'TEXT' : (this._isConcreteType(left.dataType) ? left.dataType : 'JSONB'));
+                this.binder.inferParameterType(right.index, rType);
+            }
+        } else if (isConcatOp) {
+            const leftIsArr = TypeSystem.isArrayType(left.dataType);
+            const rightIsArr = TypeSystem.isArrayType(right.dataType);
+            if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType)) {
+                this.binder.inferParameterType(
+                    left.index,
+                    rightIsArr ? right.dataType : (TypeSystem.isJson(right.dataType) ? right.dataType : 'TEXT')
+                );
+            }
+            if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType)) {
+                this.binder.inferParameterType(
+                    right.index,
+                    leftIsArr ? TypeSystem.getArrayElementType(left.dataType) : (TypeSystem.isJson(left.dataType) ? left.dataType : 'TEXT')
+                );
             }
         } else if (comparisonOps.includes(expr.operator)) {
-            if (TypeSystem.isTemporal(left.dataType)) {
+            const isLiteralCoercibleTarget = (dt) =>
+                TypeSystem.isTemporal(dt) ||
+                TypeSystem.isUuid(dt) ||
+                TypeSystem.isBytea(dt) ||
+                TypeSystem.isJson(dt) ||
+                TypeSystem.isArrayType(dt);
+            if (isLiteralCoercibleTarget(left.dataType)) {
                 this._coerceUntypedStringLiteral(right, left.dataType);
-            } else if (TypeSystem.isTemporal(right.dataType)) {
+            } else if (isLiteralCoercibleTarget(right.dataType)) {
                 this._coerceUntypedStringLiteral(left, right.dataType);
             } else if (this._isFixedCharNode(left)) {
                 this._coerceUntypedStringLiteralForChar(right, left);
@@ -339,8 +392,30 @@ export class ExpressionBinder {
 
         let dataType = 'UNKNOWN';
 
-        if (isConcatOp) {
-            dataType = 'TEXT';
+        if (isJsonExtractOp) {
+            const leftUpper = left.dataType?.toUpperCase() || 'UNKNOWN';
+            if (!TypeSystem.isJson(leftUpper) && !['UNKNOWN', 'NULL', 'ANY', 'STRING', 'TEXT'].includes(leftUpper)) {
+                throw new ValidationError(`operator does not exist: ${left.dataType} ${expr.operator} ${right.dataType}`, '42883');
+            }
+            if (jsonExtractTextOps.includes(expr.operator)) {
+                dataType = 'TEXT';
+            } else {
+                dataType = leftUpper === 'JSON' ? 'JSON' : 'JSONB';
+            }
+        } else if (isConcatOp) {
+            if (TypeSystem.isArrayType(left.dataType) && TypeSystem.isArrayType(right.dataType)) {
+                dataType = TypeSystem.getArrayElementType(left.dataType) !== 'ANY'
+                    ? left.dataType.toUpperCase()
+                    : right.dataType.toUpperCase();
+            } else if (TypeSystem.isArrayType(left.dataType)) {
+                dataType = left.dataType.toUpperCase();
+            } else if (TypeSystem.isArrayType(right.dataType)) {
+                dataType = right.dataType.toUpperCase();
+            } else if (left.dataType?.toUpperCase() === 'JSONB' || right.dataType?.toUpperCase() === 'JSONB') {
+                dataType = 'JSONB';
+            } else {
+                dataType = 'TEXT';
+            }
         } else if (logicalOps.includes(expr.operator)) {
             if (!TypeSystem.isBoolean(left.dataType) && left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`Invalid operand type for ${expr.operator}: ${left.dataType}. Must be BOOLEAN.`, '42804');
@@ -378,6 +453,16 @@ export class ExpressionBinder {
                 }
                 dataType = 'BOOLEAN';
             } else if (left.dataType === right.dataType) {
+                dataType = 'BOOLEAN';
+            } else if (TypeSystem.isJson(left.dataType) && TypeSystem.isJson(right.dataType)) {
+                dataType = 'BOOLEAN';
+            } else if (
+                TypeSystem.isArrayType(left.dataType) &&
+                TypeSystem.isArrayType(right.dataType) &&
+                (TypeSystem.isCompatible(left.dataType, right.dataType) || TypeSystem.isCompatible(right.dataType, left.dataType))
+            ) {
+                dataType = 'BOOLEAN';
+            } else if (containmentOps.includes(expr.operator)) {
                 dataType = 'BOOLEAN';
             } else {
                 throw new ValidationError(`Invalid operand types for ${expr.operator}: ${left.dataType} and ${right.dataType}`, '42804');
@@ -832,6 +917,78 @@ export class ExpressionBinder {
         };
     }
 
+    /**
+     * Bind an `ARRAY[...]` constructor expression, inferring element type from elements or context.
+     * @param {Object} expr - AST node with type `ARRAY_LITERAL`
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context
+     * @param {Map} [aliases] - Optional select aliases
+     * @param {string|null} [expectedType=null] - Contextual expected SQL type
+     * @returns {Object} BoundArrayLiteral node
+     */
+    bindArrayLiteral(expr, context, aliases, expectedType = null) {
+        const expectedElem = TypeSystem.isArrayType(expectedType)
+            ? TypeSystem.getArrayElementType(expectedType)
+            : null;
+        const boundElements = (expr.elements || []).map(el =>
+            this.bindExpression(el, context, aliases, expectedElem)
+        );
+        let elementType = expectedElem && this._isConcreteType(expectedElem) ? expectedElem : 'ANY';
+        if (boundElements.length > 0) {
+            const concreteTypes = boundElements
+                .map(el => el.dataType)
+                .filter(t => t && t !== 'NULL' && t !== 'UNKNOWN' && t !== 'ANY');
+            if (concreteTypes.length > 0) {
+                const inferred = this.inferCommonType(concreteTypes);
+                elementType = inferred === 'STRING' ? 'TEXT' : inferred.toUpperCase();
+            }
+        }
+        return {
+            type: 'BoundArrayLiteral',
+            elements: boundElements,
+            elementType,
+            dataType: TypeSystem.makeArrayType(elementType)
+        };
+    }
+
+    /**
+     * Bind a subscript expression (`arr[idx]` or `json[key]`).
+     * @param {Object} expr - AST node with type `SUBSCRIPT_EXPRESSION`
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context
+     * @param {Map} [aliases] - Optional select aliases
+     * @returns {Object} BoundSubscriptExpression node
+     */
+    bindSubscriptExpression(expr, context, aliases) {
+        const target = this.bindExpression(expr.target, context, aliases);
+        const index = this.bindExpression(expr.index, context, aliases);
+        const targetType = target.dataType?.toUpperCase() || 'UNKNOWN';
+        if (TypeSystem.isArrayType(targetType)) {
+            if (index.type === 'BoundParameter' && !this._isConcreteType(index.dataType)) {
+                this.binder.inferParameterType(index.index, 'INTEGER');
+            } else if (
+                index.dataType &&
+                !['NULL', 'UNKNOWN', 'ANY'].includes(index.dataType.toUpperCase()) &&
+                !TypeSystem.isNumeric(index.dataType)
+            ) {
+                throw new ValidationError(`array subscript must have integer type, not ${index.dataType}`, '42804');
+            }
+            return {
+                type: 'BoundSubscriptExpression',
+                target,
+                index,
+                dataType: TypeSystem.getArrayElementType(targetType) || 'ANY'
+            };
+        }
+        if (TypeSystem.isJson(targetType) || targetType === 'UNKNOWN' || targetType === 'ANY') {
+            return {
+                type: 'BoundSubscriptExpression',
+                target,
+                index,
+                dataType: targetType === 'JSON' ? 'JSON' : 'JSONB'
+            };
+        }
+        throw new ValidationError(`cannot subscript type ${target.dataType}`, '42804');
+    }
+
     bindCoalesceExpression(expr, context, aliases, expectedType = null) {
         if (!expr.arguments || expr.arguments.length < 1) {
             throw new ValidationError("COALESCE must have at least one argument", '42883');
@@ -881,18 +1038,29 @@ export class ExpressionBinder {
      * @returns {boolean} True if the cast is allowed.
      */
     _isCastable(sourceType, targetType) {
+        const src = sourceType?.toUpperCase();
+        const dst = targetType?.toUpperCase();
         // Any type can cast to TEXT/VARCHAR/CHAR (string representation)
-        if (TypeSystem.isText(targetType)) return true;
+        if (TypeSystem.isText(dst)) return true;
         // TEXT can cast to anything (value validation at runtime)
-        if (TypeSystem.isText(sourceType)) return true;
+        if (TypeSystem.isText(src)) return true;
         // Numeric ↔ Numeric
-        if (TypeSystem.isNumeric(sourceType) && TypeSystem.isNumeric(targetType)) return true;
+        if (TypeSystem.isNumeric(src) && TypeSystem.isNumeric(dst)) return true;
         // Boolean ↔ Integer
-        if (TypeSystem.isBoolean(sourceType) && TypeSystem.isNumeric(targetType)) return true;
-        if (TypeSystem.isNumeric(sourceType) && TypeSystem.isBoolean(targetType)) return true;
+        if (TypeSystem.isBoolean(src) && TypeSystem.isNumeric(dst)) return true;
+        if (TypeSystem.isNumeric(src) && TypeSystem.isBoolean(dst)) return true;
         // Same category
-        if (TypeSystem.isTemporal(sourceType) && TypeSystem.isTemporal(targetType)) return true;
-        if (sourceType === targetType) return true;
+        if (TypeSystem.isTemporal(src) && TypeSystem.isTemporal(dst)) return true;
+        // JSON <-> JSONB
+        if (TypeSystem.isJson(src) && TypeSystem.isJson(dst)) return true;
+        // Typed ARRAY <-> Typed ARRAY
+        if (TypeSystem.isArrayType(src) && TypeSystem.isArrayType(dst)) {
+            const se = TypeSystem.getArrayElementType(src);
+            const de = TypeSystem.getArrayElementType(dst);
+            if (se === 'ANY' || de === 'ANY' || se === 'NULL' || se === 'UNKNOWN') return true;
+            return this._isCastable(se, de);
+        }
+        if (src === dst) return true;
         return false;
     }
 
@@ -946,6 +1114,14 @@ export class ExpressionBinder {
 
         if (expr.type === 'BoundCastExpression') {
             return this.hasAggregates(expr.expression);
+        }
+
+        if (expr.type === 'BoundArrayLiteral') {
+            return (expr.elements || []).some(el => this.hasAggregates(el));
+        }
+
+        if (expr.type === 'BoundSubscriptExpression') {
+            return this.hasAggregates(expr.target) || this.hasAggregates(expr.index);
         }
 
         if (expr.type === 'BoundCoalesceExpression') {
@@ -1026,6 +1202,17 @@ export class ExpressionBinder {
             return a.targetType?.dataType === b.targetType?.dataType &&
                 a.targetType?.maxLength === b.targetType?.maxLength &&
                 this.areBoundExpressionsEqual(a.expression, b.expression);
+        }
+        if (a.type === 'BoundArrayLiteral') {
+            const aElems = a.elements || [];
+            const bElems = b.elements || [];
+            return a.elementType === b.elementType &&
+                aElems.length === bElems.length &&
+                aElems.every((el, i) => this.areBoundExpressionsEqual(el, bElems[i]));
+        }
+        if (a.type === 'BoundSubscriptExpression') {
+            return this.areBoundExpressionsEqual(a.target, b.target) &&
+                this.areBoundExpressionsEqual(a.index, b.index);
         }
         if (a.type === 'BoundCoalesceExpression') {
             return a.arguments.length === b.arguments.length &&

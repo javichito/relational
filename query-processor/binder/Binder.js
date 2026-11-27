@@ -1055,6 +1055,27 @@ export class Binder {
             };
         }
 
+        if (node.type === 'TABLE_FUNCTION') {
+            const boundArgs = (node.arguments || []).map(a => this.expressionBinder.bindExpression(a, context));
+            const alias = node.alias || node.functionName.toLowerCase();
+            const colName = node.columnAliases?.[0] || 'unnest';
+            const argType = boundArgs[0]?.dataType;
+            const elemType = TypeSystem.isArrayType(argType) ? TypeSystem.getArrayElementType(argType) : 'TEXT';
+            const dataType = (elemType === 'ANY' || elemType === 'UNKNOWN' || elemType === 'NULL') ? 'TEXT' : elemType;
+            const colDescriptors = [new ColumnDescriptor({ name: colName, dataType })];
+            const funcTableDesc = new TableDescriptor(alias, colDescriptors, null, '__func__', null, true);
+            funcTableDesc.isTableFunction = true;
+            context.registerTable(alias, funcTableDesc, '__func__');
+            return {
+                type: 'BoundTableFunction',
+                functionName: node.functionName,
+                args: boundArgs,
+                alias,
+                columnAliases: node.columnAliases || null,
+                tableDescriptor: funcTableDesc
+            };
+        }
+
         if (node.type === 'JOIN_CLAUSE') {
             const left = this.bindFrom(node.left, context);
             const right = this.bindFrom(node.right, context);
