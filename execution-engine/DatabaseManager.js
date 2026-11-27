@@ -3,6 +3,7 @@ import path from 'path';
 import Mutex from '../utils/Mutex.js';
 import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { BlockCache } from '../storage/lsm/BlockCache.js';
+import { normalizeCompressionConfig } from '../storage/lsm/BlockCompression.js';
 import { Catalog } from '../catalog/Catalog.js';
 import { POSTGRES_ROLE_OID, ROLE_OID_BASE } from '../catalog/oid.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
@@ -23,7 +24,8 @@ import {
     parseWalGroupCommitConfig,
     parseWalArchiveConfig,
     parseReplicationConfig,
-    parseBlockCacheSize
+    parseBlockCacheSize,
+    parseSstableCompressionConfig
 } from '../utils/config.js';
 import { WalArchive } from '../storage/lsm/WalArchive.js';
 import { createBackup } from '../storage/lsm/BackupManager.js';
@@ -85,6 +87,9 @@ export class DatabaseManager {
             options.blockCacheBytes ?? process.env.BLOCK_CACHE_BYTES
         );
         this.blockCache = this.blockCacheBytes > 0 ? new BlockCache(this.blockCacheBytes) : null;
+        this.sstableCompression = options.sstableCompression
+            ? normalizeCompressionConfig(options.sstableCompression)
+            : parseSstableCompressionConfig(process.env);
         this.walGroupCommit = options.walGroupCommit ?? parseWalGroupCommitConfig(process.env);
         const archiveCfg = parseWalArchiveConfig(process.env);
         this.walArchiveDir = options.walArchiveDir !== undefined ? options.walArchiveDir : archiveCfg.archiveDir;
@@ -434,7 +439,8 @@ export class DatabaseManager {
             lsm = new LSMTree(dbDir, {
                 externalWal: true,
                 getSafeGcTs,
-                blockCache: this.blockCache
+                blockCache: this.blockCache,
+                ...this.sstableCompression
             });
             await lsm.open();
 
@@ -490,7 +496,8 @@ export class DatabaseManager {
 
             indexManager = new IndexManager(dbDir, {
                 getSafeGcTs,
-                blockCache: this.blockCache
+                blockCache: this.blockCache,
+                sstableCompression: this.sstableCompression
             });
             await indexManager.init(catalog.tables);
             for (const index of indexManager.getAllIndexes()) {

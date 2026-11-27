@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { normalizeCompressionConfig } from '../storage/lsm/BlockCompression.js';
 
 const MAX_SOCKET_TIMEOUT_MS = 2147483647;
 export const DEFAULT_WAL_CHECKPOINT_BYTES = 16 * 1024 * 1024; // 16 MB
@@ -106,6 +107,20 @@ export function parseWalCheckpointIntervalMs(rawValue, defaultMs = DEFAULT_WAL_C
  */
 export function parseBlockCacheSize(rawValue, defaultBytes = DEFAULT_BLOCK_CACHE_BYTES) {
     return parseNonNegativeIntSetting(rawValue, defaultBytes, 'BLOCK_CACHE_BYTES');
+}
+
+/**
+ * Parses and validates SSTable block compression settings from environment variables
+ * (`SSTABLE_COMPRESSION`, `SSTABLE_COMPRESSION_LEVEL`, `SSTABLE_MIN_COMPRESSION_RATIO`).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ compression: 'none'|'deflate'|'zstd', compressionLevel: number, minCompressionRatio: number }}
+ */
+export function parseSstableCompressionConfig(env = process.env) {
+    return normalizeCompressionConfig({
+        compression: env.SSTABLE_COMPRESSION,
+        compressionLevel: env.SSTABLE_COMPRESSION_LEVEL,
+        minCompressionRatio: env.SSTABLE_MIN_COMPRESSION_RATIO
+    });
 }
 
 /**

@@ -22,6 +22,7 @@ export class IndexManager {
      * @param {Object} [options]
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC safe GC watermark provider wired into each index LSM
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
+     * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -32,6 +33,7 @@ export class IndexManager {
         this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
         /** @type {import('./BlockCache.js').BlockCache|null} */
         this.blockCache = options.blockCache ?? null;
+        this.sstableCompression = options.sstableCompression ?? null;
     }
 
     get state() {
@@ -98,7 +100,8 @@ export class IndexManager {
 
         const index = new SecondaryIndex(this.dataDir, normalizedDef, {
             getSafeGcTs: this.getSafeGcTs,
-            blockCache: this.blockCache
+            blockCache: this.blockCache,
+            sstableCompression: this.sstableCompression
         });
         await index.open();
 
@@ -160,7 +163,8 @@ export class IndexManager {
 
         const index = new SecondaryIndex(this.dataDir, normalizedDef, {
             getSafeGcTs: this.getSafeGcTs,
-            blockCache: this.blockCache
+            blockCache: this.blockCache,
+            sstableCompression: this.sstableCompression
         });
         await index.open();
 

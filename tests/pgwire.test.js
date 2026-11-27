@@ -1029,9 +1029,26 @@ describe('PgWire Protocol Integration', () => {
             await waitForPort(authPort);
         }, 20000);
 
-        afterAll(() => {
-            if (authServer) authServer.kill();
-            if (authDataDir) fs.rmSync(authDataDir, { recursive: true, force: true });
+        afterAll(async () => {
+            if (authServer && authServer.exitCode === null && authServer.signalCode === null) {
+                await new Promise((resolve) => {
+                    let settled = false;
+                    const done = () => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(forceTimer);
+                        resolve();
+                    };
+                    authServer.once('exit', done);
+                    authServer.kill();
+                    const forceTimer = setTimeout(() => {
+                        authServer.kill('SIGKILL');
+                        done();
+                    }, 3000);
+                    forceTimer.unref?.();
+                });
+            }
+            if (authDataDir) fs.rmSync(authDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
         });
 
         test('Should authenticate with correct MD5 credentials', async () => {

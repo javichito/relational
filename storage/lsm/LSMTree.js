@@ -6,6 +6,7 @@ import { Wal } from './Wal.js';
 import { SSTableBuilder } from './SSTableBuilder.js';
 import { SSTable } from './SSTable.js';
 import { BlockCache, DEFAULT_BLOCK_CACHE_BYTES } from './BlockCache.js';
+import { normalizeCompressionConfig } from './BlockCompression.js';
 import { Merger } from './Merger.js';
 import { VersionSet, formatSstFilename, parseSstId } from './VersionSet.js';
 import {
@@ -42,6 +43,9 @@ export class LSMTree {
      * @param {number} [options.blobGcMinDeadBytes=65536] - Minimum dead bytes before `.blob` rewrite GC triggers
      * @param {BlockCache|null} [options.blockCache=null] - Shared LRU block cache instance
      * @param {number} [options.blockCacheSize] - Block cache size in bytes when creating a tree-local cache (0 disables)
+     * @param {string} [options.compression] - SSTable block compression algorithm (`'none' | 'deflate' | 'zstd'`)
+     * @param {number} [options.compressionLevel] - Algorithm-specific block compression level
+     * @param {number} [options.minCompressionRatio] - Adaptive compression skip threshold
      */
     constructor(directory, options = {}) {
         this.directory = directory;
@@ -53,6 +57,14 @@ export class LSMTree {
         this.enableValueSeparation = options.enableValueSeparation !== false;
         this.minBlobSize = options.minBlobSize ?? DEFAULT_MIN_BLOB_SIZE;
         this.enableBlobCompression = options.enableBlobCompression !== false;
+        this.compressionConfig = normalizeCompressionConfig({
+            compression: options.compression,
+            compressionLevel: options.compressionLevel,
+            minCompressionRatio: options.minCompressionRatio
+        });
+        this.compression = this.compressionConfig.compression;
+        this.compressionLevel = this.compressionConfig.compressionLevel;
+        this.minCompressionRatio = this.compressionConfig.minCompressionRatio;
         this.blobGcGarbageRatio = options.blobGcGarbageRatio ?? 0.5;
         this.blobGcMinDeadBytes = options.blobGcMinDeadBytes ?? (64 * 1024);
         if (options.blockCache !== undefined) {
@@ -550,6 +562,9 @@ export class LSMTree {
             enableValueSeparation: this.enableValueSeparation,
             minBlobSize: this.minBlobSize,
             enableBlobCompression: this.enableBlobCompression,
+            compression: this.compressionConfig.compression,
+            compressionLevel: this.compressionConfig.compressionLevel,
+            minCompressionRatio: this.compressionConfig.minCompressionRatio,
             allocateBlobFile
         })) || {};
 
@@ -755,6 +770,9 @@ export class LSMTree {
                     enableValueSeparation: this.enableValueSeparation,
                     minBlobSize: this.minBlobSize,
                     enableBlobCompression: this.enableBlobCompression,
+                    compression: this.compressionConfig.compression,
+                    compressionLevel: this.compressionConfig.compressionLevel,
+                    minCompressionRatio: this.compressionConfig.minCompressionRatio,
                     gcBlobFiles,
                     newBlobId: compactionBlobId,
                     newBlobPath: compactionBlobPath

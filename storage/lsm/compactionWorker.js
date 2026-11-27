@@ -19,6 +19,9 @@ parentPort.on('message', async (task) => {
             enableValueSeparation = true,
             minBlobSize = DEFAULT_MIN_BLOB_SIZE,
             enableBlobCompression = true,
+            compression,
+            compressionLevel,
+            minCompressionRatio,
             gcBlobFiles = [],
             newBlobId = null,
             newBlobPath = null
@@ -66,6 +69,9 @@ parentPort.on('message', async (task) => {
             enableValueSeparation,
             minBlobSize,
             enableBlobCompression,
+            compression,
+            compressionLevel,
+            minCompressionRatio,
             allocateBlobFile,
             gcBlobFiles: gcBlobMap
         });

@@ -10,12 +10,12 @@ import {
     SSTABLE_CURRENT_FORMAT_VERSION,
     SSTABLE_MIN_SUPPORTED_VERSION,
     SSTABLE_MAX_SUPPORTED_VERSION,
-    SSTABLE_BLOCK_TYPE_UNCOMPRESSED,
     encodeSstableFooter,
     frameSstableDataBlock,
     appendSectionChecksum,
     UnsupportedFormatVersionError
 } from './FormatVersion.js';
+import { normalizeCompressionConfig, compressBlock } from './BlockCompression.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 /**
@@ -63,7 +63,10 @@ export class SSTableBuilder {
      * @param {(() => { id: number, filePath: string })|null} [options.allocateBlobFile=null] - Lazy allocator invoked only when a value is externalized
      * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.gcBlobFiles=null] - Fragmented blob files being rewritten during GC
      * @param {number} [options.formatVersion] - SSTable on-disk format version (defaults to current version)
-     * @returns {Promise<{ blobId: number|null, blobPath: string|null, blobSize: number, referencedBlobBytes: Object<number, number> }>}
+     * @param {string} [options.compression] - Block compression algorithm (`'none' | 'deflate' | 'zstd'`)
+     * @param {number} [options.compressionLevel] - Algorithm-specific compression level
+     * @param {number} [options.minCompressionRatio] - Adaptive compression skip threshold
+     * @returns {Promise<{ blobId: number|null, blobPath: string|null, blobSize: number, referencedBlobBytes: Object<number, number>, compressionStats: { rawBytes: number, storedBytes: number, compressedBlocks: number, uncompressedBlocks: number } }>}
      */
     static async build(iterator, filePath, options = {}) {
         const {
@@ -74,6 +77,12 @@ export class SSTableBuilder {
             gcBlobFiles = null,
             formatVersion = SSTABLE_CURRENT_FORMAT_VERSION
         } = options;
+
+        const compressionConfig = normalizeCompressionConfig({
+            compression: options.compression,
+            compressionLevel: options.compressionLevel,
+            minCompressionRatio: options.minCompressionRatio
+        });
 
         if (
             !Number.isInteger(formatVersion) ||
@@ -117,14 +126,35 @@ export class SSTableBuilder {
             let currentBlock = [];
             let currentBlockSize = 0;
             let fileOffset = 0;
+            const compressionStats = {
+                rawBytes: 0,
+                storedBytes: 0,
+                compressedBlocks: 0,
+                uncompressedBlocks: 0
+            };
 
             const flushBlock = async () => {
                 if (currentBlock.length === 0) return;
 
                 const rawBlockBuf = SSTableBuilder.serializeBlock(currentBlock);
-                const blockBuf = formatVersion >= SSTABLE_FORMAT_V3
-                    ? frameSstableDataBlock(rawBlockBuf, SSTABLE_BLOCK_TYPE_UNCOMPRESSED)
-                    : rawBlockBuf;
+                compressionStats.rawBytes += rawBlockBuf.length;
+
+                let blockBuf;
+                if (formatVersion >= SSTABLE_FORMAT_V3) {
+                    const { data, blockType, compressed } = compressBlock(rawBlockBuf, compressionConfig);
+                    if (compressed) {
+                        compressionStats.compressedBlocks += 1;
+                    } else {
+                        compressionStats.uncompressedBlocks += 1;
+                    }
+                    compressionStats.storedBytes += data.length;
+                    blockBuf = frameSstableDataBlock(data, blockType);
+                } else {
+                    compressionStats.uncompressedBlocks += 1;
+                    compressionStats.storedBytes += rawBlockBuf.length;
+                    blockBuf = rawBlockBuf;
+                }
+
                 await writeAll(fd, blockBuf);
 
                 const lastKey = currentBlock[currentBlock.length - 1].key;
@@ -223,7 +253,8 @@ export class SSTableBuilder {
                 blobId: blobMeta ? blobMeta.id : null,
                 blobPath: blobMeta ? blobMeta.filePath : null,
                 blobSize: blobMeta ? blobMeta.fileSize : 0,
-                referencedBlobBytes
+                referencedBlobBytes,
+                compressionStats
             };
         } catch (err) {
             if (fd) {
