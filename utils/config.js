@@ -14,6 +14,7 @@ export const DEFAULT_AUTH_MAX_FAILURES = 10;
 export const DEFAULT_AUTH_WINDOW_MS = 60_000;
 export const DEFAULT_WAL_GROUP_COMMIT_DELAY_MS = 0;
 export const DEFAULT_WAL_GROUP_COMMIT_MAX_BATCH = 64;
+export const DEFAULT_BLOCK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB
 
 /**
  * Parses and validates a non-negative integer configuration setting up to an optional ceiling.
@@ -94,6 +95,17 @@ export function parseWalCheckpointBytes(rawValue, defaultBytes = DEFAULT_WAL_CHE
  */
 export function parseWalCheckpointIntervalMs(rawValue, defaultMs = DEFAULT_WAL_CHECKPOINT_INTERVAL_MS) {
     return parseNonNegativeIntSetting(rawValue, defaultMs, 'WAL_CHECKPOINT_INTERVAL_MS', MAX_SOCKET_TIMEOUT_MS);
+}
+
+/**
+ * Parses and validates the SSTable block cache byte budget (`BLOCK_CACHE_BYTES`).
+ * A value of `0` disables the LRU block cache.
+ * @param {string|number|undefined|null} rawValue - Raw byte budget
+ * @param {number} [defaultBytes=DEFAULT_BLOCK_CACHE_BYTES] - Fallback size when unset
+ * @returns {number} Non-negative safe integer byte budget (`0` disables block caching)
+ */
+export function parseBlockCacheSize(rawValue, defaultBytes = DEFAULT_BLOCK_CACHE_BYTES) {
+    return parseNonNegativeIntSetting(rawValue, defaultBytes, 'BLOCK_CACHE_BYTES');
 }
 
 /**

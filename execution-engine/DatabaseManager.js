@@ -2,6 +2,7 @@ import { open, mkdir, rm, readdir, cp } from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../utils/Mutex.js';
 import { LSMTree } from '../storage/lsm/LSMTree.js';
+import { BlockCache } from '../storage/lsm/BlockCache.js';
 import { Catalog } from '../catalog/Catalog.js';
 import { POSTGRES_ROLE_OID, ROLE_OID_BASE } from '../catalog/oid.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
@@ -21,7 +22,8 @@ import {
     parseWalCheckpointIntervalMs,
     parseWalGroupCommitConfig,
     parseWalArchiveConfig,
-    parseReplicationConfig
+    parseReplicationConfig,
+    parseBlockCacheSize
 } from '../utils/config.js';
 import { WalArchive } from '../storage/lsm/WalArchive.js';
 import { createBackup } from '../storage/lsm/BackupManager.js';
@@ -79,6 +81,10 @@ export class DatabaseManager {
         this.walCheckpointIntervalMs = parseWalCheckpointIntervalMs(
             options.walCheckpointIntervalMs ?? process.env.WAL_CHECKPOINT_INTERVAL_MS
         );
+        this.blockCacheBytes = parseBlockCacheSize(
+            options.blockCacheBytes ?? process.env.BLOCK_CACHE_BYTES
+        );
+        this.blockCache = this.blockCacheBytes > 0 ? new BlockCache(this.blockCacheBytes) : null;
         this.walGroupCommit = options.walGroupCommit ?? parseWalGroupCommitConfig(process.env);
         const archiveCfg = parseWalArchiveConfig(process.env);
         this.walArchiveDir = options.walArchiveDir !== undefined ? options.walArchiveDir : archiveCfg.archiveDir;
@@ -425,7 +431,11 @@ export class DatabaseManager {
             const getSafeGcTs = () => txManager.getSafeGcTs();
 
             // Primary LSM is WAL-managed by UnifiedWal so it never collides on memtable.log
-            lsm = new LSMTree(dbDir, { externalWal: true, getSafeGcTs });
+            lsm = new LSMTree(dbDir, {
+                externalWal: true,
+                getSafeGcTs,
+                blockCache: this.blockCache
+            });
             await lsm.open();
 
             catalog = new Catalog(dbDir);
@@ -478,7 +488,10 @@ export class DatabaseManager {
             });
             unifiedWal.register('primary', lsm);
 
-            indexManager = new IndexManager(dbDir, { getSafeGcTs });
+            indexManager = new IndexManager(dbDir, {
+                getSafeGcTs,
+                blockCache: this.blockCache
+            });
             await indexManager.init(catalog.tables);
             for (const index of indexManager.getAllIndexes()) {
                 const idxSchema = index.indexDef.schema ?? 'public';
@@ -1244,6 +1257,9 @@ export class DatabaseManager {
                 await ctx.catalog.close();
             }
             this.databases.clear();
+            if (this.blockCache) {
+                this.blockCache.clear();
+            }
 
             if (this._manifestHandle) {
                 await this._manifestHandle.close();
@@ -1323,6 +1339,9 @@ export class DatabaseManager {
                 await ctx.catalog.close();
             }
             this.databases.clear();
+            if (this.blockCache) {
+                this.blockCache.clear();
+            }
 
             if (this._manifestHandle) {
                 await this._manifestHandle.close();

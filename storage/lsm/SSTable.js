@@ -3,6 +3,7 @@ import path from 'path';
 import { BloomFilter } from './BloomFilter.js';
 import { decode as binaryDecode, isBlobRef } from './BinaryCodec.js';
 import { parseSstId } from './VersionSet.js';
+import { BlockCache } from './BlockCache.js';
 import {
     crc32,
     CorruptionError,
@@ -31,11 +32,13 @@ export class SSTable {
      * @param {string} filePath - Absolute or relative path to the `.sst` file
      * @param {number|null} [id=null] - Numeric SSTable ID (inferred from filename if omitted)
      * @param {import('./BlobFile.js').BlobStore|null} [blobStore=null] - Optional blob store for dereferencing out-of-line values
+     * @param {BlockCache|null} [blockCache=null] - Optional shared LRU block cache
      */
-    constructor(filePath, id = null, blobStore = null) {
+    constructor(filePath, id = null, blobStore = null, blockCache = null) {
         this.filePath = filePath;
         this.id = id ?? parseSstId(path.basename(filePath));
         this.blobStore = blobStore;
+        this.blockCache = blockCache;
         /** @type {fs.FileHandle|null} */
         this.fd = null;
         this.index = [];
@@ -397,28 +400,58 @@ export class SSTable {
 
     /**
      * Read and decode a full data block at the given file offset and byte length.
+     * Serves hits from `this.blockCache` unless `options.skipCache` is set.
      * @param {number} offset
      * @param {number} length
+     * @param {Object} [options]
+     * @param {boolean} [options.skipCache=false] - Bypass block cache and read directly from disk
      * @returns {Promise<Array<{ key: string, value: any }>>}
      */
-    async readBlock(offset, length) {
+    async readBlock(offset, length, options = {}) {
+        const skipCache = Boolean(options?.skipCache);
+        if (this.blockCache && !skipCache) {
+            const cached = this.blockCache.get(this.filePath, offset);
+            if (cached !== null) {
+                return cached;
+            }
+        }
+
+        const entries = await this._readBlockFromDisk(offset, length);
+
+        // Guard against populating the cache after close() or retirement began during disk I/O.
+        if (this.blockCache && !skipCache && this.fd !== null && !this.markedForDeletion) {
+            const sizeBytes = BlockCache.estimateBlockSize(entries, length);
+            this.blockCache.put(this.filePath, offset, entries, sizeBytes);
+        }
+
+        return entries;
+    }
+
+    /**
+     * Read, verify (for v3+), and decode a data block directly from disk.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<ReadonlyArray<{ key: string, value: any }>>}
+     */
+    async _readBlockFromDisk(offset, length) {
         if (length < 4) {
             throw new Error(`Corrupt SSTable block length ${length} in ${this.filePath}`);
         }
         const buffer = await this._readExact(length, offset);
         const version = this.formatVersion ?? SSTABLE_FORMAT_V1;
-        return SSTable._decodeBlockForVersion(version, buffer, this.filePath, offset);
+        const entries = SSTable._decodeBlockForVersion(version, buffer, this.filePath, offset);
+        return Object.freeze(entries);
     }
 
     /**
-     * Read and verify checksums of every data block in this SSTable.
+     * Read and verify checksums of every data block in this SSTable directly from disk.
      * Throws `CorruptionError` on the first corrupted block encountered.
      * @returns {Promise<number>} Number of verified data blocks
      */
     async verifyChecksums() {
         for (const entry of this.index) {
             // eslint-disable-next-line no-await-in-loop
-            await this.readBlock(entry.offset, entry.length);
+            await this.readBlock(entry.offset, entry.length, { skipCache: true });
         }
         return this.index.length;
     }
@@ -483,9 +516,12 @@ export class SSTable {
     }
 
     /**
-     * Close the underlying file descriptor (idempotent across concurrent callers).
+     * Evict cached blocks and close the underlying file descriptor (idempotent across concurrent callers).
      */
     async close() {
+        if (this.blockCache) {
+            this.blockCache.evict(this.filePath);
+        }
         if (this._closePromise) {
             return this._closePromise;
         }

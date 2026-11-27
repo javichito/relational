@@ -59,13 +59,15 @@ export class SecondaryIndex {
      * @param {string} [indexDef.schema='public'] - Schema name
      * @param {Object} [options]
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC GC watermark provider
+     * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
      */
     constructor(baseDir, indexDef, options = {}) {
         this.indexDef = indexDef;
         const schemaName = indexDef.schema ?? 'public';
         this.directory = path.join(baseDir, 'indexes', `${schemaName}.${indexDef.name}`);
         this.lsm = new LSMTree(this.directory, {
-            getSafeGcTs: options.getSafeGcTs ?? null
+            getSafeGcTs: options.getSafeGcTs ?? null,
+            blockCache: options.blockCache
         });
     }
 
