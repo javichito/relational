@@ -24,6 +24,8 @@ export class IndexManager {
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
+     * @param {Object|null} [options.writeController=null] - Write stall/backpressure configuration
+     * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter configuration
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -36,6 +38,8 @@ export class IndexManager {
         this.blockCache = options.blockCache ?? null;
         this.sstableCompression = options.sstableCompression ?? null;
         this.tombstoneRetentionMs = options.tombstoneRetentionMs ?? 0;
+        this.writeController = options.writeController ?? null;
+        this.rateLimiter = options.rateLimiter ?? null;
     }
 
     get state() {
@@ -104,7 +108,9 @@ export class IndexManager {
             getSafeGcTs: this.getSafeGcTs,
             blockCache: this.blockCache,
             sstableCompression: this.sstableCompression,
-            tombstoneRetentionMs: this.tombstoneRetentionMs
+            tombstoneRetentionMs: this.tombstoneRetentionMs,
+            writeController: this.writeController,
+            rateLimiter: this.rateLimiter
         });
         await index.open();
 
@@ -168,7 +174,9 @@ export class IndexManager {
             getSafeGcTs: this.getSafeGcTs,
             blockCache: this.blockCache,
             sstableCompression: this.sstableCompression,
-            tombstoneRetentionMs: this.tombstoneRetentionMs
+            tombstoneRetentionMs: this.tombstoneRetentionMs,
+            writeController: this.writeController,
+            rateLimiter: this.rateLimiter
         });
         await index.open();
 

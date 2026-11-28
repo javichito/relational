@@ -21,10 +21,12 @@ import {
 } from './BlobFile.js';
 import { decodeVersionedKey, isMvccTombstone, buildVersionScanRange } from './mvccUtils.js';
 import { SSTABLE_CURRENT_FORMAT_VERSION, SSTABLE_FLAG_BLOOM_V2, CorruptionError } from './FormatVersion.js';
+import { encode as binaryEncode } from './BinaryCodec.js';
+import { WriteController, RateLimiter, DEFAULT_MAX_MEMTABLE_COUNT } from './WriteController.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 const MEMTABLE_THRESHOLD = 4 * 1024 * 1024; // 4MB flush threshold
-export const MAX_IMMUTABLE_MEMTABLES = 4;
+export const MAX_IMMUTABLE_MEMTABLES = DEFAULT_MAX_MEMTABLE_COUNT;
 
 /**
  * Log-Structured Merge-Tree storage engine with double-buffered immutable memtables,
@@ -55,6 +57,8 @@ export class LSMTree {
      * @param {number} [options.targetFileSizeBytes] - Target output SSTable file size for L1+
      * @param {number} [options.tombstoneRetentionMs=0] - Minimum tombstone age in ms before bottommost GC drop
      * @param {(() => number)|null} [options.nowFn=null] - Optional clock function (`() => ms`) for retention checks
+     * @param {WriteController|Object|null} [options.writeController=null] - Write stall/backpressure controller or options
+     * @param {RateLimiter|{ bytesPerSecond: number, burstBytes?: number }|null} [options.rateLimiter=null] - Optional I/O rate limiter
      */
     constructor(directory, options = {}) {
         this.directory = directory;
@@ -101,7 +105,18 @@ export class LSMTree {
         this.activeMemtable = this._createActiveMemtable();
         /** @type {MemTable[]} Ordered oldest (index 0) to newest (last) */
         this.immutableMemtables = [];
-        this._immutableWaiters = [];
+        this._writeCapacityWaiters = [];
+        /** @type {WriteController} */
+        this.writeController = options.writeController instanceof WriteController
+            ? options.writeController
+            : new WriteController(options.writeController || {});
+        /** @type {RateLimiter|null} */
+        this.rateLimiter = null;
+        if (options.rateLimiter instanceof RateLimiter) {
+            this.rateLimiter = options.rateLimiter;
+        } else if (options.rateLimiter && options.rateLimiter.bytesPerSecond > 0) {
+            this.rateLimiter = new RateLimiter(options.rateLimiter.bytesPerSecond, options.rateLimiter);
+        }
         /** @type {SSTable[]} Ordered newest (index 0) to oldest (last) */
         this.sstables = [];
         this.compactionPolicy = new CompactionPolicy({
@@ -249,6 +264,34 @@ export class LSMTree {
             bytes: this.compactionPolicy.getLevelBytes(files),
             maxBytes: this.compactionPolicy.maxBytesForLevel(level)
         }));
+    }
+
+    /**
+     * Return the current number of queued immutable memtables awaiting flush.
+     * @returns {number}
+     */
+    getMemtableCount() {
+        return this.immutableMemtables.length;
+    }
+
+    /**
+     * Return snapshot write stall counters and live backpressure state from `WriteController`.
+     * @returns {Object}
+     */
+    getWriteControllerStats() {
+        this.writeController.checkWriteAllowed(this);
+        return this.writeController.getStats(this);
+    }
+
+    /**
+     * Return combined storage telemetry including write stalls, level backlog, and rate limiter stats.
+     * @returns {Object}
+     */
+    getStats() {
+        return {
+            ...this.getWriteControllerStats(),
+            rateLimiter: this.rateLimiter ? this.rateLimiter.getStats() : null
+        };
     }
 
     /**
@@ -465,31 +508,140 @@ export class LSMTree {
         }
     }
 
-    /**
-     * Wait until immutable memtable queue depth drops below `MAX_IMMUTABLE_MEMTABLES`.
-     */
-    async waitForWriteCapacity() {
-        while (this.immutableMemtables.length >= MAX_IMMUTABLE_MEMTABLES) {
+    async _awaitCapacityWaiter(bgPromise = null) {
+        let resolveWaiter;
+        const waiterPromise = new Promise((resolve) => {
+            resolveWaiter = resolve;
+            this._writeCapacityWaiters.push(resolve);
+        });
+        if (bgPromise) {
+            await Promise.race([waiterPromise, bgPromise]);
+        } else {
+            await waiterPromise;
+        }
+        const idx = this._writeCapacityWaiters.indexOf(resolveWaiter);
+        if (idx !== -1) {
+            this._writeCapacityWaiters.splice(idx, 1);
+        }
+    }
+
+    _notifyWriteCapacityWaiters() {
+        if (this._writeCapacityWaiters.length === 0) {
+            return;
+        }
+        const waiters = this._writeCapacityWaiters;
+        this._writeCapacityWaiters = [];
+        for (const resolve of waiters) {
+            resolve();
+        }
+    }
+
+    async _waitForImmutableCapacity() {
+        while (!this.closed && this.immutableMemtables.length >= this.writeController.maxMemtableCount) {
             if (!this._flushLoopPromise) {
                 // eslint-disable-next-line no-await-in-loop
                 await this._ensureFlushLoop();
             } else {
                 // eslint-disable-next-line no-await-in-loop
-                await new Promise((resolve) => {
-                    this._immutableWaiters.push(resolve);
-                });
+                await this._awaitCapacityWaiter(this._flushLoopPromise);
             }
         }
     }
 
-    _notifyImmutableWaiters() {
-        if (this._immutableWaiters.length === 0) {
-            return;
+    _ensureCompactionForStall(reason) {
+        if (this.closed) {
+            return null;
         }
-        const waiters = this._immutableWaiters;
-        this._immutableWaiters = [];
-        for (const resolve of waiters) {
-            resolve();
+        if (this._compactionPromise) {
+            return this._compactionPromise;
+        }
+        this.triggerCompaction();
+        if (this._compactionPromise) {
+            return this._compactionPromise;
+        }
+        if (reason === 'L0_STOP' && this.levels[0].length > 0 && this.levels.length > 1) {
+            const inputsSrc = [...this.levels[0]];
+            let minKey = null;
+            let maxKey = null;
+            for (const f of inputsSrc) {
+                if (f.minKey !== null && (minKey === null || f.minKey < minKey)) minKey = f.minKey;
+                if (f.maxKey !== null && (maxKey === null || f.maxKey > maxKey)) maxKey = f.maxKey;
+            }
+            const inputsDst = (this.levels[1] || []).filter(
+                (f) => minKey === null || maxKey === null || f.minKey === null || f.maxKey === null ||
+                    !(f.maxKey < minKey || f.minKey > maxKey)
+            );
+            let isBottomMostLevel = true;
+            for (let lower = 2; lower < this.levels.length; lower++) {
+                if (this.levels[lower].length > 0) {
+                    isBottomMostLevel = false;
+                    break;
+                }
+            }
+            const job = {
+                srcLevel: 0,
+                dstLevel: 1,
+                inputsSrc,
+                inputsDst,
+                minKey,
+                maxKey,
+                isBottomMostLevel,
+                isTrivialMove: false
+            };
+            this._runCompactionJob({ mode: 'LEVELED', job, allowRetrigger: true }).catch((err) => {
+                console.error('Background compaction error:', err);
+            });
+            return this._compactionPromise;
+        }
+        return null;
+    }
+
+    /**
+     * Enforce write controller limits (hard stops and slowdowns) and optional I/O rate limiting
+     * before accepting incoming mutations.
+     * @param {number} [estimatedBytes=0] - Estimated byte payload for rate limiter accounting
+     */
+    async waitForWriteCapacity(estimatedBytes = 0) {
+        while (!this.closed) {
+            const check = this.writeController.checkWriteAllowed(this);
+
+            if (!check.allowed) {
+                const start = this.writeController._now();
+                let bgPromise = null;
+                if (check.reason === 'MEMTABLE_STOP') {
+                    bgPromise = this._ensureFlushLoop();
+                } else {
+                    bgPromise = this._ensureCompactionForStall(check.reason);
+                    if (!bgPromise) {
+                        this.writeController.recordStall(check.category, 0, true);
+                        break;
+                    }
+                }
+                // eslint-disable-next-line no-await-in-loop
+                await this._awaitCapacityWaiter(bgPromise);
+                this.writeController.recordStall(
+                    check.category,
+                    this.writeController._now() - start,
+                    true
+                );
+                continue;
+            }
+
+            if (check.waitMs > 0) {
+                const start = this.writeController._now();
+                // eslint-disable-next-line no-await-in-loop
+                await this.writeController._sleep(check.waitMs);
+                this.writeController.recordStall(
+                    check.category,
+                    this.writeController._now() - start,
+                    false
+                );
+            }
+            break;
+        }
+
+        if (!this.closed && this.rateLimiter && estimatedBytes > 0) {
+            await this.rateLimiter.request(estimatedBytes);
         }
     }
 
@@ -517,13 +669,29 @@ export class LSMTree {
         this.activeMemtable.applyBatch(entries);
     }
 
+    _estimateEntriesBytes(entries) {
+        let total = 0;
+        for (const entry of entries) {
+            total += Buffer.byteLength(entry.key);
+            if (entry.type === 'put' && entry.value !== undefined) {
+                total += binaryEncode(entry.value).length;
+            } else {
+                total += 8;
+            }
+        }
+        return total;
+    }
+
     /**
      * Insert or update a key/value pair.
      * @param {string} key
      * @param {any} value
      */
     async put(key, value) {
-        await this.waitForWriteCapacity();
+        const estimatedBytes = this.rateLimiter
+            ? Buffer.byteLength(key) + (value !== undefined ? binaryEncode(value).length : 0)
+            : 0;
+        await this.waitForWriteCapacity(estimatedBytes);
         this._inFlightWrites += 1;
         try {
             // Log to standalone WAL before mutating activeMemtable so a concurrent freeze
@@ -543,7 +711,8 @@ export class LSMTree {
      * @param {string} key
      */
     async delete(key) {
-        await this.waitForWriteCapacity();
+        const estimatedBytes = this.rateLimiter ? (Buffer.byteLength(key) + 8) : 0;
+        await this.waitForWriteCapacity(estimatedBytes);
         this._inFlightWrites += 1;
         try {
             if (!this.useExternalWal && this._standaloneWal) {
@@ -562,7 +731,8 @@ export class LSMTree {
      */
     async batch(entries) {
         if (!entries || entries.length === 0) return;
-        await this.waitForWriteCapacity();
+        const estimatedBytes = this.rateLimiter ? this._estimateEntriesBytes(entries) : 0;
+        await this.waitForWriteCapacity(estimatedBytes);
         this._inFlightWrites += 1;
         try {
             if (!this.useExternalWal && this._standaloneWal) {
@@ -645,8 +815,8 @@ export class LSMTree {
         if (this.activeMemtable.size < MEMTABLE_THRESHOLD) {
             return;
         }
-        if (this.immutableMemtables.length >= MAX_IMMUTABLE_MEMTABLES) {
-            await this.waitForWriteCapacity();
+        if (this.immutableMemtables.length >= this.writeController.maxMemtableCount) {
+            await this._waitForImmutableCapacity();
         }
         if (this.activeMemtable.size >= MEMTABLE_THRESHOLD) {
             this.freezeActiveMemtable();
@@ -673,7 +843,7 @@ export class LSMTree {
             } finally {
                 this.flushing = false;
                 this._flushLoopPromise = null;
-                this._notifyImmutableWaiters();
+                this._notifyWriteCapacityWaiters();
             }
 
             if (this.immutableMemtables.length > 0) {
@@ -762,7 +932,11 @@ export class LSMTree {
         if (idx !== -1) {
             this.immutableMemtables.splice(idx, 1);
         }
-        this._notifyImmutableWaiters();
+        this._notifyWriteCapacityWaiters();
+
+        if (this.rateLimiter && (buildResult.fileSize ?? 0) > 0) {
+            await this.rateLimiter.request(buildResult.fileSize);
+        }
 
         if (frozenMemtable.pendingLocalWal) {
             await frozenMemtable.truncateAndClosePendingLocalWal();
@@ -788,8 +962,8 @@ export class LSMTree {
      * Never truncates an external UnifiedWal.
      */
     async flushLocal() {
-        if (this.immutableMemtables.length >= MAX_IMMUTABLE_MEMTABLES) {
-            await this.waitForWriteCapacity();
+        if (this.immutableMemtables.length >= this.writeController.maxMemtableCount) {
+            await this._waitForImmutableCapacity();
         }
         this.freezeActiveMemtable();
         if (this.immutableMemtables.length > 0) {
@@ -1189,6 +1363,16 @@ export class LSMTree {
                 this.lastCompactionTombstonesPreserved = tombstonesPreserved;
                 this.compactionsWithTombstoneGc += 1;
 
+                if (this.rateLimiter && !this.closed) {
+                    let compactionBytes = workerResult?.blobSize ?? 0;
+                    for (const out of finalizedOutputs) {
+                        compactionBytes += out.meta?.fileSize ?? 0;
+                    }
+                    if (compactionBytes > 0) {
+                        await this.rateLimiter.request(compactionBytes);
+                    }
+                }
+
                 // Retire old SSTables and unreferenced BlobFiles via ref-counting so active readers never hit EBADF
                 const immediateCleanups = [];
                 for (const oldSst of tablesToCompact) {
@@ -1218,6 +1402,7 @@ export class LSMTree {
                 this.compacting = false;
                 this.activeWorker = null;
                 this._compactionPromise = null;
+                this._notifyWriteCapacityWaiters();
             }
 
             if (shouldRetrigger) {
@@ -1523,6 +1708,7 @@ export class LSMTree {
      */
     async close() {
         this.closed = true;
+        this._notifyWriteCapacityWaiters();
 
         if (this.activeWorker) {
             await this.activeWorker.terminate().catch(() => {});

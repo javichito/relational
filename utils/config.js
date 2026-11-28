@@ -1,5 +1,12 @@
 import fs from 'node:fs';
 import { normalizeCompressionConfig } from '../storage/lsm/BlockCompression.js';
+import {
+    DEFAULT_MAX_MEMTABLE_COUNT,
+    DEFAULT_L0_SLOWDOWN_TRIGGER,
+    DEFAULT_L0_STOP_TRIGGER,
+    DEFAULT_SOFT_PENDING_COMPACTION_LIMIT,
+    DEFAULT_HARD_PENDING_COMPACTION_LIMIT
+} from '../storage/lsm/WriteController.js';
 
 const MAX_SOCKET_TIMEOUT_MS = 2147483647;
 export const DEFAULT_WAL_CHECKPOINT_BYTES = 16 * 1024 * 1024; // 16 MB
@@ -119,6 +126,81 @@ export function parseBlockCacheSize(rawValue, defaultBytes = DEFAULT_BLOCK_CACHE
  */
 export function parseTombstoneRetentionMs(rawValue, defaultMs = DEFAULT_TOMBSTONE_RETENTION_MS) {
     return parseNonNegativeIntSetting(rawValue, defaultMs, 'TOMBSTONE_RETENTION_MS');
+}
+
+/**
+ * Parses and validates LSM write stall controller and optional I/O rate limiter settings
+ * (`LSM_MAX_MEMTABLE_COUNT`, `LSM_L0_SLOWDOWN_TRIGGER`, `LSM_L0_STOP_TRIGGER`,
+ * `LSM_SOFT_PENDING_COMPACTION_BYTES`, `LSM_HARD_PENDING_COMPACTION_BYTES`, `LSM_RATE_LIMIT_BYTES_PER_SEC`).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
+ * @returns {{ writeController: { maxMemtableCount: number, l0SlowdownTrigger: number, l0StopTrigger: number, softPendingCompactionLimit: number, hardPendingCompactionLimit: number }, rateLimiter: { bytesPerSecond: number }|null }}
+ */
+export function parseWriteControllerConfig(env = process.env) {
+    const maxMemtableCount = parseNonNegativeIntSetting(
+        env.LSM_MAX_MEMTABLE_COUNT,
+        DEFAULT_MAX_MEMTABLE_COUNT,
+        'LSM_MAX_MEMTABLE_COUNT'
+    );
+    if (maxMemtableCount < 1) {
+        throw new Error('Invalid LSM_MAX_MEMTABLE_COUNT value "0": must be >= 1');
+    }
+
+    const l0SlowdownTrigger = parseNonNegativeIntSetting(
+        env.LSM_L0_SLOWDOWN_TRIGGER,
+        DEFAULT_L0_SLOWDOWN_TRIGGER,
+        'LSM_L0_SLOWDOWN_TRIGGER'
+    );
+    if (l0SlowdownTrigger < 1) {
+        throw new Error('Invalid LSM_L0_SLOWDOWN_TRIGGER value "0": must be >= 1');
+    }
+
+    const l0StopTrigger = parseNonNegativeIntSetting(
+        env.LSM_L0_STOP_TRIGGER,
+        Math.max(DEFAULT_L0_STOP_TRIGGER, l0SlowdownTrigger),
+        'LSM_L0_STOP_TRIGGER'
+    );
+    if (l0StopTrigger < l0SlowdownTrigger) {
+        throw new Error(
+            `Invalid LSM_L0_STOP_TRIGGER value "${l0StopTrigger}": must be >= LSM_L0_SLOWDOWN_TRIGGER (${l0SlowdownTrigger})`
+        );
+    }
+
+    const softPendingCompactionLimit = parseNonNegativeIntSetting(
+        env.LSM_SOFT_PENDING_COMPACTION_BYTES,
+        DEFAULT_SOFT_PENDING_COMPACTION_LIMIT,
+        'LSM_SOFT_PENDING_COMPACTION_BYTES'
+    );
+    if (softPendingCompactionLimit < 1) {
+        throw new Error('Invalid LSM_SOFT_PENDING_COMPACTION_BYTES value "0": must be >= 1');
+    }
+
+    const hardPendingCompactionLimit = parseNonNegativeIntSetting(
+        env.LSM_HARD_PENDING_COMPACTION_BYTES,
+        Math.max(DEFAULT_HARD_PENDING_COMPACTION_LIMIT, softPendingCompactionLimit),
+        'LSM_HARD_PENDING_COMPACTION_BYTES'
+    );
+    if (hardPendingCompactionLimit < softPendingCompactionLimit) {
+        throw new Error(
+            `Invalid LSM_HARD_PENDING_COMPACTION_BYTES value "${hardPendingCompactionLimit}": must be >= LSM_SOFT_PENDING_COMPACTION_BYTES (${softPendingCompactionLimit})`
+        );
+    }
+
+    const bytesPerSecond = parseNonNegativeIntSetting(
+        env.LSM_RATE_LIMIT_BYTES_PER_SEC,
+        0,
+        'LSM_RATE_LIMIT_BYTES_PER_SEC'
+    );
+
+    return {
+        writeController: {
+            maxMemtableCount,
+            l0SlowdownTrigger,
+            l0StopTrigger,
+            softPendingCompactionLimit,
+            hardPendingCompactionLimit
+        },
+        rateLimiter: bytesPerSecond > 0 ? { bytesPerSecond } : null
+    };
 }
 
 /**
