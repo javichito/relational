@@ -36,12 +36,17 @@ export class SSTable {
      * @param {number|null} [id=null] - Numeric SSTable ID (inferred from filename if omitted)
      * @param {import('./BlobFile.js').BlobStore|null} [blobStore=null] - Optional blob store for dereferencing out-of-line values
      * @param {BlockCache|null} [blockCache=null] - Optional shared LRU block cache
+     * @param {Object|null} [meta=null] - Optional persisted level/key-range metadata from VersionSet
      */
-    constructor(filePath, id = null, blobStore = null, blockCache = null) {
+    constructor(filePath, id = null, blobStore = null, blockCache = null, meta = null) {
         this.filePath = filePath;
         this.id = id ?? parseSstId(path.basename(filePath));
         this.blobStore = blobStore;
         this.blockCache = blockCache;
+        this.level = Number.isInteger(meta?.level) && meta.level >= 0 ? meta.level : 0;
+        this.minKey = typeof meta?.minKey === 'string' ? meta.minKey : null;
+        this.maxKey = typeof meta?.maxKey === 'string' ? meta.maxKey : null;
+        this.fileSize = Number.isFinite(meta?.fileSize) && meta.fileSize >= 0 ? meta.fileSize : 0;
         /** @type {fs.FileHandle|null} */
         this.fd = null;
         this.index = [];
@@ -108,6 +113,21 @@ export class SSTable {
                 : rawBloomBuf;
             const bloomVersion = (flags & SSTABLE_FLAG_BLOOM_V2) ? BLOOM_VERSION_V2 : BLOOM_VERSION_V1;
             this.bloom = BloomFilter.deserialize(bloomBuf, { version: bloomVersion });
+
+            this.fileSize = fileSize;
+            if (this.index.length > 0) {
+                if (this.maxKey === null) {
+                    this.maxKey = this.index[this.index.length - 1].key;
+                }
+                if (this.minKey === null) {
+                    try {
+                        const firstBlock = await this._readBlockFromDisk(this.index[0].offset, this.index[0].length);
+                        this.minKey = firstBlock.length > 0 ? firstBlock[0].key : null;
+                    } catch {
+                        // Defer data-block corruption reporting to explicit readBlock()/verifyChecksums() calls.
+                    }
+                }
+            }
         } catch (err) {
             if (this.fd) {
                 await this.fd.close().catch(() => {});

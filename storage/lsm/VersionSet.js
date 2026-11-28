@@ -69,6 +69,8 @@ export class VersionSet {
         this.nextBlobId = 1;
         /** @type {Set<number>} */
         this.liveIds = new Set();
+        /** @type {Map<number, { id: number, level: number, fileSize: number, minKey: string|null, maxKey: string|null }>} */
+        this.fileMeta = new Map();
         /** @type {Set<number>} */
         this.liveBlobIds = new Set();
         this.hasManifest = false;
@@ -99,6 +101,7 @@ export class VersionSet {
 
         this._handle = await fs.open(this.manifestPath, 'a+');
         this.liveIds.clear();
+        this.fileMeta.clear();
         this.liveBlobIds.clear();
         this.nextSstId = 1;
         this.nextBlobId = 1;
@@ -156,6 +159,50 @@ export class VersionSet {
         }
     }
 
+    _normalizeMeta(id, rawMeta = null) {
+        const level = Number.isInteger(rawMeta?.level) && rawMeta.level >= 0 ? rawMeta.level : 0;
+        const fileSize = Number.isFinite(rawMeta?.fileSize) && rawMeta.fileSize >= 0 ? rawMeta.fileSize : 0;
+        const minKey = typeof rawMeta?.minKey === 'string' ? rawMeta.minKey : null;
+        const maxKey = typeof rawMeta?.maxKey === 'string' ? rawMeta.maxKey : null;
+        return { id, level, fileSize, minKey, maxKey };
+    }
+
+    /**
+     * Return tracked metadata (`level`, `fileSize`, `minKey`, `maxKey`) for a live SSTable ID.
+     * @param {number} id
+     * @returns {{ id: number, level: number, fileSize: number, minKey: string|null, maxKey: string|null }|null}
+     */
+    getFileMeta(id) {
+        return this.fileMeta.get(id) ?? null;
+    }
+
+    /**
+     * Return the tracked compaction level (`0..N-1`) for a live SSTable ID.
+     * @param {number} id
+     * @returns {number}
+     */
+    getFileLevel(id) {
+        return this.fileMeta.get(id)?.level ?? 0;
+    }
+
+    /**
+     * Partition live SSTable IDs by compaction level (`0..maxLevels-1`).
+     * L0 IDs are sorted numerically descending (newest first); L1+ IDs preserve manifest order
+     * (sorted ascending by `minKey` once SSTables are opened).
+     * @param {number} [maxLevels=7]
+     * @returns {number[][]}
+     */
+    getLiveIdsByLevel(maxLevels = 7) {
+        const levels = Array.from({ length: maxLevels }, () => []);
+        for (const id of this.liveIds) {
+            const rawLevel = this.getFileLevel(id);
+            const lvl = Math.min(maxLevels - 1, Math.max(0, rawLevel));
+            levels[lvl].push(id);
+        }
+        levels[0].sort((a, b) => b - a);
+        return levels;
+    }
+
     /**
      * Return all live SSTable IDs sorted numerically descending (newest first).
      * @returns {number[]}
@@ -196,22 +243,27 @@ export class VersionSet {
      * Adopt pre-existing `.sst` (and optional `.blob`) files from a legacy directory that had no `LSM_MANIFEST`.
      * @param {number[]} ids - Live SSTable IDs discovered on disk
      * @param {number[]} [blobIds=[]] - Live `.blob` file IDs discovered on disk
+     * @param {Array<Object>} [filesMeta=[]] - Optional per-file metadata matching `ids`
      */
-    async adoptLegacyFiles(ids, blobIds = []) {
+    async adoptLegacyFiles(ids, blobIds = [], filesMeta = []) {
         await this._mutex.runExclusive(async () => {
-            for (const id of ids) {
+            for (let i = 0; i < ids.length; i++) {
+                const id = ids[i];
                 this.liveIds.add(id);
+                this.fileMeta.set(id, this._normalizeMeta(id, filesMeta[i]));
                 this.advanceNextId(id);
             }
             for (const blobId of blobIds) {
                 this.liveBlobIds.add(blobId);
                 this.advanceNextBlobId(blobId);
             }
+            const sortedIds = this.getLiveIdsSortedDesc();
             const edit = {
                 type: 'SNAPSHOT',
                 nextSstId: this.nextSstId,
                 nextBlobId: this.nextBlobId,
-                files: this.getLiveIdsSortedDesc(),
+                files: sortedIds,
+                filesMeta: sortedIds.map((id) => this._normalizeMeta(id, this.fileMeta.get(id))),
                 blobs: this.getLiveBlobIdsSortedDesc()
             };
             await this._appendUnlocked(edit);
@@ -224,10 +276,13 @@ export class VersionSet {
      * Must be called after the SSTable and BlobFile are atomically renamed and before they are published.
      * @param {number} id - Newly flushed SSTable ID
      * @param {number|null} [blobId=null] - Newly created `.blob` file ID, if any
+     * @param {Object|null} [meta=null] - Optional `{ level, fileSize, minKey, maxKey }` metadata
      */
-    async recordAdd(id, blobId = null) {
+    async recordAdd(id, blobId = null, meta = null) {
         await this._mutex.runExclusive(async () => {
             this.liveIds.add(id);
+            const normalized = this._normalizeMeta(id, meta);
+            this.fileMeta.set(id, normalized);
             this.advanceNextId(id);
             const hasBlob = Number.isSafeInteger(blobId) && blobId > 0;
             if (hasBlob) {
@@ -237,6 +292,10 @@ export class VersionSet {
             const edit = {
                 type: 'ADD',
                 id,
+                level: normalized.level,
+                fileSize: normalized.fileSize,
+                minKey: normalized.minKey,
+                maxKey: normalized.maxKey,
                 nextSstId: this.nextSstId,
                 nextBlobId: this.nextBlobId,
                 ...(hasBlob ? { blobId } : {})
@@ -254,16 +313,30 @@ export class VersionSet {
      * @param {number[]} deletedIds - Replaced SSTable IDs
      * @param {number[]} [addedBlobIds=[]] - Newly produced `.blob` IDs
      * @param {number[]} [deletedBlobIds=[]] - Retired `.blob` IDs with zero live references
+     * @param {Array<Object>} [addedMeta=[]] - Optional per-file metadata matching `addedIds`
      */
-    async recordCompaction(addedIds, deletedIds, addedBlobIds = [], deletedBlobIds = []) {
+    async recordCompaction(addedIds, deletedIds, addedBlobIds = [], deletedBlobIds = [], addedMeta = []) {
         await this._mutex.runExclusive(async () => {
             for (const id of deletedIds) {
                 this.liveIds.delete(id);
+                this.fileMeta.delete(id);
                 this.advanceNextId(id);
             }
-            for (const id of addedIds) {
+            const metaById = new Map();
+            for (const m of addedMeta) {
+                if (m && Number.isSafeInteger(m.id)) {
+                    metaById.set(m.id, m);
+                }
+            }
+            const persistedMeta = [];
+            for (let i = 0; i < addedIds.length; i++) {
+                const id = addedIds[i];
+                const rawMeta = metaById.get(id) ?? addedMeta[i] ?? null;
+                const normalized = this._normalizeMeta(id, rawMeta);
                 this.liveIds.add(id);
+                this.fileMeta.set(id, normalized);
                 this.advanceNextId(id);
+                persistedMeta.push(normalized);
             }
             for (const blobId of deletedBlobIds) {
                 this.liveBlobIds.delete(blobId);
@@ -276,6 +349,7 @@ export class VersionSet {
             const edit = {
                 type: 'COMPACT',
                 added: addedIds,
+                addedMeta: persistedMeta,
                 deleted: deletedIds,
                 addedBlobs: addedBlobIds,
                 deletedBlobs: deletedBlobIds,
@@ -316,11 +390,21 @@ export class VersionSet {
         switch (edit.type) {
             case 'SNAPSHOT': {
                 this.liveIds.clear();
+                this.fileMeta.clear();
                 this.liveBlobIds.clear();
+                const metaById = new Map();
+                if (Array.isArray(edit.filesMeta)) {
+                    for (const m of edit.filesMeta) {
+                        if (m && Number.isSafeInteger(m.id) && m.id > 0) {
+                            metaById.set(m.id, m);
+                        }
+                    }
+                }
                 if (Array.isArray(edit.files)) {
                     for (const id of edit.files) {
                         if (Number.isSafeInteger(id) && id > 0) {
                             this.liveIds.add(id);
+                            this.fileMeta.set(id, this._normalizeMeta(id, metaById.get(id)));
                             this.advanceNextId(id);
                         }
                     }
@@ -345,6 +429,7 @@ export class VersionSet {
             case 'ADD_SSTABLE': {
                 if (Number.isSafeInteger(edit.id) && edit.id > 0) {
                     this.liveIds.add(edit.id);
+                    this.fileMeta.set(edit.id, this._normalizeMeta(edit.id, edit));
                     this.advanceNextId(edit.id);
                 }
                 if (Number.isSafeInteger(edit.blobId) && edit.blobId > 0) {
@@ -364,14 +449,26 @@ export class VersionSet {
                     for (const id of edit.deleted) {
                         if (Number.isSafeInteger(id) && id > 0) {
                             this.liveIds.delete(id);
+                            this.fileMeta.delete(id);
                             this.advanceNextId(id);
                         }
                     }
                 }
+                const compactMetaById = new Map();
+                if (Array.isArray(edit.addedMeta)) {
+                    for (const m of edit.addedMeta) {
+                        if (m && Number.isSafeInteger(m.id) && m.id > 0) {
+                            compactMetaById.set(m.id, m);
+                        }
+                    }
+                }
                 if (Array.isArray(edit.added)) {
-                    for (const id of edit.added) {
+                    for (let i = 0; i < edit.added.length; i++) {
+                        const id = edit.added[i];
                         if (Number.isSafeInteger(id) && id > 0) {
+                            const rawMeta = compactMetaById.get(id) ?? edit.addedMeta?.[i] ?? null;
                             this.liveIds.add(id);
+                            this.fileMeta.set(id, this._normalizeMeta(id, rawMeta));
                             this.advanceNextId(id);
                         }
                     }
@@ -433,11 +530,13 @@ export class VersionSet {
         }
 
         const tmpPath = `${this.manifestPath}.tmp`;
+        const sortedIds = this.getLiveIdsSortedDesc();
         const snapshot = {
             type: 'SNAPSHOT',
             nextSstId: this.nextSstId,
             nextBlobId: this.nextBlobId,
-            files: this.getLiveIdsSortedDesc(),
+            files: sortedIds,
+            filesMeta: sortedIds.map((id) => this._normalizeMeta(id, this.fileMeta.get(id))),
             blobs: this.getLiveBlobIdsSortedDesc()
         };
         const payload = Buffer.from(JSON.stringify(snapshot) + '\n', 'utf8');
