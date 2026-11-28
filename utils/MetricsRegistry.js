@@ -1,4 +1,5 @@
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { LSM_METRIC_DESCRIPTIONS, DEFAULT_LATENCY_BUCKETS_MS } from '../storage/lsm/Metrics.js';
 
 export const QUERY_DURATION_BUCKETS = Object.freeze([
     0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10
@@ -301,6 +302,109 @@ export class MetricsRegistry {
             }
             for (const [dbName, waiting] of waitingRows) {
                 addSample('relational_locks_waiting', { database: dbName }, waiting);
+            }
+
+            // Aggregate per-database LSM telemetry across primary + secondary index trees
+            const collectDbLsmTrees = (ctx) => {
+                const trees = [];
+                if (ctx.lsm?.metrics) trees.push(ctx.lsm);
+                if (ctx.indexManager) {
+                    for (const idx of ctx.indexManager.getAllIndexes()) {
+                        if (idx.lsm?.metrics) trees.push(idx.lsm);
+                    }
+                }
+                return trees;
+            };
+
+            const dbSnapshots = dbs.map(([dbName, ctx]) => {
+                const trees = collectDbLsmTrees(ctx);
+                const aggCounters = Object.create(null);
+                const aggGauges = Object.create(null);
+                const aggLevelBytes = new Map();
+                const aggHistograms = Object.create(null);
+
+                for (const name of Object.keys(LSM_METRIC_DESCRIPTIONS.counters)) {
+                    aggCounters[name] = 0;
+                }
+                for (const name of Object.keys(LSM_METRIC_DESCRIPTIONS.gauges)) {
+                    aggGauges[name] = 0;
+                }
+                for (const name of Object.keys(LSM_METRIC_DESCRIPTIONS.histograms)) {
+                    aggHistograms[name] = {
+                        buckets: DEFAULT_LATENCY_BUCKETS_MS.map((le) => ({ le, count: 0 })),
+                        sum: 0,
+                        count: 0
+                    };
+                }
+
+                for (const tree of trees) {
+                    const snap = tree.metrics.toJSON();
+                    for (const [k, v] of Object.entries(snap.counters)) {
+                        aggCounters[k] = (aggCounters[k] ?? 0) + v;
+                    }
+                    for (const [k, v] of Object.entries(snap.gauges)) {
+                        if (k === 'lsm_write_stall_active') {
+                            aggGauges[k] = Math.max(aggGauges[k] ?? 0, v);
+                        } else if (k === 'lsm_block_cache_size_bytes') {
+                            // BlockCache is shared across primary/index trees, so take the max rather than summing duplicates
+                            aggGauges[k] = Math.max(aggGauges[k] ?? 0, v);
+                        } else {
+                            aggGauges[k] = (aggGauges[k] ?? 0) + v;
+                        }
+                    }
+                    for (const entry of (snap.labeledGauges.lsm_level_bytes || [])) {
+                        const lvl = entry.labels?.level ?? '0';
+                        aggLevelBytes.set(lvl, (aggLevelBytes.get(lvl) ?? 0) + entry.value);
+                    }
+                    for (const [hName, hVal] of Object.entries(snap.histograms)) {
+                        const target = aggHistograms[hName];
+                        if (!target) continue;
+                        target.sum += hVal.sum;
+                        target.count += hVal.count;
+                        for (let i = 0; i < target.buckets.length && i < hVal.buckets.length; i++) {
+                            target.buckets[i].count += hVal.buckets[i].count;
+                        }
+                    }
+                }
+
+                return { dbName, aggCounters, aggGauges, aggLevelBytes, aggHistograms };
+            });
+
+            if (dbSnapshots.some(({ aggLevelBytes }) => aggLevelBytes.size > 0) || dbSnapshots.length > 0) {
+                for (const [name, help] of Object.entries(LSM_METRIC_DESCRIPTIONS.counters)) {
+                    addHelpType(name, help, 'counter');
+                    for (const { dbName, aggCounters } of dbSnapshots) {
+                        addSample(name, { database: dbName }, aggCounters[name] ?? 0);
+                    }
+                }
+                for (const [name, help] of Object.entries(LSM_METRIC_DESCRIPTIONS.gauges)) {
+                    addHelpType(name, help, 'gauge');
+                    for (const { dbName, aggGauges } of dbSnapshots) {
+                        addSample(name, { database: dbName }, aggGauges[name] ?? 0);
+                    }
+                }
+                addHelpType('lsm_level_bytes', LSM_METRIC_DESCRIPTIONS.labeledGauges.lsm_level_bytes, 'gauge');
+                for (const { dbName, aggLevelBytes } of dbSnapshots) {
+                    if (aggLevelBytes.size === 0) {
+                        addSample('lsm_level_bytes', { database: dbName, level: '0' }, 0);
+                    } else {
+                        for (const [lvl, bytes] of [...aggLevelBytes.entries()].sort((a, b) => Number(a[0]) - Number(b[0]))) {
+                            addSample('lsm_level_bytes', { database: dbName, level: lvl }, bytes);
+                        }
+                    }
+                }
+                for (const [name, help] of Object.entries(LSM_METRIC_DESCRIPTIONS.histograms)) {
+                    addHelpType(name, help, 'histogram');
+                    for (const { dbName, aggHistograms } of dbSnapshots) {
+                        const hist = aggHistograms[name];
+                        for (const b of hist.buckets) {
+                            addSample(`${name}_bucket`, { database: dbName, le: String(b.le) }, b.count);
+                        }
+                        addSample(`${name}_bucket`, { database: dbName, le: '+Inf' }, hist.count);
+                        addSample(`${name}_sum`, { database: dbName }, Number(hist.sum.toFixed(6)));
+                        addSample(`${name}_count`, { database: dbName }, hist.count);
+                    }
+                }
             }
         }
 

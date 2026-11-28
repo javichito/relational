@@ -23,6 +23,7 @@ import { decodeVersionedKey, isMvccTombstone, buildVersionScanRange } from './mv
 import { SSTABLE_CURRENT_FORMAT_VERSION, SSTABLE_FLAG_BLOOM_V2, CorruptionError } from './FormatVersion.js';
 import { encode as binaryEncode } from './BinaryCodec.js';
 import { WriteController, RateLimiter, DEFAULT_MAX_MEMTABLE_COUNT } from './WriteController.js';
+import { LSMMetrics } from './Metrics.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 
 const MEMTABLE_THRESHOLD = 4 * 1024 * 1024; // 4MB flush threshold
@@ -59,6 +60,7 @@ export class LSMTree {
      * @param {(() => number)|null} [options.nowFn=null] - Optional clock function (`() => ms`) for retention checks
      * @param {WriteController|Object|null} [options.writeController=null] - Write stall/backpressure controller or options
      * @param {RateLimiter|{ bytesPerSecond: number, burstBytes?: number }|null} [options.rateLimiter=null] - Optional I/O rate limiter
+     * @param {LSMMetrics|null} [options.metrics=null] - Optional LSM telemetry collector
      */
     constructor(directory, options = {}) {
         this.directory = directory;
@@ -117,6 +119,9 @@ export class LSMTree {
         } else if (options.rateLimiter && options.rateLimiter.bytesPerSecond > 0) {
             this.rateLimiter = new RateLimiter(options.rateLimiter.bytesPerSecond, options.rateLimiter);
         }
+        /** @type {LSMMetrics} */
+        this.metrics = options.metrics instanceof LSMMetrics ? options.metrics : new LSMMetrics();
+        this.metrics.setGaugeSync(() => this._syncMetricsGauges());
         /** @type {SSTable[]} Ordered newest (index 0) to oldest (last) */
         this.sstables = [];
         this.compactionPolicy = new CompactionPolicy({
@@ -295,6 +300,35 @@ export class LSMTree {
     }
 
     /**
+     * Return the `LSMMetrics` telemetry collector attached to this LSM tree.
+     * @returns {LSMMetrics}
+     */
+    getMetrics() {
+        return this.metrics;
+    }
+
+    _syncMetricsGauges() {
+        let memtableBytes = this.activeMemtable?.size || 0;
+        for (const imm of this.immutableMemtables) {
+            memtableBytes += imm.size || 0;
+        }
+        this.metrics.setGauge('lsm_memtable_size_bytes', memtableBytes);
+        this.metrics.setGauge('lsm_immutable_memtable_count', this.immutableMemtables.length);
+        this.metrics.setGauge('lsm_l0_file_count', this.levels[0].length);
+        for (let lvl = 0; lvl < this.levels.length; lvl++) {
+            this.metrics.setGauge(
+                'lsm_level_bytes',
+                this.compactionPolicy.getLevelBytes(this.levels[lvl]),
+                { level: String(lvl) }
+            );
+        }
+        this.metrics.setGauge('lsm_pending_compaction_bytes', this.getPendingCompactionBytes());
+        this.metrics.setGauge('lsm_block_cache_size_bytes', this.blockCache ? this.blockCache.size : 0);
+        const stallState = this.writeController.checkWriteAllowed(this).state;
+        this.metrics.setGauge('lsm_write_stall_active', stallState !== 'NORMAL' ? 1 : 0);
+    }
+
+    /**
      * Return cumulative and most-recent compaction tombstone garbage-collection statistics.
      * @returns {{ tombstonesDroppedTotal: number, tombstonesPreservedTotal: number, lastCompactionTombstonesDropped: number, lastCompactionTombstonesPreserved: number, compactionsCompleted: number, tombstoneRetentionMs: number }}
      */
@@ -443,7 +477,14 @@ export class LSMTree {
                 for (const id of liveIds) {
                     const filename = diskSstFiles.get(id) ?? formatSstFilename(id);
                     const meta = this.versionSet.getFileMeta(id);
-                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore, this.blockCache, meta);
+                    const sst = new SSTable(
+                        path.join(this.directory, filename),
+                        id,
+                        this.blobStore,
+                        this.blockCache,
+                        meta,
+                        this.metrics
+                    );
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
                     const lvl = Math.min(this.compactionPolicy.maxLevels - 1, Math.max(0, sst.level));
@@ -476,7 +517,14 @@ export class LSMTree {
                 const adoptedMeta = [];
 
                 for (const [id, filename] of sortedEntries) {
-                    const sst = new SSTable(path.join(this.directory, filename), id, this.blobStore, this.blockCache, { level: 0 });
+                    const sst = new SSTable(
+                        path.join(this.directory, filename),
+                        id,
+                        this.blobStore,
+                        this.blockCache,
+                        { level: 0 },
+                        this.metrics
+                    );
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
                     this.levels[0].push(sst);
@@ -614,6 +662,7 @@ export class LSMTree {
                     bgPromise = this._ensureCompactionForStall(check.reason);
                     if (!bgPromise) {
                         this.writeController.recordStall(check.category, 0, true);
+                        this.metrics.incrementCounter('lsm_write_stall_count');
                         break;
                     }
                 }
@@ -624,6 +673,7 @@ export class LSMTree {
                     this.writeController._now() - start,
                     true
                 );
+                this.metrics.incrementCounter('lsm_write_stall_count');
                 continue;
             }
 
@@ -636,6 +686,7 @@ export class LSMTree {
                     this.writeController._now() - start,
                     false
                 );
+                this.metrics.incrementCounter('lsm_write_stall_count');
             }
             break;
         }
@@ -667,6 +718,20 @@ export class LSMTree {
      */
     applyExternalBatchSync(entries) {
         this.activeMemtable.applyBatch(entries);
+        if (entries && entries.length > 0) {
+            this.metrics.incrementCounter('lsm_batch_total');
+            let puts = 0;
+            let dels = 0;
+            for (const entry of entries) {
+                if (entry.type === 'del') {
+                    dels += 1;
+                } else {
+                    puts += 1;
+                }
+            }
+            if (puts > 0) this.metrics.incrementCounter('lsm_put_total', puts);
+            if (dels > 0) this.metrics.incrementCounter('lsm_delete_total', dels);
+        }
     }
 
     _estimateEntriesBytes(entries) {
@@ -688,22 +753,28 @@ export class LSMTree {
      * @param {any} value
      */
     async put(key, value) {
-        const estimatedBytes = this.rateLimiter
-            ? Buffer.byteLength(key) + (value !== undefined ? binaryEncode(value).length : 0)
-            : 0;
-        await this.waitForWriteCapacity(estimatedBytes);
-        this._inFlightWrites += 1;
+        const start = performance.now();
         try {
-            // Log to standalone WAL before mutating activeMemtable so a concurrent freeze
-            // cannot invalidate the target memtable while awaiting disk sync.
-            if (!this.useExternalWal && this._standaloneWal) {
-                await this._standaloneWal.append({ type: 'put', key, value });
+            const estimatedBytes = this.rateLimiter
+                ? Buffer.byteLength(key) + (value !== undefined ? binaryEncode(value).length : 0)
+                : 0;
+            await this.waitForWriteCapacity(estimatedBytes);
+            this._inFlightWrites += 1;
+            try {
+                // Log to standalone WAL before mutating activeMemtable so a concurrent freeze
+                // cannot invalidate the target memtable while awaiting disk sync.
+                if (!this.useExternalWal && this._standaloneWal) {
+                    await this._standaloneWal.append({ type: 'put', key, value });
+                }
+                this.activeMemtable.applyPut(key, value);
+            } finally {
+                this._inFlightWrites -= 1;
             }
-            this.activeMemtable.applyPut(key, value);
+            await this.checkFlush();
         } finally {
-            this._inFlightWrites -= 1;
+            this.metrics.incrementCounter('lsm_put_total');
+            this.metrics.recordLatency('lsm_put_latency_ms', performance.now() - start);
         }
-        await this.checkFlush();
     }
 
     /**
@@ -711,18 +782,22 @@ export class LSMTree {
      * @param {string} key
      */
     async delete(key) {
-        const estimatedBytes = this.rateLimiter ? (Buffer.byteLength(key) + 8) : 0;
-        await this.waitForWriteCapacity(estimatedBytes);
-        this._inFlightWrites += 1;
         try {
-            if (!this.useExternalWal && this._standaloneWal) {
-                await this._standaloneWal.append({ type: 'del', key, value: null });
+            const estimatedBytes = this.rateLimiter ? (Buffer.byteLength(key) + 8) : 0;
+            await this.waitForWriteCapacity(estimatedBytes);
+            this._inFlightWrites += 1;
+            try {
+                if (!this.useExternalWal && this._standaloneWal) {
+                    await this._standaloneWal.append({ type: 'del', key, value: null });
+                }
+                this.activeMemtable.applyDelete(key);
+            } finally {
+                this._inFlightWrites -= 1;
             }
-            this.activeMemtable.applyDelete(key);
+            await this.checkFlush();
         } finally {
-            this._inFlightWrites -= 1;
+            this.metrics.incrementCounter('lsm_delete_total');
         }
-        await this.checkFlush();
     }
 
     /**
@@ -731,18 +806,35 @@ export class LSMTree {
      */
     async batch(entries) {
         if (!entries || entries.length === 0) return;
-        const estimatedBytes = this.rateLimiter ? this._estimateEntriesBytes(entries) : 0;
-        await this.waitForWriteCapacity(estimatedBytes);
-        this._inFlightWrites += 1;
+        const start = performance.now();
         try {
-            if (!this.useExternalWal && this._standaloneWal) {
-                await this._standaloneWal.appendBatch(entries);
+            const estimatedBytes = this.rateLimiter ? this._estimateEntriesBytes(entries) : 0;
+            await this.waitForWriteCapacity(estimatedBytes);
+            this._inFlightWrites += 1;
+            try {
+                if (!this.useExternalWal && this._standaloneWal) {
+                    await this._standaloneWal.appendBatch(entries);
+                }
+                this.activeMemtable.applyBatch(entries);
+            } finally {
+                this._inFlightWrites -= 1;
             }
-            this.activeMemtable.applyBatch(entries);
+            await this.checkFlush();
         } finally {
-            this._inFlightWrites -= 1;
+            this.metrics.incrementCounter('lsm_batch_total');
+            let puts = 0;
+            let dels = 0;
+            for (const entry of entries) {
+                if (entry.type === 'del') {
+                    dels += 1;
+                } else {
+                    puts += 1;
+                }
+            }
+            if (puts > 0) this.metrics.incrementCounter('lsm_put_total', puts);
+            if (dels > 0) this.metrics.incrementCounter('lsm_delete_total', dels);
+            this.metrics.recordLatency('lsm_put_latency_ms', performance.now() - start);
         }
-        await this.checkFlush();
     }
 
     /**
@@ -752,59 +844,65 @@ export class LSMTree {
      * @returns {Promise<any>} The stored value, or null if absent or deleted
      */
     async get(key) {
-        const activeVal = this.activeMemtable.get(key);
-        if (activeVal !== undefined) {
-            if (activeVal && activeVal._type === 'DEL') return null;
-            return activeVal;
-        }
-
-        for (let i = this.immutableMemtables.length - 1; i >= 0; i--) {
-            const immVal = this.immutableMemtables[i].get(key);
-            if (immVal !== undefined) {
-                if (immVal && immVal._type === 'DEL') return null;
-                return immVal;
-            }
-        }
-
-        // Snapshot candidate SSTables using key ranges: all overlapping L0 files plus
-        // at most one binary-searched SSTable per non-overlapping L1+ level.
-        const candidates = [];
-        for (const sst of this.levels[0]) {
-            if (
-                sst.minKey === null ||
-                sst.maxKey === null ||
-                (key >= sst.minKey && key <= sst.maxKey)
-            ) {
-                candidates.push(sst);
-            }
-        }
-        for (let lvl = 1; lvl < this.levels.length; lvl++) {
-            const match = findFileForKey(this.levels[lvl], key);
-            if (match) {
-                candidates.push(match);
-            }
-        }
-
-        const blobSnapshot = this.blobStore.acquireAll();
-        for (const sst of candidates) {
-            sst.acquire();
-        }
-
+        const start = performance.now();
         try {
-            for (const sst of candidates) {
-                // eslint-disable-next-line no-await-in-loop
-                const val = await sst.get(key, { resolveBlobs: true, blobSnapshot });
-                if (val !== undefined) {
-                    if (val && val._type === 'DEL') return null;
-                    return val;
+            const activeVal = this.activeMemtable.get(key);
+            if (activeVal !== undefined) {
+                if (activeVal && activeVal._type === 'DEL') return null;
+                return activeVal;
+            }
+
+            for (let i = this.immutableMemtables.length - 1; i >= 0; i--) {
+                const immVal = this.immutableMemtables[i].get(key);
+                if (immVal !== undefined) {
+                    if (immVal && immVal._type === 'DEL') return null;
+                    return immVal;
                 }
             }
-            return null;
-        } finally {
-            for (const sst of candidates) {
-                sst.release();
+
+            // Snapshot candidate SSTables using key ranges: all overlapping L0 files plus
+            // at most one binary-searched SSTable per non-overlapping L1+ level.
+            const candidates = [];
+            for (const sst of this.levels[0]) {
+                if (
+                    sst.minKey === null ||
+                    sst.maxKey === null ||
+                    (key >= sst.minKey && key <= sst.maxKey)
+                ) {
+                    candidates.push(sst);
+                }
             }
-            this.blobStore.releaseAll(blobSnapshot);
+            for (let lvl = 1; lvl < this.levels.length; lvl++) {
+                const match = findFileForKey(this.levels[lvl], key);
+                if (match) {
+                    candidates.push(match);
+                }
+            }
+
+            const blobSnapshot = this.blobStore.acquireAll();
+            for (const sst of candidates) {
+                sst.acquire();
+            }
+
+            try {
+                for (const sst of candidates) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const val = await sst.get(key, { resolveBlobs: true, blobSnapshot });
+                    if (val !== undefined) {
+                        if (val && val._type === 'DEL') return null;
+                        return val;
+                    }
+                }
+                return null;
+            } finally {
+                for (const sst of candidates) {
+                    sst.release();
+                }
+                this.blobStore.releaseAll(blobSnapshot);
+            }
+        } finally {
+            this.metrics.incrementCounter('lsm_get_total');
+            this.metrics.recordLatency('lsm_get_latency_ms', performance.now() - start);
         }
     }
 
@@ -855,6 +953,7 @@ export class LSMTree {
     }
 
     async _flushSingleImmutable(frozenMemtable) {
+        const flushStart = performance.now();
         const id = this.versionSet.allocateId();
         const filename = formatSstFilename(id);
         const sstPath = path.join(this.directory, filename);
@@ -893,7 +992,7 @@ export class LSMTree {
                 minKey: buildResult.minKey ?? null,
                 maxKey: buildResult.maxKey ?? null
             };
-            sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta);
+            sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics);
             await sst.open();
             sstMeta.fileSize = sst.fileSize;
             sstMeta.minKey = sst.minKey;
@@ -933,6 +1032,13 @@ export class LSMTree {
             this.immutableMemtables.splice(idx, 1);
         }
         this._notifyWriteCapacityWaiters();
+
+        this.metrics.incrementCounter('lsm_flush_count');
+        const flushedBytes = sst.fileSize + (newBlob ? newBlob.fileSize : 0);
+        if (flushedBytes > 0) {
+            this.metrics.incrementCounter('lsm_flush_bytes_written', flushedBytes);
+        }
+        this.metrics.recordLatency('lsm_flush_duration_ms', performance.now() - flushStart);
 
         if (this.rateLimiter && (buildResult.fileSize ?? 0) > 0) {
             await this.rateLimiter.request(buildResult.fileSize);
@@ -1088,6 +1194,7 @@ export class LSMTree {
         this.compacting = true;
 
         this._compactionPromise = (async () => {
+            const compactionStart = performance.now();
             let shouldRetrigger = false;
 
             try {
@@ -1129,6 +1236,8 @@ export class LSMTree {
                         this.lastCompactionTombstonesDropped = 0;
                         this.lastCompactionTombstonesPreserved = 0;
                         this.compactionsWithTombstoneGc += 1;
+                        this.metrics.incrementCounter('lsm_compaction_count');
+                        this.metrics.recordLatency('lsm_compaction_duration_ms', performance.now() - compactionStart);
 
                         shouldRetrigger = allowRetrigger && !this.closed && (
                             this.compactionPolicy.pickCompaction(this.levels) !== null ||
@@ -1280,7 +1389,14 @@ export class LSMTree {
                         await newBlob.open();
                     }
                     for (const out of finalizedOutputs) {
-                        const sst = new SSTable(out.filePath, out.id, this.blobStore, this.blockCache, out.meta);
+                        const sst = new SSTable(
+                            out.filePath,
+                            out.id,
+                            this.blobStore,
+                            this.blockCache,
+                            out.meta,
+                            this.metrics
+                        );
                         // eslint-disable-next-line no-await-in-loop
                         await sst.open();
                         out.meta.fileSize = sst.fileSize;
@@ -1363,14 +1479,21 @@ export class LSMTree {
                 this.lastCompactionTombstonesPreserved = tombstonesPreserved;
                 this.compactionsWithTombstoneGc += 1;
 
-                if (this.rateLimiter && !this.closed) {
-                    let compactionBytes = workerResult?.blobSize ?? 0;
-                    for (const out of finalizedOutputs) {
-                        compactionBytes += out.meta?.fileSize ?? 0;
-                    }
-                    if (compactionBytes > 0) {
-                        await this.rateLimiter.request(compactionBytes);
-                    }
+                let compactionBytes = workerResult?.blobSize ?? 0;
+                for (const out of finalizedOutputs) {
+                    compactionBytes += out.meta?.fileSize ?? 0;
+                }
+                this.metrics.incrementCounter('lsm_compaction_count');
+                if (compactionBytes > 0) {
+                    this.metrics.incrementCounter('lsm_compaction_bytes_written', compactionBytes);
+                }
+                if (tombstonesDropped > 0) {
+                    this.metrics.incrementCounter('lsm_tombstones_dropped_total', tombstonesDropped);
+                }
+                this.metrics.recordLatency('lsm_compaction_duration_ms', performance.now() - compactionStart);
+
+                if (this.rateLimiter && !this.closed && compactionBytes > 0) {
+                    await this.rateLimiter.request(compactionBytes);
                 }
 
                 // Retire old SSTables and unreferenced BlobFiles via ref-counting so active readers never hit EBADF
@@ -1598,6 +1721,7 @@ export class LSMTree {
      * @returns {Promise<{ value: any, txId: number }|null>}
      */
     async getVersionedWithMeta(logicalKey, readTs = Infinity) {
+        const start = performance.now();
         const { startKey, endKey } = buildVersionScanRange(logicalKey);
         const blobSnapshot = this.blobStore.acquireAll();
         let legacyEntry = null;
@@ -1632,6 +1756,8 @@ export class LSMTree {
             return null;
         } finally {
             this.blobStore.releaseAll(blobSnapshot);
+            this.metrics.incrementCounter('lsm_get_total');
+            this.metrics.recordLatency('lsm_get_latency_ms', performance.now() - start);
         }
     }
 
