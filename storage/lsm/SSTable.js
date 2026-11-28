@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'path';
-import { BloomFilter } from './BloomFilter.js';
+import { BloomFilter, BLOOM_VERSION_V1, BLOOM_VERSION_V2 } from './BloomFilter.js';
 import { decode as binaryDecode, isBlobRef } from './BinaryCodec.js';
 import { parseSstId } from './VersionSet.js';
 import { BlockCache } from './BlockCache.js';
@@ -14,6 +14,7 @@ import {
     SSTABLE_FORMAT_V3,
     SSTABLE_MIN_SUPPORTED_VERSION,
     SSTABLE_MAX_SUPPORTED_VERSION,
+    SSTABLE_FLAG_BLOOM_V2,
     SSTABLE_DATA_BLOCK_TRAILER_SIZE,
     decodeSstableFooter,
     verifySectionChecksum,
@@ -105,7 +106,8 @@ export class SSTable {
             const bloomBuf = version >= SSTABLE_FORMAT_V3
                 ? verifySectionChecksum(rawBloomBuf, this.filePath, bloomOffset, 'bloom filter')
                 : rawBloomBuf;
-            this.bloom = BloomFilter.deserialize(bloomBuf);
+            const bloomVersion = (flags & SSTABLE_FLAG_BLOOM_V2) ? BLOOM_VERSION_V2 : BLOOM_VERSION_V1;
+            this.bloom = BloomFilter.deserialize(bloomBuf, { version: bloomVersion });
         } catch (err) {
             if (this.fd) {
                 await this.fd.close().catch(() => {});

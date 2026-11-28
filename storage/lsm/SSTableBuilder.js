@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'path';
-import { BloomFilter } from './BloomFilter.js';
+import { BloomFilter, BLOOM_VERSION_V1, DEFAULT_BLOOM_BITS_PER_KEY } from './BloomFilter.js';
 import { encode as binaryEncode, isBlobRef } from './BinaryCodec.js';
 import { BlobFileBuilder } from './BlobFile.js';
 import { fsyncDirectory } from './VersionSet.js';
@@ -10,6 +10,7 @@ import {
     SSTABLE_CURRENT_FORMAT_VERSION,
     SSTABLE_MIN_SUPPORTED_VERSION,
     SSTABLE_MAX_SUPPORTED_VERSION,
+    SSTABLE_FLAG_BLOOM_V2,
     encodeSstableFooter,
     frameSstableDataBlock,
     appendSectionChecksum,
@@ -63,6 +64,7 @@ export class SSTableBuilder {
      * @param {(() => { id: number, filePath: string })|null} [options.allocateBlobFile=null] - Lazy allocator invoked only when a value is externalized
      * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.gcBlobFiles=null] - Fragmented blob files being rewritten during GC
      * @param {number} [options.formatVersion] - SSTable on-disk format version (defaults to current version)
+     * @param {number} [options.bloomBitsPerKey] - Target Bloom filter bit budget per key (defaults to 10)
      * @param {string} [options.compression] - Block compression algorithm (`'none' | 'deflate' | 'zstd'`)
      * @param {number} [options.compressionLevel] - Algorithm-specific compression level
      * @param {number} [options.minCompressionRatio] - Adaptive compression skip threshold
@@ -75,7 +77,8 @@ export class SSTableBuilder {
             enableBlobCompression = true,
             allocateBlobFile = null,
             gcBlobFiles = null,
-            formatVersion = SSTABLE_CURRENT_FORMAT_VERSION
+            formatVersion = SSTABLE_CURRENT_FORMAT_VERSION,
+            bloomBitsPerKey = DEFAULT_BLOOM_BITS_PER_KEY
         } = options;
 
         const compressionConfig = normalizeCompressionConfig({
@@ -121,7 +124,14 @@ export class SSTableBuilder {
 
         try {
             fd = await fs.open(tmpPath, 'w');
-            const bloom = new BloomFilter(4096 * 8);
+            const HASH_CHUNK_KEYS = 4096;
+            const useBloomV2 = formatVersion >= SSTABLE_FORMAT_V3;
+            // Buffer Murmur3 (h1, h2) pairs in compact chunks so we know exact keyCount before sizing the v2 Bloom filter.
+            const hashChunks = useBloomV2 ? [] : null;
+            let currentChunk = useBloomV2 ? new Uint32Array(HASH_CHUNK_KEYS * 2) : null;
+            let currentChunkPairs = 0;
+            let totalKeys = 0;
+            const legacyBloom = useBloomV2 ? null : new BloomFilter(4096 * 8, 3, { version: BLOOM_VERSION_V1 });
             const index = [];
             let currentBlock = [];
             let currentBlockSize = 0;
@@ -166,7 +176,21 @@ export class SSTableBuilder {
             };
 
             for await (const entry of iterator) {
-                bloom.add(entry.key);
+                if (useBloomV2) {
+                    const [h1, h2] = BloomFilter.hashKey(entry.key);
+                    if (currentChunkPairs >= HASH_CHUNK_KEYS) {
+                        hashChunks.push(currentChunk);
+                        currentChunk = new Uint32Array(HASH_CHUNK_KEYS * 2);
+                        currentChunkPairs = 0;
+                    }
+                    const base = currentChunkPairs << 1;
+                    currentChunk[base] = h1;
+                    currentChunk[base + 1] = h2;
+                    currentChunkPairs += 1;
+                    totalKeys += 1;
+                } else {
+                    legacyBloom.add(entry.key);
+                }
 
                 let valBuf;
                 if (entry.value === undefined) {
@@ -220,6 +244,21 @@ export class SSTableBuilder {
             await writeAll(fd, indexBuf);
             fileOffset += indexBuf.length;
 
+            let bloom;
+            if (useBloomV2) {
+                bloom = BloomFilter.forExpectedItems(totalKeys, bloomBitsPerKey);
+                for (const chunk of hashChunks) {
+                    for (let i = 0; i < chunk.length; i += 2) {
+                        bloom.addPrehashed(chunk[i], chunk[i + 1]);
+                    }
+                }
+                for (let i = 0; i < (currentChunkPairs << 1); i += 2) {
+                    bloom.addPrehashed(currentChunk[i], currentChunk[i + 1]);
+                }
+            } else {
+                bloom = legacyBloom;
+            }
+
             const bloomOffset = fileOffset;
             const rawBloomBuf = bloom.serialize();
             const bloomBuf = formatVersion >= SSTABLE_FORMAT_V3
@@ -231,7 +270,8 @@ export class SSTableBuilder {
             const footer = encodeSstableFooter({
                 indexOffset,
                 bloomOffset,
-                version: formatVersion
+                version: formatVersion,
+                flags: useBloomV2 ? SSTABLE_FLAG_BLOOM_V2 : 0
             });
 
             await writeAll(fd, footer);
