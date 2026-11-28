@@ -9,6 +9,7 @@ import {
     SSTABLE_FORMAT_V1,
     SSTABLE_FORMAT_V2,
     SSTABLE_CURRENT_FORMAT_VERSION,
+    SSTABLE_FLAG_BLOOM_V2,
     WAL_HEADER_MAGIC,
     WAL_HEADER_SIZE,
     WAL_FORMAT_V1,
@@ -58,7 +59,7 @@ describe('File-Level Format Versioning for SSTable and WAL (#37)', () => {
 
             expect(footer.readBigUInt64BE(24)).toBe(SSTABLE_VERSIONED_MAGIC);
             expect(footer.readUInt8(16)).toBe(SSTABLE_CURRENT_FORMAT_VERSION);
-            expect(footer.readUInt8(17)).toBe(0);
+            expect(footer.readUInt8(17)).toBe(SSTABLE_FLAG_BLOOM_V2);
 
             const decoded = decodeSstableFooter(footer, raw.length, sstPath);
             expect(decoded.version).toBe(SSTABLE_CURRENT_FORMAT_VERSION);

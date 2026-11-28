@@ -91,6 +91,7 @@ export const SSTABLE_BLOCK_TYPE_DEFLATE = 0x01;
 export const SSTABLE_BLOCK_TYPE_ZSTD = 0x03;
 export const SSTABLE_DATA_BLOCK_TRAILER_SIZE = 5; // [BlockType: 1][CRC32: 4 BE]
 export const SSTABLE_SECTION_CRC_SIZE = 4; // [CRC32: 4 BE]
+export const SSTABLE_FLAG_BLOOM_V2 = 0x01;
 
 /**
  * Serialize an SSTable footer for the requested format version.
