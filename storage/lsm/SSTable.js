@@ -47,6 +47,7 @@ export class SSTable {
         this.minKey = typeof meta?.minKey === 'string' ? meta.minKey : null;
         this.maxKey = typeof meta?.maxKey === 'string' ? meta.maxKey : null;
         this.fileSize = Number.isFinite(meta?.fileSize) && meta.fileSize >= 0 ? meta.fileSize : 0;
+        this.mtimeMs = null;
         /** @type {fs.FileHandle|null} */
         this.fd = null;
         this.index = [];
@@ -73,6 +74,7 @@ export class SSTable {
         try {
             const stats = await this.fd.stat();
             const fileSize = stats.size;
+            this.mtimeMs = stats.mtimeMs;
             if (fileSize < SSTABLE_LEGACY_FOOTER_SIZE) {
                 throw new Error(`SSTable too small/corrupt: ${this.filePath}`);
             }

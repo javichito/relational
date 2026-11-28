@@ -16,6 +16,7 @@ export const DEFAULT_AUTH_WINDOW_MS = 60_000;
 export const DEFAULT_WAL_GROUP_COMMIT_DELAY_MS = 0;
 export const DEFAULT_WAL_GROUP_COMMIT_MAX_BATCH = 64;
 export const DEFAULT_BLOCK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB
+export const DEFAULT_TOMBSTONE_RETENTION_MS = 0;
 
 /**
  * Parses and validates a non-negative integer configuration setting up to an optional ceiling.
@@ -107,6 +108,17 @@ export function parseWalCheckpointIntervalMs(rawValue, defaultMs = DEFAULT_WAL_C
  */
 export function parseBlockCacheSize(rawValue, defaultBytes = DEFAULT_BLOCK_CACHE_BYTES) {
     return parseNonNegativeIntSetting(rawValue, defaultBytes, 'BLOCK_CACHE_BYTES');
+}
+
+/**
+ * Parses and validates the compaction tombstone retention window (`TOMBSTONE_RETENTION_MS`)
+ * in milliseconds. A value of `0` drops eligible bottommost tombstones immediately.
+ * @param {string|number|undefined|null} rawValue - Raw retention period in milliseconds
+ * @param {number} [defaultMs=DEFAULT_TOMBSTONE_RETENTION_MS] - Fallback retention window when unset
+ * @returns {number} Non-negative safe integer retention period in milliseconds
+ */
+export function parseTombstoneRetentionMs(rawValue, defaultMs = DEFAULT_TOMBSTONE_RETENTION_MS) {
+    return parseNonNegativeIntSetting(rawValue, defaultMs, 'TOMBSTONE_RETENTION_MS');
 }
 
 /**

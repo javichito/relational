@@ -53,6 +53,8 @@ export class LSMTree {
      * @param {number} [options.level1MaxBytes] - Target byte limit for L1
      * @param {number} [options.levelSizeMultiplier] - Target size multiplier across adjacent levels
      * @param {number} [options.targetFileSizeBytes] - Target output SSTable file size for L1+
+     * @param {number} [options.tombstoneRetentionMs=0] - Minimum tombstone age in ms before bottommost GC drop
+     * @param {(() => number)|null} [options.nowFn=null] - Optional clock function (`() => ms`) for retention checks
      */
     constructor(directory, options = {}) {
         this.directory = directory;
@@ -61,6 +63,19 @@ export class LSMTree {
         this.externalWal = null;
         /** @type {(() => number|null)|null} */
         this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
+        const tombstoneRetentionMs = options.tombstoneRetentionMs ?? 0;
+        if (typeof tombstoneRetentionMs !== 'number' || !Number.isFinite(tombstoneRetentionMs) || tombstoneRetentionMs < 0) {
+            throw new RangeError(
+                `Invalid tombstoneRetentionMs value "${tombstoneRetentionMs}": expected a finite number >= 0`
+            );
+        }
+        this.tombstoneRetentionMs = tombstoneRetentionMs;
+        this._now = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+        this.tombstonesDroppedTotal = 0;
+        this.tombstonesPreservedTotal = 0;
+        this.lastCompactionTombstonesDropped = 0;
+        this.lastCompactionTombstonesPreserved = 0;
+        this.compactionsWithTombstoneGc = 0;
         this.enableValueSeparation = options.enableValueSeparation !== false;
         this.minBlobSize = options.minBlobSize ?? DEFAULT_MIN_BLOB_SIZE;
         this.enableBlobCompression = options.enableBlobCompression !== false;
@@ -140,10 +155,14 @@ export class LSMTree {
     }
 
     _createActiveMemtable() {
+        const opts = {
+            stampTombstoneTimestamp: this.tombstoneRetentionMs > 0,
+            nowFn: this._now
+        };
         if (this.useExternalWal || !this._standaloneWal) {
-            return new MemTable(this.directory, { disableWal: true });
+            return new MemTable(this.directory, { ...opts, disableWal: true });
         }
-        return new MemTable(this.directory, { wal: this._standaloneWal });
+        return new MemTable(this.directory, { ...opts, wal: this._standaloneWal });
     }
 
     /**
@@ -230,6 +249,21 @@ export class LSMTree {
             bytes: this.compactionPolicy.getLevelBytes(files),
             maxBytes: this.compactionPolicy.maxBytesForLevel(level)
         }));
+    }
+
+    /**
+     * Return cumulative and most-recent compaction tombstone garbage-collection statistics.
+     * @returns {{ tombstonesDroppedTotal: number, tombstonesPreservedTotal: number, lastCompactionTombstonesDropped: number, lastCompactionTombstonesPreserved: number, compactionsCompleted: number, tombstoneRetentionMs: number }}
+     */
+    getTombstoneGcStats() {
+        return {
+            tombstonesDroppedTotal: this.tombstonesDroppedTotal,
+            tombstonesPreservedTotal: this.tombstonesPreservedTotal,
+            lastCompactionTombstonesDropped: this.lastCompactionTombstonesDropped,
+            lastCompactionTombstonesPreserved: this.lastCompactionTombstonesPreserved,
+            compactionsCompleted: this.compactionsWithTombstoneGc,
+            tombstoneRetentionMs: this.tombstoneRetentionMs
+        };
     }
 
     _sortLevels() {
@@ -839,9 +873,10 @@ export class LSMTree {
      * @param {Object} [options]
      * @param {boolean} [options.forceBlobGc=false] - Force rewriting all live `.blob` files even below fragmentation thresholds
      * @param {boolean} [options.leveled=false] - Run pending leveled compaction steps instead of single-file major compaction
+     * @param {boolean} [options.forceTombstoneGc=false] - Force single-SSTable major compaction to reclaim expired tombstones
      */
     async compact(options = {}) {
-        const { forceBlobGc = false, leveled = false } = options;
+        const { forceBlobGc = false, leveled = false, forceTombstoneGc = false } = options;
         if (this.closed) {
             throw new Error('Cannot compact a closed LSMTree');
         }
@@ -862,7 +897,13 @@ export class LSMTree {
                 (t.formatVersion ?? 1) < SSTABLE_CURRENT_FORMAT_VERSION ||
                 (t.formatFlags & SSTABLE_FLAG_BLOOM_V2) === 0
         );
-        const minTables = (this.getSafeGcTs || hasFragmentedBlobs || hasLegacySstables) ? 1 : 2;
+        const minTables = (
+            this.getSafeGcTs ||
+            hasFragmentedBlobs ||
+            hasLegacySstables ||
+            this.tombstoneRetentionMs > 0 ||
+            forceTombstoneGc
+        ) ? 1 : 2;
         if (this.sstables.length < minTables) {
             return;
         }
@@ -911,6 +952,9 @@ export class LSMTree {
                         this.levels[activeJob.dstLevel].push(moved);
                         this._sortLevels();
                         this._rebuildSstablesView();
+                        this.lastCompactionTombstonesDropped = 0;
+                        this.lastCompactionTombstonesPreserved = 0;
+                        this.compactionsWithTombstoneGc += 1;
 
                         shouldRetrigger = allowRetrigger && !this.closed && (
                             this.compactionPolicy.pickCompaction(this.levels) !== null ||
@@ -968,6 +1012,8 @@ export class LSMTree {
                     targetFileSizeBytes: isLeveled ? this.compactionPolicy.targetFileSizeBytes : 0,
                     isBottomMostLevel,
                     safeGcTs,
+                    tombstoneRetentionMs: this.tombstoneRetentionMs,
+                    nowMs: this._now(),
                     enableValueSeparation: this.enableValueSeparation,
                     minBlobSize: this.minBlobSize,
                     enableBlobCompression: this.enableBlobCompression,
@@ -1030,6 +1076,11 @@ export class LSMTree {
                     }
                     if (finalizedOutputs.length > 0) {
                         await fsyncDirectory(this.directory);
+                    }
+                } else if (workerResult?.entryCount === 0) {
+                    // Drop empty SSTable produced when bottommost GC reclaims every remaining tombstone
+                    if (singleOutput) {
+                        await fs.unlink(singleOutput).catch(() => {});
                     }
                 } else {
                     finalizedOutputs.push({
@@ -1129,6 +1180,14 @@ export class LSMTree {
                 }
                 this._sortLevels();
                 this._rebuildSstablesView();
+
+                const tombstonesDropped = workerResult?.tombstonesDropped ?? 0;
+                const tombstonesPreserved = workerResult?.tombstonesPreserved ?? 0;
+                this.tombstonesDroppedTotal += tombstonesDropped;
+                this.tombstonesPreservedTotal += tombstonesPreserved;
+                this.lastCompactionTombstonesDropped = tombstonesDropped;
+                this.lastCompactionTombstonesPreserved = tombstonesPreserved;
+                this.compactionsWithTombstoneGc += 1;
 
                 // Retire old SSTables and unreferenced BlobFiles via ref-counting so active readers never hit EBADF
                 const immediateCleanups = [];

@@ -120,6 +120,8 @@ parentPort.on('message', async (task) => {
             targetFileSizeBytes = 0,
             isBottomMostLevel = true,
             safeGcTs = null,
+            tombstoneRetentionMs = 0,
+            nowMs = Date.now(),
             enableValueSeparation = true,
             minBlobSize = DEFAULT_MIN_BLOB_SIZE,
             enableBlobCompression = true,
@@ -151,7 +153,8 @@ parentPort.on('message', async (task) => {
             iterators.push({
                 id: i,
                 iter: sstables[i].iterator(null, null, { resolveBlobs: false }),
-                next: null
+                next: null,
+                mtimeMs: sstables[i].mtimeMs
             });
         }
 
@@ -161,9 +164,20 @@ parentPort.on('message', async (task) => {
             if (!res.done) it.next = res.value;
         }
 
+        const tombstoneStats = { tombstonesDropped: 0, tombstonesPreserved: 0 };
         const mergeIter = (safeGcTs !== null && safeGcTs !== undefined)
-            ? Merger.mergeWithGc(iterators, safeGcTs, { isBottomMostLevel })
-            : Merger.merge(iterators, { dropTombstones: isBottomMostLevel });
+            ? Merger.mergeWithGc(iterators, safeGcTs, {
+                isBottomMostLevel,
+                tombstoneRetentionMs,
+                nowMs,
+                stats: tombstoneStats
+            })
+            : Merger.merge(iterators, {
+                dropTombstones: isBottomMostLevel,
+                tombstoneRetentionMs,
+                nowMs,
+                stats: tombstoneStats
+            });
 
         const baseBuildOpts = {
             enableValueSeparation,
@@ -246,7 +260,9 @@ parentPort.on('message', async (task) => {
                 blobId: finishedBlobMeta ? finishedBlobMeta.id : null,
                 blobPath: finishedBlobMeta ? finishedBlobMeta.filePath : null,
                 blobSize: finishedBlobMeta ? finishedBlobMeta.fileSize : 0,
-                referencedBlobBytes: aggregatedBlobBytes
+                referencedBlobBytes: aggregatedBlobBytes,
+                tombstonesDropped: tombstoneStats.tombstonesDropped,
+                tombstonesPreserved: tombstoneStats.tombstonesPreserved
             });
             return;
         }
@@ -270,7 +286,9 @@ parentPort.on('message', async (task) => {
             blobId: buildResult.blobId,
             blobPath: buildResult.blobPath,
             blobSize: buildResult.blobSize,
-            referencedBlobBytes: buildResult.referencedBlobBytes
+            referencedBlobBytes: buildResult.referencedBlobBytes,
+            tombstonesDropped: tombstoneStats.tombstonesDropped,
+            tombstonesPreserved: tombstoneStats.tombstonesPreserved
         });
     } catch (err) {
         for (const staged of stagedFiles) {

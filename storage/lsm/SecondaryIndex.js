@@ -61,6 +61,7 @@ export class SecondaryIndex {
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC GC watermark provider
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
+     * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
      */
     constructor(baseDir, indexDef, options = {}) {
         this.indexDef = indexDef;
@@ -69,6 +70,7 @@ export class SecondaryIndex {
         this.lsm = new LSMTree(this.directory, {
             getSafeGcTs: options.getSafeGcTs ?? null,
             blockCache: options.blockCache,
+            tombstoneRetentionMs: options.tombstoneRetentionMs ?? 0,
             ...(options.sstableCompression || {})
         });
     }

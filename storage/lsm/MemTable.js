@@ -1,6 +1,7 @@
 import { SkipList } from './SkipList.js';
 import { Wal } from './Wal.js';
 import { encode as binaryEncode } from './BinaryCodec.js';
+import { isMvccTombstone } from './mvccUtils.js';
 
 /**
  * In-memory sorted write buffer backed by a SkipList and optional local WAL.
@@ -13,14 +14,24 @@ export class MemTable {
      * @param {boolean} [options.disableWal=false] - Disable standalone WAL when managed by UnifiedWal
      * @param {Wal|null} [options.wal=null] - Shared standalone WAL instance owned by LSMTree
      * @param {string} [options.walFilename='memtable.log'] - Standalone WAL filename
+     * @param {boolean} [options.stampTombstoneTimestamp=false] - Attach `deletedAt` timestamps to new tombstones
+     * @param {(() => number)|null} [options.nowFn=null] - Optional clock function for tombstone timestamps
      */
     constructor(directory, options = {}) {
-        const { disableWal = false, wal = null, walFilename = 'memtable.log' } = options;
+        const {
+            disableWal = false,
+            wal = null,
+            walFilename = 'memtable.log',
+            stampTombstoneTimestamp = false,
+            nowFn = null
+        } = options;
         this.directory = directory;
         this.skiplist = new SkipList();
         this.walDisabled = Boolean(disableWal);
         this.wal = this.walDisabled ? null : (wal || new Wal(directory, walFilename));
         this._ownsWal = !this.walDisabled && !wal;
+        this.stampTombstoneTimestamp = Boolean(stampTombstoneTimestamp);
+        this._now = typeof nowFn === 'function' ? nowFn : () => Date.now();
         // Holds a pre-existing local WAL detached when transitioning an open LSM onto UnifiedWal
         // so its entries remain durable until this MemTable is flushed to an SSTable.
         /** @type {Wal|null} */
@@ -99,16 +110,31 @@ export class MemTable {
      */
     applyPut(key, value) {
         this._assertMutable();
-        this.skiplist.put(key, value);
-        this.size += (Buffer.byteLength(key) + (value !== undefined ? binaryEncode(value).length : 0));
+        let stored = value;
+        if (
+            this.stampTombstoneTimestamp &&
+            isMvccTombstone(value) &&
+            typeof value.deletedAt !== 'number'
+        ) {
+            stored = { ...value, deletedAt: this._now() };
+        }
+        this.skiplist.put(key, stored);
+        this.size += (Buffer.byteLength(key) + (stored !== undefined ? binaryEncode(stored).length : 0));
     }
 
     /**
      * Synchronously apply a delete tombstone directly into memory without touching any WAL.
      * @param {string} key
+     * @param {number|null} [deletedAt=null] - Optional deletion timestamp in ms when retention tracking is active
      */
-    applyDelete(key) {
+    applyDelete(key, deletedAt = null) {
         this._assertMutable();
+        if (deletedAt !== null || this.stampTombstoneTimestamp) {
+            const ts = deletedAt !== null ? deletedAt : this._now();
+            this.skiplist.put(key, { _type: 'DEL', deletedAt: ts });
+            this.size += Buffer.byteLength(key) + 16;
+            return;
+        }
         this.skiplist.put(key, { _type: 'DEL' });
         this.size += Buffer.byteLength(key);
     }
