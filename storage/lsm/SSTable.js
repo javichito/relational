@@ -37,12 +37,14 @@ export class SSTable {
      * @param {import('./BlobFile.js').BlobStore|null} [blobStore=null] - Optional blob store for dereferencing out-of-line values
      * @param {BlockCache|null} [blockCache=null] - Optional shared LRU block cache
      * @param {Object|null} [meta=null] - Optional persisted level/key-range metadata from VersionSet
+     * @param {import('./Metrics.js').LSMMetrics|null} [metrics=null] - Optional metrics collector
      */
-    constructor(filePath, id = null, blobStore = null, blockCache = null, meta = null) {
+    constructor(filePath, id = null, blobStore = null, blockCache = null, meta = null, metrics = null) {
         this.filePath = filePath;
         this.id = id ?? parseSstId(path.basename(filePath));
         this.blobStore = blobStore;
         this.blockCache = blockCache;
+        this.metrics = metrics;
         this.level = Number.isInteger(meta?.level) && meta.level >= 0 ? meta.level : 0;
         this.minKey = typeof meta?.minKey === 'string' ? meta.minKey : null;
         this.maxKey = typeof meta?.maxKey === 'string' ? meta.maxKey : null;
@@ -288,9 +290,14 @@ export class SSTable {
      */
     async get(key, options = {}) {
         const { resolveBlobs = true, blobSnapshot = null } = options;
-        if (this.index.length === 0 || !this.bloom.mightContain(key)) {
+        if (this.index.length === 0) {
             return undefined;
         }
+        if (!this.bloom.mightContain(key)) {
+            if (this.metrics) this.metrics.incrementCounter('lsm_bloom_negative');
+            return undefined;
+        }
+        if (this.metrics) this.metrics.incrementCounter('lsm_bloom_positive');
 
         // Index entry `key` is the last key in each block; locate the first block with entry.key >= key.
         let low = 0;
@@ -427,8 +434,10 @@ export class SSTable {
         if (this.blockCache && !skipCache) {
             const cached = this.blockCache.get(this.filePath, offset);
             if (cached !== null) {
+                if (this.metrics) this.metrics.incrementCounter('lsm_cache_hit');
                 return cached;
             }
+            if (this.metrics) this.metrics.incrementCounter('lsm_cache_miss');
         }
 
         const entries = await this._readBlockFromDisk(offset, length);

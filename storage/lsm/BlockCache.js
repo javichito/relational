@@ -8,12 +8,15 @@ export const DEFAULT_BLOCK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB
 export class BlockCache {
     /**
      * @param {number} [capacityBytes=DEFAULT_BLOCK_CACHE_BYTES] - Maximum cached bytes (0 disables caching)
+     * @param {Object} [options={}]
+     * @param {import('./Metrics.js').LSMMetrics|null} [options.metrics=null] - Optional standalone metrics collector (omit when shared across LSMTrees instrumented via SSTable)
      */
-    constructor(capacityBytes = DEFAULT_BLOCK_CACHE_BYTES) {
+    constructor(capacityBytes = DEFAULT_BLOCK_CACHE_BYTES, options = {}) {
         if (typeof capacityBytes !== 'number' || !Number.isFinite(capacityBytes) || capacityBytes < 0) {
             throw new Error(`Invalid BlockCache capacityBytes "${capacityBytes}": expected a non-negative finite number`);
         }
         this.capacityBytes = Math.floor(capacityBytes);
+        this.metrics = options?.metrics ?? null;
         /** @type {Map<string, { filePath: string, block: any, sizeBytes: number }>} */
         this._map = new Map();
         /** @type {Map<string, Set<string>>} */
@@ -47,12 +50,14 @@ export class BlockCache {
         const entry = this._map.get(cacheKey);
         if (entry === undefined) {
             this.misses += 1;
+            if (this.metrics) this.metrics.incrementCounter('lsm_cache_miss');
             return null;
         }
         // Re-inserting into Map moves the key to tail (MRU) in O(1) time.
         this._map.delete(cacheKey);
         this._map.set(cacheKey, entry);
         this.hits += 1;
+        if (this.metrics) this.metrics.incrementCounter('lsm_cache_hit');
         return entry.block;
     }
 
