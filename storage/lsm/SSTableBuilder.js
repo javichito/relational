@@ -130,6 +130,8 @@ export class SSTableBuilder {
             const hashChunks = useBloomV2 ? [] : null;
             let currentChunk = useBloomV2 ? new Uint32Array(HASH_CHUNK_KEYS * 2) : null;
             let currentChunkPairs = 0;
+            let minKey = null;
+            let maxKey = null;
             let totalKeys = 0;
             const legacyBloom = useBloomV2 ? null : new BloomFilter(4096 * 8, 3, { version: BLOOM_VERSION_V1 });
             const index = [];
@@ -176,6 +178,11 @@ export class SSTableBuilder {
             };
 
             for await (const entry of iterator) {
+                if (minKey === null) {
+                    minKey = entry.key;
+                }
+                maxKey = entry.key;
+
                 if (useBloomV2) {
                     const [h1, h2] = BloomFilter.hashKey(entry.key);
                     if (currentChunkPairs >= HASH_CHUNK_KEYS) {
@@ -190,6 +197,7 @@ export class SSTableBuilder {
                     totalKeys += 1;
                 } else {
                     legacyBloom.add(entry.key);
+                    totalKeys += 1;
                 }
 
                 let valBuf;
@@ -275,6 +283,7 @@ export class SSTableBuilder {
             });
 
             await writeAll(fd, footer);
+            fileOffset += footer.length;
 
             // Finalize `.blob` before renaming `.sst` so no published SSTable can point to an unpublished blob.
             if (blobBuilder) {
@@ -294,7 +303,11 @@ export class SSTableBuilder {
                 blobPath: blobMeta ? blobMeta.filePath : null,
                 blobSize: blobMeta ? blobMeta.fileSize : 0,
                 referencedBlobBytes,
-                compressionStats
+                compressionStats,
+                minKey,
+                maxKey,
+                entryCount: totalKeys,
+                fileSize: fileOffset
             };
         } catch (err) {
             if (fd) {

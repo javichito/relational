@@ -6,11 +6,16 @@ import { decodeVersionedKey, isMvccTombstone } from './mvccUtils.js';
 export class Merger {
     /**
      * K-way merge across sorted iterators ordered by freshness (`id` ascending = freshest).
-     * Deduplicates identical raw keys and drops physical delete tombstones (`_type === 'DEL'`).
+     * Deduplicates identical raw keys and optionally drops physical delete tombstones (`_type === 'DEL'`).
+     * Non-bottommost compactions must preserve tombstones (`dropTombstones = false`) so deletes still
+     * mask older versions stored in deeper SSTable levels.
      * @param {Array<{ id: number, iter: AsyncIterator|Iterator, next: Object|null }>} iterators
+     * @param {Object} [options={}]
+     * @param {boolean} [options.dropTombstones=true] - Drop physical `{ _type: 'DEL' }` tombstones
      * @yields {{ key: string, value: any }}
      */
-    static async *merge(iterators) {
+    static async *merge(iterators, options = {}) {
+        const dropTombstones = options?.dropTombstones !== false;
         while (true) {
             let minKey = null;
             let candidates = [];
@@ -40,26 +45,29 @@ export class Merger {
                 it.next = res.done ? null : res.value;
             }
 
-            if (value !== undefined && value !== null && value._type !== 'DEL') {
+            if (value !== undefined && value !== null && (!dropTombstones || value._type !== 'DEL')) {
                 yield { key: minKey, value };
             }
         }
     }
 
     /**
-     * K-way merge with MVCC garbage collection for bottommost major compaction.
+     * K-way merge with MVCC garbage collection for leveled or bottommost compaction.
      * For each logical key:
      * - Retains every version with `txId > safeGcTs` (potentially needed by active or newer snapshots).
      * - Retains at most the single newest version with `txId <= safeGcTs` (`v_floor`), dropping all
      *   older shadowed versions.
-     * - Drops `v_floor` as well when it is an MVCC tombstone (`{ _mvccDel: true }`), since no older
-     *   SSTable exists below major compaction.
+     * - Drops `v_floor` as well when it is an MVCC tombstone (`{ _mvccDel: true }`) ONLY at the
+     *   bottommost level (`isBottomMostLevel === true`), since deeper levels may otherwise resurrect older versions.
      * Preserves strictly ascending raw key order required by SSTableBuilder.
      * @param {Array<{ id: number, iter: AsyncIterator|Iterator, next: Object|null }>} iterators
      * @param {number} safeGcTs - Minimum readTs across active snapshots and lastCommittedTs
+     * @param {Object} [options={}]
+     * @param {boolean} [options.isBottomMostLevel=true] - Whether no deeper overlapping SSTables exist
      * @yields {{ key: string, value: any }}
      */
-    static async *mergeWithGc(iterators, safeGcTs) {
+    static async *mergeWithGc(iterators, safeGcTs, options = {}) {
+        const isBottomMostLevel = options?.isBottomMostLevel !== false;
         let currentLogicalKey = null;
         let legacyEntry = null;
         let aboveFloor = [];
@@ -81,7 +89,7 @@ export class Merger {
             }
 
             const floorEntry = floorVersioned ?? legacyEntry;
-            const keepFloor = floorEntry !== null && !isMvccTombstone(floorEntry.value);
+            const keepFloor = floorEntry !== null && (!isBottomMostLevel || !isMvccTombstone(floorEntry.value));
 
             if (keepFloor && floorEntry === legacyEntry) {
                 yield { key: floorEntry.key, value: floorEntry.value };
@@ -96,7 +104,7 @@ export class Merger {
             }
         };
 
-        for await (const entry of Merger.merge(iterators)) {
+        for await (const entry of Merger.merge(iterators, { dropTombstones: isBottomMostLevel })) {
             const { logicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
 
             if (logicalKey !== currentLogicalKey) {
