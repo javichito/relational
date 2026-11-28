@@ -25,7 +25,8 @@ import {
     parseWalArchiveConfig,
     parseReplicationConfig,
     parseBlockCacheSize,
-    parseSstableCompressionConfig
+    parseSstableCompressionConfig,
+    parseTombstoneRetentionMs
 } from '../utils/config.js';
 import { WalArchive } from '../storage/lsm/WalArchive.js';
 import { createBackup } from '../storage/lsm/BackupManager.js';
@@ -90,6 +91,9 @@ export class DatabaseManager {
         this.sstableCompression = options.sstableCompression
             ? normalizeCompressionConfig(options.sstableCompression)
             : parseSstableCompressionConfig(process.env);
+        this.tombstoneRetentionMs = parseTombstoneRetentionMs(
+            options.tombstoneRetentionMs ?? process.env.TOMBSTONE_RETENTION_MS
+        );
         this.walGroupCommit = options.walGroupCommit ?? parseWalGroupCommitConfig(process.env);
         const archiveCfg = parseWalArchiveConfig(process.env);
         this.walArchiveDir = options.walArchiveDir !== undefined ? options.walArchiveDir : archiveCfg.archiveDir;
@@ -440,6 +444,7 @@ export class DatabaseManager {
                 externalWal: true,
                 getSafeGcTs,
                 blockCache: this.blockCache,
+                tombstoneRetentionMs: this.tombstoneRetentionMs,
                 ...this.sstableCompression
             });
             await lsm.open();
@@ -497,7 +502,8 @@ export class DatabaseManager {
             indexManager = new IndexManager(dbDir, {
                 getSafeGcTs,
                 blockCache: this.blockCache,
-                sstableCompression: this.sstableCompression
+                sstableCompression: this.sstableCompression,
+                tombstoneRetentionMs: this.tombstoneRetentionMs
             });
             await indexManager.init(catalog.tables);
             for (const index of indexManager.getAllIndexes()) {

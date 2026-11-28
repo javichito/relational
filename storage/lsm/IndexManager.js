@@ -23,6 +23,7 @@ export class IndexManager {
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC safe GC watermark provider wired into each index LSM
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
+     * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -34,6 +35,7 @@ export class IndexManager {
         /** @type {import('./BlockCache.js').BlockCache|null} */
         this.blockCache = options.blockCache ?? null;
         this.sstableCompression = options.sstableCompression ?? null;
+        this.tombstoneRetentionMs = options.tombstoneRetentionMs ?? 0;
     }
 
     get state() {
@@ -101,7 +103,8 @@ export class IndexManager {
         const index = new SecondaryIndex(this.dataDir, normalizedDef, {
             getSafeGcTs: this.getSafeGcTs,
             blockCache: this.blockCache,
-            sstableCompression: this.sstableCompression
+            sstableCompression: this.sstableCompression,
+            tombstoneRetentionMs: this.tombstoneRetentionMs
         });
         await index.open();
 
@@ -164,7 +167,8 @@ export class IndexManager {
         const index = new SecondaryIndex(this.dataDir, normalizedDef, {
             getSafeGcTs: this.getSafeGcTs,
             blockCache: this.blockCache,
-            sstableCompression: this.sstableCompression
+            sstableCompression: this.sstableCompression,
+            tombstoneRetentionMs: this.tombstoneRetentionMs
         });
         await index.open();
 
