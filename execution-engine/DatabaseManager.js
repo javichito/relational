@@ -26,7 +26,8 @@ import {
     parseReplicationConfig,
     parseBlockCacheSize,
     parseSstableCompressionConfig,
-    parseTombstoneRetentionMs
+    parseTombstoneRetentionMs,
+    parseWriteControllerConfig
 } from '../utils/config.js';
 import { WalArchive } from '../storage/lsm/WalArchive.js';
 import { createBackup } from '../storage/lsm/BackupManager.js';
@@ -94,6 +95,13 @@ export class DatabaseManager {
         this.tombstoneRetentionMs = parseTombstoneRetentionMs(
             options.tombstoneRetentionMs ?? process.env.TOMBSTONE_RETENTION_MS
         );
+        const parsedWriteCfg = parseWriteControllerConfig(process.env);
+        this.writeControllerConfig = options.writeController !== undefined
+            ? options.writeController
+            : parsedWriteCfg.writeController;
+        this.rateLimiterConfig = options.rateLimiter !== undefined
+            ? options.rateLimiter
+            : parsedWriteCfg.rateLimiter;
         this.walGroupCommit = options.walGroupCommit ?? parseWalGroupCommitConfig(process.env);
         const archiveCfg = parseWalArchiveConfig(process.env);
         this.walArchiveDir = options.walArchiveDir !== undefined ? options.walArchiveDir : archiveCfg.archiveDir;
@@ -445,6 +453,8 @@ export class DatabaseManager {
                 getSafeGcTs,
                 blockCache: this.blockCache,
                 tombstoneRetentionMs: this.tombstoneRetentionMs,
+                writeController: this.writeControllerConfig,
+                rateLimiter: this.rateLimiterConfig,
                 ...this.sstableCompression
             });
             await lsm.open();
@@ -503,7 +513,9 @@ export class DatabaseManager {
                 getSafeGcTs,
                 blockCache: this.blockCache,
                 sstableCompression: this.sstableCompression,
-                tombstoneRetentionMs: this.tombstoneRetentionMs
+                tombstoneRetentionMs: this.tombstoneRetentionMs,
+                writeController: this.writeControllerConfig,
+                rateLimiter: this.rateLimiterConfig
             });
             await indexManager.init(catalog.tables);
             for (const index of indexManager.getAllIndexes()) {

@@ -62,6 +62,8 @@ export class SecondaryIndex {
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
+     * @param {Object|null} [options.writeController=null] - Write stall/backpressure configuration
+     * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter configuration
      */
     constructor(baseDir, indexDef, options = {}) {
         this.indexDef = indexDef;
@@ -71,6 +73,8 @@ export class SecondaryIndex {
             getSafeGcTs: options.getSafeGcTs ?? null,
             blockCache: options.blockCache,
             tombstoneRetentionMs: options.tombstoneRetentionMs ?? 0,
+            writeController: options.writeController ?? null,
+            rateLimiter: options.rateLimiter ?? null,
             ...(options.sstableCompression || {})
         });
     }
