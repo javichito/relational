@@ -518,26 +518,26 @@ describe('PR 11 (#197): Cost-Based PhysicalHashJoin, work_mem Grace Spill, and C
             const admin = { transaction: null };
             await runSql('CREATE SCHEMA hj_s1;', admin);
             await runSql('CREATE SCHEMA hj_s2;', admin);
-            await runSql('CREATE TABLE hj_s1.items (id INTEGER PRIMARY KEY, a TEXT);', admin);
-            await runSql('CREATE TABLE hj_s2.items (id INTEGER PRIMARY KEY, b TEXT);', admin);
+            await runSql('CREATE TABLE hj_s1.items (id INTEGER PRIMARY KEY, k INTEGER, a TEXT);', admin);
+            await runSql('CREATE TABLE hj_s2.items (id INTEGER PRIMARY KEY, k INTEGER, b TEXT);', admin);
 
             const v1 = [];
             const v2 = [];
             for (let i = 1; i <= 50; i++) {
-                v1.push(`(${i}, 's1_${i}')`);
-                v2.push(`(${i}, 's2_${i}')`);
+                v1.push(`(${i}, ${i}, 's1_${i}')`);
+                v2.push(`(${i}, ${i}, 's2_${i}')`);
             }
             await runSql(`INSERT INTO hj_s1.items VALUES ${v1.join(', ')};`, admin);
             await runSql(`INSERT INTO hj_s2.items VALUES ${v2.join(', ')};`, admin);
             await runSql('ANALYZE hj_s1.items;', admin);
             await runSql('ANALYZE hj_s2.items;', admin);
 
-            const sql = 'SELECT hj_s1.items.id, hj_s1.items.a, hj_s2.items.b FROM hj_s1.items JOIN hj_s2.items ON hj_s1.items.id = hj_s2.items.id WHERE hj_s1.items.id = 25;';
+            const sql = 'SELECT hj_s1.items.id, hj_s1.items.a, hj_s2.items.b FROM hj_s1.items JOIN hj_s2.items ON hj_s1.items.k = hj_s2.items.k WHERE hj_s1.items.id = 25;';
             const res = await runSql(sql, admin);
             expect(res.rows).toEqual([[25, 's1_25', 's2_25']]);
 
             const fullJoinPlan = (await runSql(
-                'EXPLAIN SELECT hj_s1.items.id, hj_s2.items.b FROM hj_s1.items JOIN hj_s2.items ON hj_s1.items.id = hj_s2.items.id;',
+                'EXPLAIN SELECT hj_s1.items.id, hj_s2.items.b FROM hj_s1.items JOIN hj_s2.items ON hj_s1.items.k = hj_s2.items.k;',
                 admin
             )).rows.map(r => r[0]).join('\n');
             expect(fullJoinPlan).toContain('HashJoin (INNER)');
@@ -630,20 +630,20 @@ describe('PR 11 (#197): Cost-Based PhysicalHashJoin, work_mem Grace Spill, and C
 
         test('Nested 3-way outer join ((a INNER JOIN b) RIGHT JOIN c) preserves per-table NULL padding in memory and when spilled', async () => {
             const admin = { transaction: null };
-            await runSql('CREATE TABLE hj_n1 (id INTEGER PRIMARY KEY, a_val TEXT);', admin);
-            await runSql('CREATE TABLE hj_n2 (id INTEGER PRIMARY KEY, b_val TEXT);', admin);
-            await runSql('CREATE TABLE hj_n3 (id INTEGER PRIMARY KEY, c_val TEXT);', admin);
+            await runSql('CREATE TABLE hj_n1 (id INTEGER PRIMARY KEY, k INTEGER, a_val TEXT);', admin);
+            await runSql('CREATE TABLE hj_n2 (id INTEGER PRIMARY KEY, k INTEGER, b_val TEXT);', admin);
+            await runSql('CREATE TABLE hj_n3 (id INTEGER PRIMARY KEY, k INTEGER, c_val TEXT);', admin);
 
             const pad = 'P'.repeat(80);
             const v1 = [];
             const v2 = [];
             const v3 = [];
             for (let i = 1; i <= 60; i++) {
-                v1.push(`(${i}, 'a_${i}_${pad}')`);
-                v2.push(`(${i}, 'b_${i}_${pad}')`);
-                // Rows 51..60 in hj_n3 have ids 101..110 so they have no match in (hj_n1 JOIN hj_n2)
+                v1.push(`(${i}, ${i}, 'a_${i}_${pad}')`);
+                v2.push(`(${i}, ${i}, 'b_${i}_${pad}')`);
+                // Rows 51..60 in hj_n3 have keys 101..110 so they have no match in (hj_n1 JOIN hj_n2)
                 const cId = i <= 50 ? i : 100 + (i - 50);
-                v3.push(`(${cId}, 'c_${cId}_${pad}')`);
+                v3.push(`(${cId}, ${cId}, 'c_${cId}_${pad}')`);
             }
             await runSql(`INSERT INTO hj_n1 VALUES ${v1.join(', ')};`, admin);
             await runSql(`INSERT INTO hj_n2 VALUES ${v2.join(', ')};`, admin);
@@ -655,8 +655,8 @@ describe('PR 11 (#197): Cost-Based PhysicalHashJoin, work_mem Grace Spill, and C
             const sql = `
                 SELECT hj_n1.id, hj_n2.id, hj_n3.id
                 FROM hj_n1
-                INNER JOIN hj_n2 ON hj_n1.id = hj_n2.id
-                RIGHT JOIN hj_n3 ON hj_n2.id = hj_n3.id
+                INNER JOIN hj_n2 ON hj_n1.k = hj_n2.k
+                RIGHT JOIN hj_n3 ON hj_n2.k = hj_n3.k
                 ORDER BY hj_n3.id ASC;
             `;
             const plan = (await runSql(`EXPLAIN ${sql}`, admin)).rows.map(r => r[0]).join('\n');
@@ -689,20 +689,20 @@ describe('PR 11 (#197): Cost-Based PhysicalHashJoin, work_mem Grace Spill, and C
 
         test('Parameterized residual predicate ($1) evaluates cleanly inside PhysicalHashJoin', async () => {
             const admin = { transaction: null };
-            await runSql('CREATE TABLE hj_n1 (id INTEGER PRIMARY KEY, score INTEGER);', admin);
-            await runSql('CREATE TABLE hj_n2 (id INTEGER PRIMARY KEY, bonus INTEGER);', admin);
+            await runSql('CREATE TABLE hj_n1 (id INTEGER PRIMARY KEY, k INTEGER, score INTEGER);', admin);
+            await runSql('CREATE TABLE hj_n2 (id INTEGER PRIMARY KEY, k INTEGER, bonus INTEGER);', admin);
             const v1 = [];
             const v2 = [];
             for (let i = 1; i <= 50; i++) {
-                v1.push(`(${i}, ${i * 10})`);
-                v2.push(`(${i}, ${i})`);
+                v1.push(`(${i}, ${i}, ${i * 10})`);
+                v2.push(`(${i}, ${i}, ${i})`);
             }
             await runSql(`INSERT INTO hj_n1 VALUES ${v1.join(', ')};`, admin);
             await runSql(`INSERT INTO hj_n2 VALUES ${v2.join(', ')};`, admin);
             await runSql('ANALYZE hj_n1;', admin);
             await runSql('ANALYZE hj_n2;', admin);
 
-            const sql = 'SELECT hj_n1.id, hj_n1.score, hj_n2.bonus FROM hj_n1 INNER JOIN hj_n2 ON hj_n1.id = hj_n2.id AND hj_n1.score >= $1 ORDER BY hj_n1.id ASC;';
+            const sql = 'SELECT hj_n1.id, hj_n1.score, hj_n2.bonus FROM hj_n1 INNER JOIN hj_n2 ON hj_n1.k = hj_n2.k AND hj_n1.score >= $1 ORDER BY hj_n1.id ASC;';
             const plan = (await runSql(`EXPLAIN ${sql}`, admin, [480])).rows.map(r => r[0]).join('\n');
             expect(plan).toContain('HashJoin (INNER)');
 

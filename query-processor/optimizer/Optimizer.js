@@ -7,6 +7,7 @@ import {
     PhysicalProject,
     PhysicalNestedLoopJoin,
     PhysicalHashJoin,
+    PhysicalMergeJoin,
     PhysicalSort,
     PhysicalLimit,
     PhysicalAggregate,
@@ -21,6 +22,7 @@ import {
     annotateCosts,
     estimateNLJCost,
     estimateHashJoinCost,
+    estimateMergeJoinCost,
     estimateInputRows
 } from './CostModel.js';
 import {
@@ -326,13 +328,143 @@ export class Optimizer {
     }
 
     /**
-     * Chooses between PhysicalHashJoin and PhysicalNestedLoopJoin using the cost model
-     * when equi-join keys are available, falling back to NestedLoopJoin for non-equi
-     * joins or tiny inputs where hash-table startup overhead exceeds nested-loop cost.
+     * Checks whether `physicalNode` naturally produces rows in ascending order of `keyExprs`
+     * (all non-null values ascending), allowing MergeJoin without an extra Sort.
+     *
+     * @param {import('../physical-plan/index.js').PhysicalNode} physicalNode
+     * @param {Array<Object>} keyExprs
+     * @returns {boolean}
+     */
+    isNodeOrderedByKeys(physicalNode, keyExprs) {
+        if (!physicalNode || !Array.isArray(keyExprs) || keyExprs.length === 0) {
+            return false;
+        }
+        for (const expr of keyExprs) {
+            if (!expr || expr.type !== 'BoundColumn' || !expr.column) {
+                return false;
+            }
+            const exprType = expr.dataType ? String(expr.dataType).toUpperCase() : null;
+            if (exprType && !COMPOSITE_PK_ORDER_TYPES.has(exprType)) {
+                return false;
+            }
+        }
+
+        let currentNode = physicalNode;
+        while (currentNode && (currentNode.type === 'PhysicalFilter' || currentNode.type === 'PhysicalLimit')) {
+            currentNode = currentNode.children[0];
+        }
+        if (!currentNode) {
+            return false;
+        }
+
+        const matchesTableTarget = (expr, node) => {
+            if (!expr.table) return true;
+            const target = expr.table.toLowerCase();
+            const schema = node.tableDescriptor?.schema ?? 'public';
+            const allowed = new Set([
+                node.tableName?.toLowerCase(),
+                node.alias?.toLowerCase(),
+                node.tableName ? `${schema}.${node.tableName}`.toLowerCase() : null
+            ].filter(Boolean));
+            return allowed.has(target);
+        };
+
+        const matchOrderedColumns = (orderedCols, eqCount, tableDescriptor) => {
+            if (!orderedCols || orderedCols.length === 0) return false;
+            const lowerCols = orderedCols.map(c => c.toLowerCase());
+            const constCols = new Set(lowerCols.slice(0, eqCount));
+            const tableCols = tableDescriptor?.columns || [];
+            let nextIdx = eqCount;
+            const seenNonConst = new Set();
+
+            for (const expr of keyExprs) {
+                const colName = expr.column.toLowerCase();
+                if (constCols.has(colName) || seenNonConst.has(colName)) {
+                    continue;
+                }
+                if (nextIdx >= lowerCols.length || colName !== lowerCols[nextIdx]) {
+                    return false;
+                }
+                const colDef = tableCols.find(c => c.name.toLowerCase() === colName);
+                const colType = (colDef?.dataType || expr.dataType || 'TEXT').toUpperCase();
+                if (!COMPOSITE_PK_ORDER_TYPES.has(colType)) {
+                    return false;
+                }
+                seenNonConst.add(colName);
+                nextIdx++;
+            }
+            return true;
+        };
+
+        if (currentNode.type === 'PhysicalSeqScan') {
+            if (currentNode.tableDescriptor?.hasUncommittedPk) return false;
+            if (!keyExprs.every(e => matchesTableTarget(e, currentNode))) return false;
+            const pkCols = typeof currentNode.tableDescriptor?.getPrimaryKeyColumns === 'function'
+                ? currentNode.tableDescriptor.getPrimaryKeyColumns()
+                : (currentNode.tableDescriptor?.primaryKey ? [currentNode.tableDescriptor.primaryKey] : []);
+            return matchOrderedColumns(pkCols, 0, currentNode.tableDescriptor);
+        }
+
+        if (currentNode.type === 'PhysicalPkScan') {
+            if (!keyExprs.every(e => matchesTableTarget(e, currentNode))) return false;
+            const pkColDefs = Array.isArray(currentNode.pkColDefs) && currentNode.pkColDefs.length > 0
+                ? currentNode.pkColDefs
+                : (currentNode.pkColDef ? [currentNode.pkColDef] : []);
+            const eqCount = currentNode.scanBounds?.eqCount ?? (currentNode.scanBounds?.exactMatch ? pkColDefs.length : 0);
+            return matchOrderedColumns(pkColDefs.map(c => c.name), eqCount, currentNode.tableDescriptor);
+        }
+
+        if (currentNode.type === 'PhysicalIndexScan') {
+            if (!keyExprs.every(e => matchesTableTarget(e, currentNode))) return false;
+            const indexCols = currentNode.indexDescriptor?.columns || [];
+            const eqCount = currentNode.scanBounds?.eqCount ?? 0;
+            return matchOrderedColumns(indexCols, eqCount, currentNode.tableDescriptor);
+        }
+
+        if (currentNode.type === 'PhysicalSort') {
+            const sortExprs = currentNode.sortExpressions || [];
+            if (keyExprs.length > sortExprs.length) return false;
+            for (let i = 0; i < keyExprs.length; i++) {
+                const s = sortExprs[i];
+                if (!s || s.order === 'DESC' || s.direction === 'DESC') return false;
+                const sExpr = s.expression;
+                if (!sExpr || sExpr.type !== 'BoundColumn' || !sExpr.column) return false;
+                if (sExpr.column.toLowerCase() !== keyExprs[i].column.toLowerCase()) return false;
+                if (sExpr.table && keyExprs[i].table && sExpr.table.toLowerCase() !== keyExprs[i].table.toLowerCase()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (currentNode.type === 'PhysicalMergeJoin' && currentNode.joinType === 'INNER') {
+            const matchesKeyList = (joinKeys) => {
+                if (!Array.isArray(joinKeys) || keyExprs.length > joinKeys.length) return false;
+                for (let i = 0; i < keyExprs.length; i++) {
+                    const jk = joinKeys[i];
+                    const ke = keyExprs[i];
+                    if (!jk || jk.type !== 'BoundColumn' || !jk.column) return false;
+                    if (jk.column.toLowerCase() !== ke.column.toLowerCase()) return false;
+                    if (jk.table && ke.table && jk.table.toLowerCase() !== ke.table.toLowerCase()) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            return matchesKeyList(currentNode.leftKeys) || matchesKeyList(currentNode.rightKeys);
+        }
+
+        return false;
+    }
+
+    /**
+     * Chooses between PhysicalMergeJoin, PhysicalHashJoin, and PhysicalNestedLoopJoin
+     * using the cost model when equi-join keys are available, falling back to NestedLoopJoin
+     * for non-equi joins or tiny inputs where join startup overhead exceeds nested-loop cost.
      *
      * @param {import('../planner/LogicalPlan.js').LogicalJoin} node
      * @param {import('../physical-plan/index.js').PhysicalNode[]} optimizedChildren
-     * @returns {PhysicalHashJoin|PhysicalNestedLoopJoin}
+     * @returns {PhysicalMergeJoin|PhysicalHashJoin|PhysicalNestedLoopJoin}
      */
     optimizeJoin(node, optimizedChildren) {
         const [leftChild, rightChild] = optimizedChildren;
@@ -353,6 +485,20 @@ export class Optimizer {
                 const swapBuildSide = normalizedJoinType === 'INNER' && leftRows < rightRows;
                 const nlCost = estimateNLJCost(leftRows, rightRows);
                 const hashCost = estimateHashJoinCost(leftRows, rightRows, swapBuildSide);
+
+                if (this.isNodeOrderedByKeys(leftChild, leftKeys) && this.isNodeOrderedByKeys(rightChild, rightKeys)) {
+                    const mergeCost = estimateMergeJoinCost(leftRows, rightRows);
+                    if (mergeCost < nlCost && mergeCost <= hashCost) {
+                        return new PhysicalMergeJoin(
+                            leftChild,
+                            rightChild,
+                            leftKeys,
+                            rightKeys,
+                            normalizedJoinType,
+                            residualCondition
+                        );
+                    }
+                }
 
                 if (hashCost < nlCost) {
                     return new PhysicalHashJoin(
@@ -490,6 +636,29 @@ export class Optimizer {
             return true;
         }
 
+        if (currentNode.type === 'PhysicalMergeJoin' && currentNode.joinType === 'INNER') {
+            for (const sortExpr of sortExpressions) {
+                if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
+                    return false;
+                }
+                if (!sortExpr.expression || sortExpr.expression.type !== 'BoundColumn' || !sortExpr.expression.column) {
+                    return false;
+                }
+            }
+            const matchesJoinKeys = (joinKeys) => {
+                if (!Array.isArray(joinKeys) || sortExpressions.length > joinKeys.length) return false;
+                for (let i = 0; i < sortExpressions.length; i++) {
+                    const se = sortExpressions[i].expression;
+                    const jk = joinKeys[i];
+                    if (!jk || jk.type !== 'BoundColumn' || !jk.column) return false;
+                    if (se.column.toLowerCase() !== jk.column.toLowerCase()) return false;
+                    if (se.table && jk.table && se.table.toLowerCase() !== jk.table.toLowerCase()) return false;
+                }
+                return true;
+            };
+            return matchesJoinKeys(currentNode.leftKeys) || matchesJoinKeys(currentNode.rightKeys);
+        }
+
         if (currentNode.type !== 'PhysicalIndexScan') {
             return false;
         }
@@ -559,6 +728,7 @@ export class Optimizer {
         if (
             currentNode.type === 'PhysicalSeqScan' ||
             currentNode.type === 'PhysicalIndexScan' ||
+            currentNode.type === 'PhysicalBitmapOrScan' ||
             currentNode.type === 'PhysicalPkScan' ||
             currentNode.type === 'PhysicalVirtualScan'
         ) {

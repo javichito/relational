@@ -19,6 +19,8 @@ const CPU_OPERATOR_COST = 0.0025;
 const HASH_BUILD_STARTUP = 10.0;
 const HASH_BUILD_PER_ROW = 0.05;
 const HASH_PROBE_PER_ROW = 0.02;
+const MERGE_JOIN_STARTUP = 2.0;
+const MERGE_JOIN_PER_ROW = 0.015;
 
 export {
     SEQ_PAGE_COST,
@@ -28,7 +30,9 @@ export {
     CPU_OPERATOR_COST,
     HASH_BUILD_STARTUP,
     HASH_BUILD_PER_ROW,
-    HASH_PROBE_PER_ROW
+    HASH_PROBE_PER_ROW,
+    MERGE_JOIN_STARTUP,
+    MERGE_JOIN_PER_ROW
 };
 
 /**
@@ -120,6 +124,17 @@ export function estimateHashJoinCost(leftRows, rightRows, swapBuildSide = false)
 }
 
 /**
+ * Estimate cost of a streaming sort-merge join over two already-ordered inputs.
+ *
+ * @param {number} leftRows - Estimated rows from left input
+ * @param {number} rightRows - Estimated rows from right input
+ * @returns {number}
+ */
+export function estimateMergeJoinCost(leftRows, rightRows) {
+    return MERGE_JOIN_STARTUP + (leftRows + rightRows) * MERGE_JOIN_PER_ROW;
+}
+
+/**
  * Recursively annotate a physical plan tree with estimated costs.
  * Each node receives an `estimatedCost` property representing the
  * cumulative cost of that node and all its descendants.
@@ -181,6 +196,18 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             ownCost = estimatePkScanCost(rowCount, selectivity, exactMatch);
             break;
         }
+        case 'PhysicalBitmapOrScan': {
+            const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
+            const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
+            let branchCost = 0;
+            for (const branch of physicalNode.branchScans || []) {
+                annotateCosts(branch, catalog, classifyFn);
+                branchCost += Math.max(0, branch.estimatedCost || 0);
+            }
+            const estimatedRows = rowCount * (physicalNode.estimatedSelectivity ?? 0.25);
+            ownCost = branchCost + (estimatedRows * CPU_OPERATOR_COST * 2);
+            break;
+        }
         case 'PhysicalFilter': {
             const inputRows = estimateInputRows(physicalNode.children[0], catalog);
             ownCost = estimateFilterCost(inputRows);
@@ -201,6 +228,12 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             const leftRows = estimateInputRows(physicalNode.children[0], catalog);
             const rightRows = estimateInputRows(physicalNode.children[1], catalog);
             ownCost = estimateHashJoinCost(leftRows, rightRows, physicalNode.swapBuildSide);
+            break;
+        }
+        case 'PhysicalMergeJoin': {
+            const leftRows = estimateInputRows(physicalNode.children[0], catalog);
+            const rightRows = estimateInputRows(physicalNode.children[1], catalog);
+            ownCost = estimateMergeJoinCost(leftRows, rightRows);
             break;
         }
         case 'PhysicalProject':
@@ -240,6 +273,11 @@ export function estimateInputRows(node, catalog) {
         const schemaName = node.tableDescriptor?.schema ?? 'public';
         const rowCount = catalog.getRowCount(`${schemaName}.${node.tableName}`);
         return rowCount * (node.estimatedSelectivity ?? 0.33);
+    }
+    if (node.type === 'PhysicalBitmapOrScan') {
+        const schemaName = node.tableDescriptor?.schema ?? 'public';
+        const rowCount = catalog.getRowCount(`${schemaName}.${node.tableName}`);
+        return rowCount * (node.estimatedSelectivity ?? 0.25);
     }
     if (node.type === 'PhysicalVirtualScan') {
         return _estimateVirtualRows(node, catalog);
