@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { jest } from '@jest/globals';
 import { DatabaseManager, DEFAULT_DATABASE } from '../execution-engine/DatabaseManager.js';
-import executeSql, { runWithDatabaseManager } from '../execution-engine/index.js';
+import executeSql, { runWithDatabaseManager, shutdown } from '../execution-engine/index.js';
 import parseSql from '../parser/index.js';
 import {
     PlanCache,
@@ -13,6 +13,10 @@ import {
 } from '../query-processor/optimizer/PlanCache.js';
 
 describe('Query Planner Plan Caching (#93)', () => {
+    afterAll(async () => {
+        await shutdown();
+    });
+
     describe('PlanCache & normalizeQuery unit behavior', () => {
         test('enforces maxSize LRU eviction and tracks hits, misses, evictions, and hitRate', () => {
             expect(DEFAULT_PLAN_CACHE_MAX_SIZE).toBe(1000);
