@@ -35,11 +35,16 @@ export class Wal {
      * @param {number} [options.groupCommitMaxBatchSize=64] - Maximum WAL records coalesced into one fsync batch
      * @param {number} [options.groupCommitMaxBatchBytes=4194304] - Maximum buffered bytes per fsync batch
      * @param {number} [options.formatVersion] - WAL format version for newly written files
+     * @param {boolean} [options.syncWrites=true] - Whether each WAL batch flush invokes `fsync` for durability
      */
     constructor(directory, filename = 'memtable.log', options = {}) {
         this.directory = directory;
         this.filename = filename;
         this.path = path.join(directory, filename);
+        if (options.syncWrites !== undefined && typeof options.syncWrites !== 'boolean') {
+            throw new TypeError(`Invalid syncWrites "${options.syncWrites}": expected a boolean`);
+        }
+        this.syncWrites = options.syncWrites ?? true;
         const requestedVersion = options.formatVersion ?? WAL_CURRENT_FORMAT_VERSION;
         if (
             !Number.isInteger(requestedVersion) ||
@@ -360,18 +365,22 @@ export class Wal {
                             }
                             written += bytesWritten;
                         }
-                        // Force durability to disk once for all waiters in the coalesced batch
-                        // eslint-disable-next-line no-await-in-loop
-                        await this.fd.sync();
+                        if (this.syncWrites) {
+                            // Force durability to disk once for all waiters in the coalesced batch
+                            // eslint-disable-next-line no-await-in-loop
+                            await this.fd.sync();
+                        }
 
                         if (prependHeader) {
                             this._headerWritten = true;
                         }
                         this.bytesWritten += combined.length;
                         this.totalWrites += batch.length;
-                        this.syncCount += 1;
-                        if (batch.length > 1) {
-                            this.batchedSyncCount += 1;
+                        if (this.syncWrites) {
+                            this.syncCount += 1;
+                            if (batch.length > 1) {
+                                this.batchedSyncCount += 1;
+                            }
                         }
                         for (const item of batch) {
                             item.resolve();

@@ -5,8 +5,7 @@ import { MemTable } from './MemTable.js';
 import { Wal } from './Wal.js';
 import { SSTableBuilder } from './SSTableBuilder.js';
 import { SSTable } from './SSTable.js';
-import { BlockCache, DEFAULT_BLOCK_CACHE_BYTES } from './BlockCache.js';
-import { normalizeCompressionConfig } from './BlockCompression.js';
+import { BlockCache } from './BlockCache.js';
 import { Merger } from './Merger.js';
 import { VersionSet, formatSstFilename, parseSstId, fsyncDirectory } from './VersionSet.js';
 import { CompactionPolicy } from './Compaction.js';
@@ -24,9 +23,9 @@ import { SSTABLE_CURRENT_FORMAT_VERSION, SSTABLE_FLAG_BLOOM_V2, CorruptionError 
 import { encode as binaryEncode } from './BinaryCodec.js';
 import { WriteController, RateLimiter, DEFAULT_MAX_MEMTABLE_COUNT } from './WriteController.js';
 import { LSMMetrics } from './Metrics.js';
-import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
+import { LSMOptions } from './LSMOptions.js';
 
-const MEMTABLE_THRESHOLD = 4 * 1024 * 1024; // 4MB flush threshold
+export { LSMOptions } from './LSMOptions.js';
 export const MAX_IMMUTABLE_MEMTABLES = DEFAULT_MAX_MEMTABLE_COUNT;
 
 /**
@@ -37,10 +36,15 @@ export const MAX_IMMUTABLE_MEMTABLES = DEFAULT_MAX_MEMTABLE_COUNT;
 export class LSMTree {
     /**
      * @param {string} directory - Storage directory for this LSM tree
-     * @param {Object} [options]
+     * @param {Object|LSMOptions} [options] - Configuration object or `LSMOptions` instance
      * @param {boolean} [options.externalWal=false] - True when managed by UnifiedWal instead of standalone memtable.log
      * @param {number} [options.manifestCompactThreshold] - Optional edit threshold for compacting LSM_MANIFEST
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - Optional MVCC safe garbage-collection watermark provider
+     * @param {number} [options.memtableSize] - Active memtable flush byte threshold
+     * @param {number} [options.maxImmutableMemtables] - Maximum queued immutable memtables before write stall
+     * @param {number} [options.blockSize] - SSTable data block byte threshold
+     * @param {number} [options.bloomFilterBitsPerKey] - Bloom filter bit budget per key in newly written SSTables
+     * @param {boolean} [options.syncWrites=true] - Whether standalone WAL flushes call `fsync`
      * @param {boolean} [options.enableValueSeparation=true] - Externalize large values into immutable `.blob` files
      * @param {number} [options.minBlobSize=4096] - Minimum BinaryCodec byte length before separating values into `.blob`
      * @param {boolean} [options.enableBlobCompression=true] - Adaptively deflate separated blob values when beneficial
@@ -52,58 +56,61 @@ export class LSMTree {
      * @param {number} [options.compressionLevel] - Algorithm-specific block compression level
      * @param {number} [options.minCompressionRatio] - Adaptive compression skip threshold
      * @param {number} [options.maxLevels] - Maximum compaction levels (`L0..L(N-1)`)
-     * @param {number} [options.l0CompactionTrigger] - L0 file count threshold triggering compaction
+     * @param {number} [options.l0CompactionTrigger] - L0 file count threshold triggering compaction (alias: `l0FileLimit`)
      * @param {number} [options.level1MaxBytes] - Target byte limit for L1
-     * @param {number} [options.levelSizeMultiplier] - Target size multiplier across adjacent levels
+     * @param {number} [options.levelSizeMultiplier] - Target size multiplier across adjacent levels (alias: `levelRatio`)
+     * @param {number[]|null} [options.maxBytesPerLevel] - Explicit per-level byte targets for L1..L(N-1)
      * @param {number} [options.targetFileSizeBytes] - Target output SSTable file size for L1+
      * @param {number} [options.tombstoneRetentionMs=0] - Minimum tombstone age in ms before bottommost GC drop
      * @param {(() => number)|null} [options.nowFn=null] - Optional clock function (`() => ms`) for retention checks
      * @param {WriteController|Object|null} [options.writeController=null] - Write stall/backpressure controller or options
      * @param {RateLimiter|{ bytesPerSecond: number, burstBytes?: number }|null} [options.rateLimiter=null] - Optional I/O rate limiter
+     * @param {number} [options.rateLimitBytesPerSec=0] - I/O rate limit in bytes/sec when `rateLimiter` object is not passed
      * @param {LSMMetrics|null} [options.metrics=null] - Optional LSM telemetry collector
      */
     constructor(directory, options = {}) {
         this.directory = directory;
+        this.options = options instanceof LSMOptions ? new LSMOptions(options) : new LSMOptions(options);
         this.useExternalWal = Boolean(options.externalWal);
         /** @type {import('./UnifiedWal.js').UnifiedWal|null} */
         this.externalWal = null;
         /** @type {(() => number|null)|null} */
         this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
-        const tombstoneRetentionMs = options.tombstoneRetentionMs ?? 0;
-        if (typeof tombstoneRetentionMs !== 'number' || !Number.isFinite(tombstoneRetentionMs) || tombstoneRetentionMs < 0) {
-            throw new RangeError(
-                `Invalid tombstoneRetentionMs value "${tombstoneRetentionMs}": expected a finite number >= 0`
-            );
-        }
-        this.tombstoneRetentionMs = tombstoneRetentionMs;
+        this.memtableSize = this.options.memtableSize;
+        this.blockSize = this.options.blockSize;
+        this.bloomFilterBitsPerKey = this.options.bloomFilterBitsPerKey;
+        this.syncWrites = this.options.syncWrites;
+        this.tombstoneRetentionMs = this.options.tombstoneRetentionMs;
         this._now = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
         this.tombstonesDroppedTotal = 0;
         this.tombstonesPreservedTotal = 0;
         this.lastCompactionTombstonesDropped = 0;
         this.lastCompactionTombstonesPreserved = 0;
         this.compactionsWithTombstoneGc = 0;
-        this.enableValueSeparation = options.enableValueSeparation !== false;
-        this.minBlobSize = options.minBlobSize ?? DEFAULT_MIN_BLOB_SIZE;
-        this.enableBlobCompression = options.enableBlobCompression !== false;
-        this.compressionConfig = normalizeCompressionConfig({
-            compression: options.compression,
-            compressionLevel: options.compressionLevel,
-            minCompressionRatio: options.minCompressionRatio
-        });
-        this.compression = this.compressionConfig.compression;
-        this.compressionLevel = this.compressionConfig.compressionLevel;
-        this.minCompressionRatio = this.compressionConfig.minCompressionRatio;
-        this.blobGcGarbageRatio = options.blobGcGarbageRatio ?? 0.5;
-        this.blobGcMinDeadBytes = options.blobGcMinDeadBytes ?? (64 * 1024);
+        this.enableValueSeparation = this.options.enableValueSeparation;
+        this.minBlobSize = this.options.minBlobSize;
+        this.enableBlobCompression = this.options.enableBlobCompression;
+        this.compressionConfig = {
+            compression: this.options.compression,
+            compressionLevel: this.options.compressionLevel,
+            minCompressionRatio: this.options.minCompressionRatio
+        };
+        this.compression = this.options.compression;
+        this.compressionLevel = this.options.compressionLevel;
+        this.minCompressionRatio = this.options.minCompressionRatio;
+        this.blobGcGarbageRatio = this.options.blobGcGarbageRatio;
+        this.blobGcMinDeadBytes = this.options.blobGcMinDeadBytes;
         if (options.blockCache !== undefined) {
             this.blockCache = options.blockCache;
             this._ownsBlockCache = false;
         } else {
-            const cacheBytes = options.blockCacheSize ?? DEFAULT_BLOCK_CACHE_BYTES;
+            const cacheBytes = this.options.blockCacheSize;
             this.blockCache = cacheBytes > 0 ? new BlockCache(cacheBytes) : null;
             this._ownsBlockCache = Boolean(this.blockCache);
         }
-        this._standaloneWal = this.useExternalWal ? null : new Wal(directory);
+        this._standaloneWal = this.useExternalWal
+            ? null
+            : new Wal(directory, 'memtable.log', { syncWrites: this.syncWrites });
         this.activeMemtable = this._createActiveMemtable();
         /** @type {MemTable[]} Ordered oldest (index 0) to newest (last) */
         this.immutableMemtables = [];
@@ -111,13 +118,22 @@ export class LSMTree {
         /** @type {WriteController} */
         this.writeController = options.writeController instanceof WriteController
             ? options.writeController
-            : new WriteController(options.writeController || {});
+            : new WriteController({
+                ...(options.writeController || {}),
+                maxMemtableCount: this.options.maxImmutableMemtables,
+                l0SlowdownTrigger: this.options.l0SlowdownTrigger,
+                l0StopTrigger: this.options.l0StopTrigger,
+                softPendingCompactionLimit: this.options.softPendingCompactionLimit,
+                hardPendingCompactionLimit: this.options.hardPendingCompactionLimit
+            });
         /** @type {RateLimiter|null} */
         this.rateLimiter = null;
         if (options.rateLimiter instanceof RateLimiter) {
             this.rateLimiter = options.rateLimiter;
         } else if (options.rateLimiter && options.rateLimiter.bytesPerSecond > 0) {
             this.rateLimiter = new RateLimiter(options.rateLimiter.bytesPerSecond, options.rateLimiter);
+        } else if (this.options.rateLimitBytesPerSec > 0) {
+            this.rateLimiter = new RateLimiter(this.options.rateLimitBytesPerSec);
         }
         /** @type {LSMMetrics} */
         this.metrics = options.metrics instanceof LSMMetrics ? options.metrics : new LSMMetrics();
@@ -125,11 +141,12 @@ export class LSMTree {
         /** @type {SSTable[]} Ordered newest (index 0) to oldest (last) */
         this.sstables = [];
         this.compactionPolicy = new CompactionPolicy({
-            maxLevels: options.maxLevels,
-            l0CompactionTrigger: options.l0CompactionTrigger,
-            level1MaxBytes: options.level1MaxBytes,
-            levelSizeMultiplier: options.levelSizeMultiplier,
-            targetFileSizeBytes: options.targetFileSizeBytes
+            maxLevels: this.options.maxLevels,
+            l0CompactionTrigger: this.options.l0FileLimit,
+            level1MaxBytes: this.options.level1MaxBytes,
+            levelSizeMultiplier: this.options.levelRatio,
+            targetFileSizeBytes: this.options.targetFileSizeBytes,
+            maxBytesPerLevel: this.options.maxBytesPerLevel
         });
         /** @type {SSTable[][]} L0 (newest->oldest) and L1..L(N-1) (ascending non-overlapping minKey) */
         this.levels = Array.from({ length: this.compactionPolicy.maxLevels }, () => []);
@@ -297,6 +314,14 @@ export class LSMTree {
             ...this.getWriteControllerStats(),
             rateLimiter: this.rateLimiter ? this.rateLimiter.getStats() : null
         };
+    }
+
+    /**
+     * Return the resolved, validated `LSMOptions` configuration for this LSM tree.
+     * @returns {LSMOptions}
+     */
+    getOptions() {
+        return this.options;
     }
 
     /**
@@ -910,13 +935,13 @@ export class LSMTree {
      * Freeze the active memtable and flush to disk if its approximate size exceeds the threshold.
      */
     async checkFlush() {
-        if (this.activeMemtable.size < MEMTABLE_THRESHOLD) {
+        if (this.activeMemtable.size < this.memtableSize) {
             return;
         }
         if (this.immutableMemtables.length >= this.writeController.maxMemtableCount) {
             await this._waitForImmutableCapacity();
         }
-        if (this.activeMemtable.size >= MEMTABLE_THRESHOLD) {
+        if (this.activeMemtable.size >= this.memtableSize) {
             this.freezeActiveMemtable();
         }
         if (this.immutableMemtables.length > 0) {
@@ -968,6 +993,8 @@ export class LSMTree {
             enableValueSeparation: this.enableValueSeparation,
             minBlobSize: this.minBlobSize,
             enableBlobCompression: this.enableBlobCompression,
+            blockSize: this.blockSize,
+            bloomBitsPerKey: this.bloomFilterBitsPerKey,
             compression: this.compressionConfig.compression,
             compressionLevel: this.compressionConfig.compressionLevel,
             minCompressionRatio: this.compressionConfig.minCompressionRatio,
@@ -1300,6 +1327,8 @@ export class LSMTree {
                     enableValueSeparation: this.enableValueSeparation,
                     minBlobSize: this.minBlobSize,
                     enableBlobCompression: this.enableBlobCompression,
+                    blockSize: this.blockSize,
+                    bloomBitsPerKey: this.bloomFilterBitsPerKey,
                     compression: this.compressionConfig.compression,
                     compressionLevel: this.compressionConfig.compressionLevel,
                     minCompressionRatio: this.compressionConfig.minCompressionRatio,
