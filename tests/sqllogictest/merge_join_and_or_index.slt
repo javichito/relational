@@ -98,16 +98,16 @@ Project (cost=92.31)
     SeqScan [mj_a] (cost=45.45)
     SeqScan [mj_b] (cost=43.43)
 
-# Chained 3-way MergeJoin: output of (mj_a INNER JOIN mj_b) stays sorted by id for joining mj_c
+# Chained 3-way MergeJoin: DP reorders (mj_a ⋈ mj_c) before mj_b, lowering cost while keeping ORDER BY mj_a.id ASC eliminated
 query T
 EXPLAIN SELECT mj_a.id, mj_b.min_val, mj_c.tag FROM mj_a INNER JOIN mj_b ON mj_a.id = mj_b.id INNER JOIN mj_c ON mj_a.id = mj_c.id ORDER BY mj_a.id ASC
 ----
-Project (cost=110.36)
-  MergeJoin (INNER) (cost=110.25)
-    MergeJoin (INNER) (cost=92.20)
+Project (cost=109.84)
+  MergeJoin (INNER) (cost=109.80)
+    MergeJoin (INNER) (cost=63.50)
       SeqScan [mj_a] (cost=45.45)
-      SeqScan [mj_b] (cost=43.43)
-    SeqScan [mj_c] (cost=15.15)
+      SeqScan [mj_c] (cost=15.15)
+    SeqScan [mj_b] (cost=43.43)
 
 query I
 SELECT COUNT(*) FROM mj_a INNER JOIN mj_b ON mj_a.id = mj_b.id

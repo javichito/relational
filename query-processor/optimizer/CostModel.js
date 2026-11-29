@@ -134,6 +134,156 @@ export function estimateMergeJoinCost(leftRows, rightRows) {
     return MERGE_JOIN_STARTUP + (leftRows + rightRows) * MERGE_JOIN_PER_ROW;
 }
 
+function _collectLeafScanNodes(node, out = []) {
+    if (!node) return out;
+    if (node.tableName && (!node.children || node.children.length === 0)) {
+        out.push(node);
+        return out;
+    }
+    for (const child of node.children || []) {
+        _collectLeafScanNodes(child, out);
+    }
+    return out;
+}
+
+function _matchLeafForColumn(expr, leafNodes) {
+    const colLower = expr.column.toLowerCase();
+    if (expr.table) {
+        const tblLower = expr.table.toLowerCase();
+        const schemaLower = expr.schema ? expr.schema.toLowerCase() : null;
+        for (const leaf of leafNodes) {
+            const leafSchema = (leaf.tableDescriptor?.schema ?? 'public').toLowerCase();
+            if (schemaLower && leafSchema !== schemaLower) continue;
+            const aliasLower = leaf.alias?.toLowerCase();
+            const tableLower = leaf.tableName?.toLowerCase();
+            if (aliasLower === tblLower || tableLower === tblLower) {
+                return leaf;
+            }
+        }
+        return null;
+    }
+    for (const leaf of leafNodes) {
+        const cols = leaf.tableDescriptor?.columns;
+        if (Array.isArray(cols) && cols.some(c => c.name?.toLowerCase() === colLower)) {
+            return leaf;
+        }
+    }
+    return null;
+}
+
+function _lookupColumnDistinctStats(expr, leafNodes, catalog) {
+    if (!expr || expr.type !== 'BoundColumn' || !expr.column || !catalog || leafNodes.length === 0) {
+        return null;
+    }
+    const leaf = _matchLeafForColumn(expr, leafNodes);
+    if (!leaf) return null;
+
+    const td = leaf.tableDescriptor;
+    const schemaName = td?.schema ?? 'public';
+    const tableName = td?.name ?? leaf.tableName;
+    if (!tableName) return null;
+
+    const colName = expr.column.toLowerCase();
+    const statsKey = `${schemaName}.${tableName}`;
+    const colStats = catalog.getColumnStats?.(statsKey)?.get(colName);
+    if (colStats && typeof colStats.nDistinct === 'number' && colStats.nDistinct > 0) {
+        return { nDistinct: colStats.nDistinct, nullFrac: colStats.nullFrac || 0 };
+    }
+
+    const pkCols = typeof td?.getPrimaryKeyColumns === 'function'
+        ? td.getPrimaryKeyColumns()
+        : (td?.primaryKey ? [td.primaryKey] : []);
+    const isSinglePk = pkCols.length === 1 && pkCols[0].toLowerCase() === colName;
+    const hasUniqueIndex = !isSinglePk && (catalog.getIndexesForTable?.(tableName, schemaName) || []).some(
+        idx => idx.unique && Array.isArray(idx.columns) && idx.columns.length === 1 && idx.columns[0].toLowerCase() === colName
+    );
+    if (isSinglePk || hasUniqueIndex) {
+        const rowCount = catalog.getRowCount?.(statsKey) ?? 0;
+        return { nDistinct: Math.max(1, rowCount), nullFrac: 0 };
+    }
+
+    return null;
+}
+
+function _countAndConjuncts(expr) {
+    if (!expr) return 0;
+    if (expr.type === 'BoundBinaryExpression' && expr.operator === 'AND') {
+        return _countAndConjuncts(expr.left) + _countAndConjuncts(expr.right);
+    }
+    return 1;
+}
+
+/**
+ * Estimate output row cardinality of joining two subtrees using System R / Selinger
+ * join selectivity formulas backed by column `nDistinct` / `nullFrac` stats and PK uniqueness.
+ *
+ * @param {Object} params
+ * @param {number} params.leftRows - Estimated rows from left input
+ * @param {number} params.rightRows - Estimated rows from right input
+ * @param {Array<Object>} [params.leftKeys=[]] - Bound equi-join key expressions on left input
+ * @param {Array<Object>} [params.rightKeys=[]] - Bound equi-join key expressions on right input
+ * @param {Object|null} [params.residualCondition=null] - Remaining non-equi join predicate
+ * @param {boolean} [params.hasJoinCondition=false] - Whether any join predicate is present
+ * @param {Object|null} [params.leftNode=null] - Left physical plan subtree
+ * @param {Object|null} [params.rightNode=null] - Right physical plan subtree
+ * @param {Object|null} [params.catalog=null] - Catalog instance for statistics lookup
+ * @returns {number}
+ */
+export function estimateJoinRows({
+    leftRows,
+    rightRows,
+    leftKeys = [],
+    rightKeys = [],
+    residualCondition = null,
+    hasJoinCondition = false,
+    leftNode = null,
+    rightNode = null,
+    catalog = null
+}) {
+    if (!Number.isFinite(leftRows) || !Number.isFinite(rightRows) || leftRows <= 0 || rightRows <= 0) {
+        return 0;
+    }
+
+    const cartesian = leftRows * rightRows;
+    if (!hasJoinCondition && leftKeys.length === 0 && !residualCondition) {
+        return cartesian;
+    }
+
+    if (leftKeys.length > 0) {
+        const leftLeaves = _collectLeafScanNodes(leftNode);
+        const rightLeaves = _collectLeafScanNodes(rightNode);
+        let combinedSel = 1.0;
+
+        for (let i = 0; i < leftKeys.length; i++) {
+            const leftStats = _lookupColumnDistinctStats(leftKeys[i], leftLeaves, catalog);
+            const rightStats = _lookupColumnDistinctStats(rightKeys[i], rightLeaves, catalog);
+
+            let pairSel;
+            if (leftStats && rightStats) {
+                pairSel = ((1 - leftStats.nullFrac) * (1 - rightStats.nullFrac)) /
+                    Math.max(leftStats.nDistinct, rightStats.nDistinct, 1);
+            } else if (leftStats) {
+                pairSel = (1 - leftStats.nullFrac) / Math.max(leftStats.nDistinct, 1);
+            } else if (rightStats) {
+                pairSel = (1 - rightStats.nullFrac) / Math.max(rightStats.nDistinct, 1);
+            } else {
+                pairSel = Math.max(0.001, Math.min(1.0, 1 / Math.max(leftRows, rightRows, 1)));
+            }
+            combinedSel *= pairSel;
+        }
+
+        if (residualCondition) {
+            const residualCount = _countAndConjuncts(residualCondition);
+            combinedSel *= 0.33 ** residualCount;
+        }
+
+        return Math.max(1, Math.min(cartesian, cartesian * combinedSel));
+    }
+
+    const nonEquiCount = Math.max(1, _countAndConjuncts(residualCondition));
+    return Math.max(1, cartesian * (0.33 ** nonEquiCount));
+}
+
 /**
  * Recursively annotate a physical plan tree with estimated costs.
  * Each node receives an `estimatedCost` property representing the
@@ -262,6 +412,9 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
  */
 export function estimateInputRows(node, catalog) {
     if (!node || !catalog) return 0;
+    if (typeof node.estimatedRows === 'number' && Number.isFinite(node.estimatedRows)) {
+        return node.estimatedRows;
+    }
     if (node.type === 'PhysicalSeqScan' || node.type === 'PhysicalIndexScan') {
         const schemaName = node.tableDescriptor?.schema ?? 'public';
         return catalog.getRowCount(`${schemaName}.${node.tableName}`);
