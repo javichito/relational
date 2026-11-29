@@ -834,10 +834,16 @@ export class Binder {
             });
         }
 
+        const targetAlias = node.alias || node.tableName;
+        let boundOnConflict = null;
+        if (node.onConflict) {
+            boundOnConflict = this._bindOnConflict(node.onConflict, table, schema, targetAlias);
+        }
+
         let boundReturning = null;
         if (node.returning) {
             const retContext = new BindingContext(this.catalog);
-            retContext.registerTable(node.tableName, table, schema);
+            retContext.registerTable(targetAlias, table, schema);
             boundReturning = [];
             for (const r of node.returning) {
                 const expr = r.type === 'SELECT_EXPRESSION' ? r.expression : r;
@@ -892,10 +898,211 @@ export class Binder {
             type: 'BoundInsert',
             schema,
             table: node.tableName,
+            ...(node.alias ? { alias: node.alias } : {}),
             tableDescriptor: table,
             ...(boundQuery ? { query: boundQuery, targetColumnIndices } : {}),
             values,
+            ...(boundOnConflict ? { onConflict: boundOnConflict } : {}),
             returning: boundReturning
+        };
+    }
+
+    /**
+     * Checks whether a bound expression references any column of the target table
+     * (excluding virtual `excluded` columns in `ON CONFLICT DO UPDATE`).
+     * @param {Object} node - Bound expression node
+     * @returns {boolean}
+     */
+    _boundExprReferencesTargetColumn(node) {
+        if (!node || typeof node !== 'object') {
+            return false;
+        }
+        if (
+            (node.type === 'BoundColumn' || node.type === 'BoundColumnRef' || node.type === 'BoundStar') &&
+            String(node.schema || '').toLowerCase() !== '__excluded__'
+        ) {
+            return true;
+        }
+        for (const key of Object.keys(node)) {
+            if (key === 'type' || key === 'dataType' || key === 'subquery') continue;
+            const child = node[key];
+            if (Array.isArray(child)) {
+                if (child.some(item => this._boundExprReferencesTargetColumn(item))) {
+                    return true;
+                }
+            } else if (child && typeof child === 'object' && this._boundExprReferencesTargetColumn(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Resolves an `ON CONFLICT` target (columns or constraint name) to matching PK / unique
+     * index arbiters and binds `DO UPDATE` assignments and predicates with `EXCLUDED` in scope.
+     * @param {Object} onConflict - Parsed `ON_CONFLICT` AST node
+     * @param {import('../../catalog/TableDescriptor.js').TableDescriptor} table - Target table
+     * @param {string} schema - Target schema name
+     * @param {string} targetAlias - Effective target table alias in statement scope
+     * @returns {Object} Bound ON CONFLICT descriptor
+     */
+    _bindOnConflict(onConflict, table, schema, targetAlias) {
+        const tableIndexes = typeof this.catalog.getIndexesForTable === 'function'
+            ? this.catalog.getIndexesForTable(table.name, schema)
+            : [];
+        const uniqueIndexes = tableIndexes.filter(idx => idx.unique);
+        const pkColumns = typeof table.getPrimaryKeyColumns === 'function'
+            ? table.getPrimaryKeyColumns()
+            : (table.primaryKey ? [table.primaryKey] : []);
+
+        let arbiter;
+        if (!onConflict.target) {
+            if (onConflict.action === 'DO_UPDATE') {
+                throw new ValidationError('ON CONFLICT DO UPDATE requires inference specification or constraint name', '42601');
+            }
+            arbiter = { type: 'ANY', matchPrimaryKey: true, matchedIndexNames: [] };
+        } else if (onConflict.target.type === 'COLUMNS') {
+            const targetColSet = new Set();
+            for (const colName of onConflict.target.columns) {
+                const normalized = colName.toLowerCase();
+                const colExists = table.columns.some(c => c.name.toLowerCase() === normalized);
+                if (!colExists) {
+                    throw new ValidationError(`Column ${colName} does not exist in table ${table.name}`, '42703');
+                }
+                targetColSet.add(normalized);
+            }
+
+            const sameColumnSet = (cols) => {
+                if (!cols || cols.length === 0) return false;
+                const set = new Set(cols.map(c => c.toLowerCase()));
+                if (set.size !== targetColSet.size) return false;
+                for (const c of set) {
+                    if (!targetColSet.has(c)) return false;
+                }
+                return true;
+            };
+
+            const matchPrimaryKey = sameColumnSet(pkColumns);
+            const matchedIndexNames = uniqueIndexes
+                .filter(idx => sameColumnSet(idx.columns))
+                .map(idx => idx.name);
+
+            if (!matchPrimaryKey && matchedIndexNames.length === 0) {
+                throw new ValidationError(
+                    'there is no unique or exclusion constraint matching the ON CONFLICT specification',
+                    '42P10'
+                );
+            }
+
+            arbiter = { type: 'COLUMNS', matchPrimaryKey, matchedIndexNames };
+        } else {
+            const rawName = onConflict.target.constraintName;
+            const cName = rawName.toLowerCase();
+            const pkConstraintName = (table.primaryKeyConstraintName || `${table.name}_pkey`).toLowerCase();
+
+            let matchPrimaryKey = false;
+            const matchedIndexNames = [];
+
+            if (pkColumns.length > 0 && pkConstraintName === cName) {
+                matchPrimaryKey = true;
+            } else {
+                const matchedIdx = uniqueIndexes.find(idx => idx.name.toLowerCase() === cName);
+                if (matchedIdx) {
+                    matchedIndexNames.push(matchedIdx.name);
+                } else {
+                    const isOtherConstraint =
+                        (table.foreignKeys || []).some(fk => (fk.name || '').toLowerCase() === cName) ||
+                        (table.checkConstraints || []).some(cc => (cc.name || '').toLowerCase() === cName) ||
+                        tableIndexes.some(idx => !idx.unique && idx.name.toLowerCase() === cName);
+                    if (isOtherConstraint) {
+                        throw new ValidationError(
+                            `constraint "${rawName}" is not a unique or primary key constraint`,
+                            '42P10'
+                        );
+                    }
+                    throw new ValidationError(
+                        `constraint "${rawName}" for table "${table.name}" does not exist`,
+                        '42704'
+                    );
+                }
+            }
+
+            arbiter = { type: 'CONSTRAINT', matchPrimaryKey, matchedIndexNames };
+        }
+
+        if (onConflict.action === 'DO_NOTHING') {
+            return {
+                action: 'DO_NOTHING',
+                arbiter
+            };
+        }
+
+        if (this.authContext) {
+            assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'UPDATE');
+        }
+
+        const conflictContext = new BindingContext(this.catalog);
+        conflictContext.registerTable(targetAlias, table, schema);
+        conflictContext.registerTable('excluded', table, '__excluded__');
+
+        const assignedCols = new Set();
+        const boundUpdates = onConflict.updates.map(u => {
+            const colName = typeof u.column === 'string' ? u.column : u.column.name;
+            const normalizedCol = colName.toLowerCase();
+            const colIndex = table.columns.findIndex(c => c.name.toLowerCase() === normalizedCol);
+            if (colIndex === -1) {
+                throw new ValidationError(`Column ${colName} does not exist in table ${table.name}`, '42703');
+            }
+            if (assignedCols.has(normalizedCol)) {
+                throw new ValidationError(`multiple assignments to same column "${table.columns[colIndex].name}"`, '42601');
+            }
+            assignedCols.add(normalizedCol);
+
+            const colDef = table.columns[colIndex];
+            if (u.value && u.value.type === 'DEFAULT') {
+                return {
+                    column: colDef.name,
+                    columnIndex: colIndex,
+                    value: { type: 'BoundDefault', columnIndex: colIndex, dataType: colDef.dataType }
+                };
+            }
+
+            const boundVal = this.expressionBinder.bindExpression(u.value, conflictContext, null, colDef.dataType);
+            if (this.expressionBinder.hasAggregates(boundVal)) {
+                throw new ValidationError('Aggregate functions are not allowed in UPDATE', '42803');
+            }
+            if (!TypeSystem.isAssignable(colDef.dataType, boundVal.dataType)) {
+                throw new ValidationError(`Column ${colDef.name} expects ${colDef.dataType}, but got ${boundVal.dataType}`, '42804');
+            }
+
+            return { column: colDef.name, columnIndex: colIndex, value: boundVal };
+        });
+
+        let boundWhere = null;
+        if (onConflict.where) {
+            boundWhere = this.expressionBinder.bindExpression(onConflict.where, conflictContext, null, 'BOOLEAN');
+            if (!TypeSystem.isBoolean(boundWhere.dataType) && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`WHERE clause must be a boolean expression, but got ${boundWhere.dataType}`, '42804');
+            }
+            if (this.expressionBinder.hasAggregates(boundWhere)) {
+                throw new ValidationError('Aggregate functions are not allowed in WHERE', '42803');
+            }
+        }
+
+        if (this.authContext) {
+            const needsSelect =
+                Boolean(boundWhere && this._boundExprReferencesTargetColumn(boundWhere)) ||
+                boundUpdates.some(u => u.value?.type !== 'BoundDefault' && this._boundExprReferencesTargetColumn(u.value));
+            if (needsSelect) {
+                assertRelationPrivilege(this.authContext.databaseManager, table, this.authContext.activeRole, 'SELECT');
+            }
+        }
+
+        return {
+            action: 'DO_UPDATE',
+            arbiter,
+            updates: boundUpdates,
+            where: boundWhere
         };
     }
 

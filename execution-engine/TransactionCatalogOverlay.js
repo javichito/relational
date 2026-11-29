@@ -550,11 +550,13 @@ export function createOverlayFilteredLsm(baseLsm, droppedCommittedTables) {
 }
 
 /**
- * Enforce `UNIQUE` constraints declared by uncommitted `CREATE INDEX ... UNIQUE` or
- * `CREATE TABLE ... UNIQUE` definitions inside `catalogOverlay` against all visible table rows.
+ * Find a `UNIQUE` constraint violation declared by uncommitted `CREATE INDEX ... UNIQUE` or
+ * `CREATE TABLE ... UNIQUE` definitions inside `catalogOverlay`, returning the violating index
+ * name and conflicting row's encoded PK if present.
  * @param {Object} params
+ * @returns {Promise<{ violated: boolean, indexName: string|null, conflictingPK: string|null }>}
  */
-export async function checkOverlayUniqueConstraints({
+export async function findOverlayUniqueViolation({
     row,
     table,
     schemaName,
@@ -564,10 +566,11 @@ export async function checkOverlayUniqueConstraints({
     lsm,
     readTs = Infinity,
     txWriteOverlay = null,
-    additionalRows = null
+    additionalRows = null,
+    onlyIndexNames = null
 }) {
     if (!catalogOverlay?.indexes || catalogOverlay.indexes.size === 0) {
-        return;
+        return { violated: false, indexName: null, conflictingPK: null };
     }
 
     const uncommittedUniqueIndexes = [];
@@ -577,13 +580,14 @@ export async function checkOverlayUniqueConstraints({
             entry.descriptor &&
             entry.descriptor.unique &&
             (entry.schemaName ?? entry.descriptor.schema ?? 'public') === schemaName &&
-            entry.descriptor.tableName === tableName
+            entry.descriptor.tableName === tableName &&
+            (!onlyIndexNames || onlyIndexNames.has(entry.descriptor.name))
         ) {
             uncommittedUniqueIndexes.push(entry.descriptor);
         }
     }
     if (uncommittedUniqueIndexes.length === 0) {
-        return;
+        return { violated: false, indexName: null, conflictingPK: null };
     }
 
     const colIndicesCache = uncommittedUniqueIndexes.map((idxDesc) => ({
@@ -619,11 +623,14 @@ export async function checkOverlayUniqueConstraints({
         visibleByPk.delete(excludeEncodedPk);
     }
 
-    const existingRows = [...visibleByPk.values()];
+    const existingEntries = [];
+    for (const [encodedPk, existingRow] of visibleByPk.entries()) {
+        existingEntries.push({ encodedPk, row: existingRow });
+    }
     if (Array.isArray(additionalRows)) {
         for (const extra of additionalRows) {
             if (extra && extra.encodedPk !== excludeEncodedPk) {
-                existingRows.push(extra.row ?? extra);
+                existingEntries.push({ encodedPk: extra.encodedPk ?? null, row: extra.row ?? extra });
             }
         }
     }
@@ -636,18 +643,32 @@ export async function checkOverlayUniqueConstraints({
         }
         const targetKey = serializeKeyValue(targetVals);
 
-        for (const existingRow of existingRows) {
+        for (const { encodedPk: existingPk, row: existingRow } of existingEntries) {
             const existingVals = colIndices.map(i => existingRow[i]);
             if (existingVals.some(v => v === null || v === undefined)) {
                 continue;
             }
             if (serializeKeyValue(existingVals) === targetKey) {
-                throw new ValidationError(
-                    `Duplicate key value violates unique constraint on index ${indexName}`,
-                    '23505'
-                );
+                return { violated: true, indexName, conflictingPK: existingPk };
             }
         }
+    }
+
+    return { violated: false, indexName: null, conflictingPK: null };
+}
+
+/**
+ * Enforce `UNIQUE` constraints declared by uncommitted `CREATE INDEX ... UNIQUE` or
+ * `CREATE TABLE ... UNIQUE` definitions inside `catalogOverlay` against all visible table rows.
+ * @param {Object} params
+ */
+export async function checkOverlayUniqueConstraints(params) {
+    const result = await findOverlayUniqueViolation(params);
+    if (result.violated) {
+        throw new ValidationError(
+            `Duplicate key value violates unique constraint on index ${result.indexName}`,
+            '23505'
+        );
     }
 }
 

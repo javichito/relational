@@ -1,0 +1,417 @@
+# INSERT ... ON CONFLICT (UPSERT) comprehensive tests
+
+statement ok
+CREATE TABLE upsert_items (
+    id INT PRIMARY KEY,
+    code TEXT UNIQUE,
+    qty INT DEFAULT 0,
+    note TEXT CHECK (qty >= 0)
+);
+
+statement ok
+INSERT INTO upsert_items (id, code, qty, note) VALUES
+    (1, 'A', 10, 'init-a'),
+    (2, 'B', 20, 'init-b');
+
+# 1. ON CONFLICT DO NOTHING (omitted target catches both PK and unique conflicts)
+statement ok
+INSERT INTO upsert_items (id, code, qty, note) VALUES
+    (1, 'NEW1', 99, 'pk-conflict'),
+    (3, 'B', 88, 'unique-conflict'),
+    (4, 'D', 40, 'fresh'),
+    (4, 'D2', 41, 'intra-batch-dup')
+ON CONFLICT DO NOTHING;
+
+query ITTI rowsort
+SELECT id, code, qty, note FROM upsert_items;
+----
+1 A 10 init-a
+2 B 20 init-b
+4 D 40 fresh
+
+# 2. ON CONFLICT (col) DO NOTHING only ignores matching arbiter
+statement ok
+INSERT INTO upsert_items (id, code, qty, note) VALUES
+    (1, 'X', 1, 'skip-pk'),
+    (5, 'E', 50, 'insert-e')
+ON CONFLICT (id) DO NOTHING;
+
+# Conflicting on a non-arbiter unique constraint must still error
+statement error Duplicate key
+INSERT INTO upsert_items (id, code, qty, note) VALUES
+    (6, 'A', 60, 'non-arbiter-unique')
+ON CONFLICT (id) DO NOTHING;
+
+# 3. ON CONFLICT (pk) DO UPDATE referencing both target table and EXCLUDED
+statement ok
+INSERT INTO upsert_items (id, code, qty, note) VALUES
+    (1, 'A', 5, 'restock'),
+    (6, 'F', 60, 'new-f')
+ON CONFLICT (id) DO UPDATE
+SET qty = upsert_items.qty + EXCLUDED.qty,
+    note = EXCLUDED.note;
+
+query ITTI rowsort
+SELECT id, code, qty, note FROM upsert_items WHERE id IN (1, 6);
+----
+1 A 15 restock
+6 F 60 new-f
+
+# 4. Target table AS alias + RETURNING + SET DEFAULT
+query ITT rowsort
+INSERT INTO upsert_items AS u (id, code, qty, note) VALUES
+    (2, 'B2', 100, 'bumped'),
+    (7, 'G', 70, 'added')
+ON CONFLICT (id) DO UPDATE
+SET qty = DEFAULT,
+    note = EXCLUDED.note
+RETURNING u.id, u.code, u.note;
+----
+2 B bumped
+7 G added
+
+query IT rowsort
+SELECT id, qty FROM upsert_items WHERE id = 2;
+----
+2 0
+
+# 5. DO UPDATE with WHERE filter (skips rows whose WHERE is false or NULL; skipped rows absent from RETURNING)
+query IT rowsort
+INSERT INTO upsert_items (id, code, qty, note) VALUES
+    (1, 'A', 100, 'should-update'),
+    (4, 'D', 5, 'should-skip-where'),
+    (8, 'H', 80, 'new-row-bypasses-where')
+ON CONFLICT (id) DO UPDATE
+SET qty = EXCLUDED.qty,
+    note = EXCLUDED.note
+WHERE upsert_items.qty < EXCLUDED.qty
+RETURNING id, qty;
+----
+1 100
+8 80
+
+query ITT rowsort
+SELECT id, qty, note FROM upsert_items WHERE id IN (1, 4, 8);
+----
+1 100 should-update
+4 40 fresh
+8 80 new-row-bypasses-where
+
+# 6. ON CONFLICT on unique index column (and PK change + secondary index maintenance)
+statement ok
+CREATE TABLE upsert_users (
+    id INT,
+    email TEXT,
+    tier INT,
+    CONSTRAINT pk_upsert_users PRIMARY KEY (id)
+);
+
+statement ok
+CREATE UNIQUE INDEX idx_upsert_users_email ON upsert_users (email);
+
+statement ok
+INSERT INTO upsert_users VALUES (1, 'alice@x', 1), (2, 'bob@x', 2);
+
+statement ok
+INSERT INTO upsert_users VALUES (99, 'alice@x', 5)
+ON CONFLICT (email) DO UPDATE
+SET tier = EXCLUDED.tier,
+    id = 10;
+
+query ITI rowsort
+SELECT id, email, tier FROM upsert_users;
+----
+10 alice@x 5
+2 bob@x 2
+
+# Verify secondary index still finds updated row under new email after email update
+statement ok
+INSERT INTO upsert_users VALUES (10, 'alice2@x', 6)
+ON CONFLICT ON CONSTRAINT pk_upsert_users DO UPDATE
+SET email = EXCLUDED.email,
+    tier = EXCLUDED.tier;
+
+query ITI
+SELECT id, email, tier FROM upsert_users WHERE email = 'alice2@x';
+----
+10 alice2@x 6
+
+# Old email should no longer conflict
+statement ok
+INSERT INTO upsert_users VALUES (3, 'alice@x', 1)
+ON CONFLICT (email) DO NOTHING;
+
+query I
+SELECT COUNT(*) FROM upsert_users;
+----
+3
+
+# 7. ON CONFLICT ON CONSTRAINT for unique index and default _pkey name
+statement ok
+INSERT INTO upsert_users VALUES (999, 'bob@x', 9)
+ON CONFLICT ON CONSTRAINT idx_upsert_users_email DO UPDATE
+SET tier = EXCLUDED.tier;
+
+query I
+SELECT tier FROM upsert_users WHERE id = 2;
+----
+9
+
+statement ok
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'A', 1, 'via-default-pkey')
+ON CONFLICT ON CONSTRAINT upsert_items_pkey DO UPDATE
+SET note = EXCLUDED.note;
+
+query T
+SELECT note FROM upsert_items WHERE id = 1;
+----
+via-default-pkey
+
+# 8. Composite unique key order-insensitivity and NULL handling in unique index
+statement ok
+CREATE TABLE upsert_metrics (
+    tenant INT,
+    metric TEXT,
+    val INT,
+    UNIQUE (tenant, metric)
+);
+
+statement ok
+INSERT INTO upsert_metrics VALUES (1, 'cpu', 10), (1, NULL, 20);
+
+# Order of columns in ON CONFLICT (metric, tenant) can differ from constraint definition
+statement ok
+INSERT INTO upsert_metrics VALUES (1, 'cpu', 25), (1, NULL, 30)
+ON CONFLICT (metric, tenant) DO UPDATE
+SET val = upsert_metrics.val + EXCLUDED.val;
+
+query ITI rowsort
+SELECT tenant, COALESCE(metric, '<null>'), val FROM upsert_metrics;
+----
+1 <null> 20
+1 <null> 30
+1 cpu 35
+
+# 9. Table without PRIMARY KEY using UNIQUE constraint arbiter
+statement ok
+CREATE TABLE upsert_nopk (
+    k TEXT UNIQUE,
+    v INT
+);
+
+statement ok
+INSERT INTO upsert_nopk VALUES ('alpha', 1), ('beta', 2);
+
+statement ok
+INSERT INTO upsert_nopk VALUES ('alpha', 10), ('gamma', 3)
+ON CONFLICT (k) DO UPDATE SET v = upsert_nopk.v + EXCLUDED.v;
+
+query TI rowsort
+SELECT k, v FROM upsert_nopk;
+----
+alpha 11
+beta 2
+gamma 3
+
+# 10. INSERT ... SELECT ... ON CONFLICT ... DO UPDATE ... RETURNING
+statement ok
+CREATE TABLE upsert_staging (
+    id INT,
+    code TEXT,
+    qty INT
+);
+
+statement ok
+INSERT INTO upsert_staging VALUES (4, 'D', 5), (20, 'T', 200);
+
+query IT rowsort
+INSERT INTO upsert_items (id, code, qty, note)
+SELECT id, code, qty, 'from-staging' FROM upsert_staging
+ON CONFLICT (id) DO UPDATE
+SET qty = upsert_items.qty + EXCLUDED.qty,
+    note = EXCLUDED.note
+RETURNING id, qty;
+----
+20 200
+4 45
+
+# 11. INSERT ... DEFAULT VALUES ... ON CONFLICT DO NOTHING
+statement ok
+CREATE TABLE upsert_defaults (
+    id INT PRIMARY KEY DEFAULT 1,
+    label TEXT DEFAULT 'def'
+);
+
+statement ok
+INSERT INTO upsert_defaults DEFAULT VALUES ON CONFLICT DO NOTHING;
+
+statement ok
+INSERT INTO upsert_defaults DEFAULT VALUES ON CONFLICT DO NOTHING;
+
+query IT
+SELECT id, label FROM upsert_defaults;
+----
+1 def
+
+# 12. Simultaneous swap of non-key columns using table vs EXCLUDED
+statement ok
+CREATE TABLE upsert_pair (
+    id INT PRIMARY KEY,
+    a INT,
+    b INT
+);
+
+statement ok
+INSERT INTO upsert_pair VALUES (1, 100, 200);
+
+statement ok
+INSERT INTO upsert_pair VALUES (1, 999, 888)
+ON CONFLICT (id) DO UPDATE
+SET a = upsert_pair.b,
+    b = upsert_pair.a;
+
+query III
+SELECT id, a, b FROM upsert_pair;
+----
+1 200 100
+
+# 13. Transaction semantics: ROLLBACK, COMMIT, SAVEPOINT
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO upsert_pair VALUES (1, 0, 0), (2, 10, 20)
+ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, b = EXCLUDED.b;
+
+statement ok
+ROLLBACK;
+
+query III rowsort
+SELECT id, a, b FROM upsert_pair;
+----
+1 200 100
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO upsert_pair VALUES (1, 300, 400), (2, 10, 20)
+ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, b = EXCLUDED.b;
+
+statement ok
+SAVEPOINT sp1;
+
+# Updating the same target row twice in one DO UPDATE statement fails with 21000
+statement error cannot affect row a second time
+INSERT INTO upsert_pair VALUES (1, 1, 1), (1, 2, 2)
+ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a;
+
+statement ok
+ROLLBACK TO SAVEPOINT sp1;
+
+statement ok
+COMMIT;
+
+query III rowsort
+SELECT id, a, b FROM upsert_pair;
+----
+1 300 400
+2 10 20
+
+# 14. Foreign key validation and ON UPDATE CASCADE interaction
+statement ok
+CREATE TABLE upsert_parent (
+    pid INT PRIMARY KEY,
+    name TEXT,
+    code TEXT UNIQUE
+);
+
+statement ok
+CREATE TABLE upsert_child (
+    cid INT PRIMARY KEY,
+    pid INT REFERENCES upsert_parent(pid) ON UPDATE CASCADE
+);
+
+statement ok
+INSERT INTO upsert_parent VALUES (1, 'p1', 'c1');
+
+statement ok
+INSERT INTO upsert_child VALUES (100, 1);
+
+# Invalid FK rejected after DO UPDATE
+statement error
+INSERT INTO upsert_child VALUES (100, 1)
+ON CONFLICT (cid) DO UPDATE SET pid = 999;
+
+# Valid DO UPDATE changing parent PK cascades to child
+statement ok
+INSERT INTO upsert_parent VALUES (1, 'p1-renamed', 'c1')
+ON CONFLICT (code) DO UPDATE SET pid = 2, name = EXCLUDED.name;
+
+query II
+SELECT cid, pid FROM upsert_child;
+----
+100 2
+
+# 15. Error cases
+# Non-unique column as conflict target -> 42P10
+statement error no unique or exclusion constraint
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'A', 1, 'x')
+ON CONFLICT (qty) DO NOTHING;
+
+# DO UPDATE without conflict target -> 42601
+statement error requires inference specification
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'A', 1, 'x')
+ON CONFLICT DO UPDATE SET qty = 1;
+
+# Unknown constraint name -> 42704
+statement error does not exist
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'A', 1, 'x')
+ON CONFLICT ON CONSTRAINT no_such_constraint DO NOTHING;
+
+# Ambiguous unqualified column reference when both target and EXCLUDED are in scope -> 42702
+statement error ambiguous
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'A', 1, 'x')
+ON CONFLICT (id) DO UPDATE SET qty = qty + 1;
+
+# CHECK constraint violation on proposed row and inside DO UPDATE
+statement error check constraint
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'A', -5, 'bad')
+ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty;
+
+statement error check constraint
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'A', 5, 'ok')
+ON CONFLICT (id) DO UPDATE SET qty = upsert_items.qty - 1000;
+
+# Post-update secondary unique violation -> 23505
+statement error Duplicate key
+INSERT INTO upsert_items (id, code, qty, note) VALUES (1, 'B', 5, 'dup-code')
+ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code;
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS upsert_child;
+
+statement ok
+DROP TABLE IF EXISTS upsert_parent;
+
+statement ok
+DROP TABLE IF EXISTS upsert_pair;
+
+statement ok
+DROP TABLE IF EXISTS upsert_defaults;
+
+statement ok
+DROP TABLE IF EXISTS upsert_staging;
+
+statement ok
+DROP TABLE IF EXISTS upsert_nopk;
+
+statement ok
+DROP TABLE IF EXISTS upsert_metrics;
+
+statement ok
+DROP TABLE IF EXISTS upsert_users;
+
+statement ok
+DROP TABLE IF EXISTS upsert_items;

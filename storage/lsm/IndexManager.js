@@ -447,25 +447,29 @@ export class IndexManager {
      * @param {string} tableName - Table name (bare or schema-qualified)
      * @param {string|null} [excludePK=null] - PK to exclude (for UPDATE)
      * @param {string} [schemaName] - Schema name (defaults to table.schema or 'public')
-     * @param {Object} [options] - Optional MVCC readTs and transaction overlay overrides
-     * @returns {Promise<{violated: boolean, indexName: string|null}>}
+     * @param {Object} [options] - Optional MVCC, transaction overlay, and index filter overrides
+     * @returns {Promise<{violated: boolean, indexName: string|null, conflictingPK: string|null}>}
      */
     async checkUniqueConstraints(row, table, tableName, excludePK = null, schemaName = table?.schema ?? 'public', options = {}) {
         const excludedIndexNames = options?.excludedIndexNames || null;
+        const onlyIndexNames = options?.onlyIndexNames || null;
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
             const idxSchema = index.indexDef.schema ?? schemaName;
             if (excludedIndexNames && excludedIndexNames.has(`${idxSchema}.${index.indexDef.name}`)) {
                 continue;
             }
+            if (onlyIndexNames && !onlyIndexNames.has(index.indexDef.name)) {
+                continue;
+            }
             if (index.indexDef.unique) {
                 // eslint-disable-next-line no-await-in-loop
-                const hasViolation = await index.hasUniqueViolation(row, table, excludePK, options);
-                if (hasViolation) {
-                    return { violated: true, indexName: index.indexDef.name };
+                const conflictingPK = await index.findUniqueViolation(row, table, excludePK, options);
+                if (conflictingPK !== null) {
+                    return { violated: true, indexName: index.indexDef.name, conflictingPK };
                 }
             }
         }
-        return { violated: false, indexName: null };
+        return { violated: false, indexName: null, conflictingPK: null };
     }
 
     /**

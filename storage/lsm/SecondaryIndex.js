@@ -518,8 +518,9 @@ export class SecondaryIndex {
     }
 
     /**
-     * Check for unique constraint violation against MVCC snapshot state and optional
-     * transaction write-overlay / pending batch overrides.
+     * Find a unique constraint violation against MVCC snapshot state and optional
+     * transaction write-overlay / pending batch overrides, returning the conflicting
+     * row's encoded primary key (or `null` when no violation exists).
      * @param {Array} row - Row to check
      * @param {Object} table - Table schema
      * @param {string|null} [excludePK=null] - PK to exclude (for UPDATE scenarios)
@@ -527,11 +528,11 @@ export class SecondaryIndex {
      * @param {number} [options.readTs=Infinity] - Snapshot timestamp to inspect
      * @param {Set<string>|null} [options.overlayExcludedPKs=null] - Committed PKs superseded or deleted by active tx/batch
      * @param {Array<{ encodedPk: string, row: Array }>|null} [options.overlayAddedRows=null] - Pending live rows in active tx/batch
-     * @returns {Promise<boolean>} True if violation exists
+     * @returns {Promise<string|null>} Conflicting encoded PK or null if unique
      */
-    async hasUniqueViolation(row, table, excludePK = null, options = {}) {
+    async findUniqueViolation(row, table, excludePK = null, options = {}) {
         if (!this.indexDef.unique) {
-            return false;
+            return null;
         }
 
         if (this.#state !== 'OPEN') {
@@ -551,7 +552,7 @@ export class SecondaryIndex {
 
         // If any indexed value is NULL, unique constraint doesn't apply (SQL semantics)
         if (indexedValues.some(v => v === null || v === undefined)) {
-            return false;
+            return null;
         }
 
         const columnDefs = this.indexDef.columns.map(colName =>
@@ -570,7 +571,7 @@ export class SecondaryIndex {
             if (overlayExcludedPKs && overlayExcludedPKs.has(entryPK)) {
                 continue;
             }
-            return true;
+            return entryPK;
         }
 
         if (overlayAddedRows && overlayAddedRows.length > 0) {
@@ -583,12 +584,28 @@ export class SecondaryIndex {
                     continue;
                 }
                 if (this.encodeIndexedValues(ovValues, columnDefs) === encodedCols) {
-                    return true;
+                    return ov.encodedPk;
                 }
             }
         }
 
-        return false;
+        return null;
+    }
+
+    /**
+     * Check for unique constraint violation against MVCC snapshot state and optional
+     * transaction write-overlay / pending batch overrides.
+     * @param {Array} row - Row to check
+     * @param {Object} table - Table schema
+     * @param {string|null} [excludePK=null] - PK to exclude (for UPDATE scenarios)
+     * @param {Object} [options] - Optional MVCC and overlay context
+     * @param {number} [options.readTs=Infinity] - Snapshot timestamp to inspect
+     * @param {Set<string>|null} [options.overlayExcludedPKs=null] - Committed PKs superseded or deleted by active tx/batch
+     * @param {Array<{ encodedPk: string, row: Array }>|null} [options.overlayAddedRows=null] - Pending live rows in active tx/batch
+     * @returns {Promise<boolean>} True if violation exists
+     */
+    async hasUniqueViolation(row, table, excludePK = null, options = {}) {
+        return (await this.findUniqueViolation(row, table, excludePK, options)) !== null;
     }
 
     /**
