@@ -2937,10 +2937,16 @@ export default class Parser {
         throw new Error(`Expected 'INTO' but got ${this.currentToken.value}`);
     }
 
-    // INSERT INTO identifier [(col1, col2, ...)] VALUES(1), (2)?;
+    // INSERT INTO identifier [AS alias] [(col1, col2, ...)] { DEFAULT VALUES | SELECT ... | VALUES (...) } [ON CONFLICT ...] [RETURNING ...]
     parseInsertIntoStatement() {
         this.eat(TOKEN_TYPES.KEYWORD);// EAT INTO
         const { schemaName, tableName } = this.parseQualifiedTableName();
+
+        let alias = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            alias = this.consumeAnyIdentifierOrKeyword().value;
+        }
 
         const nextTok = this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN ? this._peekNextToken() : null;
         const startsParenthesizedSelect = Boolean(
@@ -2961,68 +2967,39 @@ export default class Parser {
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
         }
 
+        let insertSource;
         if (!columns && this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
             this.eat(TOKEN_TYPES.KEYWORD); // EAT DEFAULT
             if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'VALUES') {
                 throw new Error(`Parser error: Expected 'VALUES' after 'DEFAULT', got ${this.currentToken.value}`);
             }
             this.eat(TOKEN_TYPES.KEYWORD); // EAT VALUES
-            let returning = null;
-            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
-                this.eat(TOKEN_TYPES.KEYWORD);
-                returning = this.parseSelectList();
-            }
-            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
-                this.eat(TOKEN_TYPES.SEMICOLON);
-            }
-            return {
-                type: 'INSERT_INTO_EXPRESSION',
+            insertSource = {
                 columns: null,
                 expressions: [{ type: 'ROW_DEFINITION', expressions: [] }],
-                defaultValues: true,
-                schemaName,
-                tableName,
-                ...(returning && { returning })
+                defaultValues: true
             };
-        }
-
-        if (
+        } else if (
             (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
             this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
         ) {
             const query = this.parseSelectOrSetOperation({ consumeSemicolon: false });
-
-            let returning = null;
-            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
-                this.eat(TOKEN_TYPES.KEYWORD);
-                returning = this.parseSelectList();
+            insertSource = { columns, query };
+        } else {
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'VALUES') {
+                throw new Error(`Parser error: Expected 'VALUES' or 'SELECT', got ${this.currentToken.value}`);
             }
+            this.eat(TOKEN_TYPES.KEYWORD);// EAT VALUES
 
-            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
-                this.eat(TOKEN_TYPES.SEMICOLON);
+            const expressions = [this.parseInsertIntoRowDefinition()];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                expressions.push(this.parseInsertIntoRowDefinition());
             }
-
-            return {
-                type: 'INSERT_INTO_EXPRESSION',
-                columns,
-                query,
-                schemaName,
-                tableName,
-                ...(returning && { returning })
-            };
+            insertSource = { columns, expressions };
         }
 
-        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'VALUES') {
-            throw new Error(`Parser error: Expected 'VALUES' or 'SELECT', got ${this.currentToken.value}`);
-        }
-        this.eat(TOKEN_TYPES.KEYWORD);// EAT VALUES
-
-        const expressions = [this.parseInsertIntoRowDefinition()];
-
-        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
-            this.eat(TOKEN_TYPES.COMMA);
-            expressions.push(this.parseInsertIntoRowDefinition());
-        }
+        const onConflict = this.parseOnConflictClause();
 
         let returning = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
@@ -3036,12 +3013,103 @@ export default class Parser {
 
         return {
             type: 'INSERT_INTO_EXPRESSION',
-            columns,
-            expressions,
+            ...insertSource,
             schemaName,
             tableName,
+            ...(alias && { alias }),
+            ...(onConflict && { onConflict }),
             ...(returning && { returning })
         };
+    }
+
+    /**
+     * Parses an optional `ON CONFLICT [ target ] DO { NOTHING | UPDATE SET ... [ WHERE ... ] }` clause.
+     * @returns {Object|null} ON CONFLICT AST node, or null if absent.
+     */
+    parseOnConflictClause() {
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'ON') {
+            return null;
+        }
+        this.eat(TOKEN_TYPES.KEYWORD); // ON
+
+        const syntaxError = (msg) => {
+            const err = new Error(msg);
+            err.sqlState = '42601';
+            return err;
+        };
+
+        if (this.currentToken.quoted || !this._isContextualWord('CONFLICT')) {
+            throw syntaxError(`Parser error: Expected 'CONFLICT' after 'ON', got ${this.currentToken.value}`);
+        }
+        this.eat(this.currentToken.type); // CONFLICT
+
+        let target = null;
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const columns = [this.consumeAnyIdentifierOrKeyword().value];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                columns.push(this.consumeAnyIdentifierOrKeyword().value);
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            target = { type: 'COLUMNS', columns };
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ON') {
+            this.eat(TOKEN_TYPES.KEYWORD); // ON
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'CONSTRAINT') {
+                throw syntaxError(`Parser error: Expected 'CONSTRAINT' after 'ON' in conflict target, got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINT
+            const constraintName = this.consumeAnyIdentifierOrKeyword().value;
+            target = { type: 'CONSTRAINT', constraintName };
+        }
+
+        if (this.currentToken.quoted || !this._isContextualWord('DO')) {
+            throw syntaxError(`Parser error: Expected 'DO' in ON CONFLICT clause, got ${this.currentToken.value}`);
+        }
+        this.eat(this.currentToken.type); // DO
+
+        if (!this.currentToken.quoted && this._isContextualWord('NOTHING')) {
+            this.eat(this.currentToken.type); // NOTHING
+            return {
+                type: 'ON_CONFLICT',
+                target,
+                action: 'DO_NOTHING'
+            };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
+            this.eat(TOKEN_TYPES.KEYWORD); // UPDATE
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'SET') {
+                throw syntaxError(`Parser error: Expected 'SET' after 'DO UPDATE', got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // SET
+
+            const updates = [this.parseAssignment()];
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                updates.push(this.parseAssignment());
+            }
+
+            let where = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WHERE') {
+                this.eat(TOKEN_TYPES.KEYWORD); // WHERE
+                where = this.parseExpression();
+            }
+
+            if (!target) {
+                throw syntaxError('ON CONFLICT DO UPDATE requires inference specification or constraint name');
+            }
+
+            return {
+                type: 'ON_CONFLICT',
+                target,
+                action: 'DO_UPDATE',
+                updates,
+                where
+            };
+        }
+
+        throw syntaxError(`Parser error: Expected 'NOTHING' or 'UPDATE' after 'DO', got ${this.currentToken.value}`);
     }
 
     /**
