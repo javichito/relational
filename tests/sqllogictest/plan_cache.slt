@@ -1,0 +1,231 @@
+# Query Planner Plan Caching & Cache Invalidation (#93)
+
+statement ok
+DROP TABLE IF EXISTS pc_items
+
+statement ok
+DROP SCHEMA IF EXISTS pc_s1 CASCADE
+
+statement ok
+DROP SCHEMA IF EXISTS pc_s2 CASCADE
+
+statement ok
+CREATE TABLE pc_items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)
+
+statement ok
+INSERT INTO pc_items VALUES
+  (1, 10, 'r1'), (2, 20, 'r2'), (3, 30, 'r3'), (4, 40, 'r4'), (5, 50, 'r5'),
+  (6, 60, 'r6'), (7, 70, 'r7'), (8, 80, 'r8'), (9, 90, 'r9'), (10, 100, 'r10'),
+  (11, 110, 'r11'), (12, 120, 'r12'), (13, 130, 'r13'), (14, 140, 'r14'), (15, 150, 'r15'),
+  (16, 160, 'r16'), (17, 170, 'r17'), (18, 180, 'r18'), (19, 190, 'r19'), (20, 200, 'r20'),
+  (21, 210, 'r21'), (22, 220, 'r22'), (23, 230, 'r23'), (24, 240, 'r24'), (25, 250, 'r25')
+
+statement ok
+ANALYZE pc_items
+
+# 1. Repeated identical SELECT / UPDATE / DELETE reuse plans cleanly and produce exact results
+query IT
+SELECT id, label FROM pc_items WHERE code = 70
+----
+7	r7
+
+query IT
+SELECT id, label FROM pc_items WHERE code = 70
+----
+7	r7
+
+statement ok
+UPDATE pc_items SET label = 'updated_70' WHERE code = 70
+
+statement ok
+UPDATE pc_items SET label = 'updated_70_v2' WHERE code = 70
+
+query IT
+SELECT id, label FROM pc_items WHERE code = 70
+----
+7	updated_70_v2
+
+statement ok
+DELETE FROM pc_items WHERE code = 250
+
+query I
+SELECT COUNT(*) FROM pc_items
+----
+24
+
+# 2. DDL invalidation: EXPLAIN transitions SeqScan -> IndexScan on CREATE INDEX, and back on DROP INDEX
+query T
+EXPLAIN SELECT id, label FROM pc_items WHERE code = 70
+----
+Project (cost=24.32)
+  Filter (cost=24.30)
+    SeqScan [pc_items] (cost=24.24)
+
+statement ok
+CREATE INDEX idx_pc_items_code ON pc_items (code)
+
+query T
+EXPLAIN SELECT id, label FROM pc_items WHERE code = 70
+----
+Project (cost=3.70)
+  IndexScan [pc_items USE INDEX idx_pc_items_code (code)] (cost=3.64)
+
+query IT
+SELECT id, label FROM pc_items WHERE code = 70
+----
+7	updated_70_v2
+
+statement ok
+DROP INDEX idx_pc_items_code
+
+query T
+EXPLAIN SELECT id, label FROM pc_items WHERE code = 70
+----
+Project (cost=24.32)
+  Filter (cost=24.30)
+    SeqScan [pc_items] (cost=24.24)
+
+# 3. ANALYZE invalidates stale statistics cached before ANALYZE
+statement ok
+CREATE INDEX idx_pc_items_code ON pc_items (code)
+
+# Warm cache before ANALYZE (uses default selectivity estimate before ANALYZE stats exist)
+query IT
+SELECT id, label FROM pc_items WHERE code = 120
+----
+12	r12
+
+statement ok
+ANALYZE pc_items
+
+# After ANALYZE updates column nDistinct=24 (~1/24=0.0417 vs default 0.1), EXPLAIN cost updates cleanly
+query T
+EXPLAIN SELECT id, label FROM pc_items WHERE code = 120
+----
+Project (cost=1.57)
+  IndexScan [pc_items USE INDEX idx_pc_items_code (code)] (cost=1.51)
+
+# 4. DISCARD PLANS and DISCARD ALL commands + transaction restrictions
+statement ok
+DISCARD PLANS
+
+query T
+EXPLAIN SELECT id, label FROM pc_items WHERE code = 120
+----
+Project (cost=1.57)
+  IndexScan [pc_items USE INDEX idx_pc_items_code (code)] (cost=1.51)
+
+statement ok
+DISCARD TEMP
+
+statement ok
+DISCARD SEQUENCES
+
+statement ok
+BEGIN
+
+statement ok
+DISCARD PLANS
+
+statement error
+DISCARD ALL
+
+statement ok
+ROLLBACK
+
+statement ok
+DISCARD ALL
+
+# 5. Rolled-back transactional DDL does not poison cached plans, while COMMIT invalidates cleanly
+statement ok
+DROP INDEX idx_pc_items_code
+
+query T
+EXPLAIN SELECT id, label FROM pc_items WHERE code = 90
+----
+Project (cost=24.32)
+  Filter (cost=24.30)
+    SeqScan [pc_items] (cost=24.24)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE pc_items
+
+statement error
+SELECT id FROM pc_items WHERE code = 90
+
+statement ok
+ROLLBACK
+
+# Cached plan on committed pc_items remains completely valid after ROLLBACK
+query IT
+SELECT id, label FROM pc_items WHERE code = 90
+----
+9	r9
+
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX idx_pc_tx ON pc_items (code)
+
+statement ok
+COMMIT
+
+query T
+EXPLAIN SELECT id, label FROM pc_items WHERE code = 90
+----
+Project (cost=1.57)
+  IndexScan [pc_items USE INDEX idx_pc_tx (code)] (cost=1.51)
+
+statement ok
+DROP INDEX idx_pc_tx
+
+# 6. Multi-schema isolation: SET search_path never collides cached plans across schemas
+statement ok
+CREATE SCHEMA pc_s1
+
+statement ok
+CREATE SCHEMA pc_s2
+
+statement ok
+CREATE TABLE pc_s1.shared_t (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+CREATE TABLE pc_s2.shared_t (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+INSERT INTO pc_s1.shared_t VALUES (1, 'from_s1')
+
+statement ok
+INSERT INTO pc_s2.shared_t VALUES (1, 'from_s2')
+
+statement ok
+SET search_path TO pc_s1
+
+query T
+SELECT val FROM shared_t WHERE id = 1
+----
+from_s1
+
+statement ok
+SET search_path TO pc_s2
+
+query T
+SELECT val FROM shared_t WHERE id = 1
+----
+from_s2
+
+statement ok
+RESET search_path
+
+statement ok
+DROP SCHEMA pc_s1 CASCADE
+
+statement ok
+DROP SCHEMA pc_s2 CASCADE
+
+statement ok
+DROP TABLE pc_items

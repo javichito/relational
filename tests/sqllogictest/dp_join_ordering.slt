@@ -346,3 +346,67 @@ query IIT
 SELECT t1.id, t1.v, t7.label FROM g7_7 t7, g7_5 t5, g7_1 t1, g7_3 t3, g7_6 t6, g7_2 t2, g7_4 t4 WHERE t1.id = t2.p AND t2.id = t3.p AND t3.id = t4.p AND t4.id = t5.p AND t5.id = t6.p AND t6.id = t7.p AND t1.v >= 20 ORDER BY t1.id
 ----
 3	30	win3
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS dp_big
+
+statement ok
+DROP TABLE IF EXISTS dp_med
+
+statement ok
+DROP TABLE IF EXISTS dp_tiny
+
+statement ok
+DROP TABLE IF EXISTS b_a
+
+statement ok
+DROP TABLE IF EXISTS b_b
+
+statement ok
+DROP TABLE IF EXISTS b_c
+
+statement ok
+DROP TABLE IF EXISTS b_d
+
+statement ok
+DROP TABLE IF EXISTS oj_1
+
+statement ok
+DROP TABLE IF EXISTS oj_2
+
+statement ok
+DROP TABLE IF EXISTS oj_3
+
+statement ok
+DROP TABLE IF EXISTS oj_4
+
+statement ok
+DROP TABLE IF EXISTS hyp_a
+
+statement ok
+DROP TABLE IF EXISTS hyp_b
+
+statement ok
+DROP TABLE IF EXISTS hyp_c
+
+statement ok
+DROP TABLE IF EXISTS g7_1
+
+statement ok
+DROP TABLE IF EXISTS g7_2
+
+statement ok
+DROP TABLE IF EXISTS g7_3
+
+statement ok
+DROP TABLE IF EXISTS g7_4
+
+statement ok
+DROP TABLE IF EXISTS g7_5
+
+statement ok
+DROP TABLE IF EXISTS g7_6
+
+statement ok
+DROP TABLE IF EXISTS g7_7

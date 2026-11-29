@@ -349,6 +349,8 @@ export class QueryProxy {
                         result.command = `UPDATE ${result.rowCount ?? 0}`;
                     } else if (ast.type === 'DELETE_STATEMENT') {
                         result.command = `DELETE ${result.rowCount ?? 0}`;
+                    } else if (ast.type === 'DISCARD_STATEMENT') {
+                        result.command = `DISCARD ${ast.target}`;
                     } else {
                         result.command = COMMAND_TAGS[ast.type] || ast.type;
                     }

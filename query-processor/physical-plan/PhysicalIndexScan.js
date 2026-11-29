@@ -97,7 +97,7 @@ export class PhysicalIndexScan extends PhysicalNode {
         const ssiTxId = (tx && tx.isolationLevel === 'serializable' && ctx.ssiManager) ? tx.txId : null;
         if (ssiTxId !== null) {
             const { startKey: ssiStartKey, endKey: ssiEndKey } = secondaryIndex.computeScanRange(
-                startValues, endValues, columnDefs, scanOptions
+                resolvedStartValues, resolvedEndValues, columnDefs, scanOptions
             );
             ctx.ssiManager.recordIndexRange(
                 ssiTxId,

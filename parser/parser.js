@@ -4301,6 +4301,38 @@ export default class Parser {
     }
 
     /**
+     * Parses DISCARD (PLANS | ALL | TEMP | TEMPORARY | SEQUENCES) statement.
+     * @returns {{ type: 'DISCARD_STATEMENT', target: 'PLANS'|'ALL'|'TEMP'|'SEQUENCES' }}
+     */
+    parseDiscardStatement() {
+        this.eat(this.currentToken.type); // EAT DISCARD
+
+        let target;
+        if (this._isContextualWord('PLANS')) {
+            this.eat(this.currentToken.type);
+            target = 'PLANS';
+        } else if (this._isContextualWord('ALL')) {
+            this.eat(this.currentToken.type);
+            target = 'ALL';
+        } else if (this._isContextualWord('TEMP') || this._isContextualWord('TEMPORARY')) {
+            this.eat(this.currentToken.type);
+            target = 'TEMP';
+        } else if (this._isContextualWord('SEQUENCES')) {
+            this.eat(this.currentToken.type);
+            target = 'SEQUENCES';
+        } else {
+            throw new Error(
+                `Parse error: Expected PLANS, ALL, TEMP, TEMPORARY, or SEQUENCES after DISCARD, got ${this.currentToken.value}`
+            );
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'DISCARD_STATEMENT', target };
+    }
+
+    /**
      * Parses USE database statement.
      * Syntax: USE database_name [;]
      * @returns {Object} AST node for USE_DATABASE_STATEMENT
@@ -4389,6 +4421,8 @@ export default class Parser {
             ast = this.parseCopyStatement();
         } else if (this._isContextualWord('RESET')) {
             ast = this.parseResetStatement();
+        } else if (this._isContextualWord('DISCARD')) {
+            ast = this.parseDiscardStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
             ast = this.parseUseStatement();
         } else {

@@ -63,6 +63,43 @@ export class Catalog {
         this._manifestMutex = new Mutex();
         this._sequenceMutex = new Mutex();
         this._onManifestEdit = null;
+        /** @type {Set<(event: { type: string, tableKey: string|null }) => void>} */
+        this._changeListeners = new Set();
+    }
+
+    /**
+     * Subscribe to schema and statistics change events emitted after open-catalog edits.
+     * Returns an unsubscribe callback for lifecycle cleanup.
+     *
+     * @param {(event: { type: string, tableKey: string|null }) => void} listener
+     * @returns {() => void}
+     */
+    addChangeListener(listener) {
+        if (typeof listener !== 'function') {
+            throw new TypeError('Catalog change listener must be a function');
+        }
+        this._changeListeners.add(listener);
+        return () => {
+            this._changeListeners.delete(listener);
+        };
+    }
+
+    /**
+     * Unsubscribe a previously registered catalog change listener.
+     *
+     * @param {(event: { type: string, tableKey: string|null }) => void} listener
+     */
+    removeChangeListener(listener) {
+        this._changeListeners.delete(listener);
+    }
+
+    _notifyChangeListeners(event) {
+        if (this._state !== Catalog.State.OPEN || this._changeListeners.size === 0) {
+            return;
+        }
+        for (const listener of this._changeListeners) {
+            listener(event);
+        }
     }
 
     /**
@@ -183,6 +220,7 @@ export class Catalog {
      * @param {Object} edit - Version edit object
      */
     _applyEdit(edit) {
+        let droppedIndexTableName = null;
         switch (edit.type) {
             case 'NEXT_OID': {
                 if (typeof edit.nextOid === 'number' && edit.nextOid > this.nextOid) {
@@ -473,6 +511,7 @@ export class Catalog {
                 const schemaName = edit.schema ?? 'public';
                 const key = this._indexKey(edit.name, schemaName);
                 const index = this.indexes.get(key);
+                droppedIndexTableName = index?.tableName ?? null;
                 if (index) {
                     const schema = this.schemas.get(schemaName);
                     if (schema) {
@@ -538,6 +577,46 @@ export class Catalog {
                 const schemaName = edit.schema ?? 'public';
                 this.pendingOps.delete(`alter_pk:${schemaName}.${edit.name}`);
                 break;
+            }
+        }
+
+        if (this._state === Catalog.State.OPEN) {
+            switch (edit.type) {
+                case 'CREATE_TABLE':
+                case 'DROP_TABLE':
+                case 'UPDATE_TABLE_CONSTRAINTS':
+                    this._notifyChangeListeners({
+                        type: edit.type,
+                        tableKey: `${edit.schema ?? 'public'}.${edit.name}`
+                    });
+                    break;
+                case 'CREATE_INDEX':
+                    this._notifyChangeListeners({
+                        type: 'CREATE_INDEX',
+                        tableKey: `${edit.schema ?? edit.index?.schema ?? 'public'}.${edit.index.tableName}`
+                    });
+                    break;
+                case 'DROP_INDEX':
+                    this._notifyChangeListeners({
+                        type: 'DROP_INDEX',
+                        tableKey: droppedIndexTableName
+                            ? `${edit.schema ?? 'public'}.${droppedIndexTableName}`
+                            : null
+                    });
+                    break;
+                case 'CREATE_VIEW':
+                case 'DROP_VIEW':
+                case 'CREATE_SCHEMA':
+                case 'DROP_SCHEMA':
+                case 'STATS_SNAPSHOT':
+                case 'COLUMN_STATS_SNAPSHOT':
+                    this._notifyChangeListeners({
+                        type: edit.type,
+                        tableKey: null
+                    });
+                    break;
+                default:
+                    break;
             }
         }
     }
