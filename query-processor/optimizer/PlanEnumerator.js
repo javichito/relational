@@ -12,6 +12,7 @@ import {
     PhysicalSeqScan,
     PhysicalFilter,
     PhysicalIndexScan,
+    PhysicalBitmapOrScan,
     PhysicalPkScan
 } from '../physical-plan/index.js';
 
@@ -19,10 +20,12 @@ import {
     estimateSeqScanCost,
     estimateIndexScanCost,
     estimatePkScanCost,
-    estimateFilterCost
+    estimateFilterCost,
+    CPU_OPERATOR_COST
 } from './CostModel.js';
 
 import { estimatePredicateSelectivity } from './SelectivityEstimator.js';
+import { combineConjuncts, containsVolatileFunction } from './PredicatePushdown.js';
 
 const ORDER_PRESERVING_COMPOSITE_PK_TYPES = new Set([
     'SMALLINT',
@@ -48,6 +51,122 @@ const ORDER_PRESERVING_COMPOSITE_PK_TYPES = new Set([
     'TIMESTAMPTZ'
 ]);
 const ORDER_PRESERVING_PK_TYPES = ORDER_PRESERVING_COMPOSITE_PK_TYPES;
+const MAX_BITMAP_OR_DEPTH = 2;
+const MAX_BITMAP_OR_BRANCHES = 64;
+
+function splitOrDisjuncts(expr, out = []) {
+    if (!expr) return out;
+    if (expr.type === 'BoundBinaryExpression' && expr.operator === 'OR') {
+        splitOrDisjuncts(expr.left, out);
+        splitOrDisjuncts(expr.right, out);
+    } else {
+        out.push(expr);
+    }
+    return out;
+}
+
+function splitAndConjuncts(expr, out = []) {
+    if (!expr) return out;
+    if (expr.type === 'BoundBinaryExpression' && expr.operator === 'AND') {
+        splitAndConjuncts(expr.left, out);
+        splitAndConjuncts(expr.right, out);
+    } else {
+        out.push(expr);
+    }
+    return out;
+}
+
+function getUnderlyingScanNode(physicalNode) {
+    let cur = physicalNode;
+    while (cur && cur.type === 'PhysicalFilter') {
+        cur = cur.children[0];
+    }
+    return cur;
+}
+
+function isIndexBackedCandidate(candidate) {
+    const scan = getUnderlyingScanNode(candidate?.node);
+    return Boolean(
+        scan &&
+        (scan.type === 'PhysicalPkScan' || scan.type === 'PhysicalIndexScan' || scan.type === 'PhysicalBitmapOrScan')
+    );
+}
+
+function getCandidateSelectivity(candidate) {
+    const scan = getUnderlyingScanNode(candidate?.node);
+    return scan?.estimatedSelectivity ?? 0.25;
+}
+
+/**
+ * Attempts to construct a cost-estimated PhysicalBitmapOrScan candidate for an OR disjunction
+ * (with optional trailing AND residual predicate) when every disjunct branch can use an index.
+ */
+function buildBitmapOrCandidate(
+    orCondition, residualAndCondition, scanNode, catalog, rowCount,
+    matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, classifyFn, depth
+) {
+    if (depth > MAX_BITMAP_OR_DEPTH || containsVolatileFunction(orCondition)) return null;
+
+    const branches = splitOrDisjuncts(orCondition);
+    if (branches.length < 2 || branches.length > MAX_BITMAP_OR_BRANCHES) {
+        return null;
+    }
+
+    const branchNodes = [];
+    let branchCostSum = 0;
+    let combinedSelectivity = 0;
+
+    for (const branchExpr of branches) {
+        const branchCandidates = enumerateFilterScanPlans(
+            branchExpr,
+            scanNode,
+            catalog,
+            matchIndexFn,
+            extractPredicatesFn,
+            buildResidualFn,
+            hasTopLevelOrFn,
+            classifyFn,
+            depth + 1
+        );
+        const bestIndexed = branchCandidates.find(isIndexBackedCandidate);
+        if (!bestIndexed) {
+            return null;
+        }
+        branchNodes.push(bestIndexed.node);
+        branchCostSum += Math.max(0, bestIndexed.cost);
+        combinedSelectivity += getCandidateSelectivity(bestIndexed);
+    }
+
+    const clampedSelectivity = Math.min(1.0, combinedSelectivity);
+    const effectiveRows = rowCount > 0 ? rowCount : 1;
+    const dedupRows = effectiveRows * clampedSelectivity;
+
+    const bitmapOrNode = new PhysicalBitmapOrScan(
+        scanNode.tableName,
+        scanNode.alias,
+        scanNode.tableDescriptor,
+        branchNodes
+    );
+    bitmapOrNode.estimatedSelectivity = clampedSelectivity;
+
+    let totalCost = branchCostSum + (dedupRows * CPU_OPERATOR_COST * 2);
+    let rootNode = bitmapOrNode;
+
+    if (residualAndCondition) {
+        rootNode = new PhysicalFilter(bitmapOrNode, residualAndCondition);
+        totalCost += estimateFilterCost(dedupRows);
+    }
+
+    // Preserve empty-table index preference parity with PhysicalPkScan (-0.01) only when all branches were tiny
+    if (rowCount === 0 && branchCostSum === 0) {
+        totalCost = -0.005;
+    }
+
+    return {
+        node: rootNode,
+        cost: totalCost
+    };
+}
 
 /**
  * Converts a predicate bound value (either a literal or a `BoundParameter` AST node)
@@ -91,7 +210,8 @@ function toPkScanBoundValue(val) {
  */
 export function enumerateFilterScanPlans(
     condition, scanNode, catalog,
-    matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, _classifyFn
+    matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, classifyFn,
+    depth = 0
 ) {
     const tableName = scanNode.tableName;
     const schemaName = scanNode.tableDescriptor?.schema ?? 'public';
@@ -106,8 +226,25 @@ export function enumerateFilterScanPlans(
     const seqCost = estimateSeqScanCost(rowCount) + estimateFilterCost(rowCount);
     candidates.push({ node: seqScanWithFilter, cost: seqCost });
 
-    // Candidate 2..N: PkScan and IndexScan for applicable primary key / secondary indexes
-    if (!hasTopLevelOrFn(condition)) {
+    // Candidate 2..N: PkScan and IndexScan for applicable primary key / secondary indexes, or BitmapOrScan for ORs
+    if (hasTopLevelOrFn(condition)) {
+        const bitmapOr = buildBitmapOrCandidate(
+            condition,
+            null,
+            scanNode,
+            catalog,
+            rowCount,
+            matchIndexFn,
+            extractPredicatesFn,
+            buildResidualFn,
+            hasTopLevelOrFn,
+            classifyFn,
+            depth
+        );
+        if (bitmapOr) {
+            candidates.push(bitmapOr);
+        }
+    } else {
         const predicates = extractPredicatesFn(condition);
         if (predicates.length > 0) {
             const pkColNames = (!scanNode.tableDescriptor?.hasUncommittedPk && typeof scanNode.tableDescriptor?.getPrimaryKeyColumns === 'function')
@@ -245,6 +382,31 @@ export function enumerateFilterScanPlans(
                     cost: totalCost,
                     isUnique: match.isUnique
                 });
+            }
+        }
+
+        // Also check OR-inside-AND conjuncts (e.g. `(a = 10 OR b = 20) AND unindexed = 1`)
+        const conjuncts = splitAndConjuncts(condition);
+        for (let i = 0; i < conjuncts.length; i++) {
+            const conj = conjuncts[i];
+            if (!hasTopLevelOrFn(conj)) continue;
+            const remainingConjuncts = conjuncts.filter((_, idx) => idx !== i);
+            const residualAnd = combineConjuncts(remainingConjuncts);
+            const bitmapOr = buildBitmapOrCandidate(
+                conj,
+                residualAnd,
+                scanNode,
+                catalog,
+                rowCount,
+                matchIndexFn,
+                extractPredicatesFn,
+                buildResidualFn,
+                hasTopLevelOrFn,
+                classifyFn,
+                depth
+            );
+            if (bitmapOr) {
+                candidates.push(bitmapOr);
             }
         }
     }

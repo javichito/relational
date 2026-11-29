@@ -1,0 +1,341 @@
+# MergeJoin and Compound OR Index Selection (#175)
+
+statement ok
+DROP TABLE IF EXISTS mj_a
+
+statement ok
+DROP TABLE IF EXISTS mj_b
+
+statement ok
+DROP TABLE IF EXISTS mj_c
+
+statement ok
+DROP TABLE IF EXISTS mj_idx
+
+statement ok
+DROP TABLE IF EXISTS mj_comp_a
+
+statement ok
+DROP TABLE IF EXISTS mj_comp_b
+
+statement ok
+DROP TABLE IF EXISTS or_t
+
+# 1. Pre-sorted Primary Key MergeJoin (INNER, LEFT, RIGHT, FULL, residual, chained 3-way, sort elimination)
+
+statement ok
+CREATE TABLE mj_a (id INTEGER PRIMARY KEY, val INTEGER)
+
+statement ok
+CREATE TABLE mj_b (id INTEGER PRIMARY KEY, min_val INTEGER)
+
+statement ok
+CREATE TABLE mj_c (id INTEGER PRIMARY KEY, tag TEXT)
+
+statement ok
+INSERT INTO mj_a VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60), (7, 70), (8, 80), (9, 90), (10, 100), (11, 110), (12, 120), (13, 130), (14, 140), (15, 150), (16, 160), (17, 170), (18, 180), (19, 190), (20, 200), (21, 210), (22, 220), (23, 230), (24, 240), (25, 250)
+
+statement ok
+INSERT INTO mj_a VALUES (26, 260), (27, 270), (28, 280), (29, 290), (30, 300), (31, 310), (32, 320), (33, 330), (34, 340), (35, 350), (36, 360), (37, 370), (38, 380), (39, 390), (40, 400), (41, 410), (42, 420), (43, 430), (44, 440), (45, 450)
+
+statement ok
+INSERT INTO mj_b VALUES (1, 5), (2, 15), (3, 25), (4, 35), (5, 45), (6, 55), (7, 65), (8, 75), (9, 85), (10, 200), (11, 105), (12, 115), (13, 125), (14, 135), (15, 145), (16, 155), (17, 165), (18, 175), (19, 185), (20, 195), (21, 205), (22, 215), (23, 225), (24, 235), (25, 245)
+
+statement ok
+INSERT INTO mj_b VALUES (26, 255), (27, 265), (28, 275), (29, 285), (30, 295), (31, 305), (32, 315), (33, 325), (34, 335), (35, 345), (36, 355), (37, 365), (38, 375), (39, 385), (40, 395), (101, 1), (102, 2), (103, 3)
+
+statement ok
+INSERT INTO mj_c VALUES (2, 'c2'), (4, 'c4'), (6, 'c6'), (8, 'c8'), (10, 'c10'), (12, 'c12'), (14, 'c14'), (16, 'c16'), (18, 'c18'), (20, 'c20'), (22, 'c22'), (24, 'c24'), (26, 'c26'), (28, 'c28'), (30, 'c30')
+
+statement ok
+ANALYZE mj_a
+
+statement ok
+ANALYZE mj_b
+
+statement ok
+ANALYZE mj_c
+
+# EXPLAIN selects MergeJoin for INNER, LEFT, RIGHT, FULL
+query T
+EXPLAIN SELECT mj_a.id, mj_b.min_val FROM mj_a INNER JOIN mj_b ON mj_a.id = mj_b.id
+----
+Project (cost=92.31)
+  MergeJoin (INNER) (cost=92.20)
+    SeqScan [mj_a] (cost=45.45)
+    SeqScan [mj_b] (cost=43.43)
+
+query T
+EXPLAIN SELECT mj_a.id, mj_b.min_val FROM mj_a LEFT JOIN mj_b ON mj_a.id = mj_b.id
+----
+Project (cost=92.31)
+  MergeJoin (LEFT) (cost=92.20)
+    SeqScan [mj_a] (cost=45.45)
+    SeqScan [mj_b] (cost=43.43)
+
+query T
+EXPLAIN SELECT mj_a.id, mj_b.min_val FROM mj_a RIGHT JOIN mj_b ON mj_a.id = mj_b.id
+----
+Project (cost=92.31)
+  MergeJoin (RIGHT) (cost=92.20)
+    SeqScan [mj_a] (cost=45.45)
+    SeqScan [mj_b] (cost=43.43)
+
+query T
+EXPLAIN SELECT mj_a.id, mj_b.min_val FROM mj_a FULL JOIN mj_b ON mj_a.id = mj_b.id
+----
+Project (cost=92.31)
+  MergeJoin (FULL) (cost=92.20)
+    SeqScan [mj_a] (cost=45.45)
+    SeqScan [mj_b] (cost=43.43)
+
+# Sort elimination: ORDER BY mj_a.id ASC is eliminated on top of MergeJoin (INNER)
+query T
+EXPLAIN SELECT mj_a.id, mj_b.min_val FROM mj_a INNER JOIN mj_b ON mj_a.id = mj_b.id ORDER BY mj_a.id ASC
+----
+Project (cost=92.31)
+  MergeJoin (INNER) (cost=92.20)
+    SeqScan [mj_a] (cost=45.45)
+    SeqScan [mj_b] (cost=43.43)
+
+# Chained 3-way MergeJoin: output of (mj_a INNER JOIN mj_b) stays sorted by id for joining mj_c
+query T
+EXPLAIN SELECT mj_a.id, mj_b.min_val, mj_c.tag FROM mj_a INNER JOIN mj_b ON mj_a.id = mj_b.id INNER JOIN mj_c ON mj_a.id = mj_c.id ORDER BY mj_a.id ASC
+----
+Project (cost=110.36)
+  MergeJoin (INNER) (cost=110.25)
+    MergeJoin (INNER) (cost=92.20)
+      SeqScan [mj_a] (cost=45.45)
+      SeqScan [mj_b] (cost=43.43)
+    SeqScan [mj_c] (cost=15.15)
+
+query I
+SELECT COUNT(*) FROM mj_a INNER JOIN mj_b ON mj_a.id = mj_b.id
+----
+40
+
+query I
+SELECT COUNT(*) FROM mj_a LEFT JOIN mj_b ON mj_a.id = mj_b.id
+----
+45
+
+query I
+SELECT COUNT(*) FROM mj_a RIGHT JOIN mj_b ON mj_a.id = mj_b.id
+----
+43
+
+query I
+SELECT COUNT(*) FROM mj_a FULL JOIN mj_b ON mj_a.id = mj_b.id
+----
+48
+
+query II
+SELECT mj_a.id, mj_b.min_val FROM mj_a LEFT JOIN mj_b ON mj_a.id = mj_b.id AND mj_a.val > mj_b.min_val WHERE mj_a.id IN (9, 10, 41) ORDER BY mj_a.id ASC
+----
+9	85
+10	NULL
+41	NULL
+
+query IIT
+SELECT mj_a.id, mj_b.min_val, mj_c.tag FROM mj_a INNER JOIN mj_b ON mj_a.id = mj_b.id INNER JOIN mj_c ON mj_a.id = mj_c.id WHERE mj_a.id <= 6 ORDER BY mj_a.id ASC
+----
+2	15	c2
+4	35	c4
+6	55	c6
+
+# 2. IndexScan MergeJoin with duplicates and NULLs (NULLS FIRST in SecondaryIndex)
+
+statement ok
+CREATE TABLE mj_idx (id INTEGER PRIMARY KEY, k INTEGER, note TEXT)
+
+statement ok
+CREATE INDEX idx_mj_k ON mj_idx (k)
+
+statement ok
+INSERT INTO mj_idx VALUES (1, 5, 'n1'), (2, 10, 'n2'), (3, 5, 'n3'), (4, NULL, 'null1'), (5, 20, 'n5'), (6, 20, 'n6'), (7, NULL, 'null2'), (8, 100, 'n8'), (9, 101, 'n9'), (10, 102, 'n10'), (11, 103, 'n11'), (12, 104, 'n12'), (13, 105, 'n13'), (14, 106, 'n14'), (15, 107, 'n15'), (16, 108, 'n16'), (17, 109, 'n17'), (18, 110, 'n18'), (19, 111, 'n19'), (20, 112, 'n20')
+
+statement ok
+ANALYZE mj_idx
+
+query II rowsort
+SELECT mj_a.id, mj_idx.id FROM mj_a INNER JOIN mj_idx ON mj_a.id = mj_idx.k
+----
+10	2
+20	5
+20	6
+5	1
+5	3
+
+# Composite PK MergeJoin
+statement ok
+CREATE TABLE mj_comp_a (k1 INTEGER, k2 INTEGER, a_tag TEXT, PRIMARY KEY (k1, k2))
+
+statement ok
+CREATE TABLE mj_comp_b (k1 INTEGER, k2 INTEGER, b_tag TEXT, PRIMARY KEY (k1, k2))
+
+statement ok
+INSERT INTO mj_comp_a VALUES (1, 1, 'a11'), (1, 2, 'a12'), (2, 1, 'a21'), (2, 2, 'a22'), (3, 1, 'a31'), (3, 2, 'a32'), (4, 1, 'a41'), (4, 2, 'a42'), (5, 1, 'a51'), (5, 2, 'a52'), (6, 1, 'a61'), (6, 2, 'a62'), (7, 1, 'a71'), (7, 2, 'a72'), (8, 1, 'a81'), (8, 2, 'a82'), (9, 1, 'a91'), (9, 2, 'a92'), (10, 1, 'a101'), (10, 2, 'a102')
+
+statement ok
+INSERT INTO mj_comp_b VALUES (1, 2, 'b12'), (2, 1, 'b21'), (3, 2, 'b32'), (4, 1, 'b41'), (5, 2, 'b52'), (6, 1, 'b61'), (7, 2, 'b72'), (8, 1, 'b81'), (9, 2, 'b92'), (10, 1, 'b101'), (10, 3, 'b103')
+
+statement ok
+ANALYZE mj_comp_a
+
+statement ok
+ANALYZE mj_comp_b
+
+query T
+EXPLAIN SELECT mj_comp_a.a_tag, mj_comp_b.b_tag FROM mj_comp_a INNER JOIN mj_comp_b ON mj_comp_a.k1 = mj_comp_b.k1 AND mj_comp_a.k2 = mj_comp_b.k2
+----
+Project (cost=33.82)
+  MergeJoin (INNER) (cost=33.77)
+    SeqScan [mj_comp_a] (cost=20.20)
+    SeqScan [mj_comp_b] (cost=11.11)
+
+query TT
+SELECT mj_comp_a.a_tag, mj_comp_b.b_tag FROM mj_comp_a INNER JOIN mj_comp_b ON mj_comp_a.k1 = mj_comp_b.k1 AND mj_comp_a.k2 = mj_comp_b.k2 WHERE mj_comp_a.k1 <= 3 ORDER BY mj_comp_a.k1 ASC, mj_comp_a.k2 ASC
+----
+a12	b12
+a21	b21
+a32	b32
+
+# 3. Compound OR Index Selection (BitmapOrScan)
+
+statement ok
+CREATE TABLE or_t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, tag TEXT)
+
+statement ok
+CREATE INDEX idx_or_a ON or_t (a)
+
+statement ok
+CREATE INDEX idx_or_b ON or_t (b)
+
+statement ok
+INSERT INTO or_t VALUES (1, 10, 20, 5, 'overlap'), (2, 10, 99, 15, 'only_a1'), (3, 99, 20, 25, 'only_b1'), (4, 30, 40, 35, 'neither4'), (5, 50, 60, 45, 'pk5'), (6, 11, 21, 55, 'r6'), (7, 12, 22, 65, 'r7'), (8, 13, 23, 75, 'r8'), (9, 14, 24, 85, 'r9'), (10, 15, 25, 95, 'r10'), (11, 16, 26, 105, 'r11'), (12, 17, 27, 115, 'r12'), (13, 18, 28, 125, 'r13'), (14, 19, 29, 135, 'r14'), (15, 20, 30, 145, 'r15'), (16, 21, 31, 155, 'r16'), (17, 22, 32, 165, 'r17'), (18, 23, 33, 175, 'r18'), (19, 24, 34, 185, 'r19'), (20, 25, 35, 195, 'r20'), (21, 26, 36, 205, 'r21'), (22, 27, 37, 215, 'r22'), (23, 28, 38, 225, 'r23'), (24, 29, 39, 235, 'r24'), (25, 30, 40, 245, 'r25'), (26, 31, 41, 255, 'r26'), (27, 32, 42, 265, 'r27'), (28, 33, 43, 275, 'r28'), (29, 34, 44, 285, 'r29'), (30, 35, 45, 295, 'r30')
+
+statement ok
+ANALYZE or_t
+
+# PK OR PK -> BitmapOrScan (PkScan + PkScan)
+query T
+EXPLAIN SELECT id, tag FROM or_t WHERE id = 1 OR id = 5
+----
+Project (cost=0.55)
+  BitmapOrScan [or_t] (cost=0.53)
+    PkScan [or_t (id)] (cost=0.25)
+    PkScan [or_t (id)] (cost=0.25)
+
+query IT
+SELECT id, tag FROM or_t WHERE id = 1 OR id = 5 ORDER BY id ASC
+----
+1	overlap
+5	pk5
+
+# Secondary Index OR Secondary Index -> BitmapOrScan with overlapping row deduplicated
+query T
+EXPLAIN SELECT id, tag FROM or_t WHERE a = 10 OR b = 20
+----
+Project (cost=3.26)
+  BitmapOrScan [or_t] (cost=3.26)
+    IndexScan [or_t USE INDEX idx_or_a (a)] (cost=1.62)
+    IndexScan [or_t USE INDEX idx_or_b (b)] (cost=1.62)
+
+query IT
+SELECT id, tag FROM or_t WHERE a = 10 OR b = 20 ORDER BY id ASC
+----
+1	overlap
+2	only_a1
+3	only_b1
+
+# Branch-level residual filters inside OR branches
+query IT
+SELECT id, tag FROM or_t WHERE (a = 10 AND c > 10) OR (b = 20 AND c < 10) ORDER BY id ASC
+----
+1	overlap
+2	only_a1
+
+# OR inside AND conjunct ((a = 10 OR b = 20) AND unindexed = 'only_a1')
+query T
+EXPLAIN SELECT id, tag FROM or_t WHERE (a = 10 OR b = 20) AND tag = 'only_a1'
+----
+Project (cost=3.26)
+  Filter (cost=3.26)
+    BitmapOrScan [or_t] (cost=3.26)
+      IndexScan [or_t USE INDEX idx_or_a (a)] (cost=1.62)
+      IndexScan [or_t USE INDEX idx_or_b (b)] (cost=1.62)
+
+query IT
+SELECT id, tag FROM or_t WHERE (a = 10 OR b = 20) AND tag = 'only_a1'
+----
+2	only_a1
+
+# Unindexed OR branch cleanly falls back to SeqScan
+query T
+EXPLAIN SELECT id FROM or_t WHERE a = 10 OR c = 25
+----
+Project (cost=30.40)
+  Filter (cost=30.38)
+    SeqScan [or_t] (cost=30.30)
+
+query I
+SELECT id FROM or_t WHERE a = 10 OR c = 25 ORDER BY id ASC
+----
+1
+2
+3
+
+# Transactional RYOW over BitmapOrScan + UPDATE / DELETE via BitmapOrScan
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO or_t VALUES (31, 10, 99, 500, 'tx_ins')
+
+statement ok
+UPDATE or_t SET c = 999 WHERE id = 2
+
+statement ok
+DELETE FROM or_t WHERE id = 3
+
+query ITI
+SELECT id, tag, c FROM or_t WHERE a = 10 OR b = 20 ORDER BY id ASC
+----
+1	overlap	5
+2	only_a1	999
+31	tx_ins	500
+
+statement ok
+ROLLBACK
+
+statement ok
+UPDATE or_t SET c = c + 1 WHERE a = 10 OR b = 20
+
+query II
+SELECT id, c FROM or_t WHERE a = 10 OR b = 20 ORDER BY id ASC
+----
+1	6
+2	16
+3	26
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS mj_a
+
+statement ok
+DROP TABLE IF EXISTS mj_b
+
+statement ok
+DROP TABLE IF EXISTS mj_c
+
+statement ok
+DROP TABLE IF EXISTS mj_idx
+
+statement ok
+DROP TABLE IF EXISTS mj_comp_a
+
+statement ok
+DROP TABLE IF EXISTS mj_comp_b
+
+statement ok
+DROP TABLE IF EXISTS or_t

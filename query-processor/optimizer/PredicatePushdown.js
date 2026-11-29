@@ -7,6 +7,7 @@ const SCAN_NODE_TYPES = new Set([
     'LogicalTableFunctionScan',
     'PhysicalSeqScan',
     'PhysicalIndexScan',
+    'PhysicalBitmapOrScan',
     'PhysicalPkScan',
     'PhysicalVirtualScan',
     'PhysicalDerivedScan',
@@ -70,7 +71,7 @@ export function combineDisjuncts(disjuncts) {
  * @param {Object|null} expr - Bound expression node
  * @returns {boolean}
  */
-function containsVolatileFunction(expr) {
+export function containsVolatileFunction(expr) {
     if (!expr || typeof expr !== 'object') return false;
     switch (expr.type) {
         case 'BoundColumn':

@@ -283,7 +283,7 @@ EXPLAIN SELECT name FROM t1 WHERE email = 'alice@test.com'
 Project (cost=0.15)
   IndexScan [t1 USE INDEX idx_email_uniq (email)] (cost=0.15)
 
-# OR across columns falls back to SeqScan
+# OR across indexed columns uses BitmapOrScan
 statement ok
 DROP INDEX IF EXISTS idx_email_reg
 
@@ -308,9 +308,10 @@ CREATE INDEX idx_b ON t1 (b)
 query T
 EXPLAIN SELECT id FROM t1 WHERE (a = 'x') OR (b = 'y')
 ----
-Project (cost=1.01)
-  Filter (cost=1.01)
-    SeqScan [t1] (cost=1.01)
+Project (cost=0.30)
+  BitmapOrScan [t1] (cost=0.30)
+    IndexScan [t1 USE INDEX idx_a (a)] (cost=0.15)
+    IndexScan [t1 USE INDEX idx_b (b)] (cost=0.15)
 
 # results with and without index are identical
 statement ok
