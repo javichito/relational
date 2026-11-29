@@ -4305,7 +4305,31 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
 
         let rows;
-        if (boundNode && boundNode.type === 'BoundInsert') {
+        if (boundNode && boundNode.type === 'BoundInsert' && boundNode.query) {
+            // Materialize the full SELECT under one MVCC snapshot before inserting so
+            // self-referential INSERT ... SELECT statements never suffer from the Halloween problem.
+            const sourceRows = await withStatementSnapshot(txManager, session, (readTs) =>
+                planExecutor.collectQueryRows(boundNode.query, session, readTs, params)
+            );
+            const targetIndexToSrcPos = new Map();
+            (boundNode.targetColumnIndices || []).forEach((colIdx, srcPos) => {
+                targetIndexToSrcPos.set(colIdx, srcPos);
+            });
+
+            rows = [];
+            for (const srcRow of sourceRows) {
+                const evaluatedRow = [];
+                for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
+                    if (targetIndexToSrcPos.has(colIdx)) {
+                        evaluatedRow.push(srcRow[targetIndexToSrcPos.get(colIdx)]);
+                    } else {
+                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves deterministic serial/default ordering
+                        evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
+                    }
+                }
+                rows.push(evaluatedRow);
+            }
+        } else if (boundNode && boundNode.type === 'BoundInsert') {
             rows = [];
             for (const rowExprs of boundNode.values) {
                 const evaluatedRow = [];
@@ -4366,22 +4390,24 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             enforceCheckConstraints(table, row, effectiveTables, session, effectiveCatalog);
         });
 
-        await insertValidatedRows({
-            rows,
-            table,
-            schemaName,
-            tableName,
-            catalog: effectiveCatalog,
-            lsm: effectiveLsm,
-            indexManager,
-            unifiedWal,
-            commitMutex,
-            txManager,
-            lockManager,
-            ssiManager,
-            gucs,
-            session
-        });
+        if (rows.length > 0) {
+            await insertValidatedRows({
+                rows,
+                table,
+                schemaName,
+                tableName,
+                catalog: effectiveCatalog,
+                lsm: effectiveLsm,
+                indexManager,
+                unifiedWal,
+                commitMutex,
+                txManager,
+                lockManager,
+                ssiManager,
+                gucs,
+                session
+            });
+        }
         const rowCount = rows.length;
         if (boundNode && boundNode.type === 'BoundInsert' && boundNode.returning) {
             const retCols = table.columns.map(c => ({

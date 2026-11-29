@@ -2942,8 +2942,16 @@ export default class Parser {
         this.eat(TOKEN_TYPES.KEYWORD);// EAT INTO
         const { schemaName, tableName } = this.parseQualifiedTableName();
 
+        const nextTok = this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN ? this._peekNextToken() : null;
+        const startsParenthesizedSelect = Boolean(
+            nextTok && (
+                (nextTok.type === TOKEN_TYPES.KEYWORD && nextTok.value === 'SELECT') ||
+                nextTok.type === TOKEN_TYPES.PARENTHESIS_OPEN
+            )
+        );
+
         let columns = null;
-        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN && !startsParenthesizedSelect) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
             columns = [this.consumeAnyIdentifierOrKeyword().value];
             while (this.currentToken.type === TOKEN_TYPES.COMMA) {
@@ -2978,8 +2986,34 @@ export default class Parser {
             };
         }
 
+        if (
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
+            this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
+        ) {
+            const query = this.parseSelectOrSetOperation({ consumeSemicolon: false });
+
+            let returning = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RETURNING') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                returning = this.parseSelectList();
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+
+            return {
+                type: 'INSERT_INTO_EXPRESSION',
+                columns,
+                query,
+                schemaName,
+                tableName,
+                ...(returning && { returning })
+            };
+        }
+
         if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'VALUES') {
-            throw new Error(`Parser error: Expected 'VALUES', got ${this.currentToken.value}`);
+            throw new Error(`Parser error: Expected 'VALUES' or 'SELECT', got ${this.currentToken.value}`);
         }
         this.eat(TOKEN_TYPES.KEYWORD);// EAT VALUES
 

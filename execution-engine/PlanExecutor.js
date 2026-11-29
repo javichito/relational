@@ -529,6 +529,27 @@ export class PlanExecutor {
     }
 
     /**
+     * Collect raw projected value arrays from a bound SELECT or set-operation query without
+     * stringifying internal JS types (`BigInt`, `Decimal`, `Buffer`, `TimestampValue`, etc.).
+     * @param {Object} boundQuery - A `BoundSelect` or `BoundSetOperation` node.
+     * @param {Object|null} [session=null] - Session context.
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
+     * @returns {Promise<Array<Array<*>>>} Projected rows using internal runtime types.
+     */
+    async collectQueryRows(boundQuery, session = null, readTs = Infinity, params = null) {
+        return this._collectSetOperationRows(
+            boundQuery,
+            session,
+            null,
+            [],
+            readTs,
+            params,
+            { full: new Map(), exists: new Map() }
+        );
+    }
+
+    /**
      * Recursively collects projected row arrays from a BoundSelect or BoundSetOperation,
      * applying set-operation ORDER BY and LIMIT/OFFSET at each level.
      * @param {Object} node - A BoundSelect or BoundSetOperation node.

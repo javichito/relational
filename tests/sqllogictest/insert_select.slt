@@ -1,0 +1,322 @@
+# INSERT INTO ... SELECT ... syntax (#133)
+
+statement ok
+DROP TABLE IF EXISTS is_dst
+
+statement ok
+DROP TABLE IF EXISTS is_src
+
+statement ok
+DROP TABLE IF EXISTS is_employees
+
+statement ok
+DROP TABLE IF EXISTS is_summary
+
+statement ok
+DROP TABLE IF EXISTS is_ids1
+
+statement ok
+DROP TABLE IF EXISTS is_ids2
+
+statement ok
+DROP TABLE IF EXISTS is_all_ids
+
+statement ok
+DROP TABLE IF EXISTS is_self
+
+statement ok
+DROP TABLE IF EXISTS is_rich_src
+
+statement ok
+DROP TABLE IF EXISTS is_rich_dst
+
+statement ok
+DROP SCHEMA IF EXISTS is_s1 CASCADE
+
+statement ok
+DROP SCHEMA IF EXISTS is_s2 CASCADE
+
+# 1. Basic INSERT INTO dst SELECT * FROM src and column mapping
+statement ok
+CREATE TABLE is_src (id INTEGER PRIMARY KEY, val TEXT, score INTEGER)
+
+statement ok
+CREATE TABLE is_dst (id INTEGER PRIMARY KEY, val TEXT, score INTEGER)
+
+statement ok
+INSERT INTO is_src VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30)
+
+statement ok
+INSERT INTO is_dst SELECT * FROM is_src
+
+query ITI
+SELECT id, val, score FROM is_dst ORDER BY id
+----
+1	alpha	10
+2	beta	20
+3	gamma	30
+
+# Reordered & subset column mapping with SERIAL + DEFAULT
+statement ok
+CREATE TABLE is_employees (id SERIAL PRIMARY KEY, dept TEXT NOT NULL, salary INTEGER, tag TEXT DEFAULT 'active')
+
+statement ok
+CREATE TABLE is_summary (dept TEXT PRIMARY KEY, total_count INTEGER, max_sal INTEGER, status TEXT DEFAULT 'ok')
+
+statement ok
+INSERT INTO is_employees (dept, salary) SELECT CASE WHEN id <= 2 THEN 'eng' ELSE 'sales' END, score * 10 FROM is_src
+
+query ITIT
+SELECT id, dept, salary, tag FROM is_employees ORDER BY id
+----
+1	eng	100	active
+2	eng	200	active
+3	sales	300	active
+
+# 2. Aggregates / GROUP BY / ORDER BY / LIMIT inside INSERT ... SELECT
+statement ok
+INSERT INTO is_summary (dept, total_count, max_sal)
+SELECT dept, COUNT(*), MAX(salary) FROM is_employees GROUP BY dept ORDER BY dept
+
+query TIIT
+SELECT dept, total_count, max_sal, status FROM is_summary ORDER BY dept
+----
+eng	2	200	ok
+sales	1	300	ok
+
+# 3. Set operations (UNION, UNION ALL, INTERSECT, parenthesized set op + ORDER BY/LIMIT)
+statement ok
+CREATE TABLE is_ids1 (id INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE is_ids2 (id INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE is_all_ids (id INTEGER)
+
+statement ok
+INSERT INTO is_ids1 VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO is_ids2 VALUES (2), (3), (4)
+
+statement ok
+INSERT INTO is_all_ids SELECT id FROM is_ids1 UNION SELECT id FROM is_ids2
+
+query I
+SELECT id FROM is_all_ids ORDER BY id
+----
+1
+2
+3
+4
+
+statement ok
+DELETE FROM is_all_ids
+
+statement ok
+INSERT INTO is_all_ids (SELECT id FROM is_ids1 UNION ALL SELECT id FROM is_ids2) ORDER BY id DESC LIMIT 3
+
+query I
+SELECT id FROM is_all_ids ORDER BY id
+----
+3
+3
+4
+
+# 4. Self-insertion preserves snapshot isolation (no Halloween infinite loop)
+statement ok
+CREATE TABLE is_self (id INTEGER PRIMARY KEY, label TEXT)
+
+statement ok
+INSERT INTO is_self VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+INSERT INTO is_self SELECT id + 100, label || '_copy' FROM is_self ORDER BY id
+
+query IT
+SELECT id, label FROM is_self ORDER BY id
+----
+1	a
+2	b
+3	c
+101	a_copy
+102	b_copy
+103	c_copy
+
+# 5. Empty source result & RETURNING clause
+query IT
+INSERT INTO is_dst SELECT * FROM is_src WHERE id > 999 RETURNING id, val
+----
+
+statement ok
+CREATE TABLE is_empty_check (id SERIAL PRIMARY KEY, name TEXT)
+
+query IT
+INSERT INTO is_empty_check (name) SELECT val FROM is_src WHERE id <= 2 ORDER BY id RETURNING id, name
+----
+1	alpha
+2	beta
+
+statement ok
+DROP TABLE is_empty_check
+
+# 6. Rich PostgreSQL types round-trip + NULL + no-FROM scalar SELECT
+statement ok
+CREATE TABLE is_rich_src (
+    id BIGINT PRIMARY KEY,
+    amt NUMERIC(10, 2),
+    flag BOOLEAN,
+    uid UUID,
+    raw BYTEA,
+    payload JSONB,
+    tags INTEGER[]
+)
+
+statement ok
+CREATE TABLE is_rich_dst (
+    id BIGINT PRIMARY KEY,
+    amt NUMERIC(10, 2),
+    flag BOOLEAN,
+    uid UUID,
+    raw BYTEA,
+    payload JSONB,
+    tags INTEGER[]
+)
+
+statement ok
+INSERT INTO is_rich_src VALUES
+  (9007199254740993, 123.45, true, '550e8400-e29b-41d4-a716-446655440000', '\xdeadbeef', '{"a": 1}', '{10,20}'),
+  (9007199254740994, NULL, false, NULL, NULL, NULL, NULL)
+
+statement ok
+INSERT INTO is_rich_dst SELECT * FROM is_rich_src
+
+query ITITTTT
+SELECT id, amt, flag, uid, raw, payload, tags FROM is_rich_dst ORDER BY id
+----
+9007199254740993	123.45	true	550e8400-e29b-41d4-a716-446655440000	\xdeadbeef	{"a":1}	{10,20}
+9007199254740994	NULL	false	NULL	NULL	NULL	NULL
+
+statement ok
+INSERT INTO is_dst SELECT 99, 'scalar', 990
+
+query IT
+SELECT id, val FROM is_dst WHERE id = 99
+----
+99	scalar
+
+# 7. Type/arity errors & atomic multi-row rollback on constraint failure
+statement error
+INSERT INTO is_dst (id, val) SELECT id FROM is_src
+
+statement error
+INSERT INTO is_dst (id, val, score) SELECT id, val, val FROM is_src
+
+statement ok
+CREATE TABLE is_checked (id INTEGER PRIMARY KEY, score INTEGER CHECK (score >= 0))
+
+# Middle row violates PK or CHECK -> zero rows from batch are inserted
+statement ok
+INSERT INTO is_checked VALUES (1, 10)
+
+statement error
+INSERT INTO is_checked SELECT 10, 50 UNION ALL SELECT 1, 20 UNION ALL SELECT 11, 60
+
+query I
+SELECT COUNT(*) FROM is_checked
+----
+1
+
+statement error
+INSERT INTO is_checked SELECT 2, 10 UNION ALL SELECT 3, -5
+
+query I
+SELECT COUNT(*) FROM is_checked
+----
+1
+
+statement ok
+DROP TABLE is_checked
+
+# 8. Transaction ROLLBACK & COMMIT + cross-schema INSERT ... SELECT
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO is_dst SELECT id + 200, val, score FROM is_src
+
+statement ok
+ROLLBACK
+
+query I
+SELECT COUNT(*) FROM is_dst WHERE id > 200
+----
+0
+
+statement ok
+CREATE SCHEMA is_s1
+
+statement ok
+CREATE SCHEMA is_s2
+
+statement ok
+CREATE TABLE is_s1.src_t (id INTEGER PRIMARY KEY, note TEXT)
+
+statement ok
+CREATE TABLE is_s2.dst_t (id INTEGER PRIMARY KEY, note TEXT)
+
+statement ok
+INSERT INTO is_s1.src_t VALUES (1, 'cross1'), (2, 'cross2')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO is_s2.dst_t SELECT * FROM is_s1.src_t
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, note FROM is_s2.dst_t ORDER BY id
+----
+1	cross1
+2	cross2
+
+# Cleanup
+statement ok
+DROP SCHEMA is_s1 CASCADE
+
+statement ok
+DROP SCHEMA is_s2 CASCADE
+
+statement ok
+DROP TABLE IF EXISTS is_dst
+
+statement ok
+DROP TABLE IF EXISTS is_src
+
+statement ok
+DROP TABLE IF EXISTS is_employees
+
+statement ok
+DROP TABLE IF EXISTS is_summary
+
+statement ok
+DROP TABLE IF EXISTS is_ids1
+
+statement ok
+DROP TABLE IF EXISTS is_ids2
+
+statement ok
+DROP TABLE IF EXISTS is_all_ids
+
+statement ok
+DROP TABLE IF EXISTS is_self
+
+statement ok
+DROP TABLE IF EXISTS is_rich_src
+
+statement ok
+DROP TABLE IF EXISTS is_rich_dst
