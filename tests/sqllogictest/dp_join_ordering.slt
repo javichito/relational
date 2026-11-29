@@ -1,0 +1,348 @@
+# Dynamic-Programming Join Ordering & Greedy Multi-Way Fallback (#92)
+
+statement ok
+DROP TABLE IF EXISTS dp_big
+
+statement ok
+DROP TABLE IF EXISTS dp_med
+
+statement ok
+DROP TABLE IF EXISTS dp_tiny
+
+statement ok
+DROP TABLE IF EXISTS b_a
+
+statement ok
+DROP TABLE IF EXISTS b_b
+
+statement ok
+DROP TABLE IF EXISTS b_c
+
+statement ok
+DROP TABLE IF EXISTS b_d
+
+statement ok
+DROP TABLE IF EXISTS oj_1
+
+statement ok
+DROP TABLE IF EXISTS oj_2
+
+statement ok
+DROP TABLE IF EXISTS oj_3
+
+statement ok
+DROP TABLE IF EXISTS oj_4
+
+statement ok
+DROP TABLE IF EXISTS hyp_a
+
+statement ok
+DROP TABLE IF EXISTS hyp_b
+
+statement ok
+DROP TABLE IF EXISTS hyp_c
+
+statement ok
+DROP TABLE IF EXISTS g7_1
+
+statement ok
+DROP TABLE IF EXISTS g7_2
+
+statement ok
+DROP TABLE IF EXISTS g7_3
+
+statement ok
+DROP TABLE IF EXISTS g7_4
+
+statement ok
+DROP TABLE IF EXISTS g7_5
+
+statement ok
+DROP TABLE IF EXISTS g7_6
+
+statement ok
+DROP TABLE IF EXISTS g7_7
+
+# 1. Naive big -> med -> tiny chain reordered by DP to join tiny first
+
+statement ok
+CREATE TABLE dp_big (id INTEGER PRIMARY KEY, k INTEGER, val TEXT)
+
+statement ok
+CREATE TABLE dp_med (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT)
+
+statement ok
+CREATE TABLE dp_tiny (id INTEGER PRIMARY KEY, k INTEGER, label TEXT)
+
+statement ok
+INSERT INTO dp_big VALUES
+  (1,1,'b1'),(2,2,'b2'),(3,3,'b3'),(4,4,'b4'),(5,5,'b5'),(6,6,'b6'),(7,7,'b7'),(8,8,'b8'),(9,9,'b9'),(10,10,'b10'),
+  (11,11,'b11'),(12,12,'b12'),(13,13,'b13'),(14,14,'b14'),(15,15,'b15'),(16,16,'b16'),(17,17,'b17'),(18,18,'b18'),(19,19,'b19'),(20,20,'b20'),
+  (21,21,'b21'),(22,22,'b22'),(23,23,'b23'),(24,24,'b24'),(25,25,'b25'),(26,26,'b26'),(27,27,'b27'),(28,28,'b28'),(29,29,'b29'),(30,30,'b30'),
+  (31,31,'b31'),(32,32,'b32'),(33,33,'b33'),(34,34,'b34'),(35,35,'b35'),(36,36,'b36'),(37,37,'b37'),(38,38,'b38'),(39,39,'b39'),(40,40,'b40'),
+  (41,41,'b41'),(42,42,'b42'),(43,43,'b43'),(44,44,'b44'),(45,45,'b45'),(46,46,'b46'),(47,47,'b47'),(48,48,'b48'),(49,49,'b49'),(50,50,'b50'),
+  (51,51,'b51'),(52,52,'b52'),(53,53,'b53'),(54,54,'b54'),(55,55,'b55'),(56,56,'b56'),(57,57,'b57'),(58,58,'b58'),(59,59,'b59'),(60,60,'b60'),
+  (61,61,'b61'),(62,62,'b62'),(63,63,'b63'),(64,64,'b64'),(65,65,'b65'),(66,66,'b66'),(67,67,'b67'),(68,68,'b68'),(69,69,'b69'),(70,70,'b70'),
+  (71,71,'b71'),(72,72,'b72'),(73,73,'b73'),(74,74,'b74'),(75,75,'b75'),(76,76,'b76'),(77,77,'b77'),(78,78,'b78'),(79,79,'b79'),(80,80,'b80'),
+  (81,81,'b81'),(82,82,'b82'),(83,83,'b83'),(84,84,'b84'),(85,85,'b85'),(86,86,'b86'),(87,87,'b87'),(88,88,'b88'),(89,89,'b89'),(90,90,'b90'),
+  (91,91,'b91'),(92,92,'b92'),(93,93,'b93'),(94,94,'b94'),(95,95,'b95'),(96,96,'b96'),(97,97,'b97'),(98,98,'b98'),(99,99,'b99'),(100,100,'b100')
+
+statement ok
+INSERT INTO dp_med VALUES
+  (1,1,'m1'),(2,2,'m2'),(3,3,'m3'),(4,4,'m4'),(5,5,'m5'),(6,6,'m6'),(7,7,'m7'),(8,8,'m8'),(9,9,'m9'),(10,10,'m10'),
+  (11,11,'m11'),(12,12,'m12'),(13,13,'m13'),(14,14,'m14'),(15,15,'m15'),(16,16,'m16'),(17,17,'m17'),(18,18,'m18'),(19,19,'m19'),(20,20,'m20'),
+  (21,21,'m21'),(22,22,'m22'),(23,23,'m23'),(24,24,'m24'),(25,25,'m25'),(26,26,'m26'),(27,27,'m27'),(28,28,'m28'),(29,29,'m29'),(30,30,'m30'),
+  (31,31,'m31'),(32,32,'m32'),(33,33,'m33'),(34,34,'m34'),(35,35,'m35'),(36,36,'m36'),(37,37,'m37'),(38,38,'m38'),(39,39,'m39'),(40,40,'m40'),
+  (41,41,'m41'),(42,42,'m42'),(43,43,'m43'),(44,44,'m44'),(45,45,'m45'),(46,46,'m46'),(47,47,'m47'),(48,48,'m48'),(49,49,'m49'),(50,50,'m50')
+
+statement ok
+INSERT INTO dp_tiny VALUES (1,1,'t1'),(2,2,'t2'),(3,10,'t10'),(4,50,'t50')
+
+statement ok
+ANALYZE dp_big
+
+statement ok
+ANALYZE dp_med
+
+statement ok
+ANALYZE dp_tiny
+
+# Naive SQL order puts dp_big JOIN dp_med first; DP joins dp_med JOIN dp_tiny first (reduces to ~4 rows before dp_big)
+query T
+EXPLAIN SELECT b.id, m.tag, t.label FROM dp_big b INNER JOIN dp_med m ON b.k = m.k INNER JOIN dp_tiny t ON m.k = t.k ORDER BY b.id
+----
+Sort (cost=163.19)
+  Project (cost=163.13)
+    NestedLoopJoin (INNER) (cost=163.12)
+      NestedLoopJoin (INNER) (cost=57.08)
+        SeqScan [dp_med AS m] (cost=50.50)
+        SeqScan [dp_tiny AS t] (cost=4.04)
+      SeqScan [dp_big AS b] (cost=101.00)
+
+query ITT
+SELECT b.id, m.tag, t.label FROM dp_big b INNER JOIN dp_med m ON b.k = m.k INNER JOIN dp_tiny t ON m.k = t.k ORDER BY b.id
+----
+1	m1	t1
+2	m2	t2
+10	m10	t10
+50	m50	t50
+
+# 2. 4-way bushy join (b_a ⋈ b_b) ⋈ (b_c ⋈ b_d): both subtrees use sorted MergeJoin
+
+statement ok
+CREATE TABLE b_a (id INTEGER PRIMARY KEY, x INTEGER)
+
+statement ok
+CREATE TABLE b_b (id INTEGER PRIMARY KEY, link INTEGER)
+
+statement ok
+CREATE TABLE b_c (id INTEGER PRIMARY KEY, link INTEGER)
+
+statement ok
+CREATE TABLE b_d (id INTEGER PRIMARY KEY, z INTEGER)
+
+statement ok
+INSERT INTO b_a VALUES
+  (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10),
+  (11,11),(12,12),(13,13),(14,14),(15,15),(16,16),(17,17),(18,18),(19,19),(20,20),
+  (21,21),(22,22),(23,23),(24,24),(25,25),(26,26),(27,27),(28,28),(29,29),(30,30),
+  (31,31),(32,32),(33,33),(34,34),(35,35),(36,36),(37,37),(38,38),(39,39),(40,40),
+  (41,41),(42,42),(43,43),(44,44),(45,45),(46,46),(47,47),(48,48),(49,49),(50,50),
+  (51,51),(52,52),(53,53),(54,54),(55,55),(56,56),(57,57),(58,58),(59,59),(60,60)
+
+statement ok
+INSERT INTO b_b VALUES
+  (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10),
+  (11,11),(12,12),(13,13),(14,14),(15,15),(16,16),(17,17),(18,18),(19,19),(20,20),
+  (21,21),(22,22),(23,23),(24,24),(25,25),(26,26),(27,27),(28,28),(29,29),(30,30),
+  (31,31),(32,32),(33,33),(34,34),(35,35),(36,36),(37,37),(38,38),(39,39),(40,40),
+  (41,41),(42,42),(43,43),(44,44),(45,45),(46,46),(47,47),(48,48),(49,49),(50,50),
+  (51,51),(52,52),(53,53),(54,54),(55,55),(56,56),(57,57),(58,58),(59,59),(60,60)
+
+statement ok
+INSERT INTO b_c VALUES
+  (1,55),(2,56),(3,57),(4,58),(5,59),(6,60),(7,61),(8,62),(9,63),(10,64),
+  (11,65),(12,66),(13,67),(14,68),(15,69),(16,70),(17,71),(18,72),(19,73),(20,74),
+  (21,75),(22,76),(23,77),(24,78),(25,79),(26,80),(27,81),(28,82),(29,83),(30,84),
+  (31,85),(32,86),(33,87),(34,88),(35,89),(36,90),(37,91),(38,92),(39,93),(40,94),
+  (41,95),(42,96),(43,97),(44,98),(45,99),(46,100),(47,101),(48,102),(49,103),(50,104),
+  (51,105),(52,106),(53,107),(54,108),(55,109),(56,110),(57,111),(58,112),(59,113),(60,114)
+
+statement ok
+INSERT INTO b_d VALUES
+  (1,101),(2,102),(3,103),(4,104),(5,105),(6,106),(7,107),(8,108),(9,109),(10,110),
+  (11,111),(12,112),(13,113),(14,114),(15,115),(16,116),(17,117),(18,118),(19,119),(20,220),
+  (21,121),(22,122),(23,123),(24,124),(25,125),(26,126),(27,127),(28,128),(29,129),(30,130),
+  (31,131),(32,132),(33,133),(34,134),(35,135),(36,136),(37,137),(38,138),(39,139),(40,140),
+  (41,141),(42,142),(43,143),(44,144),(45,145),(46,146),(47,147),(48,148),(49,149),(50,150),
+  (51,151),(52,152),(53,153),(54,154),(55,155),(56,156),(57,157),(58,158),(59,159),(60,160)
+
+statement ok
+ANALYZE b_a
+
+statement ok
+ANALYZE b_b
+
+statement ok
+ANALYZE b_c
+
+statement ok
+ANALYZE b_d
+
+query T
+EXPLAIN SELECT b_a.id, b_d.z FROM b_a INNER JOIN b_b ON b_a.id = b_b.id INNER JOIN b_c ON b_b.link = b_c.link INNER JOIN b_d ON b_c.id = b_d.id ORDER BY b_a.id
+----
+Sort (cost=265.84)
+  Project (cost=264.35)
+    HashJoin (INNER) (cost=264.20)
+      MergeJoin (INNER) (cost=125.00)
+        SeqScan [b_a] (cost=60.60)
+        SeqScan [b_b] (cost=60.60)
+      MergeJoin (INNER) (cost=125.00)
+        SeqScan [b_c] (cost=60.60)
+        SeqScan [b_d] (cost=60.60)
+
+query II
+SELECT b_a.id, b_d.z FROM b_a INNER JOIN b_b ON b_a.id = b_b.id INNER JOIN b_c ON b_b.link = b_c.link INNER JOIN b_d ON b_c.id = b_d.id ORDER BY b_a.id
+----
+55	101
+56	102
+57	103
+58	104
+59	105
+60	106
+
+# 3. Outer-join boundary preservation inside multi-way INNER joins
+
+statement ok
+CREATE TABLE oj_1 (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+CREATE TABLE oj_2 (id INTEGER PRIMARY KEY, o1_id INTEGER, note TEXT)
+
+statement ok
+CREATE TABLE oj_3 (id INTEGER PRIMARY KEY, tag TEXT)
+
+statement ok
+CREATE TABLE oj_4 (id INTEGER PRIMARY KEY, tag TEXT)
+
+statement ok
+INSERT INTO oj_1 VALUES (1,'one'),(2,'two'),(3,'three')
+
+statement ok
+INSERT INTO oj_2 VALUES (10,1,'n10'),(20,2,'n20')
+
+statement ok
+INSERT INTO oj_3 VALUES (1,'t1'),(3,'t3')
+
+statement ok
+INSERT INTO oj_4 VALUES (1,'f1'),(3,'f3')
+
+query ITTT
+SELECT oj_1.id, oj_2.note, oj_3.tag, oj_4.tag FROM oj_4 INNER JOIN oj_3 ON oj_4.id = oj_3.id INNER JOIN (oj_1 LEFT JOIN oj_2 ON oj_1.id = oj_2.o1_id) ON oj_3.id = oj_1.id ORDER BY oj_1.id
+----
+1	n10	t1	f1
+3	NULL	t3	f3
+
+# 4. Disconnected components and 3-way hyperedge predicate
+
+statement ok
+CREATE TABLE hyp_a (id INTEGER PRIMARY KEY, x INTEGER)
+
+statement ok
+CREATE TABLE hyp_b (id INTEGER PRIMARY KEY, y INTEGER)
+
+statement ok
+CREATE TABLE hyp_c (id INTEGER PRIMARY KEY, z INTEGER)
+
+statement ok
+INSERT INTO hyp_a VALUES (1,10),(2,20)
+
+statement ok
+INSERT INTO hyp_b VALUES (1,5),(2,15)
+
+statement ok
+INSERT INTO hyp_c VALUES (1,25),(2,35)
+
+query III
+SELECT hyp_a.id, hyp_b.id, hyp_c.id FROM hyp_c, hyp_a, hyp_b WHERE hyp_a.x + hyp_b.y = hyp_c.z ORDER BY hyp_a.id, hyp_b.id, hyp_c.id
+----
+1	2	1
+2	1	1
+2	2	2
+
+query III rowsort
+SELECT hyp_a.id, hyp_b.id, hyp_c.id FROM hyp_a INNER JOIN hyp_b ON hyp_a.id = hyp_b.id CROSS JOIN hyp_c WHERE hyp_c.id = 1
+----
+1	1	1
+2	2	1
+
+# 5. 7-table join exercising greedy heuristic (> 6 relations) written out of order
+
+statement ok
+CREATE TABLE g7_1 (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+CREATE TABLE g7_2 (id INTEGER PRIMARY KEY, p INTEGER)
+
+statement ok
+CREATE TABLE g7_3 (id INTEGER PRIMARY KEY, p INTEGER)
+
+statement ok
+CREATE TABLE g7_4 (id INTEGER PRIMARY KEY, p INTEGER)
+
+statement ok
+CREATE TABLE g7_5 (id INTEGER PRIMARY KEY, p INTEGER)
+
+statement ok
+CREATE TABLE g7_6 (id INTEGER PRIMARY KEY, p INTEGER)
+
+statement ok
+CREATE TABLE g7_7 (id INTEGER PRIMARY KEY, p INTEGER, label TEXT)
+
+statement ok
+INSERT INTO g7_1 VALUES (1,10),(2,20),(3,30),(4,40),(5,50)
+
+statement ok
+INSERT INTO g7_2 VALUES (1,1),(2,2),(3,3),(4,4),(5,5)
+
+statement ok
+INSERT INTO g7_3 VALUES (1,1),(2,2),(3,3),(4,4),(5,5)
+
+statement ok
+INSERT INTO g7_4 VALUES (1,1),(2,2),(3,3),(4,4),(5,5)
+
+statement ok
+INSERT INTO g7_5 VALUES (1,1),(2,2),(3,3),(4,4),(5,5)
+
+statement ok
+INSERT INTO g7_6 VALUES (1,1),(2,2),(3,3),(4,4),(5,5)
+
+statement ok
+INSERT INTO g7_7 VALUES (1,1,'win1'),(3,3,'win3')
+
+statement ok
+ANALYZE g7_1
+
+statement ok
+ANALYZE g7_2
+
+statement ok
+ANALYZE g7_3
+
+statement ok
+ANALYZE g7_4
+
+statement ok
+ANALYZE g7_5
+
+statement ok
+ANALYZE g7_6
+
+statement ok
+ANALYZE g7_7
+
+query IIT
+SELECT t1.id, t1.v, t7.label FROM g7_7 t7, g7_5 t5, g7_1 t1, g7_3 t3, g7_6 t6, g7_2 t2, g7_4 t4 WHERE t1.id = t2.p AND t2.id = t3.p AND t3.id = t4.p AND t4.id = t5.p AND t5.id = t6.p AND t6.id = t7.p AND t1.v >= 20 ORDER BY t1.id
+----
+3	30	win3

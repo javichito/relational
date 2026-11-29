@@ -258,7 +258,7 @@ function isFactorableConjunct(expr) {
  * @param {Array<Object>} [out=[]] - Accumulator
  * @returns {Array<Object>}
  */
-function splitConjunctsWithFactoring(expr, out = []) {
+export function splitConjunctsWithFactoring(expr, out = []) {
     if (!expr) return out;
     if (expr.type === 'BoundBinaryExpression' && expr.operator === 'AND') {
         splitConjunctsWithFactoring(expr.left, out);

@@ -17,7 +17,10 @@ import {
     PhysicalSetOperation
 } from '../physical-plan/index.js';
 
+import { LogicalFilter } from '../planner/LogicalPlan.js';
 import { enumerateFilterScanPlans } from './PlanEnumerator.js';
+import { enumerateJoinOrder } from './JoinEnumerator.js';
+import { estimatePredicateSelectivity } from './SelectivityEstimator.js';
 import {
     annotateCosts,
     estimateNLJCost,
@@ -29,13 +32,17 @@ import {
     analyzeBoundExpression,
     collectSubtreeTableInfo,
     matchesSubtreeTable,
-    combineConjuncts
+    combineConjuncts,
+    containsVolatileFunction,
+    splitConjunctsWithFactoring
 } from './PredicatePushdown.js';
 import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
 import { getTemporalType } from '../../execution-engine/ValueUtils.js';
 import * as TypeSystem from '../binder/TypeSystem.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
+const FLATTENABLE_JOIN_TYPES = new Set(['CROSS', 'INNER', 'INNER JOIN']);
+const NON_FLATTENABLE_COND_TYPES = new Set(['BoundJoinCondition', 'USING_CONDITION', 'NATURAL_CONDITION']);
 const COMPOSITE_PK_ORDER_TYPES = new Set([
     'SMALLINT', 'INTEGER', 'INT', 'BIGINT', 'TEXT', 'VARCHAR', 'CHAR',
     'NUMERIC', 'DECIMAL', 'REAL', 'FLOAT4',
@@ -129,6 +136,13 @@ export class Optimizer {
      */
     optimize(logicalNode, params = null) {
         if (!logicalNode) return null;
+
+        if (logicalNode.type === 'LogicalJoin') {
+            const flattened = this._flattenFlattenableJoinTree(logicalNode);
+            if (flattened && flattened.leaves.length >= 3) {
+                return this._optimizeMultiWayJoin(flattened.leaves, flattened.joinPreds, params);
+            }
+        }
 
         const optimizedChildren = (logicalNode.children || []).map(child => this.optimize(child, params));
 
@@ -455,6 +469,192 @@ export class Optimizer {
         }
 
         return false;
+    }
+
+    /**
+     * Checks whether a LogicalJoin node can participate in flat INNER/CROSS join
+     * reordering without crossing outer-join or USING/NATURAL column-binding boundaries.
+     *
+     * @param {Object} node - Logical plan node
+     * @returns {boolean}
+     */
+    _isFlattenableJoin(node) {
+        if (!node || node.type !== 'LogicalJoin') return false;
+        const joinType = node.joinType ? node.joinType.toUpperCase() : 'INNER';
+        if (!FLATTENABLE_JOIN_TYPES.has(joinType)) return false;
+        if (node.condition && NON_FLATTENABLE_COND_TYPES.has(node.condition.type)) return false;
+        return true;
+    }
+
+    /**
+     * Flattens a contiguous INNER/CROSS join tree into atomic leaves (base scans or outer
+     * join subtrees) and collected conjunctive predicates for DP/greedy join enumeration.
+     *
+     * @param {import('../planner/LogicalPlan.js').LogicalNode} node - Root LogicalJoin
+     * @returns {{ leaves: Array<Object>, joinPreds: Array<Object> }|null}
+     */
+    _flattenFlattenableJoinTree(node) {
+        if (!this._isFlattenableJoin(node)) return null;
+
+        const leaves = [];
+        const joinPreds = [];
+
+        const walk = (cur) => {
+            if (this._isFlattenableJoin(cur)) {
+                if (cur.condition) {
+                    joinPreds.push(...splitConjunctsWithFactoring(cur.condition));
+                }
+                walk(cur.children[0]);
+                walk(cur.children[1]);
+                return;
+            }
+            if (cur.type === 'LogicalFilter' && this._isFlattenableJoin(cur.children[0])) {
+                joinPreds.push(...splitConjunctsWithFactoring(cur.condition));
+                walk(cur.children[0]);
+                return;
+            }
+            leaves.push(cur);
+        };
+
+        walk(node);
+        return { leaves, joinPreds };
+    }
+
+    /**
+     * Estimates filtered row count for a leaf physical subtree used during join enumeration.
+     *
+     * @param {import('../physical-plan/index.js').PhysicalNode} physNode
+     * @param {Array<*>|null} params
+     * @returns {number}
+     */
+    _estimateLeafRows(physNode, params = null) {
+        if (!physNode || !this.catalog) return 0;
+
+        if (physNode.type === 'PhysicalIndexScan') {
+            const schemaName = physNode.tableDescriptor?.schema ?? 'public';
+            const rowCount = this.catalog.getRowCount(`${schemaName}.${physNode.tableName}`);
+            return rowCount > 0 ? Math.max(1, rowCount * (physNode.estimatedSelectivity ?? 0.1)) : 0;
+        }
+
+        if (physNode.type === 'PhysicalFilter') {
+            const child = physNode.children[0];
+            const baseRows = this._estimateLeafRows(child, params);
+            if (baseRows <= 0) return 0;
+
+            let colStatsMap = null;
+            let baseScan = child;
+            while (baseScan && !baseScan.tableDescriptor && baseScan.children?.length === 1) {
+                baseScan = baseScan.children[0];
+            }
+            if (baseScan?.tableName) {
+                const schemaName = baseScan.tableDescriptor?.schema ?? 'public';
+                colStatsMap = this.catalog.getColumnStats(`${schemaName}.${baseScan.tableName}`);
+            }
+
+            const simplePreds = this.extractPredicates(physNode.condition, params);
+            if (simplePreds.length > 0 && colStatsMap) {
+                let sel = 1.0;
+                for (const pred of simplePreds) {
+                    sel *= estimatePredicateSelectivity(pred, colStatsMap);
+                }
+                return Math.max(1, baseRows * Math.min(1.0, sel));
+            }
+            return Math.max(1, baseRows * 0.33);
+        }
+
+        return estimateInputRows(physNode, this.catalog);
+    }
+
+    /**
+     * Optimizes a multi-way (>= 3 tables) INNER/CROSS join tree using cost-based
+     * dynamic programming / greedy join ordering via `JoinEnumerator`.
+     *
+     * @param {Array<Object>} leaves - Atomic logical subtrees
+     * @param {Array<Object>} joinPreds - Collected conjunctive predicates
+     * @param {Array<*>|null} params - Optional bound query parameters
+     * @returns {import('../physical-plan/index.js').PhysicalNode}
+     */
+    _optimizeMultiWayJoin(leaves, joinPreds, params = null) {
+        const leafCount = leaves.length;
+        const leafInfos = leaves.map(leaf => collectSubtreeTableInfo(leaf));
+        const leafSinglePreds = Array.from({ length: leafCount }, () => []);
+        const multiLeafPreds = [];
+        const abovePreds = [];
+
+        for (const condition of joinPreds) {
+            const { tableRefs, hasSubquery, hasOuterRef, unpushable } = analyzeBoundExpression(condition);
+            if (
+                hasSubquery ||
+                hasOuterRef ||
+                unpushable ||
+                containsVolatileFunction(condition) ||
+                tableRefs.length === 0
+            ) {
+                abovePreds.push(condition);
+                continue;
+            }
+
+            const matchedLeafIndices = new Set();
+            let allRefsCovered = true;
+            for (const ref of tableRefs) {
+                let refMatched = false;
+                for (let j = 0; j < leafCount; j++) {
+                    if (matchesSubtreeTable(ref, leafInfos[j])) {
+                        matchedLeafIndices.add(j);
+                        refMatched = true;
+                    }
+                }
+                if (!refMatched) {
+                    allRefsCovered = false;
+                    break;
+                }
+            }
+
+            if (!allRefsCovered || matchedLeafIndices.size === 0) {
+                abovePreds.push(condition);
+            } else if (matchedLeafIndices.size === 1) {
+                const [onlyLeaf] = matchedLeafIndices;
+                leafSinglePreds[onlyLeaf].push(condition);
+            } else {
+                multiLeafPreds.push(condition);
+            }
+        }
+
+        const physicalLeafDescriptors = leaves.map((leaf, idx) => {
+            let logicalLeaf = leaf;
+            if (leafSinglePreds[idx].length > 0) {
+                if (logicalLeaf.type === 'LogicalFilter') {
+                    const merged = combineConjuncts([logicalLeaf.condition, ...leafSinglePreds[idx]]);
+                    logicalLeaf = new LogicalFilter(logicalLeaf.children[0], merged);
+                } else {
+                    logicalLeaf = new LogicalFilter(logicalLeaf, combineConjuncts(leafSinglePreds[idx]));
+                }
+            }
+
+            const physLeaf = this.optimize(logicalLeaf, params);
+            this.annotatePlanCosts(physLeaf);
+            const rows = this._estimateLeafRows(physLeaf, params);
+
+            return {
+                node: physLeaf,
+                tableInfo: leafInfos[idx],
+                rows,
+                cost: physLeaf.estimatedCost || 0
+            };
+        });
+
+        const { node: joinRoot, abovePreds: unplacedPreds } = enumerateJoinOrder({
+            leaves: physicalLeafDescriptors,
+            predicates: multiLeafPreds,
+            optimizer: this,
+            catalog: this.catalog
+        });
+
+        const allAbove = [...abovePreds, ...unplacedPreds];
+        if (allAbove.length > 0) {
+            return new PhysicalFilter(joinRoot, combineConjuncts(allAbove));
+        }
+        return joinRoot;
     }
 
     /**
