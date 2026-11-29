@@ -743,7 +743,6 @@ export class Binder {
         }
 
         const hasExplicitColumns = !!node.columns;
-        const rawRows = node.values || (node.expressions || []).filter(e => e.type === 'ROW_DEFINITION').map(e => e.expressions);
         const columns = node.columns || table.columns.map(c => c.name);
 
         const seen = new Set();
@@ -758,44 +757,82 @@ export class Binder {
             return { index, def: table.columns[index] };
         });
 
-        const values = rawRows.map(row => {
-            if (hasExplicitColumns && row.length !== columns.length) {
-                throw new ValidationError(`Number of inserted values (${row.length}) does not match number of columns (${columns.length}) in table ${node.tableName}`, '42601');
-            }
-            if (row.length > table.columns.length) {
-                throw new ValidationError(`Too many values (${row.length}) for table ${node.tableName} with ${table.columns.length} columns`, '42601');
-            }
+        let values = null;
+        let boundQuery = null;
+        let targetColumnIndices = null;
 
-            // Omitted columns evaluate their column DEFAULT dynamically at execution time (or NULL if no default)
-            const fullRow = table.columns.map((colDef, colIdx) => ({
-                type: 'BoundDefault',
-                columnIndex: colIdx,
-                dataType: colDef.dataType
-            }));
-
-            row.forEach((val, i) => {
-                const targetColIndex = columnMap[i].index;
-                const targetColDef = columnMap[i].def;
-                if (val && val.type === 'DEFAULT') {
-                    fullRow[targetColIndex] = {
-                        type: 'BoundDefault',
-                        columnIndex: targetColIndex,
-                        dataType: targetColDef.dataType
-                    };
-                    return;
-                }
-                const boundVal = this.expressionBinder.bindExpression(
-                    val, new BindingContext(this.catalog), null, targetColDef.dataType
+        if (node.query) {
+            boundQuery = this.bind(node.query);
+            const querySelectList = boundQuery.selectList || [];
+            if (hasExplicitColumns && querySelectList.length !== columns.length) {
+                throw new ValidationError(
+                    `Number of inserted values (${querySelectList.length}) does not match number of columns (${columns.length}) in table ${node.tableName}`,
+                    '42601'
                 );
+            }
+            if (querySelectList.length > table.columns.length) {
+                throw new ValidationError(
+                    `Too many values (${querySelectList.length}) for table ${node.tableName} with ${table.columns.length} columns`,
+                    '42601'
+                );
+            }
 
-                if (!TypeSystem.isAssignable(targetColDef.dataType, boundVal.dataType)) {
-                    throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`, '42804');
+            for (let i = 0; i < querySelectList.length; i++) {
+                const targetColDef = columnMap[i].def;
+                const boundExpr = querySelectList[i].boundExpression;
+                if (boundExpr?.type === 'BoundParameter' && boundExpr.dataType === 'UNKNOWN') {
+                    this.inferParameterType(boundExpr.index, targetColDef.dataType);
                 }
-                fullRow[targetColIndex] = boundVal;
-            });
+                const srcType = boundExpr?.dataType || querySelectList[i].dataType || 'UNKNOWN';
+                if (!TypeSystem.isAssignable(targetColDef.dataType, srcType)) {
+                    throw new ValidationError(
+                        `Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${srcType}`,
+                        '42804'
+                    );
+                }
+            }
+            targetColumnIndices = columnMap.slice(0, querySelectList.length).map(c => c.index);
+        } else {
+            const rawRows = node.values || (node.expressions || []).filter(e => e.type === 'ROW_DEFINITION').map(e => e.expressions);
+            values = rawRows.map(row => {
+                if (hasExplicitColumns && row.length !== columns.length) {
+                    throw new ValidationError(`Number of inserted values (${row.length}) does not match number of columns (${columns.length}) in table ${node.tableName}`, '42601');
+                }
+                if (row.length > table.columns.length) {
+                    throw new ValidationError(`Too many values (${row.length}) for table ${node.tableName} with ${table.columns.length} columns`, '42601');
+                }
 
-            return fullRow;
-        });
+                // Omitted columns evaluate their column DEFAULT dynamically at execution time (or NULL if no default)
+                const fullRow = table.columns.map((colDef, colIdx) => ({
+                    type: 'BoundDefault',
+                    columnIndex: colIdx,
+                    dataType: colDef.dataType
+                }));
+
+                row.forEach((val, i) => {
+                    const targetColIndex = columnMap[i].index;
+                    const targetColDef = columnMap[i].def;
+                    if (val && val.type === 'DEFAULT') {
+                        fullRow[targetColIndex] = {
+                            type: 'BoundDefault',
+                            columnIndex: targetColIndex,
+                            dataType: targetColDef.dataType
+                        };
+                        return;
+                    }
+                    const boundVal = this.expressionBinder.bindExpression(
+                        val, new BindingContext(this.catalog), null, targetColDef.dataType
+                    );
+
+                    if (!TypeSystem.isAssignable(targetColDef.dataType, boundVal.dataType)) {
+                        throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`, '42804');
+                    }
+                    fullRow[targetColIndex] = boundVal;
+                });
+
+                return fullRow;
+            });
+        }
 
         let boundReturning = null;
         if (node.returning) {
@@ -856,6 +893,7 @@ export class Binder {
             schema,
             table: node.tableName,
             tableDescriptor: table,
+            ...(boundQuery ? { query: boundQuery, targetColumnIndices } : {}),
             values,
             returning: boundReturning
         };
