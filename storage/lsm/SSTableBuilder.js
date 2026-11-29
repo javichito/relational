@@ -25,7 +25,9 @@ import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
  * @property {any} value
  */
 
-const BLOCK_SIZE = 16384;
+export const DEFAULT_BLOCK_SIZE = 16384;
+export const MIN_BLOCK_SIZE = 1024;
+export const MAX_BLOCK_SIZE = 1024 * 1024;
 
 async function writeAll(fd, buf) {
     let written = 0;
@@ -64,6 +66,7 @@ export class SSTableBuilder {
      * @param {(() => { id: number, filePath: string })|null} [options.allocateBlobFile=null] - Lazy allocator invoked only when a value is externalized
      * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.gcBlobFiles=null] - Fragmented blob files being rewritten during GC
      * @param {number} [options.formatVersion] - SSTable on-disk format version (defaults to current version)
+     * @param {number} [options.blockSize=DEFAULT_BLOCK_SIZE] - Target uncompressed data block byte threshold
      * @param {number} [options.bloomBitsPerKey] - Target Bloom filter bit budget per key (defaults to 10)
      * @param {string} [options.compression] - Block compression algorithm (`'none' | 'deflate' | 'zstd'`)
      * @param {number} [options.compressionLevel] - Algorithm-specific compression level
@@ -78,8 +81,19 @@ export class SSTableBuilder {
             allocateBlobFile = null,
             gcBlobFiles = null,
             formatVersion = SSTABLE_CURRENT_FORMAT_VERSION,
+            blockSize = DEFAULT_BLOCK_SIZE,
             bloomBitsPerKey = DEFAULT_BLOOM_BITS_PER_KEY
         } = options;
+
+        if (
+            !Number.isSafeInteger(blockSize) ||
+            blockSize < MIN_BLOCK_SIZE ||
+            blockSize > MAX_BLOCK_SIZE
+        ) {
+            throw new RangeError(
+                `Invalid blockSize "${blockSize}": expected safe integer in [${MIN_BLOCK_SIZE}, ${MAX_BLOCK_SIZE}]`
+            );
+        }
 
         const compressionConfig = normalizeCompressionConfig({
             compression: options.compression,
@@ -238,7 +252,7 @@ export class SSTableBuilder {
                 currentBlock.push({ key: entry.key, valBuf });
                 currentBlockSize += entrySize;
 
-                if (currentBlockSize >= BLOCK_SIZE) {
+                if (currentBlockSize >= blockSize) {
                     await flushBlock();
                 }
             }

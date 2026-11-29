@@ -50,6 +50,7 @@ export class CompactionPolicy {
      * @param {number} [options.level1MaxBytes=DEFAULT_LEVEL1_MAX_BYTES] - Target byte limit for L1
      * @param {number} [options.levelSizeMultiplier=DEFAULT_LEVEL_SIZE_MULTIPLIER] - Fanout ratio between adjacent levels
      * @param {number} [options.targetFileSizeBytes=DEFAULT_TARGET_FILE_SIZE_BYTES] - Target output SSTable size in L1+
+     * @param {number[]|null} [options.maxBytesPerLevel=null] - Explicit per-level byte targets for L1, L2, ... (levels beyond the array extrapolate by levelSizeMultiplier)
      */
     constructor(options = {}) {
         const maxLevels = options.maxLevels ?? DEFAULT_MAX_LEVELS;
@@ -73,11 +74,30 @@ export class CompactionPolicy {
             throw new Error(`Invalid targetFileSizeBytes "${targetFileSizeBytes}": expected positive number`);
         }
 
+        let maxBytesPerLevel = null;
+        if (options.maxBytesPerLevel !== undefined && options.maxBytesPerLevel !== null) {
+            if (!Array.isArray(options.maxBytesPerLevel) || options.maxBytesPerLevel.length === 0) {
+                throw new RangeError(
+                    'Invalid maxBytesPerLevel: expected a non-empty array of positive numbers'
+                );
+            }
+            for (let i = 0; i < options.maxBytesPerLevel.length; i++) {
+                const val = options.maxBytesPerLevel[i];
+                if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
+                    throw new RangeError(
+                        `Invalid maxBytesPerLevel[${i}] "${val}": expected a finite positive number`
+                    );
+                }
+            }
+            maxBytesPerLevel = [...options.maxBytesPerLevel];
+        }
+
         this.maxLevels = maxLevels;
         this.l0CompactionTrigger = l0Trigger;
         this.level1MaxBytes = level1MaxBytes;
         this.levelSizeMultiplier = multiplier;
         this.targetFileSizeBytes = targetFileSizeBytes;
+        this.maxBytesPerLevel = maxBytesPerLevel;
     }
 
     /**
@@ -88,6 +108,14 @@ export class CompactionPolicy {
     maxBytesForLevel(level) {
         if (level <= 0) {
             return Infinity;
+        }
+        if (this.maxBytesPerLevel) {
+            const idx = level - 1;
+            if (idx < this.maxBytesPerLevel.length) {
+                return this.maxBytesPerLevel[idx];
+            }
+            const last = this.maxBytesPerLevel[this.maxBytesPerLevel.length - 1];
+            return last * (this.levelSizeMultiplier ** (level - this.maxBytesPerLevel.length));
         }
         return this.level1MaxBytes * (this.levelSizeMultiplier ** (level - 1));
     }
