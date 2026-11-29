@@ -13,6 +13,8 @@ import processFromClause from './processFromClause.js';
 import { LogicalPlanner } from '../query-processor/planner/LogicalPlanner.js';
 import { Optimizer } from '../query-processor/optimizer/Optimizer.js';
 import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdown.js';
+import { PlanCache, analyzeAndKeyBoundNode } from '../query-processor/optimizer/PlanCache.js';
+import { parsePlanCacheMaxSize } from '../utils/config.js';
 
 const VOLATILE_SUBQUERY_FUNCTIONS = new Set([
     'RANDOM', 'NEXTVAL', 'SETVAL', 'CURRVAL',
@@ -276,7 +278,7 @@ export function resolveSelectColumnName(exp, hasFromClause = true) {
 export class PlanExecutor {
     constructor(
         catalog, tables, lsm, indexManager, unifiedWal, commitMutex,
-        txManager = null, lockManager = null, ssiManager = null
+        txManager = null, lockManager = null, ssiManager = null, options = {}
     ) {
         this.catalog = catalog;
         this.tables = tables;
@@ -290,6 +292,16 @@ export class PlanExecutor {
         this.logicalPlanner = new LogicalPlanner();
         this.optimizer = new Optimizer(catalog);
         this.predicatePushdown = new PredicatePushdown();
+        this.planCache = new PlanCache({
+            maxSize: options?.planCacheMaxSize ?? parsePlanCacheMaxSize(process.env.PLAN_CACHE_MAX_SIZE)
+        });
+        this._unsubscribeCatalogChanges = this.catalog?.addChangeListener?.((event) => {
+            if (event.tableKey) {
+                this.planCache.invalidateTable(event.tableKey);
+            } else {
+                this.planCache.invalidateAll();
+            }
+        }) || null;
     }
 
     /**
@@ -297,7 +309,7 @@ export class PlanExecutor {
      * Merges transaction-local `catalogOverlay` / `viewOverlay` when active while incurring zero
      * overhead for read-only / non-DDL transactions.
      * @param {Object|null} session - Active client session
-     * @returns {{ catalog: Object, tables: Object, lsm: Object, optimizer: Optimizer }}
+     * @returns {{ catalog: Object, tables: Object, lsm: Object, optimizer: Optimizer, hasOverlay: boolean }}
      * @private
      */
     _resolveEffectiveContext(session) {
@@ -316,15 +328,62 @@ export class PlanExecutor {
                 catalog: effectiveCatalog,
                 tables: effectiveTables,
                 lsm: effectiveLsm,
-                optimizer: new Optimizer(effectiveCatalog)
+                optimizer: new Optimizer(effectiveCatalog),
+                hasOverlay: true
             };
         }
         return {
             catalog: this.catalog,
             tables: this.tables,
             lsm: this.lsm,
-            optimizer: this.optimizer
+            optimizer: this.optimizer,
+            hasOverlay: false
         };
+    }
+
+    /**
+     * Retrieve a compiled physical plan from `planCache` when eligible, or compile and
+     * store it after LogicalPlanner → PredicatePushdown → Optimizer.
+     * Bypasses caching when transaction-local DDL overlays are active or when parameter
+     * values include NULL/non-integer numbers that require concrete index-coercion planning.
+     *
+     * @param {Object} boundNode - Bound SELECT/UPDATE/DELETE AST node
+     * @param {{ catalog: Object, optimizer: Optimizer, hasOverlay: boolean }} effectiveContext
+     * @param {Array<*>|null} params - Bound query parameter values
+     * @returns {import('../query-processor/physical-plan/PhysicalNode.js').PhysicalNode}
+     */
+    _getOrBuildPhysicalPlan(boundNode, effectiveContext, params) {
+        const { catalog: effectiveCatalog, optimizer: effectiveOptimizer, hasOverlay } = effectiveContext;
+        if (!this.planCache.enabled || hasOverlay) {
+            const logicalPlan = this.logicalPlanner.plan(boundNode);
+            const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+            return effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        }
+
+        const { key, tables, hasParams } = analyzeAndKeyBoundNode(boundNode);
+        if (hasParams && Array.isArray(params) && params.length > 0) {
+            const canUseGenericPlan = params.every(
+                v => v !== null && v !== undefined && !(typeof v === 'number' && !Number.isInteger(v))
+            );
+            if (!canUseGenericPlan) {
+                const logicalPlan = this.logicalPlanner.plan(boundNode);
+                const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+                return effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+            }
+        }
+
+        const cached = this.planCache.get(key, effectiveCatalog);
+        if (cached) {
+            return cached;
+        }
+
+        const optimizerParams = hasParams ? null : params;
+        const logicalPlan = this.logicalPlanner.plan(boundNode);
+        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, optimizerParams);
+
+        this.planCache.set(key, physicalPlan, tables, effectiveCatalog);
+        return physicalPlan;
     }
 
     async executeSelect(boundNode, session = null, readTs = Infinity, params = null, options = null) {
@@ -340,21 +399,19 @@ export class PlanExecutor {
             return this.executeSelectNoFrom(boundNode, session, readTs, params, options);
         }
 
+        const effectiveContext = this._resolveEffectiveContext(session);
         const {
             catalog: effectiveCatalog,
             tables: effectiveTables,
-            lsm: effectiveLsm,
-            optimizer: effectiveOptimizer
-        } = this._resolveEffectiveContext(session);
+            lsm: effectiveLsm
+        } = effectiveContext;
 
         // Build column metadata via processFromClause (reuses existing column resolution)
         const { columns } = await processFromClause(fromClause, effectiveTables, effectiveLsm, null, readTs);
         const selectExpressions = boundNode.selectList;
 
-        // Plan and optimize
-        const logicalPlan = this.logicalPlanner.plan(boundNode);
-        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        // Plan and optimize (reusing cached compiled plan when eligible)
+        const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
 
         // Build execution context shared by all nodes
         const subqueryCache = { full: new Map(), exists: new Map() };
@@ -1001,11 +1058,9 @@ export class PlanExecutor {
     }
 
     explainStatement(boundNode, params = null, session = null) {
-        const { optimizer: effectiveOptimizer } = this._resolveEffectiveContext(session);
-        const logicalPlan = this.logicalPlanner.plan(boundNode);
-        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
-        effectiveOptimizer.annotatePlanCosts(physicalPlan);
+        const effectiveContext = this._resolveEffectiveContext(session);
+        const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
+        effectiveContext.optimizer.annotatePlanCosts(physicalPlan);
         const planText = physicalPlan.explain().trimEnd();
         return this.formatExplainResult(planText);
     }
@@ -1291,12 +1346,12 @@ export class PlanExecutor {
     async executeUpdate(boundNode, session, readTs = Infinity, params = null, options = null) {
         const fromClause = boundNode.from;
         const schemaName = boundNode.schema ?? 'public';
+        const effectiveContext = this._resolveEffectiveContext(session);
         const {
             catalog: effectiveCatalog,
             tables: effectiveTables,
-            lsm: effectiveLsm,
-            optimizer: effectiveOptimizer
-        } = this._resolveEffectiveContext(session);
+            lsm: effectiveLsm
+        } = effectiveContext;
 
         const table = boundNode.tableDescriptor || effectiveTables.get(`${schemaName}.${boundNode.table}`);
         let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
@@ -1305,9 +1360,7 @@ export class PlanExecutor {
             columns = [...columns, ...fromData.columns];
         }
 
-        const logicalPlan = this.logicalPlanner.plan(boundNode);
-        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
 
         const subqueryCache = { full: new Map(), exists: new Map() };
         const ctx = {
@@ -1362,12 +1415,12 @@ export class PlanExecutor {
     async executeDelete(boundNode, session, readTs = Infinity, params = null, options = null) {
         const usingClause = boundNode.using;
         const schemaName = boundNode.schema ?? 'public';
+        const effectiveContext = this._resolveEffectiveContext(session);
         const {
             catalog: effectiveCatalog,
             tables: effectiveTables,
-            lsm: effectiveLsm,
-            optimizer: effectiveOptimizer
-        } = this._resolveEffectiveContext(session);
+            lsm: effectiveLsm
+        } = effectiveContext;
 
         const table = boundNode.tableDescriptor || effectiveTables.get(`${schemaName}.${boundNode.table}`);
         let columns = table.columns.map(c => ({ ...c, schemaName, tableName: boundNode.table, tableAlias: boundNode.alias || boundNode.table }));
@@ -1376,9 +1429,7 @@ export class PlanExecutor {
             columns = [...columns, ...usingData.columns];
         }
 
-        const logicalPlan = this.logicalPlanner.plan(boundNode);
-        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
 
         const subqueryCache = { full: new Map(), exists: new Map() };
         const ctx = {

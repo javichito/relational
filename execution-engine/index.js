@@ -1663,6 +1663,7 @@ export function describeSql(ast, session = null, paramTypes = []) {
         'SET_SESSION_AUTHORIZATION_STATEMENT',
         'RESET_SESSION_AUTHORIZATION_STATEMENT',
         'RESET_STATEMENT',
+        'DISCARD_STATEMENT',
         'USE_DATABASE_STATEMENT',
         'CHECKPOINT_STATEMENT',
         'BACKUP_STATEMENT',
@@ -2003,6 +2004,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             'USE_DATABASE_STATEMENT',
             'SET_STATEMENT',
             'RESET_STATEMENT',
+            'DISCARD_STATEMENT',
             'SET_ROLE_STATEMENT',
             'RESET_ROLE_STATEMENT',
             'SET_SESSION_AUTHORIZATION_STATEMENT',
@@ -2341,6 +2343,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         await effectiveCatalog.setval(seqKey, 1n, false, searchPath);
                     }
                 }
+            }
+        }
+
+        if (planExecutor?.planCache) {
+            for (const { schemaName, tableName } of targets) {
+                planExecutor.planCache.invalidateTable(`${schemaName}.${tableName}`);
             }
         }
 
@@ -4884,8 +4892,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         gucs.reset('role');
         syncSessionRoleState(session, gucs, databaseManager);
         return `{"status":"ok"}\0`;
-    } else if (ast.type === 'RESET_STATEMENT') {
-        if (ast.all) {
+    } else if (ast.type === 'RESET_STATEMENT' || ast.type === 'DISCARD_STATEMENT') {
+        const resetAllSessionSettings = () => {
             for (const item of gucs.getAll()) {
                 const def = gucs.getDefinition(item.name);
                 if (!def.readOnly) {
@@ -4903,6 +4911,23 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 databaseManager.replicationManager?.setSynchronousCommit(gucs.get('synchronous_commit'));
             }
             syncSessionRoleState(session, gucs, databaseManager);
+        };
+
+        if (ast.type === 'DISCARD_STATEMENT') {
+            if (ast.target === 'ALL') {
+                if (session?.transaction) {
+                    throw new ValidationError('DISCARD ALL cannot run inside a transaction block', '25001');
+                }
+                planExecutor?.planCache?.clear();
+                resetAllSessionSettings();
+            } else if (ast.target === 'PLANS') {
+                planExecutor?.planCache?.clear();
+            }
+            return `{"status":"ok","command":"DISCARD ${ast.target}"}\0`;
+        }
+
+        if (ast.all) {
+            resetAllSessionSettings();
             return `{"status":"ok"}\0`;
         }
         const paramName = ast.variable.toLowerCase();
@@ -5137,6 +5162,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 histogram
             });
         }
+
+        planExecutor?.planCache?.invalidateTable(statsKey);
 
         return `{"status":"ok"}\0`;
 

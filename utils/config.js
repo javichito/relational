@@ -24,6 +24,7 @@ export const DEFAULT_WAL_GROUP_COMMIT_DELAY_MS = 0;
 export const DEFAULT_WAL_GROUP_COMMIT_MAX_BATCH = 64;
 export const DEFAULT_BLOCK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB
 export const DEFAULT_TOMBSTONE_RETENTION_MS = 0;
+export const DEFAULT_PLAN_CACHE_MAX_SIZE = 1000;
 
 /**
  * Parses and validates a non-negative integer configuration setting up to an optional ceiling.
@@ -126,6 +127,17 @@ export function parseBlockCacheSize(rawValue, defaultBytes = DEFAULT_BLOCK_CACHE
  */
 export function parseTombstoneRetentionMs(rawValue, defaultMs = DEFAULT_TOMBSTONE_RETENTION_MS) {
     return parseNonNegativeIntSetting(rawValue, defaultMs, 'TOMBSTONE_RETENTION_MS');
+}
+
+/**
+ * Parses and validates the maximum compiled query plan cache capacity (`PLAN_CACHE_MAX_SIZE`).
+ * A value of `0` disables physical plan caching.
+ * @param {string|number|undefined|null} rawValue - Raw maximum entry count
+ * @param {number} [defaultSize=DEFAULT_PLAN_CACHE_MAX_SIZE] - Fallback cache capacity when unset
+ * @returns {number} Non-negative safe integer capacity (`0` disables plan caching)
+ */
+export function parsePlanCacheMaxSize(rawValue, defaultSize = DEFAULT_PLAN_CACHE_MAX_SIZE) {
+    return parseNonNegativeIntSetting(rawValue, defaultSize, 'PLAN_CACHE_MAX_SIZE');
 }
 
 /**

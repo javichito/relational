@@ -672,6 +672,7 @@ export class DatabaseManager {
                 lockManager,
                 ssiManager,
                 planExecutor,
+                planCache: planExecutor.planCache,
                 deleteLsmKeysByRange
             };
         } catch (err) {
