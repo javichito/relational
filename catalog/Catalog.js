@@ -1,4 +1,4 @@
-import { open, mkdir, rename } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import path from 'path';
 import { TableDescriptor } from './TableDescriptor.js';
 import { ViewDescriptor } from './ViewDescriptor.js';
@@ -9,6 +9,13 @@ import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { FIRST_NORMAL_OID, getWellKnownSchemaOid } from './oid.js';
 import { registerVirtualSystemTables, isVirtualSchemaName } from './VirtualSystemTables.js';
 import Mutex from '../utils/Mutex.js';
+import { writeAll } from '../storage/lsm/VersionSet.js';
+import {
+    formatManifestLine,
+    openManifestHandle,
+    replayJsonlManifest,
+    writeManifestSnapshotAtomically
+} from '../utils/ManifestIo.js';
 import {
     PUBLIC_GRANTEE,
     createDefaultPublicSchemaAcl,
@@ -28,6 +35,8 @@ function catalogError(message, sqlState) {
     return err;
 }
 
+const DEFAULT_CATALOG_MANIFEST_COMPACT_THRESHOLD = 1000;
+
 /**
  * Catalog - Central registry for all database metadata.
  * 
@@ -46,10 +55,13 @@ export class Catalog {
 
     /**
      * @param {string} dataDir - Base data directory
+     * @param {Object} [options={}]
+     * @param {number} [options.manifestCompactThreshold=1000] - Appended edit threshold before auto-compacting `MANIFEST`
      */
-    constructor(dataDir) {
+    constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
         this.manifestPath = path.join(dataDir, 'MANIFEST');
+        this.manifestCompactThreshold = options.manifestCompactThreshold ?? DEFAULT_CATALOG_MANIFEST_COMPACT_THRESHOLD;
         this.schemas = new Map();
         this.tables = this.getTablesView();
         this.indexes = new Map();
@@ -62,6 +74,7 @@ export class Catalog {
         this._manifestHandle = null;
         this._manifestMutex = new Mutex();
         this._sequenceMutex = new Mutex();
+        this._editsSinceCompaction = 0;
         this._onManifestEdit = null;
         /** @type {Set<(event: { type: string, tableKey: string|null }) => void>} */
         this._changeListeners = new Set();
@@ -127,16 +140,20 @@ export class Catalog {
         await mkdir(this.dataDir, { recursive: true });
 
         try {
-            this._manifestHandle = await open(this.manifestPath, 'a+');
+            this._manifestHandle = await openManifestHandle(this.manifestPath, this.dataDir);
             await this._replayManifest();
-            
+
             if (!this.schemas.has('public')) {
                 await this.createSchema('public');
             }
             registerVirtualSystemTables(this);
-            
+
             this._state = Catalog.State.OPEN;
         } catch (err) {
+            if (this._manifestHandle) {
+                await this._manifestHandle.close().catch(() => {});
+                this._manifestHandle = null;
+            }
             this._state = Catalog.State.CLOSED;
             throw err;
         }
@@ -164,20 +181,13 @@ export class Catalog {
         this.pendingOps.clear();
         this.nextOid = FIRST_NORMAL_OID;
 
-        const content = await this._manifestHandle.readFile('utf8');
-        if (!content.trim()) return;
-
-        const lines = content.trim().split('\n');
-        for (const line of lines) {
-            if (!line.trim()) continue;
-            try {
-                const edit = JSON.parse(line);
-                this._applyEdit(edit);
-            } catch {
-                // Skip malformed lines (crash tolerance)
-                console.error('Catalog: skipping malformed manifest line');
-            }
-        }
+        const { replayedCount } = await replayJsonlManifest(
+            this._manifestHandle,
+            this.manifestPath,
+            (edit) => this._applyEdit(edit),
+            { section: 'manifest', label: 'Catalog' }
+        );
+        this._editsSinceCompaction = replayedCount;
     }
 
     /**
@@ -629,13 +639,39 @@ export class Catalog {
      */
     async _appendEdit(edit, options = {}) {
         await this._manifestMutex.runExclusive(async () => {
-            const line = JSON.stringify(edit) + '\n';
-            await this._manifestHandle.write(line);
+            const lineBuf = formatManifestLine(edit);
+            await writeAll(this._manifestHandle, lineBuf, `MANIFEST in ${this.dataDir}`);
             await this._manifestHandle.sync();
+            this._editsSinceCompaction += 1;
         });
         if (!options.skipReplication && this._onManifestEdit) {
             await this._onManifestEdit(edit);
         }
+    }
+
+    async _maybeCompactManifest() {
+        if (
+            this._state !== Catalog.State.OPEN ||
+            this.manifestCompactThreshold <= 0 ||
+            this._editsSinceCompaction < this.manifestCompactThreshold
+        ) {
+            return;
+        }
+        await this._manifestMutex.runExclusive(async () => {
+            if (
+                this._state === Catalog.State.OPEN &&
+                this.manifestCompactThreshold > 0 &&
+                this._editsSinceCompaction >= this.manifestCompactThreshold
+            ) {
+                await this._compactManifestUnlocked();
+            }
+        });
+    }
+
+    async _commitEdit(edit, options = {}) {
+        await this._appendEdit(edit, options);
+        this._applyEdit(edit);
+        await this._maybeCompactManifest();
     }
 
     /**
@@ -646,6 +682,7 @@ export class Catalog {
     async applyReplicatedEdit(edit) {
         this._applyEdit(edit);
         await this._appendEdit(edit, { skipReplication: true });
+        await this._maybeCompactManifest();
     }
 
     /**
@@ -658,133 +695,121 @@ export class Catalog {
             if (this._state !== Catalog.State.OPEN) {
                 throw new Error(`Cannot compact manifest in state ${this._state}`);
             }
-
-            const edits = [{ type: 'NEXT_OID', nextOid: this.nextOid }];
-
-            for (const schema of this.schemas.values()) {
-                if (schema.isVirtual) continue;
-                edits.push({
-                    type: 'CREATE_SCHEMA',
-                    name: schema.name,
-                    oid: schema.oid,
-                    owner: schema.owner || 'postgres',
-                    acl: serializeAclMap(schema.acl),
-                    ...(schema.grantOptions?.size > 0 && { grantOptions: serializeAclMap(schema.grantOptions) }),
-                    ...(schema.aclModified && { aclModified: true })
-                });
-                for (const table of schema.tables.values()) {
-                    const pkCols = table.getPrimaryKeyColumns();
-                    edits.push({
-                        type: 'CREATE_TABLE',
-                        schema: schema.name,
-                        name: table.name,
-                        oid: table.oid,
-                        owner: table.owner || 'postgres',
-                        ...(table.acl?.size > 0 && { acl: serializeAclMap(table.acl) }),
-                        ...(table.grantOptions?.size > 0 && { grantOptions: serializeAclMap(table.grantOptions) }),
-                        columns: table.columns.map(c => c.toJSON()),
-                        primaryKey: table.primaryKey,
-                        ...(pkCols.length > 0 && { primaryKeyColumns: pkCols }),
-                        ...(table.primaryKeyConstraintName && { primaryKeyConstraintName: table.primaryKeyConstraintName }),
-                        ...(table.foreignKeys.length > 0 && { foreignKeys: table.foreignKeys }),
-                        ...(table.checkConstraints.length > 0 && { checkConstraints: table.checkConstraints })
-                    });
-                }
-                for (const view of schema.views.values()) {
-                    edits.push({
-                        type: 'CREATE_VIEW',
-                        schema: schema.name,
-                        name: view.name,
-                        oid: view.oid,
-                        owner: view.owner || 'postgres',
-                        ...(view.acl?.size > 0 && { acl: serializeAclMap(view.acl) }),
-                        ...(view.grantOptions?.size > 0 && { grantOptions: serializeAclMap(view.grantOptions) }),
-                        querySql: view.querySql,
-                        columns: view.columns.map(c => c.toJSON()),
-                        ...(view.columnAliases && { columnAliases: [...view.columnAliases] })
-                    });
-                }
-            }
-
-            for (const index of this.indexes.values()) {
-                edits.push({
-                    type: 'CREATE_INDEX',
-                    schema: index.schema ?? 'public',
-                    index: index.toJSON()
-                });
-            }
-
-            for (const [seqName, seq] of this.sequences.entries()) {
-                edits.push({
-                    type: 'SET_SEQUENCE',
-                    name: seqName,
-                    value: seq.value.toString(),
-                    isCalled: seq.isCalled
-                });
-            }
-
-            const counts = this.stats.getSnapshot();
-            if (Object.keys(counts).length > 0) {
-                edits.push({ type: 'STATS_SNAPSHOT', counts });
-            }
-            const columnStats = this.stats.getColumnStatsSnapshot();
-            if (Object.keys(columnStats).length > 0) {
-                edits.push({ type: 'COLUMN_STATS_SNAPSHOT', columnStats });
-            }
-
-            for (const [key, op] of this.pendingOps.entries()) {
-                if (op.type === 'CREATE') {
-                    edits.push({
-                        type: 'BEGIN_CREATE_INDEX',
-                        schema: op.schema ?? op.indexDef?.schema ?? 'public',
-                        name: op.name ?? key,
-                        indexDef: op.indexDef
-                    });
-                } else if (op.type === 'DROP') {
-                    edits.push({
-                        type: 'BEGIN_DROP_INDEX',
-                        schema: op.schema ?? 'public',
-                        name: op.name ?? key
-                    });
-                } else if (op.type === 'DROP_SCHEMA') {
-                    edits.push({ type: 'BEGIN_DROP_SCHEMA', name: op.schemaName, indexNames: op.indexNames });
-                } else if (op.type === 'ALTER_PK') {
-                    edits.push({
-                        type: 'BEGIN_ALTER_PK',
-                        schema: op.schema ?? 'public',
-                        name: op.name,
-                        pkColumns: op.pkColumns || [],
-                        constraintName: op.constraintName ?? null
-                    });
-                }
-            }
-
-            const tmpPath = `${this.manifestPath}.tmp`;
-            const tmpHandle = await open(tmpPath, 'w');
-            try {
-                const payload = edits.map(e => JSON.stringify(e)).join('\n') + '\n';
-                await tmpHandle.write(payload);
-                await tmpHandle.sync();
-            } finally {
-                await tmpHandle.close();
-            }
-
-            const prevHandle = this._manifestHandle;
-            await prevHandle.close();
-            this._manifestHandle = null;
-            try {
-                await rename(tmpPath, this.manifestPath);
-                const dirHandle = await open(this.dataDir, 'r');
-                try {
-                    await dirHandle.sync();
-                } finally {
-                    await dirHandle.close();
-                }
-            } finally {
-                // Reopen whichever MANIFEST is present so subsequent appends never hit a null handle
-                this._manifestHandle = await open(this.manifestPath, 'a+');
-            }
+            await this._compactManifestUnlocked();
         });
+    }
+
+    async _compactManifestUnlocked() {
+        const edits = [{ type: 'NEXT_OID', nextOid: this.nextOid }];
+
+        for (const schema of this.schemas.values()) {
+            if (schema.isVirtual) continue;
+            edits.push({
+                type: 'CREATE_SCHEMA',
+                name: schema.name,
+                oid: schema.oid,
+                owner: schema.owner || 'postgres',
+                acl: serializeAclMap(schema.acl),
+                ...(schema.grantOptions?.size > 0 && { grantOptions: serializeAclMap(schema.grantOptions) }),
+                ...(schema.aclModified && { aclModified: true })
+            });
+            for (const table of schema.tables.values()) {
+                const pkCols = table.getPrimaryKeyColumns();
+                edits.push({
+                    type: 'CREATE_TABLE',
+                    schema: schema.name,
+                    name: table.name,
+                    oid: table.oid,
+                    owner: table.owner || 'postgres',
+                    ...(table.acl?.size > 0 && { acl: serializeAclMap(table.acl) }),
+                    ...(table.grantOptions?.size > 0 && { grantOptions: serializeAclMap(table.grantOptions) }),
+                    columns: table.columns.map(c => c.toJSON()),
+                    primaryKey: table.primaryKey,
+                    ...(pkCols.length > 0 && { primaryKeyColumns: pkCols }),
+                    ...(table.primaryKeyConstraintName && { primaryKeyConstraintName: table.primaryKeyConstraintName }),
+                    ...(table.foreignKeys.length > 0 && { foreignKeys: table.foreignKeys }),
+                    ...(table.checkConstraints.length > 0 && { checkConstraints: table.checkConstraints })
+                });
+            }
+            for (const view of schema.views.values()) {
+                edits.push({
+                    type: 'CREATE_VIEW',
+                    schema: schema.name,
+                    name: view.name,
+                    oid: view.oid,
+                    owner: view.owner || 'postgres',
+                    ...(view.acl?.size > 0 && { acl: serializeAclMap(view.acl) }),
+                    ...(view.grantOptions?.size > 0 && { grantOptions: serializeAclMap(view.grantOptions) }),
+                    querySql: view.querySql,
+                    columns: view.columns.map(c => c.toJSON()),
+                    ...(view.columnAliases && { columnAliases: [...view.columnAliases] })
+                });
+            }
+        }
+
+        for (const index of this.indexes.values()) {
+            edits.push({
+                type: 'CREATE_INDEX',
+                schema: index.schema ?? 'public',
+                index: index.toJSON()
+            });
+        }
+
+        for (const [seqName, seq] of this.sequences.entries()) {
+            edits.push({
+                type: 'SET_SEQUENCE',
+                name: seqName,
+                value: seq.value.toString(),
+                isCalled: seq.isCalled
+            });
+        }
+
+        const counts = this.stats.getSnapshot();
+        if (Object.keys(counts).length > 0) {
+            edits.push({ type: 'STATS_SNAPSHOT', counts });
+        }
+        const columnStats = this.stats.getColumnStatsSnapshot();
+        if (Object.keys(columnStats).length > 0) {
+            edits.push({ type: 'COLUMN_STATS_SNAPSHOT', columnStats });
+        }
+
+        for (const [key, op] of this.pendingOps.entries()) {
+            if (op.type === 'CREATE') {
+                edits.push({
+                    type: 'BEGIN_CREATE_INDEX',
+                    schema: op.schema ?? op.indexDef?.schema ?? 'public',
+                    name: op.name ?? key,
+                    indexDef: op.indexDef
+                });
+            } else if (op.type === 'DROP') {
+                edits.push({
+                    type: 'BEGIN_DROP_INDEX',
+                    schema: op.schema ?? 'public',
+                    name: op.name ?? key
+                });
+            } else if (op.type === 'DROP_SCHEMA') {
+                edits.push({ type: 'BEGIN_DROP_SCHEMA', name: op.schemaName, indexNames: op.indexNames });
+            } else if (op.type === 'ALTER_PK') {
+                edits.push({
+                    type: 'BEGIN_ALTER_PK',
+                    schema: op.schema ?? 'public',
+                    name: op.name,
+                    pkColumns: op.pkColumns || [],
+                    constraintName: op.constraintName ?? null
+                });
+            }
+        }
+
+        await writeManifestSnapshotAtomically(
+            this.manifestPath,
+            edits,
+            this._manifestHandle,
+            this.dataDir,
+            (handle) => {
+                this._manifestHandle = handle;
+            }
+        );
+        this._editsSinceCompaction = 0;
     }
 
     // ==================== Statistics ====================
@@ -812,10 +837,12 @@ export class Catalog {
         const counts = this.stats.getSnapshot();
         if (Object.keys(counts).length > 0) {
             await this._appendEdit({ type: 'STATS_SNAPSHOT', counts });
+            await this._maybeCompactManifest();
         }
         const columnStats = this.stats.getColumnStatsSnapshot();
         if (Object.keys(columnStats).length > 0) {
             await this._appendEdit({ type: 'COLUMN_STATS_SNAPSHOT', columnStats });
+            await this._maybeCompactManifest();
         }
     }
 
@@ -866,8 +893,7 @@ export class Catalog {
             ...(options.aclModified && { aclModified: true })
         };
 
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
 
         return this.schemas.get(name);
     }
@@ -906,8 +932,7 @@ export class Catalog {
             name
         };
 
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1043,8 +1068,7 @@ export class Catalog {
             ...(checkConstraints.length > 0 && { checkConstraints })
         };
 
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
 
         return schema.tables.get(name);
     }
@@ -1070,8 +1094,7 @@ export class Catalog {
             ...(updates.primaryKeyConstraintName !== undefined && { primaryKeyConstraintName: updates.primaryKeyConstraintName }),
             ...(updates.foreignKeys !== undefined && { foreignKeys: updates.foreignKeys })
         };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1102,8 +1125,7 @@ export class Catalog {
         }
 
         const edit = { type: 'DROP_TABLE', schema, name };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1201,8 +1223,7 @@ export class Catalog {
             ...(columnAliases && { columnAliases: [...columnAliases] })
         };
 
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
 
         return schema.views.get(name);
     }
@@ -1221,8 +1242,7 @@ export class Catalog {
             throw catalogError(`Schema ${schemaName} doesn't exist`, '3F000');
         }
         const edit = { type: 'ALTER_SCHEMA_OWNER', name: schemaName, owner: newOwner };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1240,8 +1260,7 @@ export class Catalog {
             throw catalogError(`Table ${tableName} doesn't exist in schema ${schemaName}`, '42P01');
         }
         const edit = { type: 'ALTER_TABLE_OWNER', schema: schemaName, name: tableName, owner: newOwner };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1259,8 +1278,7 @@ export class Catalog {
             throw catalogError(`View ${viewName} doesn't exist in schema ${schemaName}`, '42P01');
         }
         const edit = { type: 'ALTER_VIEW_OWNER', schema: schemaName, name: viewName, owner: newOwner };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1280,8 +1298,7 @@ export class Catalog {
             acl: serializeAclMap(acl),
             grantOptions: serializeAclMap(grantOptions)
         };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1367,8 +1384,7 @@ export class Catalog {
         }
 
         const edit = { type: 'DROP_VIEW', schema, name };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1445,8 +1461,7 @@ export class Catalog {
                 value: nextValue.toString(),
                 isCalled: true
             };
-            await this._appendEdit(edit);
-            this._applyEdit(edit);
+            await this._commitEdit(edit);
             return { key, value: nextValue };
         });
     }
@@ -1473,8 +1488,7 @@ export class Catalog {
                 value: valBigInt.toString(),
                 isCalled: Boolean(isCalled)
             };
-            await this._appendEdit(edit);
-            this._applyEdit(edit);
+            await this._commitEdit(edit);
             return { key, value: valBigInt };
         });
     }
@@ -1580,8 +1594,7 @@ export class Catalog {
             index: index.toJSON()
         };
 
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
 
         return index;
     }
@@ -1608,8 +1621,7 @@ export class Catalog {
         }
 
         const edit = { type: 'DROP_INDEX', schema: schemaName, name: bareName };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1637,8 +1649,7 @@ export class Catalog {
         const edit = op === 'CREATE'
             ? { type: 'BEGIN_CREATE_INDEX', schema: schemaName, name, indexDef }
             : { type: 'BEGIN_DROP_INDEX', schema: schemaName, name };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1648,8 +1659,7 @@ export class Catalog {
      */
     async markSchemaDropPending(name, indexNames = []) {
         const edit = { type: 'BEGIN_DROP_SCHEMA', name, indexNames };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1661,8 +1671,7 @@ export class Catalog {
             return;
         }
         const edit = { type: 'END_DROP_SCHEMA', name };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1681,8 +1690,7 @@ export class Catalog {
             pkColumns: [...pkColumns],
             constraintName
         };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**
@@ -1697,8 +1705,7 @@ export class Catalog {
             return;
         }
         const edit = { type: 'END_ALTER_PK', schema: schemaName, name };
-        await this._appendEdit(edit);
-        this._applyEdit(edit);
+        await this._commitEdit(edit);
     }
 
     /**

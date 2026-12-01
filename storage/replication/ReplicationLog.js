@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { encode as binaryEncode, decode as binaryDecode } from '../lsm/BinaryCodec.js';
-import { fsyncDirectory } from '../lsm/VersionSet.js';
+import { CorruptionError } from '../lsm/FormatVersion.js';
+import { fsyncDirectory, writeAll } from '../lsm/VersionSet.js';
 import Mutex from '../../utils/Mutex.js';
 import { ZERO_LSN } from './lsn.js';
 
@@ -333,21 +334,40 @@ export class ReplicationLog {
         await fs.unlink(`${this.statePath}.tmp`).catch(() => {});
 
         await this._loadStateFile();
+        let logExisted = false;
+        try {
+            await fs.stat(this.logPath);
+            logExisted = true;
+        } catch (err) {
+            if (err.code !== 'ENOENT') {
+                throw err;
+            }
+        }
         this.fd = await fs.open(this.logPath, 'a+');
-        const st = await this.fd.stat();
-        this.bytesWritten = st.size;
-        this.closed = false;
-
-        await this._scanExistingLog();
-
-        if (this.currentLsn < this.flushedLsn) {
-            this.currentLsn = this.flushedLsn;
+        if (!logExisted) {
+            await fsyncDirectory(this.replDir);
         }
-        if (this.replayedLsn > this.currentLsn) {
-            this.currentLsn = this.replayedLsn;
-        }
+        try {
+            const st = await this.fd.stat();
+            this.bytesWritten = st.size;
+            this.closed = false;
 
-        await this.saveState();
+            await this._scanExistingLog();
+
+            if (this.currentLsn < this.flushedLsn) {
+                this.currentLsn = this.flushedLsn;
+            }
+            if (this.replayedLsn > this.currentLsn) {
+                this.currentLsn = this.replayedLsn;
+            }
+
+            await this.saveState();
+        } catch (err) {
+            await this.fd.close().catch(() => {});
+            this.fd = null;
+            this.closed = true;
+            throw err;
+        }
     }
 
     /**
@@ -397,8 +417,53 @@ export class ReplicationLog {
         }
     }
 
+    async _hasValidFrameAfter(startOffset) {
+        const remaining = this.bytesWritten - startOffset;
+        if (remaining < FRAME_OVERHEAD_BYTES) {
+            return false;
+        }
+        if (remaining > MAX_REPL_FRAME_BYTES) {
+            return true;
+        }
+        const scanLen = Math.min(remaining, 8 * 1024 * 1024);
+        const scanBuf = Buffer.allocUnsafe(scanLen);
+        let totalRead = 0;
+        while (totalRead < scanLen) {
+            // eslint-disable-next-line no-await-in-loop
+            const { bytesRead } = await this.fd.read(scanBuf, totalRead, scanLen - totalRead, startOffset + totalRead);
+            if (bytesRead === 0) break;
+            totalRead += bytesRead;
+        }
+        const slice = scanBuf.subarray(0, totalRead);
+        for (let p = 0; p + FRAME_OVERHEAD_BYTES <= slice.length; p++) {
+            const totalLen = slice.readUInt32BE(p);
+            const frameLen = 4 + totalLen;
+            if (frameLen < FRAME_OVERHEAD_BYTES || frameLen > MAX_REPL_FRAME_BYTES || p + frameLen > slice.length) {
+                continue;
+            }
+            const lsn = slice.readBigUInt64BE(p + 4);
+            const timeline = slice.readUInt32BE(p + 12);
+            const kind = slice.readUInt8(p + 16);
+            if (
+                lsn <= ZERO_LSN ||
+                timeline < 1 ||
+                kind < REPL_FRAME_KIND.WAL_BATCH ||
+                kind > REPL_FRAME_KIND.COMMIT_TS
+            ) {
+                continue;
+            }
+            const expectedCrc = slice.readUInt32BE(p + frameLen - 4);
+            const actualCrc = crc32(slice.subarray(p, p + frameLen - 4));
+            if (expectedCrc === actualCrc) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * Scans `repl.log` sequentially from offset 0, indexing valid frames and truncating torn tails.
+     * Scans `repl.log` sequentially from offset 0, indexing valid frames, truncating
+     * torn EOF tails with fsync, and throwing `CorruptionError` on mid-log corruption.
      * @private
      */
     async _scanExistingLog() {
@@ -420,9 +485,22 @@ export class ReplicationLog {
             const totalLen = lenBuf.readUInt32BE(0);
             const frameLen = 4 + totalLen;
             if (frameLen < FRAME_OVERHEAD_BYTES || frameLen > MAX_REPL_FRAME_BYTES || offset + frameLen > this.bytesWritten) {
+                // eslint-disable-next-line no-await-in-loop
+                if (this.bytesWritten - offset > MAX_REPL_FRAME_BYTES || await this._hasValidFrameAfter(offset + 1)) {
+                    throw new CorruptionError(
+                        this.logPath,
+                        offset,
+                        null,
+                        null,
+                        'replication log',
+                        `Invalid frame length ${frameLen} in mid-log`
+                    );
+                }
                 // Truncate incomplete tail written before an unclean crash
                 // eslint-disable-next-line no-await-in-loop
                 await this.fd.truncate(offset);
+                // eslint-disable-next-line no-await-in-loop
+                await this.fd.sync();
                 this.bytesWritten = offset;
                 break;
             }
@@ -433,6 +511,8 @@ export class ReplicationLog {
             if (bytesRead < frameLen) {
                 // eslint-disable-next-line no-await-in-loop
                 await this.fd.truncate(offset);
+                // eslint-disable-next-line no-await-in-loop
+                await this.fd.sync();
                 this.bytesWritten = offset;
                 break;
             }
@@ -440,8 +520,20 @@ export class ReplicationLog {
             const expectedCrc = frameBuf.readUInt32BE(frameLen - 4);
             const actualCrc = crc32(frameBuf.subarray(0, frameLen - 4));
             if (expectedCrc !== actualCrc) {
+                if (offset + frameLen < this.bytesWritten) {
+                    throw new CorruptionError(
+                        this.logPath,
+                        offset,
+                        expectedCrc,
+                        actualCrc,
+                        'replication log',
+                        'Replication frame CRC32 mismatch'
+                    );
+                }
                 // eslint-disable-next-line no-await-in-loop
                 await this.fd.truncate(offset);
+                // eslint-disable-next-line no-await-in-loop
+                await this.fd.sync();
                 this.bytesWritten = offset;
                 break;
             }
@@ -455,6 +547,12 @@ export class ReplicationLog {
                 maxLsnFound = lsn;
             }
             offset += frameLen;
+        }
+
+        if (offset < this.bytesWritten) {
+            await this.fd.truncate(offset);
+            await this.fd.sync();
+            this.bytesWritten = offset;
         }
 
         if (minLsnFound !== null && (this.earliestLsn === ZERO_LSN || minLsnFound < this.earliestLsn)) {
@@ -672,15 +770,8 @@ export class ReplicationLog {
                             : Buffer.concat(batch.map((item) => item.buf), batchBytes);
 
                         const startOffset = this.bytesWritten;
-                        let written = 0;
-                        while (written < combined.length) {
-                            // eslint-disable-next-line no-await-in-loop
-                            const { bytesWritten } = await this.fd.write(combined, written, combined.length - written);
-                            if (bytesWritten === 0) {
-                                throw new Error(`ReplicationLog write made no progress for ${this.logPath}`);
-                            }
-                            written += bytesWritten;
-                        }
+                        // eslint-disable-next-line no-await-in-loop
+                        await writeAll(this.fd, combined, this.logPath);
                         // eslint-disable-next-line no-await-in-loop
                         await this.fd.sync();
 

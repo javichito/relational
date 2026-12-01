@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { fsyncDirectory } from '../storage/lsm/VersionSet.js';
+
+const execFileAsync = promisify(execFile);
 
 export const LOCK_FILENAME = 'postmaster.pid';
 
@@ -11,6 +15,8 @@ const activeLockPaths = new Set();
 
 const MAX_ACQUIRE_ATTEMPTS = 3;
 const CORRUPT_LOCK_GRACE_MS = 2000;
+const PROCESS_LSTART_TOLERANCE_MS = 5000;
+const PS_LSTART_RE = /^\s*([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
 
 /**
  * Checks whether a process with the given PID is currently alive on the host OS.
@@ -34,6 +40,107 @@ export function isProcessAlive(pid) {
 }
 
 /**
+ * Queries OS-level start-time / identity metadata for `pid` when permitted by the host OS.
+ * Used to distinguish the original lock holder from a later unrelated process that reused its PID.
+ * @param {number} pid - Positive integer OS process identifier
+ * @returns {Promise<{ alive: boolean, procStartTicks?: string, lstart?: string, lstartMs?: number, command?: string }>}
+ */
+export async function inspectProcessIdentity(pid) {
+    if (!isProcessAlive(pid)) {
+        return { alive: false };
+    }
+
+    if (process.platform === 'linux') {
+        try {
+            const statStr = await fs.readFile(`/proc/${pid}/stat`, 'utf8');
+            const rparen = statStr.lastIndexOf(')');
+            if (rparen !== -1) {
+                const fields = statStr.slice(rparen + 2).trim().split(/\s+/);
+                const procStartTicks = fields[19];
+                const comm = statStr.slice(statStr.indexOf('(') + 1, rparen);
+                if (procStartTicks) {
+                    return { alive: true, procStartTicks, command: comm };
+                }
+            }
+        } catch (err) {
+            if (err.code === 'ENOENT' || err.code === 'ESRCH') {
+                return { alive: false };
+            }
+        }
+    }
+
+    if (process.platform !== 'win32') {
+        try {
+            const { stdout } = await execFileAsync('ps', ['-o', 'lstart=,comm=', '-p', String(pid)], {
+                timeout: 1000
+            });
+            const line = stdout.trim().split('\n')[0]?.trim() || '';
+            const match = PS_LSTART_RE.exec(line);
+            if (match) {
+                const lstart = match[1].replace(/\s+/g, ' ').trim();
+                const lstartMs = Date.parse(lstart);
+                const command = match[2]?.trim() || undefined;
+                return {
+                    alive: true,
+                    lstart,
+                    ...(Number.isFinite(lstartMs) ? { lstartMs } : {}),
+                    ...(command ? { command } : {})
+                };
+            }
+        } catch {
+            // Sandboxed or permission-restricted environments may disallow `ps`;
+            // re-check signal liveliness and fail safe when verification is unavailable.
+            if (!isProcessAlive(pid)) {
+                return { alive: false };
+            }
+        }
+    }
+
+    return { alive: isProcessAlive(pid) };
+}
+
+/**
+ * Evaluates whether the process described by a `postmaster.pid` payload is still the live
+ * lock holder, detecting both dead PIDs and OS PID reuse via recorded start-time metadata.
+ * @param {Object} lockEntry - Parsed `postmaster.pid` JSON object
+ * @param {(pid: number) => Promise<Object>} [inspectFn=inspectProcessIdentity] - Process inspector
+ * @returns {Promise<{ alive: boolean, reason: string }>}
+ */
+export async function isLockOwnerAlive(lockEntry, inspectFn = inspectProcessIdentity) {
+    const pid = lockEntry?.pid;
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+        return { alive: false, reason: 'invalid_pid' };
+    }
+    if (!isProcessAlive(pid)) {
+        return { alive: false, reason: 'dead_pid' };
+    }
+
+    const info = await inspectFn(pid).catch(() => ({ alive: isProcessAlive(pid) }));
+    if (!info || info.alive === false) {
+        return { alive: false, reason: 'dead_pid' };
+    }
+
+    if (lockEntry.procStartTicks && info.procStartTicks && String(lockEntry.procStartTicks) !== String(info.procStartTicks)) {
+        return { alive: false, reason: 'pid_reused_start_ticks' };
+    }
+
+    if (lockEntry.procLstart && info.lstart && String(lockEntry.procLstart) !== String(info.lstart)) {
+        return { alive: false, reason: 'pid_reused_lstart' };
+    }
+
+    const lockStartMs = Number.isFinite(lockEntry.processStartedAtMs)
+        ? lockEntry.processStartedAtMs
+        : Date.parse(lockEntry.startedAt || '');
+    if (Number.isFinite(info.lstartMs) && Number.isFinite(lockStartMs)) {
+        if ((info.lstartMs - lockStartMs) > PROCESS_LSTART_TOLERANCE_MS) {
+            return { alive: false, reason: 'pid_reused_newer_process' };
+        }
+    }
+
+    return { alive: true, reason: 'live' };
+}
+
+/**
  * Creates an Error tagged with `code = 'ELOCKED'` for lock contention failures.
  * @param {string} message
  * @returns {Error}
@@ -51,13 +158,18 @@ function createLockError(message) {
 export class DataDirLock {
     /**
      * @param {string} dataDir - Root cluster data directory to lock
+     * @param {Object} [options={}]
+     * @param {(pid: number) => Promise<Object>} [options.inspectProcess] - Optional OS process inspector override
      */
-    constructor(dataDir) {
+    constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
         this.lockPath = path.join(dataDir, LOCK_FILENAME);
         this.canonicalPath = null;
         this.acquired = false;
         this._lockToken = crypto.randomUUID();
+        this._inspectProcess = typeof options.inspectProcess === 'function'
+            ? options.inspectProcess
+            : inspectProcessIdentity;
     }
 
     /**
@@ -84,9 +196,15 @@ export class DataDirLock {
         activeLockPaths.add(canonicalPath);
 
         try {
+            const processStartedAtMs = Math.round(Date.now() - process.uptime() * 1000);
+            const selfIdentity = await this._inspectProcess(process.pid).catch(() => null);
             const payload = JSON.stringify({
                 pid: process.pid,
                 startedAt: new Date().toISOString(),
+                processStartedAtMs,
+                ...(selfIdentity?.procStartTicks ? { procStartTicks: selfIdentity.procStartTicks } : {}),
+                ...(selfIdentity?.lstart ? { procLstart: selfIdentity.lstart } : {}),
+                execPath: process.execPath,
                 dataDir: canonicalPath,
                 token: this._lockToken
             }) + '\n';
@@ -116,7 +234,7 @@ export class DataDirLock {
                     }
 
                     // eslint-disable-next-line no-await-in-loop
-                    const outcome = await this._inspectAndMaybeCleanExistingLock(attempt);
+                    const outcome = await this._inspectAndMaybeCleanExistingLock(attempt, canonicalPath);
                     if (outcome === 'retry') {
                         continue;
                     }
@@ -140,7 +258,7 @@ export class DataDirLock {
      * @returns {Promise<'retry'|Error>}
      * @private
      */
-    async _inspectAndMaybeCleanExistingLock(attempt) {
+    async _inspectAndMaybeCleanExistingLock(attempt, canonicalPath) {
         let raw;
         let stat;
         try {
@@ -166,20 +284,22 @@ export class DataDirLock {
 
         const existingPid = existing?.pid;
         if (Number.isSafeInteger(existingPid) && existingPid > 0) {
-            if (isProcessAlive(existingPid)) {
+            const ownerStatus = await isLockOwnerAlive(existing, this._inspectProcess);
+            if (ownerStatus.alive) {
                 return createLockError(
                     `Data directory "${this.dataDir}" is already locked by another running process (PID ${existingPid}, lockfile: ${this.lockPath})`
                 );
             }
 
             console.warn(
-                `DataDirLock: reclaiming stale lockfile ${this.lockPath} from dead PID ${existingPid}`
+                `DataDirLock: reclaiming stale lockfile ${this.lockPath} from PID ${existingPid} (${ownerStatus.reason})`
             );
             await fs.unlink(this.lockPath).catch((unlinkErr) => {
                 if (unlinkErr.code !== 'ENOENT') {
                     throw unlinkErr;
                 }
             });
+            await fsyncDirectory(canonicalPath || this.dataDir);
             return 'retry';
         }
 
@@ -197,6 +317,7 @@ export class DataDirLock {
                 throw unlinkErr;
             }
         });
+        await fsyncDirectory(canonicalPath || this.dataDir);
         return 'retry';
     }
 

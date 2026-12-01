@@ -4,7 +4,7 @@ import { parentPort } from 'worker_threads';
 import { SSTable } from './SSTable.js';
 import { SSTableBuilder } from './SSTableBuilder.js';
 import { BlobFile, BlobFileBuilder } from './BlobFile.js';
-import { encode as binaryEncode, isBlobRef } from './BinaryCodec.js';
+import { encode as binaryEncode, decode as binaryDecode, isBlobRef } from './BinaryCodec.js';
 import { Merger } from './Merger.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 import { CorruptionError } from './FormatVersion.js';
@@ -80,7 +80,7 @@ async function* prepareEntriesForSplit(mergeIter, opts) {
                     const newRef = await builder.append(rawBuf);
                     yield { key: entry.key, value: newRef };
                 } else {
-                    yield entry;
+                    yield { key: entry.key, value: binaryDecode(rawBuf) };
                 }
             } else {
                 yield entry;
@@ -236,7 +236,8 @@ parentPort.on('message', async (task) => {
                     minKey: res.minKey,
                     maxKey: res.maxKey,
                     entryCount: res.entryCount,
-                    fileSize: res.fileSize
+                    fileSize: res.fileSize,
+                    blobBytes: res.referencedBlobBytes || {}
                 });
                 chunk = [];
                 chunkBytes = 0;

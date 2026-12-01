@@ -1,6 +1,13 @@
-import { open, mkdir, rm, readdir, cp } from 'node:fs/promises';
+import { mkdir, rm, readdir, cp } from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../utils/Mutex.js';
+import { writeAll } from '../storage/lsm/VersionSet.js';
+import {
+    formatManifestLine,
+    openManifestHandle,
+    replayJsonlManifest,
+    writeManifestSnapshotAtomically
+} from '../utils/ManifestIo.js';
 import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { BlockCache } from '../storage/lsm/BlockCache.js';
 import { normalizeCompressionConfig } from '../storage/lsm/BlockCompression.js';
@@ -45,6 +52,7 @@ export const DEFAULT_DATABASE = 'relational';
 
 const MAX_DATABASE_NAME_LENGTH = 63;
 const VALID_DATABASE_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const DEFAULT_DATABASES_MANIFEST_COMPACT_THRESHOLD = 1000;
 
 /**
  * Computes a salted SCRAM-SHA-256 password verifier so role credentials are never stored in plaintext.
@@ -79,6 +87,8 @@ export class DatabaseManager {
         this.rootDataDir = rootDataDir;
         this.databasesDir = path.join(rootDataDir, 'databases');
         this.manifestPath = path.join(rootDataDir, 'DATABASES_MANIFEST');
+        this.manifestCompactThreshold = options.manifestCompactThreshold ?? DEFAULT_DATABASES_MANIFEST_COMPACT_THRESHOLD;
+        this._editsSinceCompaction = 0;
         this.walCheckpointBytes = parseWalCheckpointBytes(
             options.walCheckpointBytes ?? process.env.WAL_CHECKPOINT_BYTES
         );
@@ -224,7 +234,7 @@ export class DatabaseManager {
             await mkdir(this.rootDataDir, { recursive: true });
             await mkdir(this.databasesDir, { recursive: true });
 
-            this._manifestHandle = await open(this.manifestPath, 'a+');
+            this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir);
             await this._replayManifest();
 
             // Roll forward/back incomplete database DDL before opening surviving databases
@@ -235,11 +245,13 @@ export class DatabaseManager {
                     await rm(dbDir, { recursive: true, force: true });
                 }
                 this.persistedDatabases.delete(name);
+                this.pendingOps.delete(name);
                 if (op === 'CREATE' || op === 'DROP') {
                     // eslint-disable-next-line no-await-in-loop
                     await this._appendEdit({ type: 'DROP_DATABASE', name });
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._maybeCompactManifest();
                 }
-                this.pendingOps.delete(name);
             }
 
             this.persistedDatabases.add(DEFAULT_DATABASE);
@@ -272,6 +284,11 @@ export class DatabaseManager {
      */
     _applyManifestEditInMemory(edit) {
         switch (edit.type) {
+            case 'NEXT_ROLE_OID':
+                if (typeof edit.nextRoleOid === 'number' && edit.nextRoleOid > this.nextRoleOid) {
+                    this.nextRoleOid = edit.nextRoleOid;
+                }
+                break;
             case 'BEGIN_CREATE_DATABASE':
                 this.pendingOps.set(edit.name, 'CREATE');
                 break;
@@ -390,18 +407,13 @@ export class DatabaseManager {
         this.pendingOps.clear();
         this._seedDefaultClusterMetadata();
 
-        const content = await this._manifestHandle.readFile('utf8');
-        if (!content.trim()) return;
-
-        for (const line of content.trim().split('\n')) {
-            if (!line.trim()) continue;
-            try {
-                this._applyManifestEditInMemory(JSON.parse(line));
-            } catch {
-                // Skip truncated/corrupt tail lines for crash tolerance
-                console.error('DatabaseManager: skipping malformed manifest line');
-            }
-        }
+        const { replayedCount } = await replayJsonlManifest(
+            this._manifestHandle,
+            this.manifestPath,
+            (edit) => this._applyManifestEditInMemory(edit),
+            { section: 'databases manifest', label: 'DatabaseManager' }
+        );
+        this._editsSinceCompaction = replayedCount;
     }
 
     /**
@@ -413,9 +425,10 @@ export class DatabaseManager {
      */
     async _appendEdit(edit, options = {}) {
         await this._manifestMutex.runExclusive(async () => {
-            const line = JSON.stringify(edit) + '\n';
-            await this._manifestHandle.write(line);
+            const lineBuf = formatManifestLine(edit);
+            await writeAll(this._manifestHandle, lineBuf, `DATABASES_MANIFEST in ${this.rootDataDir}`);
             await this._manifestHandle.sync();
+            this._editsSinceCompaction += 1;
         });
         if (!options.skipReplication && this.replicationManager?.opened && this.replicationManager.isPrimary()) {
             const rec = this.replicationManager.recordClusterEdit(edit);
@@ -424,6 +437,100 @@ export class DatabaseManager {
                 await this.replicationManager.waitForSyncReplication(rec.lsn);
             }
         }
+    }
+
+    async _maybeCompactManifest() {
+        if (
+            !this._manifestHandle ||
+            this.manifestCompactThreshold <= 0 ||
+            this._editsSinceCompaction < this.manifestCompactThreshold
+        ) {
+            return;
+        }
+        await this._manifestMutex.runExclusive(async () => {
+            if (
+                this._manifestHandle &&
+                this.manifestCompactThreshold > 0 &&
+                this._editsSinceCompaction >= this.manifestCompactThreshold
+            ) {
+                await this._compactManifestUnlocked();
+            }
+        });
+    }
+
+    /**
+     * Compact `DATABASES_MANIFEST` into a minimal atomic snapshot of live cluster roles,
+     * databases, and pending DDL operations.
+     */
+    async compactManifest() {
+        return this._manifestMutex.runExclusive(async () => {
+            if (!this._manifestHandle) {
+                throw new Error('Cannot compact DATABASES_MANIFEST when DatabaseManager is closed');
+            }
+            await this._compactManifestUnlocked();
+        });
+    }
+
+    async _compactManifestUnlocked() {
+        const edits = [{ type: 'NEXT_ROLE_OID', nextRoleOid: this.nextRoleOid }];
+
+        for (const role of this.roles.values()) {
+            edits.push({
+                type: 'CREATE_ROLE',
+                oid: role.oid,
+                name: role.name,
+                isSuperuser: role.isSuperuser,
+                canInherit: role.canInherit,
+                canCreateRole: role.canCreateRole,
+                canCreateDb: role.canCreateDb,
+                canLogin: role.canLogin,
+                canReplication: role.canReplication,
+                connLimit: role.connLimit,
+                bypassRls: role.bypassRls,
+                passwordHash: role.passwordHash
+            });
+        }
+
+        for (const role of this.roles.values()) {
+            for (const parentRole of role.memberOf) {
+                edits.push({
+                    type: 'GRANT_ROLE',
+                    role: parentRole,
+                    grantee: role.name
+                });
+            }
+        }
+
+        for (const dbName of this.persistedDatabases) {
+            const meta = this.getDatabaseMeta(dbName);
+            edits.push({
+                type: 'CREATE_DATABASE',
+                name: dbName,
+                owner: meta.owner || 'postgres',
+                tablespace: meta.tablespace || 'pg_default',
+                acl: serializeAclMap(meta.acl ?? createDefaultDatabaseAcl()),
+                ...(meta.grantOptions?.size > 0 && { grantOptions: serializeAclMap(meta.grantOptions) })
+            });
+        }
+
+        for (const [name, op] of this.pendingOps.entries()) {
+            if (op === 'CREATE') {
+                edits.push({ type: 'BEGIN_CREATE_DATABASE', name });
+            } else if (op === 'DROP') {
+                edits.push({ type: 'BEGIN_DROP_DATABASE', name });
+            }
+        }
+
+        await writeManifestSnapshotAtomically(
+            this.manifestPath,
+            edits,
+            this._manifestHandle,
+            this.rootDataDir,
+            (handle) => {
+                this._manifestHandle = handle;
+            }
+        );
+        this._editsSinceCompaction = 0;
     }
 
     /**
@@ -759,7 +866,9 @@ export class DatabaseManager {
                 ctx = await this._initDatabaseContext(name, dbDir);
             } catch (err) {
                 await rm(dbDir, { recursive: true, force: true }).catch(() => {});
+                this.pendingOps.delete(name);
                 await this._appendEdit({ type: 'DROP_DATABASE', name });
+                await this._maybeCompactManifest();
                 throw err;
             }
 
@@ -773,12 +882,14 @@ export class DatabaseManager {
             });
             this.databases.set(name, ctx);
             this.persistedDatabases.add(name);
+            this.pendingOps.delete(name);
             this.databaseMeta.set(name, {
                 owner,
                 tablespace,
                 acl: defaultAcl,
                 grantOptions: new Map()
             });
+            await this._maybeCompactManifest();
             return ctx;
         });
     }
@@ -821,6 +932,7 @@ export class DatabaseManager {
                 acl: existingMeta.acl ?? createDefaultDatabaseAcl(),
                 grantOptions: existingMeta.grantOptions ?? new Map()
             });
+            await this._maybeCompactManifest();
         });
     }
 
@@ -853,6 +965,7 @@ export class DatabaseManager {
                 acl: nextAcl,
                 grantOptions: nextGrantOpt
             });
+            await this._maybeCompactManifest();
         });
     }
 
@@ -905,6 +1018,7 @@ export class DatabaseManager {
 
                 await rm(ctx.dataDir, { recursive: true, force: true });
                 await this._appendEdit({ type: 'DROP_DATABASE', name });
+                await this._maybeCompactManifest();
             });
 
             return true;
@@ -957,6 +1071,7 @@ export class DatabaseManager {
             });
 
             this.roles.set(name, roleRecord);
+            await this._maybeCompactManifest();
             return roleRecord;
         });
     }
@@ -998,6 +1113,7 @@ export class DatabaseManager {
             if (edit.connLimit !== undefined) role.connLimit = edit.connLimit;
             if (edit.bypassRls !== undefined) role.bypassRls = edit.bypassRls;
             if (edit.passwordHash !== undefined) role.passwordHash = edit.passwordHash;
+            await this._maybeCompactManifest();
             return role;
         });
     }
@@ -1076,6 +1192,7 @@ export class DatabaseManager {
             for (const r of this.roles.values()) {
                 r.memberOf.delete(name);
             }
+            await this._maybeCompactManifest();
             return true;
         });
     }
@@ -1136,6 +1253,8 @@ export class DatabaseManager {
                         // eslint-disable-next-line no-await-in-loop
                         await this._appendEdit({ type: 'GRANT_ROLE', role: roleName, grantee: granteeName });
                         grantee.memberOf.add(roleName);
+                        // eslint-disable-next-line no-await-in-loop
+                        await this._maybeCompactManifest();
                     }
                 }
             }
@@ -1167,6 +1286,8 @@ export class DatabaseManager {
                         // eslint-disable-next-line no-await-in-loop
                         await this._appendEdit({ type: 'REVOKE_ROLE', role: roleName, grantee: granteeName });
                         grantee.memberOf.delete(roleName);
+                        // eslint-disable-next-line no-await-in-loop
+                        await this._maybeCompactManifest();
                     }
                 }
             }
@@ -1254,6 +1375,7 @@ export class DatabaseManager {
         return this._ddlMutex.runExclusive(async () => {
             await this._appendEdit(edit, { skipReplication: true });
             this._applyManifestEditInMemory(edit);
+            await this._maybeCompactManifest();
 
             if (edit.type === 'CREATE_DATABASE' && !this.databases.has(edit.name)) {
                 const dbDir = edit.name === DEFAULT_DATABASE
@@ -1337,7 +1459,7 @@ export class DatabaseManager {
             }
 
             await mkdir(this.databasesDir, { recursive: true });
-            this._manifestHandle = await open(this.manifestPath, 'a+');
+            this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir);
             await this._replayManifest();
             this.persistedDatabases.add(DEFAULT_DATABASE);
 
