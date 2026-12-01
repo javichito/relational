@@ -1507,16 +1507,23 @@ async function insertValidatedRows({
                 lsmBatches.set(indexName, entries);
             }
             txManager.registerPendingCommit(commitTs);
-            const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                syncCommitMode: gucs.getOrNull('synchronous_commit')
-            });
-            return { durabilityPromise, commitTs };
+            try {
+                const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                    syncCommitMode: gucs.getOrNull('synchronous_commit')
+                });
+                return { durabilityPromise, commitTs };
+            } catch (err) {
+                txManager.abortPendingCommit(commitTs);
+                await txManager.persistAbortedCommits().catch(() => {});
+                throw err;
+            }
         });
 
         try {
             await commitResult.durabilityPromise;
         } catch (err) {
             txManager.abortPendingCommit(commitResult.commitTs);
+            await txManager.persistAbortedCommits().catch(() => {});
             throw err;
         }
         txManager.publishCommitTs(commitResult.commitTs);
@@ -2246,11 +2253,17 @@ async function upsertValidatedRows({
             }
 
             txManager.registerPendingCommit(commitTs);
-            const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                syncCommitMode: gucs.getOrNull('synchronous_commit')
-            });
+            try {
+                const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                    syncCommitMode: gucs.getOrNull('synchronous_commit')
+                });
 
-            return { empty: false, durabilityPromise, commitTs, statDeltas, ...batchOutcome };
+                return { empty: false, durabilityPromise, commitTs, statDeltas, ...batchOutcome };
+            } catch (err) {
+                txManager.abortPendingCommit(commitTs);
+                await txManager.persistAbortedCommits().catch(() => {});
+                throw err;
+            }
         });
 
         if (!commitResult.empty) {
@@ -2258,6 +2271,7 @@ async function upsertValidatedRows({
                 await commitResult.durabilityPromise;
             } catch (err) {
                 txManager.abortPendingCommit(commitResult.commitTs);
+                await txManager.persistAbortedCommits().catch(() => {});
                 throw err;
             }
             txManager.publishCommitTs(commitResult.commitTs);
@@ -3080,6 +3094,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         }
                     } catch (err) {
                         txManager.abortPendingCommit(commitTs);
+                        await txManager.persistAbortedCommits().catch(() => {});
                         throw err;
                     }
                 }
@@ -3809,24 +3824,41 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                     if (lsmBatches.size > 0 && !hasViewOverlayWrites && !hasCatalogOverlayWrites) {
                         txManager.registerPendingCommit(commitTs);
-                        const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                            syncCommitMode: gucs.getOrNull('synchronous_commit')
-                        });
+                        let durabilityPromise;
+                        try {
+                            ({ durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                                syncCommitMode: gucs.getOrNull('synchronous_commit')
+                            }));
+                        } catch (err) {
+                            txManager.abortPendingCommit(commitTs);
+                            await txManager.persistAbortedCommits().catch(() => {});
+                            throw err;
+                        }
                         if (trackSsi) {
-                            ssiManager.finalizeCommit(tx.txId, ssiWriteSummary, commitTs, ssiValidatedEdges);
+                            ssiManager.stageCommit(tx.txId, ssiWriteSummary, commitTs, ssiValidatedEdges);
                         }
                         return {
                             deferred: true,
                             durabilityPromise,
                             commitTs,
-                            statDeltas
+                            statDeltas,
+                            trackSsi,
+                            ssiWriteSummary,
+                            ssiValidatedEdges
                         };
                     }
 
                     if (lsmBatches.size > 0) {
-                        await unifiedWal.multiLSMBatch(lsmBatches, {
-                            syncCommitMode: gucs.getOrNull('synchronous_commit')
-                        });
+                        txManager.registerPendingCommit(commitTs);
+                        try {
+                            await unifiedWal.multiLSMBatch(lsmBatches, {
+                                syncCommitMode: gucs.getOrNull('synchronous_commit')
+                            });
+                        } catch (err) {
+                            txManager.abortPendingCommit(commitTs);
+                            await txManager.persistAbortedCommits().catch(() => {});
+                            throw err;
+                        }
                     }
                     txManager.publishCommitTs(commitTs);
                     publishedCommitTs = commitTs;
@@ -3942,9 +3974,18 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     await txOutcome.durabilityPromise;
                 } catch (err) {
                     txManager.abortPendingCommit(txOutcome.commitTs);
+                    await txManager.persistAbortedCommits().catch(() => {});
                     throw err;
                 }
                 txManager.publishCommitTs(txOutcome.commitTs);
+                if (txOutcome.trackSsi) {
+                    ssiManager.finalizeCommit(
+                        tx.txId,
+                        txOutcome.ssiWriteSummary,
+                        txOutcome.commitTs,
+                        txOutcome.ssiValidatedEdges
+                    );
+                }
                 for (const [qualifiedName, delta] of txOutcome.statDeltas) {
                     if (delta !== 0) {
                         catalog.updateStats(qualifiedName, delta);

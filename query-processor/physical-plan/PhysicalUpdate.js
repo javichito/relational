@@ -736,15 +736,32 @@ export class PhysicalUpdate extends PhysicalNode {
 
                     if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
                         ctx.txManager.registerPendingCommit(commitTs);
-                        const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                            syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
-                        });
-                        return { deferred: true, durabilityPromise, commitTs };
+                        try {
+                            const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                                syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
+                            });
+                            return { deferred: true, durabilityPromise, commitTs };
+                        } catch (err) {
+                            ctx.txManager.abortPendingCommit(commitTs);
+                            await ctx.txManager.persistAbortedCommits().catch(() => {});
+                            throw err;
+                        }
                     }
 
-                    await ctx.unifiedWal.multiLSMBatch(lsmBatches, {
-                        syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
-                    });
+                    if (ctx.txManager && commitTs !== null) {
+                        ctx.txManager.registerPendingCommit(commitTs);
+                    }
+                    try {
+                        await ctx.unifiedWal.multiLSMBatch(lsmBatches, {
+                            syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
+                        });
+                    } catch (err) {
+                        if (ctx.txManager && commitTs !== null) {
+                            ctx.txManager.abortPendingCommit(commitTs);
+                            await ctx.txManager.persistAbortedCommits().catch(() => {});
+                        }
+                        throw err;
+                    }
                     if (ctx.txManager && commitTs !== null) {
                         ctx.txManager.publishCommitTs(commitTs);
                     }
@@ -756,6 +773,7 @@ export class PhysicalUpdate extends PhysicalNode {
                         await commitResult.durabilityPromise;
                     } catch (err) {
                         ctx.txManager.abortPendingCommit(commitResult.commitTs);
+                        await ctx.txManager.persistAbortedCommits().catch(() => {});
                         throw err;
                     }
                     ctx.txManager.publishCommitTs(commitResult.commitTs);

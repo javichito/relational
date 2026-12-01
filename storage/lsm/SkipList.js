@@ -76,6 +76,42 @@ export class SkipList {
         return undefined;
     }
 
+    /**
+     * Remove an exact key from the skip list if present.
+     * @param {string} key
+     * @returns {{ deleted: boolean, value: any }}
+     */
+    delete(key) {
+        const update = new Array(this.maxLevel + 1).fill(null);
+        let x = this.head;
+
+        for (let i = this.level; i >= 0; i--) {
+            while (x.forward[i] && x.forward[i].key < key) {
+                x = x.forward[i];
+            }
+            update[i] = x;
+        }
+
+        x = x.forward[0];
+        if (!x || x.key !== key) {
+            return { deleted: false, value: undefined };
+        }
+
+        const removedValue = x.value;
+        for (let i = 0; i <= this.level; i++) {
+            if (update[i].forward[i] !== x) {
+                break;
+            }
+            update[i].forward[i] = x.forward[i];
+        }
+
+        while (this.level > 0 && this.head.forward[this.level] === null) {
+            this.level--;
+        }
+        this.size--;
+        return { deleted: true, value: removedValue };
+    }
+
     // Iterator to scan range [startKey, endKey)
     // If startKey is null, start from beginning.
     // If endKey is null, go until end.

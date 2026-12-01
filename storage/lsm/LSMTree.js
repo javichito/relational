@@ -18,7 +18,7 @@ import {
     parseBlobId,
     isBlobRef
 } from './BlobFile.js';
-import { decodeVersionedKey, isMvccTombstone, buildVersionScanRange } from './mvccUtils.js';
+import { decodeVersionedKey, isMvccTombstone, isVersionVisible, buildVersionScanRange } from './mvccUtils.js';
 import { SSTABLE_CURRENT_FORMAT_VERSION, SSTABLE_FLAG_BLOOM_V2, CorruptionError } from './FormatVersion.js';
 import { encode as binaryEncode } from './BinaryCodec.js';
 import { WriteController, RateLimiter, DEFAULT_MAX_MEMTABLE_COUNT } from './WriteController.js';
@@ -76,6 +76,12 @@ export class LSMTree {
         this.externalWal = null;
         /** @type {(() => number|null)|null} */
         this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
+        /** @type {((txId: number) => boolean)|null} */
+        this.isCommitInvisible = typeof options.isCommitInvisible === 'function' ? options.isCommitInvisible : null;
+        /** @type {((txId: number) => boolean)|null} */
+        this.isCommitAborted = typeof options.isCommitAborted === 'function' ? options.isCommitAborted : null;
+        /** @type {(() => number[])|null} */
+        this.getAbortedCommitTs = typeof options.getAbortedCommitTs === 'function' ? options.getAbortedCommitTs : null;
         this.memtableSize = this.options.memtableSize;
         this.blockSize = this.options.blockSize;
         this.bloomFilterBitsPerKey = this.options.bloomFilterBitsPerKey;
@@ -157,6 +163,7 @@ export class LSMTree {
             compactThreshold: options.manifestCompactThreshold
         });
         this.flushing = false;
+        this._flushingMemtable = null;
         this.compacting = false;
         this.activeWorker = null;
         this._flushLoopPromise = null;
@@ -208,6 +215,19 @@ export class LSMTree {
      */
     setSafeGcTsProvider(provider) {
         this.getSafeGcTs = typeof provider === 'function' ? provider : null;
+    }
+
+    /**
+     * Configure or clear the aborted/invisible commit providers used to hide in-flight or aborted
+     * staged commits and purge aborted entries during memtable flush and SSTable compaction.
+     * @param {((txId: number) => boolean)|null} isCommitAbortedProvider
+     * @param {(() => number[])|null} [getAbortedCommitTsProvider=null]
+     * @param {((txId: number) => boolean)|null} [isCommitInvisibleProvider=null]
+     */
+    setIsCommitAbortedProvider(isCommitAbortedProvider, getAbortedCommitTsProvider = null, isCommitInvisibleProvider = null) {
+        this.isCommitAborted = typeof isCommitAbortedProvider === 'function' ? isCommitAbortedProvider : null;
+        this.getAbortedCommitTs = typeof getAbortedCommitTsProvider === 'function' ? getAbortedCommitTsProvider : null;
+        this.isCommitInvisible = typeof isCommitInvisibleProvider === 'function' ? isCommitInvisibleProvider : null;
     }
 
     /**
@@ -759,6 +779,43 @@ export class LSMTree {
         }
     }
 
+    /**
+     * Synchronously remove exact staged entries from `activeMemtable` and any non-flushing
+     * `immutableMemtables` when an external `UnifiedWal` durability wait fails.
+     * @param {Array<{ type: 'put'|'del', key: string, value?: any }>} entries
+     * @returns {{ removedCount: number, allRemoved: boolean }}
+     */
+    rollbackExternalBatchSync(entries) {
+        if (!entries || entries.length === 0) {
+            return { removedCount: 0, allRemoved: true };
+        }
+        const uniqueKeys = new Set(entries.map((entry) => entry.key));
+        let removedCount = this.activeMemtable.rollbackBatch(entries);
+        let removedImmutable = false;
+
+        for (let i = this.immutableMemtables.length - 1; i >= 0; i--) {
+            const imm = this.immutableMemtables[i];
+            // Never mutate a frozen memtable while SSTableBuilder is iterating it;
+            // abortedCommitTs filtering ensures flushing/flushed entries stay invisible.
+            if (imm === this._flushingMemtable) {
+                continue;
+            }
+            removedCount += imm.rollbackBatch(entries, { allowFrozen: true });
+            if (imm.isEmpty() && !imm.pendingLocalWal) {
+                this.immutableMemtables.splice(i, 1);
+                removedImmutable = true;
+            }
+        }
+        if (removedImmutable) {
+            this._notifyWriteCapacityWaiters();
+        }
+
+        return {
+            removedCount,
+            allRemoved: removedCount >= uniqueKeys.size
+        };
+    }
+
     _estimateEntriesBytes(entries) {
         let total = 0;
         for (const entry of entries) {
@@ -977,107 +1034,146 @@ export class LSMTree {
         return this._flushLoopPromise;
     }
 
+    *_iterateMemtableForFlush(frozenMemtable) {
+        if (!this.isCommitAborted) {
+            yield* frozenMemtable.iterator();
+            return;
+        }
+        for (const entry of frozenMemtable.iterator()) {
+            const { txId, isVersioned } = decodeVersionedKey(entry.key);
+            if (isVersioned && this.isCommitAborted(txId)) {
+                continue;
+            }
+            yield entry;
+        }
+    }
+
     async _flushSingleImmutable(frozenMemtable) {
         const flushStart = performance.now();
-        const id = this.versionSet.allocateId();
-        const filename = formatSstFilename(id);
-        const sstPath = path.join(this.directory, filename);
-
-        const allocateBlobFile = () => {
-            const blobId = this.versionSet.allocateBlobId();
-            const blobPath = path.join(this.directory, formatBlobFilename(blobId));
-            return { id: blobId, filePath: blobPath };
-        };
-
-        const buildResult = (await SSTableBuilder.build(frozenMemtable.iterator(), sstPath, {
-            enableValueSeparation: this.enableValueSeparation,
-            minBlobSize: this.minBlobSize,
-            enableBlobCompression: this.enableBlobCompression,
-            blockSize: this.blockSize,
-            bloomBitsPerKey: this.bloomFilterBitsPerKey,
-            compression: this.compressionConfig.compression,
-            compressionLevel: this.compressionConfig.compressionLevel,
-            minCompressionRatio: this.compressionConfig.minCompressionRatio,
-            allocateBlobFile
-        })) || {};
-
-        const blobId = buildResult.blobId ?? null;
-        const blobPath = buildResult.blobPath ?? null;
-        let newBlob = null;
-        let sst = null;
-
+        this._flushingMemtable = frozenMemtable;
         try {
-            if (blobId !== null && blobPath) {
-                newBlob = new BlobFile(blobPath, blobId);
-                await newBlob.open();
-            }
+            const id = this.versionSet.allocateId();
+            const filename = formatSstFilename(id);
+            const sstPath = path.join(this.directory, filename);
 
-            const sstMeta = {
-                id,
-                level: 0,
-                fileSize: buildResult.fileSize ?? 0,
-                minKey: buildResult.minKey ?? null,
-                maxKey: buildResult.maxKey ?? null
+            const allocateBlobFile = () => {
+                const blobId = this.versionSet.allocateBlobId();
+                const blobPath = path.join(this.directory, formatBlobFilename(blobId));
+                return { id: blobId, filePath: blobPath };
             };
-            sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics);
-            await sst.open();
-            sstMeta.fileSize = sst.fileSize;
-            sstMeta.minKey = sst.minKey;
-            sstMeta.maxKey = sst.maxKey;
 
-            await this.versionSet.recordAdd(id, blobId, sstMeta);
-        } catch (err) {
-            if (sst) {
-                await sst.close().catch(() => {});
+            const buildResult = (await SSTableBuilder.build(this._iterateMemtableForFlush(frozenMemtable), sstPath, {
+                enableValueSeparation: this.enableValueSeparation,
+                minBlobSize: this.minBlobSize,
+                enableBlobCompression: this.enableBlobCompression,
+                blockSize: this.blockSize,
+                bloomBitsPerKey: this.bloomFilterBitsPerKey,
+                compression: this.compressionConfig.compression,
+                compressionLevel: this.compressionConfig.compressionLevel,
+                minCompressionRatio: this.compressionConfig.minCompressionRatio,
+                allocateBlobFile
+            })) || {};
+
+            if ((buildResult.entryCount ?? 0) === 0) {
+                if (buildResult.blobPath) {
+                    await fs.unlink(buildResult.blobPath).catch(() => {});
+                }
+                await fs.unlink(sstPath).catch(() => {});
+                const idx = this.immutableMemtables.indexOf(frozenMemtable);
+                if (idx !== -1) {
+                    this.immutableMemtables.splice(idx, 1);
+                }
+                this._notifyWriteCapacityWaiters();
+                if (frozenMemtable.pendingLocalWal) {
+                    await frozenMemtable.truncateAndClosePendingLocalWal();
+                } else if (!this.useExternalWal && this._standaloneWal) {
+                    await this._maybeTruncateStandaloneWal();
+                }
+                return;
             }
+
+            const blobId = buildResult.blobId ?? null;
+            const blobPath = buildResult.blobPath ?? null;
+            let newBlob = null;
+            let sst = null;
+
+            try {
+                if (blobId !== null && blobPath) {
+                    newBlob = new BlobFile(blobPath, blobId);
+                    await newBlob.open();
+                }
+
+                const sstMeta = {
+                    id,
+                    level: 0,
+                    fileSize: buildResult.fileSize ?? 0,
+                    minKey: buildResult.minKey ?? null,
+                    maxKey: buildResult.maxKey ?? null
+                };
+                sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics);
+                await sst.open();
+                sstMeta.fileSize = sst.fileSize;
+                sstMeta.minKey = sst.minKey;
+                sstMeta.maxKey = sst.maxKey;
+
+                await this.versionSet.recordAdd(id, blobId, sstMeta);
+            } catch (err) {
+                if (sst) {
+                    await sst.close().catch(() => {});
+                }
+                if (newBlob) {
+                    await newBlob.close().catch(() => {});
+                }
+                if (blobPath) {
+                    await fs.unlink(blobPath).catch(() => {});
+                }
+                await fs.unlink(sstPath).catch(() => {});
+                throw err;
+            }
+
+            // Register `.blob` handle before publishing SSTable so concurrent readers never see dangling pointers.
             if (newBlob) {
-                await newBlob.close().catch(() => {});
+                this.blobStore.register(newBlob);
+                const liveBytes = buildResult.referencedBlobBytes?.[blobId] ?? Math.max(0, newBlob.fileSize - BLOB_HEADER_SIZE);
+                this._blobLiveBytes.set(blobId, liveBytes);
             }
-            if (blobPath) {
-                await fs.unlink(blobPath).catch(() => {});
+
+            // Publish SSTable before removing the frozen memtable so concurrent reads never see a gap
+            this.levels[0].unshift(sst);
+            if (this.levels[0].length > 1 && this.levels[0][0].id < this.levels[0][1].id) {
+                this.levels[0].sort((a, b) => b.id - a.id);
             }
-            await fs.unlink(sstPath).catch(() => {});
-            throw err;
-        }
+            this._rebuildSstablesView();
 
-        // Register `.blob` handle before publishing SSTable so concurrent readers never see dangling pointers.
-        if (newBlob) {
-            this.blobStore.register(newBlob);
-            const liveBytes = buildResult.referencedBlobBytes?.[blobId] ?? Math.max(0, newBlob.fileSize - BLOB_HEADER_SIZE);
-            this._blobLiveBytes.set(blobId, liveBytes);
-        }
+            const idx = this.immutableMemtables.indexOf(frozenMemtable);
+            if (idx !== -1) {
+                this.immutableMemtables.splice(idx, 1);
+            }
+            this._notifyWriteCapacityWaiters();
 
-        // Publish SSTable before removing the frozen memtable so concurrent reads never see a gap
-        this.levels[0].unshift(sst);
-        if (this.levels[0].length > 1 && this.levels[0][0].id < this.levels[0][1].id) {
-            this.levels[0].sort((a, b) => b.id - a.id);
-        }
-        this._rebuildSstablesView();
+            this.metrics.incrementCounter('lsm_flush_count');
+            const flushedBytes = sst.fileSize + (newBlob ? newBlob.fileSize : 0);
+            if (flushedBytes > 0) {
+                this.metrics.incrementCounter('lsm_flush_bytes_written', flushedBytes);
+            }
+            this.metrics.recordLatency('lsm_flush_duration_ms', performance.now() - flushStart);
 
-        const idx = this.immutableMemtables.indexOf(frozenMemtable);
-        if (idx !== -1) {
-            this.immutableMemtables.splice(idx, 1);
-        }
-        this._notifyWriteCapacityWaiters();
+            if (this.rateLimiter && (buildResult.fileSize ?? 0) > 0) {
+                await this.rateLimiter.request(buildResult.fileSize);
+            }
 
-        this.metrics.incrementCounter('lsm_flush_count');
-        const flushedBytes = sst.fileSize + (newBlob ? newBlob.fileSize : 0);
-        if (flushedBytes > 0) {
-            this.metrics.incrementCounter('lsm_flush_bytes_written', flushedBytes);
-        }
-        this.metrics.recordLatency('lsm_flush_duration_ms', performance.now() - flushStart);
+            if (frozenMemtable.pendingLocalWal) {
+                await frozenMemtable.truncateAndClosePendingLocalWal();
+            } else if (!this.useExternalWal && this._standaloneWal) {
+                await this._maybeTruncateStandaloneWal();
+            }
 
-        if (this.rateLimiter && (buildResult.fileSize ?? 0) > 0) {
-            await this.rateLimiter.request(buildResult.fileSize);
+            this.triggerCompaction();
+        } finally {
+            if (this._flushingMemtable === frozenMemtable) {
+                this._flushingMemtable = null;
+            }
         }
-
-        if (frozenMemtable.pendingLocalWal) {
-            await frozenMemtable.truncateAndClosePendingLocalWal();
-        } else if (!this.useExternalWal && this._standaloneWal) {
-            await this._maybeTruncateStandaloneWal();
-        }
-
-        this.triggerCompaction();
     }
 
     async _maybeTruncateStandaloneWal() {
@@ -1204,8 +1300,10 @@ export class LSMTree {
                 (t.formatVersion ?? 1) < SSTABLE_CURRENT_FORMAT_VERSION ||
                 (t.formatFlags & SSTABLE_FLAG_BLOOM_V2) === 0
         );
+        const hasAbortedCommits = Boolean(this.getAbortedCommitTs && this.getAbortedCommitTs().length > 0);
         const minTables = (
             this.getSafeGcTs ||
+            hasAbortedCommits ||
             hasFragmentedBlobs ||
             hasLegacySstables ||
             this.tombstoneRetentionMs > 0 ||
@@ -1313,6 +1411,7 @@ export class LSMTree {
                     ? `compact_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`
                     : null;
                 const safeGcTs = this.getSafeGcTs ? this.getSafeGcTs() : null;
+                const abortedCommitTs = this.getAbortedCommitTs ? this.getAbortedCommitTs() : [];
 
                 const workerResult = await this._runCompactionWorker({
                     files,
@@ -1322,6 +1421,7 @@ export class LSMTree {
                     targetFileSizeBytes: isLeveled ? this.compactionPolicy.targetFileSizeBytes : 0,
                     isBottomMostLevel,
                     safeGcTs,
+                    abortedCommitTs,
                     tombstoneRetentionMs: this.tombstoneRetentionMs,
                     nowMs: this._now(),
                     enableValueSeparation: this.enableValueSeparation,
@@ -1753,6 +1853,7 @@ export class LSMTree {
         const start = performance.now();
         const { startKey, endKey } = buildVersionScanRange(logicalKey);
         const blobSnapshot = this.blobStore.acquireAll();
+        const invisibleCommits = this.isCommitInvisible || this.isCommitAborted;
         let legacyEntry = null;
 
         try {
@@ -1765,10 +1866,10 @@ export class LSMTree {
                 if (!isVersioned) {
                     // Legacy unversioned entries carry txId = 0 and sort ahead of versioned entries;
                     // retain as fallback until we verify no newer visible version shadows it.
-                    if (0 <= readTs) {
+                    if (isVersionVisible(0, readTs, invisibleCommits)) {
                         legacyEntry = { value: entry.value, txId: 0 };
                     }
-                } else if (txId <= readTs) {
+                } else if (isVersionVisible(txId, readTs, invisibleCommits)) {
                     // Versioned keys sort strictly newest-first, so the first visible match is authoritative
                     if (isMvccTombstone(entry.value)) {
                         return null;
@@ -1813,6 +1914,7 @@ export class LSMTree {
      */
     async *scanVersioned(startKey, endKey, readTs = Infinity) {
         const blobSnapshot = this.blobStore.acquireAll();
+        const invisibleCommits = this.isCommitInvisible || this.isCommitAborted;
         let currentLogicalKey = null;
         let legacyEntry = null;
         let selectedEntry = null;
@@ -1841,10 +1943,10 @@ export class LSMTree {
                 }
 
                 if (!isVersioned) {
-                    if (0 <= readTs) {
+                    if (isVersionVisible(0, readTs, invisibleCommits)) {
                         legacyEntry = { value: entry.value, txId: 0 };
                     }
-                } else if (selectedEntry === null && txId <= readTs) {
+                } else if (selectedEntry === null && isVersionVisible(txId, readTs, invisibleCommits)) {
                     selectedEntry = { value: entry.value, txId };
                 }
             }

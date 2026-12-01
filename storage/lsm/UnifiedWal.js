@@ -23,8 +23,11 @@ export class UnifiedWal {
      * @param {((entry: { type: string, key: string, value?: any }) => void)|null} [options.onReplayEntry=null] - Optional hook invoked for each WAL entry replayed during recovery
      * @param {number} [options.maxWalSizeBytes=0] - WAL byte threshold triggering automatic background checkpoints (`0` disables)
      * @param {number} [options.checkpointIntervalMs=0] - Periodic background checkpoint interval in ms (`0` disables)
-     * @param {(() => Promise<void>)|null} [options.onAfterCheckpoint=null] - Optional callback invoked after a successful checkpoint truncation
+     * @param {((abortedBeforeCheckpoint: number[]) => Promise<void>)|null} [options.onAfterCheckpoint=null] - Optional callback invoked after a successful checkpoint truncation
      * @param {import('./WalArchive.js').WalArchive|null} [options.walArchive=null] - Optional WAL archiver run before WAL truncation
+     * @param {((txId: number) => boolean)|null} [options.isCommitAborted=null] - Predicate identifying aborted MVCC commits to skip on WAL replay
+     * @param {(() => number[])|null} [options.getAbortedCommitTs=null] - Provider returning currently aborted MVCC commit timestamps
+     * @param {((txIds: Set<number>) => void)|null} [options.onStagedRollbackIncomplete=null] - Callback invoked when staged memtable rollback could not purge all entries (e.g., flush already started)
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -44,9 +47,17 @@ export class UnifiedWal {
         this.walArchive = options.walArchive || null;
         /** @type {((entry: { type: string, key: string, value?: any }) => void)|null} */
         this.onReplayEntry = typeof options.onReplayEntry === 'function' ? options.onReplayEntry : null;
+        /** @type {((txId: number) => boolean)|null} */
+        this.isCommitAborted = typeof options.isCommitAborted === 'function' ? options.isCommitAborted : null;
+        /** @type {(() => number[])|null} */
+        this.getAbortedCommitTs = typeof options.getAbortedCommitTs === 'function' ? options.getAbortedCommitTs : null;
+        /** @type {((txIds: Set<number>) => void)|null} */
+        this.onStagedRollbackIncomplete = typeof options.onStagedRollbackIncomplete === 'function'
+            ? options.onStagedRollbackIncomplete
+            : null;
         this.maxWalSizeBytes = options.maxWalSizeBytes ?? 0;
         this.checkpointIntervalMs = options.checkpointIntervalMs ?? 0;
-        /** @type {(() => Promise<void>)|null} */
+        /** @type {((abortedBeforeCheckpoint: number[]) => Promise<void>)|null} */
         this.onAfterCheckpoint = typeof options.onAfterCheckpoint === 'function' ? options.onAfterCheckpoint : null;
         this._checkpointTimer = null;
         this._autoCheckpointPromise = null;
@@ -281,6 +292,8 @@ export class UnifiedWal {
                 return;
             }
 
+            const abortedBeforeCheckpoint = this.getAbortedCommitTs ? this.getAbortedCommitTs() : [];
+
             // Phase 1: Snapshot write sequence and freeze active memtables under _writeMutex
             // so heavy SSTable disk I/O runs without stalling concurrent readers or writers.
             let seqAtFreeze;
@@ -321,7 +334,7 @@ export class UnifiedWal {
 
             if (checkpointCompleted && this.onAfterCheckpoint) {
                 try {
-                    await this.onAfterCheckpoint();
+                    await this.onAfterCheckpoint(abortedBeforeCheckpoint);
                 } catch (err) {
                     console.error('[UnifiedWal] Post-checkpoint callback error:', err);
                 }
@@ -480,6 +493,8 @@ export class UnifiedWal {
         }
 
         const lsmsToCheck = [];
+        const stagedBatches = [];
+        const stagedCommitTs = new Set();
         let localDurabilityPromise = null;
         let replResult = null;
         await this._writeMutex.runExclusive(async () => {
@@ -493,48 +508,78 @@ export class UnifiedWal {
                 }
             }
 
-            localDurabilityPromise = this.wal.appendMultiLSMBatch(lsmBatches);
-            this._writeSeq += 1;
-            const batchTimeMs = Date.now();
-            let maxCommitTs = 0;
+            try {
+                localDurabilityPromise = this.wal.appendMultiLSMBatch(lsmBatches);
+                this._writeSeq += 1;
+                const batchTimeMs = Date.now();
+                let maxCommitTs = 0;
 
-            for (const [lsmName, entries] of lsmBatches) {
-                for (const entry of entries) {
-                    const { txId, isVersioned } = decodeVersionedKey(entry.key);
-                    if (isVersioned) {
-                        if (txId > maxCommitTs) {
-                            maxCommitTs = txId;
-                        }
-                        if (!this._txCommitTimes.has(txId)) {
-                            this._txCommitTimes.set(txId, batchTimeMs);
+                for (const [lsmName, entries] of lsmBatches) {
+                    const versionedEntries = [];
+                    for (const entry of entries) {
+                        const { txId, isVersioned } = decodeVersionedKey(entry.key);
+                        if (isVersioned) {
+                            versionedEntries.push(entry);
+                            stagedCommitTs.add(txId);
+                            if (txId > maxCommitTs) {
+                                maxCommitTs = txId;
+                            }
+                            if (!this._txCommitTimes.has(txId)) {
+                                this._txCommitTimes.set(txId, batchTimeMs);
+                            }
                         }
                     }
+                    const lsm = this.lsmRegistry.get(lsmName);
+                    if (typeof lsm.applyExternalBatchSync === 'function') {
+                        lsm.applyExternalBatchSync(entries);
+                    } else {
+                        // eslint-disable-next-line no-await-in-loop
+                        await lsm.memtable.batchPut(entries, { skipWal: true });
+                    }
+                    if (versionedEntries.length > 0) {
+                        stagedBatches.push([lsmName, versionedEntries]);
+                    }
+                    lsmsToCheck.push([lsmName, lsm]);
                 }
-                const lsm = this.lsmRegistry.get(lsmName);
-                if (typeof lsm.applyExternalBatchSync === 'function') {
-                    lsm.applyExternalBatchSync(entries);
-                } else {
-                    // eslint-disable-next-line no-await-in-loop
-                    await lsm.memtable.batchPut(entries, { skipWal: true });
-                }
-                lsmsToCheck.push([lsmName, lsm]);
-            }
 
-            if (!options.skipReplication && this.onStageBatch) {
-                replResult = this.onStageBatch(lsmBatches, maxCommitTs);
+                if (!options.skipReplication && this.onStageBatch) {
+                    replResult = this.onStageBatch(lsmBatches, maxCommitTs);
+                }
+            } catch (err) {
+                for (const [lsmName, versionedEntries] of stagedBatches) {
+                    const lsm = this.lsmRegistry.get(lsmName);
+                    if (lsm && typeof lsm.rollbackExternalBatchSync === 'function') {
+                        lsm.rollbackExternalBatchSync(versionedEntries);
+                    }
+                }
+                if (localDurabilityPromise) {
+                    localDurabilityPromise.catch(() => {});
+                }
+                throw err;
             }
         });
 
         const replicationLsn = replResult?.lsn ?? 0n;
         const syncCommitMode = options.syncCommitMode ?? null;
         const durabilityPromise = (async () => {
-            if (replResult?.flushPromise) {
-                await Promise.all([localDurabilityPromise, replResult.flushPromise]);
-            } else {
-                await localDurabilityPromise;
-            }
-            if (!options.skipReplication && replicationLsn > 0n && this.onWaitSync) {
-                await this.onWaitSync(replicationLsn, syncCommitMode);
+            try {
+                if (replResult?.flushPromise) {
+                    await Promise.all([localDurabilityPromise, replResult.flushPromise]);
+                } else {
+                    await localDurabilityPromise;
+                }
+                if (!options.skipReplication && replicationLsn > 0n && this.onWaitSync) {
+                    await this.onWaitSync(replicationLsn, syncCommitMode);
+                }
+            } catch (err) {
+                if (stagedBatches.length > 0) {
+                    const rollbackRes = await this._rollbackStagedMemtables(stagedBatches)
+                        .catch(() => ({ allRemoved: false }));
+                    if (!rollbackRes.allRemoved && this.onStagedRollbackIncomplete && stagedCommitTs.size > 0) {
+                        this.onStagedRollbackIncomplete(stagedCommitTs);
+                    }
+                }
+                throw err;
             }
         })();
 
@@ -560,6 +605,34 @@ export class UnifiedWal {
         });
 
         return { durabilityPromise, replicationLsn };
+    }
+
+    /**
+     * Synchronously remove staged versioned entries from memtables when durability fails,
+     * serialized under `_writeMutex` so rollbacks do not race with checkpoint freeze.
+     * @param {Array<[string, Array<{ type: 'put'|'del', key: string, value?: any }>]>} stagedBatches
+     * @returns {Promise<{ allRemoved: boolean }>}
+     * @private
+     */
+    async _rollbackStagedMemtables(stagedBatches) {
+        return this._writeMutex.runExclusive(async () => {
+            if (this.#state !== 'OPEN') {
+                return { allRemoved: false };
+            }
+            let allRemoved = true;
+            for (const [lsmName, entries] of stagedBatches) {
+                const lsm = this.lsmRegistry.get(lsmName);
+                if (!lsm || typeof lsm.rollbackExternalBatchSync !== 'function') {
+                    allRemoved = false;
+                    continue;
+                }
+                const res = lsm.rollbackExternalBatchSync(entries);
+                if (!res.allRemoved) {
+                    allRemoved = false;
+                }
+            }
+            return { allRemoved };
+        });
     }
 
     /**
@@ -605,6 +678,9 @@ export class UnifiedWal {
             }
             if (this.onReplayEntry) {
                 this.onReplayEntry(entry);
+            }
+            if (isVersioned && this.isCommitAborted && this.isCommitAborted(txId)) {
+                return;
             }
             if (typeof lsm.applyExternalBatchSync === 'function') {
                 lsm.applyExternalBatchSync([entry]);

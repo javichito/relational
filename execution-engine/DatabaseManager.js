@@ -446,11 +446,17 @@ export class DatabaseManager {
             txManager = new TransactionManager(dbDir);
             await txManager.open();
             const getSafeGcTs = () => txManager.getSafeGcTs();
+            const isCommitInvisible = (txId) => txManager.isCommitInvisible(txId);
+            const isCommitAborted = (txId) => txManager.isCommitAborted(txId);
+            const getAbortedCommitTs = () => txManager.getAbortedCommitTs();
 
             // Primary LSM is WAL-managed by UnifiedWal so it never collides on memtable.log
             lsm = new LSMTree(dbDir, {
                 externalWal: true,
                 getSafeGcTs,
+                isCommitInvisible,
+                isCommitAborted,
+                getAbortedCommitTs,
                 blockCache: this.blockCache,
                 tombstoneRetentionMs: this.tombstoneRetentionMs,
                 writeController: this.writeControllerConfig,
@@ -481,8 +487,22 @@ export class DatabaseManager {
                 checkpointIntervalMs: this.walCheckpointIntervalMs,
                 walGroupCommit: this.walGroupCommit,
                 walArchive,
-                onAfterCheckpoint: async () => {
+                isCommitAborted,
+                getAbortedCommitTs,
+                onStagedRollbackIncomplete: (txIds) => {
+                    for (const ts of txIds) {
+                        txManager.markAbortedInSstable(ts);
+                    }
+                },
+                onAfterCheckpoint: async (abortedBeforeCheckpoint) => {
                     await catalog.flushStats();
+                    if (Array.isArray(abortedBeforeCheckpoint) && abortedBeforeCheckpoint.length > 0) {
+                        const prevUnreclaimedSize = txManager.unreclaimedAbortedTs.size;
+                        txManager.reclaimWalAbortedCommits(abortedBeforeCheckpoint);
+                        if (txManager.unreclaimedAbortedTs.size !== prevUnreclaimedSize) {
+                            await txManager.persistAbortedCommits().catch(() => {});
+                        }
+                    }
                 },
                 onStageBatch: (lsmBatches, maxCommitTs) => {
                     return this.replicationManager.recordWalBatch(name, lsmBatches, maxCommitTs);
@@ -511,6 +531,9 @@ export class DatabaseManager {
 
             indexManager = new IndexManager(dbDir, {
                 getSafeGcTs,
+                isCommitInvisible,
+                isCommitAborted,
+                getAbortedCommitTs,
                 blockCache: this.blockCache,
                 sstableCompression: this.sstableCompression,
                 tombstoneRetentionMs: this.tombstoneRetentionMs,

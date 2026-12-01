@@ -654,14 +654,25 @@ async function replayArchivedSegmentsForDatabase(
         txManager = new TransactionManager(dbDir);
         await txManager.open();
         const getSafeGcTs = () => txManager.getSafeGcTs();
+        const isCommitInvisible = (txId) => txManager.isCommitInvisible(txId);
+        const isCommitAborted = (txId) => txManager.isCommitAborted(txId);
+        const getAbortedCommitTs = () => txManager.getAbortedCommitTs();
 
-        lsm = new LSMTree(dbDir, { externalWal: true, getSafeGcTs });
+        lsm = new LSMTree(dbDir, {
+            externalWal: true,
+            getSafeGcTs,
+            isCommitInvisible,
+            isCommitAborted,
+            getAbortedCommitTs
+        });
         await lsm.open();
 
         catalog = new Catalog(dbDir);
         await catalog.open();
 
         unifiedWal = new UnifiedWal(dbDir, {
+            isCommitAborted,
+            getAbortedCommitTs,
             onReplayEntry: (entry) => {
                 const { txId, isVersioned } = decodeVersionedKey(entry.key);
                 if (isVersioned) {
@@ -671,7 +682,12 @@ async function replayArchivedSegmentsForDatabase(
         });
         unifiedWal.register('primary', lsm);
 
-        indexManager = new IndexManager(dbDir, { getSafeGcTs });
+        indexManager = new IndexManager(dbDir, {
+            getSafeGcTs,
+            isCommitInvisible,
+            isCommitAborted,
+            getAbortedCommitTs
+        });
         await indexManager.init(catalog.tables);
         for (const index of indexManager.getAllIndexes()) {
             const idxSchema = index.indexDef.schema ?? 'public';
@@ -693,6 +709,10 @@ async function replayArchivedSegmentsForDatabase(
                     return;
                 }
                 txManager.observeReplayedTs(txId);
+                if (txManager.isCommitAborted(txId)) {
+                    entriesSkipped += 1;
+                    return;
+                }
             } else if (sawBeyondTarget) {
                 entriesSkipped += 1;
                 return;

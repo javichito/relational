@@ -21,6 +21,9 @@ export class IndexManager {
      * @param {string} dataDir - Base data directory
      * @param {Object} [options]
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC safe GC watermark provider wired into each index LSM
+     * @param {((txId: number) => boolean)|null} [options.isCommitInvisible=null] - Predicate hiding in-flight or aborted commits
+     * @param {((txId: number) => boolean)|null} [options.isCommitAborted=null] - Aborted MVCC commit predicate wired into each index LSM
+     * @param {(() => number[])|null} [options.getAbortedCommitTs=null] - Aborted MVCC commit snapshot provider wired into each index LSM
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
@@ -34,6 +37,12 @@ export class IndexManager {
         this.tableIndexes = new Map();  // tableName -> Set<indexName>
         /** @type {(() => number|null)|null} */
         this.getSafeGcTs = typeof options.getSafeGcTs === 'function' ? options.getSafeGcTs : null;
+        /** @type {((txId: number) => boolean)|null} */
+        this.isCommitInvisible = typeof options.isCommitInvisible === 'function' ? options.isCommitInvisible : null;
+        /** @type {((txId: number) => boolean)|null} */
+        this.isCommitAborted = typeof options.isCommitAborted === 'function' ? options.isCommitAborted : null;
+        /** @type {(() => number[])|null} */
+        this.getAbortedCommitTs = typeof options.getAbortedCommitTs === 'function' ? options.getAbortedCommitTs : null;
         /** @type {import('./BlockCache.js').BlockCache|null} */
         this.blockCache = options.blockCache ?? null;
         this.sstableCompression = options.sstableCompression ?? null;
@@ -106,6 +115,9 @@ export class IndexManager {
 
         const index = new SecondaryIndex(this.dataDir, normalizedDef, {
             getSafeGcTs: this.getSafeGcTs,
+            isCommitInvisible: this.isCommitInvisible,
+            isCommitAborted: this.isCommitAborted,
+            getAbortedCommitTs: this.getAbortedCommitTs,
             blockCache: this.blockCache,
             sstableCompression: this.sstableCompression,
             tombstoneRetentionMs: this.tombstoneRetentionMs,
@@ -172,6 +184,9 @@ export class IndexManager {
 
         const index = new SecondaryIndex(this.dataDir, normalizedDef, {
             getSafeGcTs: this.getSafeGcTs,
+            isCommitInvisible: this.isCommitInvisible,
+            isCommitAborted: this.isCommitAborted,
+            getAbortedCommitTs: this.getAbortedCommitTs,
             blockCache: this.blockCache,
             sstableCompression: this.sstableCompression,
             tombstoneRetentionMs: this.tombstoneRetentionMs,

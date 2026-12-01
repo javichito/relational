@@ -155,6 +155,32 @@ export class MemTable {
     }
 
     /**
+     * Synchronously remove exact staged entries from this MemTable when external durability fails.
+     * @param {Array<{ type: 'put'|'del', key: string, value?: any }>} entries
+     * @param {Object} [options={}]
+     * @param {boolean} [options.allowFrozen=false] - Allow rolling back a non-flushing frozen MemTable
+     * @returns {number} Number of distinct keys removed from this MemTable
+     */
+    rollbackBatch(entries, options = {}) {
+        if (!options.allowFrozen) {
+            this._assertMutable();
+        }
+        if (!entries || entries.length === 0) {
+            return 0;
+        }
+        let removedCount = 0;
+        for (const entry of entries) {
+            const { deleted, value } = this.skiplist.delete(entry.key);
+            if (deleted) {
+                removedCount += 1;
+                const valBytes = value !== undefined ? binaryEncode(value).length : 0;
+                this.size = Math.max(0, this.size - Buffer.byteLength(entry.key) - valBytes);
+            }
+        }
+        return removedCount;
+    }
+
+    /**
      * Put a key/value pair into the MemTable (logging to local WAL when enabled).
      * @param {string} key
      * @param {any} value
