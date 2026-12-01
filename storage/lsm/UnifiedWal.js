@@ -28,6 +28,7 @@ export class UnifiedWal {
      * @param {((txId: number) => boolean)|null} [options.isCommitAborted=null] - Predicate identifying aborted MVCC commits to skip on WAL replay
      * @param {(() => number[])|null} [options.getAbortedCommitTs=null] - Provider returning currently aborted MVCC commit timestamps
      * @param {((txIds: Set<number>) => void)|null} [options.onStagedRollbackIncomplete=null] - Callback invoked when staged memtable rollback could not purge all entries (e.g., flush already started)
+     * @param {(() => Promise<Buffer|null>)|null} [options.getCatalogManifestBytes=null] - Optional catalog MANIFEST reader for segment snapshots
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -45,6 +46,10 @@ export class UnifiedWal {
         this._txCommitTimes = new Map();
         /** @type {import('./WalArchive.js').WalArchive|null} */
         this.walArchive = options.walArchive || null;
+        /** @type {(() => Promise<Buffer|null>)|null} */
+        this.getCatalogManifestBytes = typeof options.getCatalogManifestBytes === 'function'
+            ? options.getCatalogManifestBytes
+            : null;
         /** @type {((entry: { type: string, key: string, value?: any }) => void)|null} */
         this.onReplayEntry = typeof options.onReplayEntry === 'function' ? options.onReplayEntry : null;
         /** @type {((txId: number) => boolean)|null} */
@@ -82,18 +87,30 @@ export class UnifiedWal {
      * Open the unified WAL and replay any pending records into registered LSMs.
      * Also smoothly migrates any pre-existing legacy `memtable.log` in `dataDir`
      * if no registered LSM already replayed it.
+     * @param {Object} [options={}]
+     * @param {boolean} [options.skipReplay=false] - Open WAL handle without replaying records (used after custom PITR replay)
+     * @param {number} [options.maxTxId=Infinity] - Optional inclusive MVCC txId cutoff during replay
+     * @param {((entry: Object) => void)|null} [options.onSkipEntry=null] - Optional callback for entries skipped beyond `maxTxId`
      */
-    async open() {
+    async open(options = {}) {
         if (this.#state !== 'CLOSED') {
             throw new Error(`Cannot open UnifiedWal: current state is ${this.#state}`);
         }
+
+        const {
+            skipReplay = false,
+            maxTxId = Infinity,
+            onSkipEntry = null
+        } = options;
 
         await this.wal.open();
         this.#state = 'RECOVERING';
 
         try {
-            await this._migrateLegacyMemtableLog();
-            await this.replay();
+            if (!skipReplay) {
+                await this._migrateLegacyMemtableLog({ maxTxId, onSkipEntry });
+                await this.replay({ maxTxId, onSkipEntry });
+            }
             this.#state = 'OPEN';
             this._startCheckpointTimer();
         } catch (err) {
@@ -195,7 +212,7 @@ export class UnifiedWal {
      * Skips migration when a registered LSM already opened and replayed that exact path.
      * @private
      */
-    async _migrateLegacyMemtableLog() {
+    async _migrateLegacyMemtableLog(replayOptions = {}) {
         const legacyPath = path.join(this.dataDir, 'memtable.log');
         const resolvedLegacyPath = path.resolve(legacyPath);
 
@@ -220,7 +237,7 @@ export class UnifiedWal {
         }
 
         const legacyWal = new Wal(this.dataDir, 'memtable.log');
-        const replayed = await this._replayWalInstance(legacyWal);
+        const replayed = await this._replayWalInstance(legacyWal, replayOptions);
         if (replayed > 0) {
             // Flush migrated entries to SSTables before removing legacy memtable.log so
             // subsequent unified.log replay applies strictly newer mutations on top.
@@ -269,12 +286,17 @@ export class UnifiedWal {
             }
         }
 
+        const catalogManifestBytes = this.getCatalogManifestBytes
+            ? await this.getCatalogManifestBytes()
+            : null;
+
         return this.walArchive.archiveWalFile(this.wal.path, {
             minTxId,
             maxTxId,
             minCommitTimeMs,
             maxCommitTimeMs,
-            txCommitTimes
+            txCommitTimes,
+            catalogManifestBytes
         });
     }
 
@@ -652,29 +674,44 @@ export class UnifiedWal {
 
     /**
      * Replay unified WAL for crash recovery.
+     * @param {Object} [replayOptions={}]
      * @private
      */
-    async replay() {
-        await this._replayWalInstance(this.wal);
+    async replay(replayOptions = {}) {
+        await this._replayWalInstance(this.wal, replayOptions);
     }
 
     /**
      * Replay records from a specific Wal instance into registered LSMs.
      * @param {Wal} walInstance
+     * @param {Object} [replayOptions={}]
      * @returns {Promise<number>} Number of valid WAL records replayed
      * @private
      */
-    async _replayWalInstance(walInstance) {
+    async _replayWalInstance(walInstance, replayOptions = {}) {
         if (this.lsmRegistry.size === 0) {
             console.warn('[UnifiedWal] No LSMs registered during replay - legacy entries will target primary only');
         }
 
+        const maxTxId = replayOptions.maxTxId ?? Infinity;
+        const onSkipEntry = typeof replayOptions.onSkipEntry === 'function' ? replayOptions.onSkipEntry : null;
+        let sawBeyondTarget = false;
         const missingLsms = new Set();
 
         const applyEntryToLsm = async (lsm, entry) => {
             const { txId, isVersioned } = decodeVersionedKey(entry.key);
-            if (isVersioned && !this._txCommitTimes.has(txId)) {
-                this._txCommitTimes.set(txId, Date.now());
+            if (isVersioned) {
+                if (txId > maxTxId) {
+                    sawBeyondTarget = true;
+                    if (onSkipEntry) onSkipEntry(entry);
+                    return;
+                }
+                if (!this._txCommitTimes.has(txId)) {
+                    this._txCommitTimes.set(txId, Date.now());
+                }
+            } else if (sawBeyondTarget) {
+                if (onSkipEntry) onSkipEntry(entry);
+                return;
             }
             if (this.onReplayEntry) {
                 this.onReplayEntry(entry);

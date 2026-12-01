@@ -12,6 +12,11 @@ import { fsyncDirectory } from './VersionSet.js';
 const execFileAsync = promisify(execFile);
 
 export const ARCHIVE_INDEX_FILENAME = 'ARCHIVE_INDEX.jsonl';
+export const DDL_ARCHIVE_FILENAME = 'DDL_ARCHIVE.jsonl';
+export const CLUSTER_ARCHIVE_DIRNAME = '_cluster';
+export const CLUSTER_DDL_ARCHIVE_FILENAME = 'CLUSTER_DDL_ARCHIVE.jsonl';
+
+const clusterArchiveStateByRoot = new Map();
 
 /**
  * Format a numeric archive sequence into its canonical WAL segment filename.
@@ -29,6 +34,80 @@ export function formatWalSegmentFilename(seq) {
  */
 export function formatWalMetaFilename(seq) {
     return `${String(seq).padStart(8, '0')}.meta.json`;
+}
+
+/**
+ * Format a numeric archive sequence into its companion catalog manifest snapshot filename.
+ * @param {number} seq - Positive integer archive sequence number
+ * @returns {string}
+ */
+export function formatWalManifestFilename(seq) {
+    return `${String(seq).padStart(8, '0')}.manifest`;
+}
+
+/**
+ * Compute deterministic SHA-256 hex digest over the JSON representation of `payload`.
+ * @param {Object} payload - Serializable object
+ * @returns {string}
+ */
+function computeJsonSha256(payload) {
+    return crypto.createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+
+/**
+ * Read and optionally verify a JSONL DDL archive file (`DDL_ARCHIVE.jsonl` or `CLUSTER_DDL_ARCHIVE.jsonl`).
+ * @param {string} filePath - JSONL file path
+ * @param {Object} options
+ * @param {boolean} options.verify - Throw on malformed lines or SHA-256 mismatch when true
+ * @param {(parsed: Object) => Object} options.buildCanonicalPayload - Extracts canonical payload for hashing
+ * @returns {Promise<Array<Object>>}
+ */
+async function readDdlJsonl(filePath, { verify, buildCanonicalPayload }) {
+    let content;
+    try {
+        content = await fs.readFile(filePath, 'utf8');
+    } catch (err) {
+        if (err.code === 'ENOENT') {
+            return [];
+        }
+        throw err;
+    }
+
+    const entries = [];
+    const lines = content.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(line);
+        } catch (err) {
+            if (verify) {
+                throw new Error(`Corrupt DDL archive entry in ${filePath} at line ${i + 1}: ${err.message}`, { cause: err });
+            }
+            console.error(`WalArchive: skipping malformed DDL archive line in ${filePath}`);
+            continue;
+        }
+
+        if (!parsed || !Number.isSafeInteger(parsed.seq) || parsed.seq <= 0 || !parsed.edit || typeof parsed.edit !== 'object') {
+            if (verify) {
+                throw new Error(`Invalid DDL archive entry in ${filePath} at line ${i + 1}`);
+            }
+            continue;
+        }
+
+        if (verify) {
+            const expectedHash = computeJsonSha256(buildCanonicalPayload(parsed));
+            if (typeof parsed.sha256 !== 'string' || parsed.sha256 !== expectedHash) {
+                throw new Error(
+                    `DDL archive checksum mismatch in ${filePath} at seq ${parsed.seq}: expected ${parsed.sha256}, got ${expectedHash}`
+                );
+            }
+        }
+        entries.push(parsed);
+    }
+
+    return entries.sort((a, b) => a.seq - b.seq);
 }
 
 /**
@@ -165,15 +244,21 @@ export class WalArchive {
         this.databaseName = databaseName;
         this.dbArchiveDir = path.join(this.archiveRootDir, databaseName);
         this.indexPath = path.join(this.dbArchiveDir, ARCHIVE_INDEX_FILENAME);
+        this.ddlArchivePath = path.join(this.dbArchiveDir, DDL_ARCHIVE_FILENAME);
         this.archiveCommand = options.archiveCommand || null;
         this.commandTimeoutMs = options.commandTimeoutMs ?? 60_000;
         this.lastArchivedSeq = 0;
         this.nextSeq = 1;
+        this.lastDdlSeq = 0;
+        this.nextDdlSeq = 1;
+        this._lastDdlTimeMs = 0;
         this._mutex = new Mutex();
+        this._ddlMutex = new Mutex();
     }
 
     /**
-     * Initialize the per-database archive directory and load sequence state from `ARCHIVE_INDEX.jsonl`.
+     * Initialize the per-database archive directory and load sequence state from `ARCHIVE_INDEX.jsonl`
+     * and `DDL_ARCHIVE.jsonl`.
      * @returns {Promise<void>}
      */
     async open() {
@@ -187,6 +272,67 @@ export class WalArchive {
         }
         this.lastArchivedSeq = maxSeq;
         this.nextSeq = maxSeq + 1;
+
+        const ddlEntries = await WalArchive.readDdlArchive(this.archiveRootDir, this.databaseName, { verify: false });
+        let maxDdlSeq = 0;
+        let maxDdlTimeMs = 0;
+        for (const entry of ddlEntries) {
+            if (Number.isSafeInteger(entry.seq) && entry.seq > maxDdlSeq) {
+                maxDdlSeq = entry.seq;
+            }
+            if (Number.isFinite(entry.timeMs) && entry.timeMs > maxDdlTimeMs) {
+                maxDdlTimeMs = entry.timeMs;
+            }
+        }
+        this.lastDdlSeq = maxDdlSeq;
+        this.nextDdlSeq = maxDdlSeq + 1;
+        this._lastDdlTimeMs = maxDdlTimeMs;
+    }
+
+    /**
+     * Return the highest archived DDL sequence number for this database, or `0` if none.
+     * @returns {number}
+     */
+    getLastDdlSeq() {
+        return this.lastDdlSeq;
+    }
+
+    /**
+     * Append and durably fsync a database-local catalog DDL edit tagged with its MVCC watermark
+     * and monotonic wall-clock timestamp so PITR can replay post-backup schema/index changes.
+     * @param {Object} edit - Catalog `MANIFEST` edit object
+     * @param {Object} [metadata]
+     * @param {number} [metadata.afterTxId=0] - Highest committed/pending MVCC txId preceding this DDL
+     * @param {number} [metadata.timeMs] - Wall-clock timestamp (ms)
+     * @returns {Promise<Object>}
+     */
+    async archiveDdlEdit(edit, metadata = {}) {
+        return this._ddlMutex.runExclusive(async () => {
+            await fs.mkdir(this.dbArchiveDir, { recursive: true });
+            const seq = this.nextDdlSeq;
+            const afterTxId = Number.isSafeInteger(metadata.afterTxId) && metadata.afterTxId >= 0
+                ? metadata.afterTxId
+                : 0;
+            const rawTimeMs = Number.isFinite(metadata.timeMs) ? metadata.timeMs : Date.now();
+            const timeMs = Math.max(this._lastDdlTimeMs, rawTimeMs);
+            const payload = { seq, afterTxId, timeMs, edit };
+            const sha256 = computeJsonSha256(payload);
+            const record = { ...payload, sha256 };
+
+            const handle = await fs.open(this.ddlArchivePath, 'a+');
+            try {
+                await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
+                await handle.sync();
+            } finally {
+                await handle.close();
+            }
+            await fsyncDirectory(this.dbArchiveDir);
+
+            this.lastDdlSeq = seq;
+            this.nextDdlSeq = seq + 1;
+            this._lastDdlTimeMs = timeMs;
+            return record;
+        });
     }
 
     /**
@@ -219,33 +365,48 @@ export class WalArchive {
             const seq = this.nextSeq;
             const filename = formatWalSegmentFilename(seq);
             const metaFilename = formatWalMetaFilename(seq);
+            const manifestFilename = formatWalManifestFilename(seq);
             const destPath = path.join(this.dbArchiveDir, filename);
             const metaPath = path.join(this.dbArchiveDir, metaFilename);
+            const manifestPath = path.join(this.dbArchiveDir, manifestFilename);
 
             const { sha256, sizeBytes } = await copyFileAtomicWithSha256(sourceWalPath, destPath);
             const archivedAtMs = Date.now();
             const archivedAt = new Date(archivedAtMs).toISOString();
 
-            const indexEntry = {
-                seq,
-                filename,
-                database: this.databaseName,
-                archivedAt,
-                archivedAtMs,
-                sizeBytes,
-                sha256,
-                minTxId: metadata.minTxId ?? null,
-                maxTxId: metadata.maxTxId ?? null,
-                minCommitTimeMs: metadata.minCommitTimeMs ?? null,
-                maxCommitTimeMs: metadata.maxCommitTimeMs ?? null
-            };
-
-            const sidecar = {
-                ...indexEntry,
-                txCommitTimes: Array.isArray(metadata.txCommitTimes) ? metadata.txCommitTimes : []
-            };
-
+            let catalogManifestMeta = {};
+            let wroteManifest = false;
             try {
+                if (metadata.catalogManifestBytes !== undefined && metadata.catalogManifestBytes !== null) {
+                    const manifestHash = await writeFileAtomicWithSha256(manifestPath, metadata.catalogManifestBytes);
+                    wroteManifest = true;
+                    catalogManifestMeta = {
+                        catalogManifestFile: manifestFilename,
+                        catalogManifestSha256: manifestHash.sha256,
+                        catalogManifestSizeBytes: manifestHash.sizeBytes
+                    };
+                }
+
+                const indexEntry = {
+                    seq,
+                    filename,
+                    database: this.databaseName,
+                    archivedAt,
+                    archivedAtMs,
+                    sizeBytes,
+                    sha256,
+                    minTxId: metadata.minTxId ?? null,
+                    maxTxId: metadata.maxTxId ?? null,
+                    minCommitTimeMs: metadata.minCommitTimeMs ?? null,
+                    maxCommitTimeMs: metadata.maxCommitTimeMs ?? null,
+                    ...catalogManifestMeta
+                };
+
+                const sidecar = {
+                    ...indexEntry,
+                    txCommitTimes: Array.isArray(metadata.txCommitTimes) ? metadata.txCommitTimes : []
+                };
+
                 await writeFileAtomicWithSha256(metaPath, `${JSON.stringify(sidecar, null, 2)}\n`);
 
                 if (this.archiveCommand) {
@@ -268,18 +429,21 @@ export class WalArchive {
                     await handle.close();
                 }
                 await fsyncDirectory(this.dbArchiveDir);
+
+                this.lastArchivedSeq = seq;
+                this.nextSeq = seq + 1;
+                return {
+                    ...indexEntry,
+                    filePath: destPath
+                };
             } catch (err) {
                 await fs.unlink(destPath).catch(() => {});
                 await fs.unlink(metaPath).catch(() => {});
+                if (wroteManifest) {
+                    await fs.unlink(manifestPath).catch(() => {});
+                }
                 throw new Error(`WAL archive failed for segment ${filename}: ${err.message}`, { cause: err });
             }
-
-            this.lastArchivedSeq = seq;
-            this.nextSeq = seq + 1;
-            return {
-                ...indexEntry,
-                filePath: destPath
-            };
         });
     }
 
@@ -356,5 +520,146 @@ export class WalArchive {
             );
         }
         return { sha256, sizeBytes };
+    }
+
+    /**
+     * Read and optionally verify per-database DDL archive entries (`DDL_ARCHIVE.jsonl`).
+     * @param {string} archiveRootDir - Root WAL archive directory
+     * @param {string} [databaseName='relational'] - Database name
+     * @param {Object} [options]
+     * @param {boolean} [options.verify=true] - Throw on malformed lines or SHA-256 mismatch
+     * @returns {Promise<Array<Object>>}
+     */
+    static async readDdlArchive(archiveRootDir, databaseName = 'relational', options = {}) {
+        const verify = options.verify !== false;
+        const ddlPath = path.join(path.resolve(archiveRootDir), databaseName, DDL_ARCHIVE_FILENAME);
+        return readDdlJsonl(ddlPath, {
+            verify,
+            buildCanonicalPayload: (parsed) => ({
+                seq: parsed.seq,
+                afterTxId: parsed.afterTxId,
+                timeMs: parsed.timeMs,
+                edit: parsed.edit
+            })
+        });
+    }
+
+    /**
+     * Append and durably fsync a cluster-level `DATABASES_MANIFEST` edit (roles, role grants, databases)
+     * into `<archiveRootDir>/_cluster/CLUSTER_DDL_ARCHIVE.jsonl`.
+     * @param {string} archiveRootDir - Root WAL archive directory
+     * @param {Object} edit - Cluster manifest edit record
+     * @param {Object} [metadata]
+     * @param {number} [metadata.timeMs] - Wall-clock timestamp (ms)
+     * @param {Object<string, number>} [metadata.dbWatermarks={}] - Per-database MVCC watermark at edit time
+     * @returns {Promise<Object>}
+     */
+    static async archiveClusterDdlEdit(archiveRootDir, edit, metadata = {}) {
+        const resolvedRoot = path.resolve(archiveRootDir);
+        let state = clusterArchiveStateByRoot.get(resolvedRoot);
+        if (!state) {
+            state = {
+                mutex: new Mutex(),
+                initialized: false,
+                nextSeq: 1,
+                lastTimeMs: 0
+            };
+            clusterArchiveStateByRoot.set(resolvedRoot, state);
+        }
+
+        return state.mutex.runExclusive(async () => {
+            const clusterDir = path.join(resolvedRoot, CLUSTER_ARCHIVE_DIRNAME);
+            const clusterDdlPath = path.join(clusterDir, CLUSTER_DDL_ARCHIVE_FILENAME);
+            await fs.mkdir(clusterDir, { recursive: true });
+
+            if (!state.initialized) {
+                const existing = await WalArchive.readClusterDdlArchive(resolvedRoot, { verify: false });
+                let maxSeq = 0;
+                let maxTimeMs = 0;
+                for (const item of existing) {
+                    if (item.seq > maxSeq) maxSeq = item.seq;
+                    if (Number.isFinite(item.timeMs) && item.timeMs > maxTimeMs) maxTimeMs = item.timeMs;
+                }
+                state.nextSeq = maxSeq + 1;
+                state.lastTimeMs = maxTimeMs;
+                state.initialized = true;
+            } else {
+                // Handle test/admin teardown and recreation at the same archive directory path
+                try {
+                    await fs.stat(clusterDdlPath);
+                } catch (err) {
+                    if (err.code === 'ENOENT') {
+                        state.nextSeq = 1;
+                        state.lastTimeMs = 0;
+                    } else {
+                        throw err;
+                    }
+                }
+            }
+
+            const seq = state.nextSeq;
+            const rawTimeMs = Number.isFinite(metadata.timeMs) ? metadata.timeMs : Date.now();
+            const timeMs = Math.max(state.lastTimeMs, rawTimeMs);
+            const dbWatermarks = metadata.dbWatermarks && typeof metadata.dbWatermarks === 'object'
+                ? { ...metadata.dbWatermarks }
+                : {};
+            const payload = { seq, timeMs, dbWatermarks, edit };
+            const sha256 = computeJsonSha256(payload);
+            const record = { ...payload, sha256 };
+
+            const handle = await fs.open(clusterDdlPath, 'a+');
+            try {
+                await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
+                await handle.sync();
+            } finally {
+                await handle.close();
+            }
+            await fsyncDirectory(clusterDir);
+
+            state.nextSeq = seq + 1;
+            state.lastTimeMs = timeMs;
+            return record;
+        });
+    }
+
+    /**
+     * Read and optionally verify cluster-level DDL archive entries (`CLUSTER_DDL_ARCHIVE.jsonl`).
+     * @param {string} archiveRootDir - Root WAL archive directory
+     * @param {Object} [options]
+     * @param {boolean} [options.verify=true] - Throw on malformed lines or SHA-256 mismatch
+     * @returns {Promise<Array<Object>>}
+     */
+    static async readClusterDdlArchive(archiveRootDir, options = {}) {
+        const verify = options.verify !== false;
+        const clusterDdlPath = path.join(
+            path.resolve(archiveRootDir),
+            CLUSTER_ARCHIVE_DIRNAME,
+            CLUSTER_DDL_ARCHIVE_FILENAME
+        );
+        return readDdlJsonl(clusterDdlPath, {
+            verify,
+            buildCanonicalPayload: (parsed) => ({
+                seq: parsed.seq,
+                timeMs: parsed.timeMs,
+                dbWatermarks: parsed.dbWatermarks ?? {},
+                edit: parsed.edit
+            })
+        });
+    }
+
+    /**
+     * Return the highest archived cluster DDL sequence number under `archiveRootDir`, or `0` if none.
+     * @param {string} archiveRootDir - Root WAL archive directory
+     * @returns {Promise<number>}
+     */
+    static async getLastClusterDdlSeq(archiveRootDir) {
+        const entries = await WalArchive.readClusterDdlArchive(archiveRootDir, { verify: false });
+        let maxSeq = 0;
+        for (const entry of entries) {
+            if (entry.seq > maxSeq) {
+                maxSeq = entry.seq;
+            }
+        }
+        return maxSeq;
     }
 }
