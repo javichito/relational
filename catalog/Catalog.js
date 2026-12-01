@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'path';
 import { TableDescriptor } from './TableDescriptor.js';
 import { ViewDescriptor } from './ViewDescriptor.js';
@@ -683,6 +683,23 @@ export class Catalog {
         this._applyEdit(edit);
         await this._appendEdit(edit, { skipReplication: true });
         await this._maybeCompactManifest();
+    }
+
+    /**
+     * Read raw `MANIFEST` bytes safely under `_manifestMutex` for consistent backup or WAL archive snapshots.
+     * @returns {Promise<Buffer|null>}
+     */
+    async readManifestBytes() {
+        return this._manifestMutex.runExclusive(async () => {
+            try {
+                return await readFile(this.manifestPath);
+            } catch (err) {
+                if (err.code === 'ENOENT') {
+                    return null;
+                }
+                throw err;
+            }
+        });
     }
 
     /**

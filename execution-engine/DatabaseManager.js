@@ -72,6 +72,22 @@ function hashRolePassword(password, _roleName) {
 }
 
 /**
+ * Compute the highest committed or pending MVCC commit timestamp for a database.
+ * @param {TransactionManager|null|undefined} txManager
+ * @returns {number}
+ */
+function getTxWatermark(txManager) {
+    if (!txManager) return 0;
+    let watermark = txManager.lastCommittedTs ?? 0;
+    for (const pending of txManager.pendingCommits || []) {
+        if (pending.ts > watermark) {
+            watermark = pending.ts;
+        }
+    }
+    return watermark;
+}
+
+/**
  * Manages isolated database instances (Catalog, LSMTree, IndexManager, UnifiedWal, PlanExecutor)
  * and cluster-wide roles/databases under a cluster data directory with crash-safe manifest persistence.
  */
@@ -430,6 +446,16 @@ export class DatabaseManager {
             await this._manifestHandle.sync();
             this._editsSinceCompaction += 1;
         });
+        if (!options.skipReplication && !options.skipArchive && this.walArchiveDir && !this.isStandby()) {
+            const dbWatermarks = {};
+            for (const [dbName, ctx] of this.databases) {
+                dbWatermarks[dbName] = getTxWatermark(ctx.txManager);
+            }
+            await WalArchive.archiveClusterDdlEdit(this.walArchiveDir, edit, {
+                timeMs: Date.now(),
+                dbWatermarks
+            });
+        }
         if (!options.skipReplication && this.replicationManager?.opened && this.replicationManager.isPrimary()) {
             const rec = this.replicationManager.recordClusterEdit(edit);
             if (rec?.flushPromise) {
@@ -596,6 +622,7 @@ export class DatabaseManager {
                 walArchive,
                 isCommitAborted,
                 getAbortedCommitTs,
+                getCatalogManifestBytes: () => catalog.readManifestBytes(),
                 onStagedRollbackIncomplete: (txIds) => {
                     for (const ts of txIds) {
                         txManager.markAbortedInSstable(ts);
@@ -627,6 +654,12 @@ export class DatabaseManager {
             catalog.setManifestEditHook(async (edit) => {
                 if (edit.type === 'STATS_SNAPSHOT' || edit.type === 'COLUMN_STATS_SNAPSHOT') {
                     return;
+                }
+                if (walArchive && !this.isStandby()) {
+                    await walArchive.archiveDdlEdit(edit, {
+                        afterTxId: getTxWatermark(txManager),
+                        timeMs: Date.now()
+                    });
                 }
                 const rec = this.replicationManager.recordCatalogEdit(name, edit);
                 if (rec?.flushPromise) {

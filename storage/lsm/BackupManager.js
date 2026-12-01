@@ -1,19 +1,23 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { isProcessAlive, LOCK_FILENAME } from '../../utils/DataDirLock.js';
+import { formatManifestLine } from '../../utils/ManifestIo.js';
 import { Catalog } from '../../catalog/Catalog.js';
 import { TransactionManager, TX_EPOCH_FILENAME } from '../../execution-engine/TransactionManager.js';
 import { serializeAclMap, createDefaultDatabaseAcl } from '../../execution-engine/AccessControl.js';
 import { formatBlobFilename } from './BlobFile.js';
 import { IndexManager } from './IndexManager.js';
+import { buildRowScanRange, parseRowKey } from './keyUtils.js';
 import { LSMTree } from './LSMTree.js';
 import { UnifiedWal, UNIFIED_WAL_FILENAME } from './UnifiedWal.js';
-import { formatSstFilename, fsyncDirectory, MANIFEST_FILENAME } from './VersionSet.js';
+import { formatSstFilename, fsyncDirectory, MANIFEST_FILENAME, writeAll } from './VersionSet.js';
 import { Wal } from './Wal.js';
 import {
     computeFileSha256,
     copyFileAtomicWithSha256,
+    formatWalManifestFilename,
     writeFileAtomicWithSha256,
     WalArchive
 } from './WalArchive.js';
@@ -141,6 +145,103 @@ async function prepareTargetDirectory(targetDir, overwrite) {
 }
 
 /**
+ * Validate a restore target directory BEFORE touching or mutating its contents.
+ * @param {string} targetDir - Destination directory path
+ * @param {boolean} overwrite - Whether existing non-empty contents may be atomically replaced
+ * @returns {Promise<{ existed: boolean, mode: number|null }>}
+ */
+async function validateRestoreTargetDirectory(targetDir, overwrite) {
+    let stat;
+    try {
+        stat = await fs.stat(targetDir);
+    } catch (err) {
+        if (err.code === 'ENOENT') {
+            return { existed: false, mode: null };
+        }
+        throw err;
+    }
+
+    if (!stat.isDirectory()) {
+        throw new ValidationError(
+            `Restore target "${targetDir}" already exists and is not a directory`,
+            '22023'
+        );
+    }
+
+    await assertNoLiveLockfile(targetDir);
+    const entries = await fs.readdir(targetDir);
+    if (entries.length > 0 && !overwrite) {
+        throw new ValidationError(
+            `Target directory "${targetDir}" already exists and is not empty`,
+            '22023'
+        );
+    }
+
+    return { existed: true, mode: stat.mode & 0o777 };
+}
+
+/**
+ * Recursively fsync a directory tree so all staged files and directory entries are durable
+ * before an atomic directory swap.
+ * @param {string} dirPath - Root directory to fsync
+ * @returns {Promise<void>}
+ */
+async function fsyncDirectoryTree(dirPath) {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+        if (entry.isDirectory()) {
+            // eslint-disable-next-line no-await-in-loop
+            await fsyncDirectoryTree(path.join(dirPath, entry.name));
+        }
+    }
+    await fsyncDirectory(dirPath);
+}
+
+/**
+ * Atomically replace `targetDir` with `stagingDir`, keeping any pre-existing `targetDir` intact
+ * in a sibling backup path until the swap rename succeeds and rolling back on rename failure.
+ * @param {string} stagingDir - Fully staged and fsynced sibling temporary directory
+ * @param {string} targetDir - Final destination directory
+ * @param {number|null} targetMode - Optional POSIX mode to apply to `stagingDir`
+ * @returns {Promise<void>}
+ */
+async function atomicSwapStagingDir(stagingDir, targetDir, targetMode) {
+    const parentDir = path.dirname(targetDir);
+    const baseName = path.basename(targetDir);
+
+    await fs.chmod(stagingDir, targetMode ?? 0o755);
+    await assertNoLiveLockfile(targetDir);
+
+    const backupOldDir = path.join(
+        parentDir,
+        `.${baseName}.restore-old-${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
+    );
+    let movedOld = false;
+    try {
+        await fs.rename(targetDir, backupOldDir);
+        movedOld = true;
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            throw err;
+        }
+    }
+
+    try {
+        await fs.rename(stagingDir, targetDir);
+    } catch (swapErr) {
+        if (movedOld) {
+            await fs.rename(backupOldDir, targetDir).catch(() => {});
+        }
+        throw swapErr;
+    }
+
+    await fsyncDirectory(parentDir);
+    if (movedOld) {
+        await fs.rm(backupOldDir, { recursive: true, force: true }).catch(() => {});
+    }
+}
+
+/**
  * Read raw file bytes if present, returning `null` if the file does not exist.
  * @param {string} filePath - Path to read
  * @returns {Promise<Buffer|null>}
@@ -183,7 +284,34 @@ function pinLsmFiles(lsm) {
         throw err;
     }
 
-    const fileIds = sstables.map((s) => s.id).sort((a, b) => b - a);
+    const sstById = new Map();
+    for (const sst of sstables) {
+        sstById.set(sst.id, sst);
+    }
+    const fileIds = [...sstById.keys()].sort((a, b) => b - a);
+    const filesMeta = fileIds.map((id) => {
+        const sst = sstById.get(id);
+        const vsMeta = lsm.versionSet.getFileMeta(id);
+        const level = Number.isInteger(vsMeta?.level) && vsMeta.level >= 0
+            ? vsMeta.level
+            : (Number.isInteger(sst?.level) && sst.level >= 0 ? sst.level : 0);
+        const fileSize = Number.isFinite(sst?.fileSize) && sst.fileSize >= 0
+            ? sst.fileSize
+            : (Number.isFinite(vsMeta?.fileSize) && vsMeta.fileSize >= 0 ? vsMeta.fileSize : 0);
+        const minKey = typeof sst?.minKey === 'string'
+            ? sst.minKey
+            : (typeof vsMeta?.minKey === 'string' ? vsMeta.minKey : null);
+        const maxKey = typeof sst?.maxKey === 'string'
+            ? sst.maxKey
+            : (typeof vsMeta?.maxKey === 'string' ? vsMeta.maxKey : null);
+        const rawBlobBytes = vsMeta?.blobBytes ?? sst?.blobBytes ?? null;
+        const blobBytes = rawBlobBytes && typeof rawBlobBytes === 'object' && !Array.isArray(rawBlobBytes)
+            ? { ...rawBlobBytes }
+            : null;
+        return blobBytes
+            ? { id, level, fileSize, minKey, maxKey, blobBytes }
+            : { id, level, fileSize, minKey, maxKey };
+    });
     const blobIds = [...blobSnapshot.keys()].sort((a, b) => b - a);
     const maxSstId = fileIds.length > 0 ? fileIds[0] : 0;
     const maxBlobId = blobIds.length > 0 ? blobIds[0] : 0;
@@ -193,6 +321,7 @@ function pinLsmFiles(lsm) {
         sstables,
         blobSnapshot,
         fileIds,
+        filesMeta,
         blobIds,
         nextSstId: Math.max(lsm.versionSet.nextSstId, maxSstId + 1),
         nextBlobId: Math.max(lsm.versionSet.nextBlobId, maxBlobId + 1)
@@ -244,6 +373,7 @@ async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecor
         nextSstId: pin.nextSstId,
         nextBlobId: pin.nextBlobId,
         files: pin.fileIds,
+        filesMeta: pin.filesMeta,
         blobs: pin.blobIds
     };
     const manifestDest = path.join(targetLsmDir, MANIFEST_FILENAME);
@@ -279,6 +409,95 @@ async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecor
     }
 
     await fsyncDirectory(targetLsmDir);
+}
+
+/**
+ * Serialize cluster-wide roles, role memberships, and single-database metadata into a
+ * `DATABASES_MANIFEST` payload so single-database backups preserve cluster roles and ACLs.
+ * @param {import('../../execution-engine/DatabaseManager.js').DatabaseManager} databaseManager
+ * @param {string} requestedDb - Backed-up database name
+ * @returns {Buffer}
+ */
+function buildSingleDatabaseClusterManifest(databaseManager, requestedDb) {
+    const edits = [];
+    if (Number.isSafeInteger(databaseManager.nextRoleOid)) {
+        edits.push({ type: 'NEXT_ROLE_OID', nextRoleOid: databaseManager.nextRoleOid });
+    }
+    const roles = typeof databaseManager.listRoles === 'function' ? databaseManager.listRoles() : [];
+
+    const postgresRole = roles.find((r) => r.name === 'postgres');
+    if (postgresRole) {
+        edits.push({
+            type: 'ALTER_ROLE',
+            name: 'postgres',
+            isSuperuser: Boolean(postgresRole.isSuperuser),
+            canInherit: postgresRole.canInherit !== undefined ? Boolean(postgresRole.canInherit) : true,
+            canCreateRole: Boolean(postgresRole.canCreateRole),
+            canCreateDb: Boolean(postgresRole.canCreateDb),
+            canLogin: postgresRole.canLogin !== undefined ? Boolean(postgresRole.canLogin) : true,
+            canReplication: Boolean(postgresRole.canReplication),
+            connLimit: postgresRole.connLimit ?? -1,
+            bypassRls: Boolean(postgresRole.bypassRls),
+            passwordHash: postgresRole.passwordHash ?? null
+        });
+    }
+
+    for (const role of roles) {
+        if (role.name === 'postgres') continue;
+        edits.push({
+            type: 'CREATE_ROLE',
+            oid: role.oid,
+            name: role.name,
+            isSuperuser: Boolean(role.isSuperuser),
+            canInherit: role.canInherit !== undefined ? Boolean(role.canInherit) : true,
+            canCreateRole: Boolean(role.canCreateRole),
+            canCreateDb: Boolean(role.canCreateDb),
+            canLogin: role.canLogin !== undefined ? Boolean(role.canLogin) : true,
+            canReplication: Boolean(role.canReplication),
+            connLimit: role.connLimit ?? -1,
+            bypassRls: Boolean(role.bypassRls),
+            passwordHash: role.passwordHash ?? null
+        });
+    }
+
+    for (const role of roles) {
+        for (const parentRole of role.memberOf || []) {
+            edits.push({
+                type: 'GRANT_ROLE',
+                role: parentRole,
+                grantee: role.name
+            });
+        }
+    }
+
+    const meta = databaseManager.getDatabaseMeta(requestedDb);
+    if (requestedDb !== DEFAULT_DB_NAME) {
+        edits.push({
+            type: 'CREATE_DATABASE',
+            name: requestedDb,
+            owner: meta.owner || 'postgres',
+            tablespace: meta.tablespace || 'pg_default',
+            acl: serializeAclMap(meta.acl ?? createDefaultDatabaseAcl()),
+            grantOptions: serializeAclMap(meta.grantOptions ?? new Map())
+        });
+    } else {
+        edits.push({
+            type: 'ALTER_DATABASE',
+            name: DEFAULT_DB_NAME,
+            owner: meta.owner || 'postgres',
+            tablespace: meta.tablespace || 'pg_default'
+        });
+        edits.push({
+            type: 'UPDATE_DATABASE_ACL',
+            name: DEFAULT_DB_NAME,
+            acl: serializeAclMap(meta.acl ?? createDefaultDatabaseAcl()),
+            grantOptions: serializeAclMap(meta.grantOptions ?? new Map())
+        });
+    }
+
+    return edits.length > 0
+        ? Buffer.concat(edits.map((e) => formatManifestLine(e)))
+        : Buffer.alloc(0);
 }
 
 /**
@@ -339,28 +558,24 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
     // under commitMutex -> _checkpointMutex -> _writeMutex and copy immutable files lock-free.
     let dbNames;
     let clusterManifestBytes = null;
-    if (scope === 'cluster') {
-        await databaseManager._ddlMutex.runExclusive(async () => {
+    let baseClusterDdlSeq = 0;
+    await databaseManager._ddlMutex.runExclusive(async () => {
+        if (databaseManager.walArchiveDir) {
+            baseClusterDdlSeq = await WalArchive.getLastClusterDdlSeq(databaseManager.walArchiveDir);
+        }
+        if (scope === 'cluster') {
             dbNames = databaseManager.listDatabases();
             clusterManifestBytes = await databaseManager._manifestMutex.runExclusive(async () => {
                 return await readOptionalFileBuffer(databaseManager.manifestPath);
             });
-        });
-    } else {
-        dbNames = [requestedDb];
-        if (requestedDb !== DEFAULT_DB_NAME) {
-            const meta = databaseManager.getDatabaseMeta(requestedDb);
-            const edit = {
-                type: 'CREATE_DATABASE',
-                name: requestedDb,
-                owner: meta.owner || 'postgres',
-                tablespace: meta.tablespace || 'pg_default',
-                acl: serializeAclMap(meta.acl ?? createDefaultDatabaseAcl()),
-                grantOptions: serializeAclMap(meta.grantOptions ?? new Map())
-            };
-            clusterManifestBytes = Buffer.from(`${JSON.stringify(edit)}\n`, 'utf8');
+        } else {
+            if (!databaseManager.hasDatabase(requestedDb)) {
+                throw new ValidationError(`Database "${requestedDb}" does not exist`, '3D000');
+            }
+            dbNames = [requestedDb];
+            clusterManifestBytes = buildSingleDatabaseClusterManifest(databaseManager, requestedDb);
         }
-    }
+    });
 
     const fileRecords = [];
     const databaseSummaries = {};
@@ -422,6 +637,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
                             lastCommittedTs: ctx.txManager.lastCommittedTs,
                             epochCeiling: ctx.txManager.persistedCeiling,
                             baseArchiveSeq: ctx.unifiedWal.getLastArchivedSeq(),
+                            baseDdlSeq: ctx.walArchive?.getLastDdlSeq() ?? 0,
                             primaryPin,
                             indexPins
                         };
@@ -490,6 +706,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
                 lastCommittedTs: snapshot.lastCommittedTs,
                 epochCeiling: snapshot.epochCeiling,
                 baseArchiveSeq: snapshot.baseArchiveSeq,
+                baseDdlSeq: snapshot.baseDdlSeq,
                 hasWalDelta,
                 indexes: indexMetaList.sort()
             };
@@ -518,6 +735,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
         createdAtMs,
         scope,
         ...(scope === 'database' ? { database: requestedDb } : {}),
+        baseClusterDdlSeq,
         databases: databaseSummaries,
         fileCount: fileRecords.length,
         totalBytes,
@@ -578,6 +796,16 @@ async function loadBackupMetadata(backupDir) {
         throw new Error(`Unsupported or corrupt ${BACKUP_META_FILENAME} in "${resolvedBackupDir}"`);
     }
 
+    for (const fileEntry of meta.files) {
+        if (!fileEntry || typeof fileEntry.path !== 'string' || path.isAbsolute(fileEntry.path)) {
+            throw new Error(`Invalid file entry path in ${BACKUP_META_FILENAME}: ${fileEntry?.path}`);
+        }
+        const resolvedFile = path.resolve(resolvedBackupDir, fileEntry.path);
+        if (!isSameOrSubpath(resolvedBackupDir, resolvedFile)) {
+            throw new Error(`Illegal path traversal detected in ${BACKUP_META_FILENAME}: ${fileEntry.path}`);
+        }
+    }
+
     return { resolvedBackupDir, meta };
 }
 
@@ -623,15 +851,30 @@ export async function verifyBackup(backupDir) {
 }
 
 /**
- * Replay archived WAL segments for a single restored database up to `effectiveTargetTxId`
- * (or full archive catch-up when `Infinity`), then flush and checkpoint the restored storage.
+ * Replay the backup's own `unified.log` delta, archived WAL segments, and tagged catalog DDL
+ * edits for a single restored database up to `effectiveTargetTxId` / `targetTimeMs`, then flush
+ * and checkpoint the restored storage.
+ *
+ * DDL granularity:
+ * - When `DDL_ARCHIVE.jsonl` is present, each catalog edit is tagged with `(afterTxId, timeMs)`
+ *   where `afterTxId` is the highest committed or pending MVCC timestamp preceding the DDL edit.
+ *   In `targetTxId` mode, DDL edits with `afterTxId < effectiveTargetTxId` replay before WAL entries
+ *   of `txId > afterTxId`; in `targetTime` mode, DDL edits with `timeMs <= targetTimeMs` replay.
+ * - When `DDL_ARCHIVE.jsonl` is absent (legacy segment-only archive), PITR falls back to the
+ *   archived `XXXXXXXX.manifest` snapshot of the last segment whose boundary fits the target.
+ * - Any WAL row or secondary-index entry referencing a table or index absent from the restored
+ *   catalog (outside legitimately dropped objects) throws an explicit error rather than skipping.
+ *
  * @param {string} dbName - Database name
  * @param {string} dbDir - Restored database filesystem directory
  * @param {Object} dbMeta - Base backup metadata for this database
  * @param {Array<Object>} segments - Verified archive index entries sorted ascending by `seq`
  * @param {string} walArchiveDir - Root WAL archive directory
  * @param {number} effectiveTargetTxId - Inclusive MVCC commit timestamp stop target
- * @returns {Promise<{ targetTxId: number|null, segmentsReplayed: number, entriesApplied: number, entriesSkipped: number }>}
+ * @param {Object} [options={}]
+ * @param {Array<Object>} [options.ddlEntries=[]] - Verified `DDL_ARCHIVE.jsonl` entries newer than `dbMeta.baseDdlSeq`
+ * @param {number|null} [options.targetTimeMs=null] - Explicit wall-clock PITR stop timestamp (ms)
+ * @returns {Promise<{ targetTxId: number|null, segmentsReplayed: number, ddlApplied: number, entriesApplied: number, entriesSkipped: number }>}
  */
 async function replayArchivedSegmentsForDatabase(
     dbName,
@@ -639,16 +882,67 @@ async function replayArchivedSegmentsForDatabase(
     dbMeta,
     segments,
     walArchiveDir,
-    effectiveTargetTxId
+    effectiveTargetTxId,
+    options = {}
 ) {
+    const {
+        ddlEntries = [],
+        targetTimeMs = null
+    } = options;
+
     let txManager = null;
     let lsm = null;
     let catalog = null;
     let indexManager = null;
     let unifiedWal = null;
     let replayedSegments = 0;
+    let ddlApplied = 0;
     let entriesApplied = 0;
     let entriesSkipped = 0;
+
+    const dbArchiveDir = path.join(path.resolve(walArchiveDir), dbName);
+    const indexesToRebuild = new Set();
+    const droppedTables = new Set();
+    const droppedSchemas = new Set();
+    const droppedIndexes = new Set();
+
+    // Determine eligible DDL edits up to the target cutoff before replaying WAL records.
+    const eligibleDdl = [];
+    for (const ddlEntry of ddlEntries) {
+        const eligible = targetTimeMs !== null
+            ? (Number.isFinite(ddlEntry.timeMs) && ddlEntry.timeMs <= targetTimeMs)
+            : (Number.isFinite(effectiveTargetTxId)
+                ? (ddlEntry.afterTxId ?? 0) < effectiveTargetTxId
+                : true);
+        if (!eligible) {
+            break;
+        }
+        eligibleDdl.push(ddlEntry);
+    }
+
+    // Legacy fallback: when no DDL_ARCHIVE.jsonl exists, adopt the catalog snapshot from the last
+    // archived WAL segment whose boundary does not exceed the PITR target.
+    if (ddlEntries.length === 0) {
+        let fallbackSegment = null;
+        for (const seg of segments) {
+            if (!seg.catalogManifestFile) continue;
+            const fitsBoundary = targetTimeMs !== null
+                ? (Number.isFinite(seg.archivedAtMs) && seg.archivedAtMs <= targetTimeMs)
+                : (seg.maxTxId !== null ? seg.maxTxId <= effectiveTargetTxId : true);
+            if (!fitsBoundary) {
+                break;
+            }
+            fallbackSegment = seg;
+        }
+        if (fallbackSegment) {
+            const manifestSrc = path.join(
+                dbArchiveDir,
+                fallbackSegment.catalogManifestFile || formatWalManifestFilename(fallbackSegment.seq)
+            );
+            const manifestDest = path.join(dbDir, 'MANIFEST');
+            await copyFileAtomicWithSha256(manifestSrc, manifestDest);
+        }
+    }
 
     try {
         txManager = new TransactionManager(dbDir);
@@ -689,25 +983,137 @@ async function replayArchivedSegmentsForDatabase(
             getAbortedCommitTs
         });
         await indexManager.init(catalog.tables);
+        const baseIndexSet = new Set(dbMeta.indexes || []);
         for (const index of indexManager.getAllIndexes()) {
             const idxSchema = index.indexDef.schema ?? 'public';
-            unifiedWal.register(`idx:${idxSchema}.${index.indexDef.name}`, index.lsm);
+            const qualifiedIdx = `${idxSchema}.${index.indexDef.name}`;
+            if (ddlEntries.length === 0 && !baseIndexSet.has(qualifiedIdx)) {
+                // Segment-snapshot fallback adopted a post-backup index without its standalone SSTables.
+                // eslint-disable-next-line no-await-in-loop
+                await indexManager.dropIndex(index.indexDef.name, true, idxSchema);
+                indexesToRebuild.add(qualifiedIdx);
+            } else {
+                unifiedWal.register(`idx:${qualifiedIdx}`, index.lsm);
+            }
         }
 
-        // Open UnifiedWal first so any base backup `unified.log` delta replays ahead of archive segments.
-        await unifiedWal.open();
+        const applySingleDdlEdit = async (edit) => {
+            if (!edit || typeof edit !== 'object') return;
+            if (edit.type === 'CREATE_INDEX') {
+                const schemaName = edit.schema ?? edit.index?.schema ?? 'public';
+                const indexName = edit.index?.name;
+                const qualifiedIdx = `${schemaName}.${indexName}`;
+                await catalog.applyReplicatedEdit(edit);
+                if (indexManager.getIndex(indexName, schemaName)) {
+                    unifiedWal.unregister(`idx:${qualifiedIdx}`);
+                    await indexManager.dropIndex(indexName, true, schemaName);
+                }
+                droppedIndexes.delete(qualifiedIdx);
+                indexesToRebuild.add(qualifiedIdx);
+                ddlApplied += 1;
+                return;
+            }
+            if (edit.type === 'DROP_INDEX') {
+                const schemaName = edit.schema ?? 'public';
+                const qualifiedIdx = `${schemaName}.${edit.name}`;
+                unifiedWal.unregister(`idx:${qualifiedIdx}`);
+                await indexManager.dropIndex(edit.name, true, schemaName);
+                await catalog.applyReplicatedEdit(edit);
+                indexesToRebuild.delete(qualifiedIdx);
+                droppedIndexes.add(qualifiedIdx);
+                ddlApplied += 1;
+                return;
+            }
+            if (edit.type === 'DROP_TABLE') {
+                const schemaName = edit.schema ?? 'public';
+                const tableIndexes = catalog.getIndexesForTable(edit.name, schemaName);
+                for (const idx of tableIndexes) {
+                    const qualifiedIdx = `${schemaName}.${idx.name}`;
+                    unifiedWal.unregister(`idx:${qualifiedIdx}`);
+                    // eslint-disable-next-line no-await-in-loop
+                    await indexManager.dropIndex(idx.name, true, schemaName);
+                    indexesToRebuild.delete(qualifiedIdx);
+                    droppedIndexes.add(qualifiedIdx);
+                }
+                await catalog.applyReplicatedEdit(edit);
+                droppedTables.add(`${schemaName}.${edit.name}`);
+                const { startKey, endKey } = buildRowScanRange(edit.name, schemaName);
+                const delBatch = [];
+                for await (const rowEntry of lsm.scanRaw(startKey, endKey, { resolveBlobs: false })) {
+                    delBatch.push({ type: 'del', key: rowEntry.key });
+                }
+                if (delBatch.length > 0) {
+                    lsm.applyExternalBatchSync(delBatch);
+                }
+                ddlApplied += 1;
+                return;
+            }
+            if (edit.type === 'CREATE_TABLE') {
+                const schemaName = edit.schema ?? 'public';
+                droppedTables.delete(`${schemaName}.${edit.name}`);
+                droppedSchemas.delete(schemaName);
+                await catalog.applyReplicatedEdit(edit);
+                ddlApplied += 1;
+                return;
+            }
+            if (edit.type === 'DROP_SCHEMA') {
+                const schema = catalog.getSchema(edit.name);
+                if (schema) {
+                    for (const tbl of schema.tables.values()) {
+                        droppedTables.add(`${edit.name}.${tbl.name}`);
+                        for (const idx of tbl.indexes.values()) {
+                            const qualifiedIdx = `${edit.name}.${idx.name}`;
+                            unifiedWal.unregister(`idx:${qualifiedIdx}`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await indexManager.dropIndex(idx.name, true, edit.name);
+                            indexesToRebuild.delete(qualifiedIdx);
+                            droppedIndexes.add(qualifiedIdx);
+                        }
+                    }
+                }
+                droppedSchemas.add(edit.name);
+                await catalog.applyReplicatedEdit(edit);
+                const delBatch = [];
+                for await (const rowEntry of lsm.scanRaw(`row:${edit.name}.`, `row:${edit.name}/`, { resolveBlobs: false })) {
+                    delBatch.push({ type: 'del', key: rowEntry.key });
+                }
+                if (delBatch.length > 0) {
+                    lsm.applyExternalBatchSync(delBatch);
+                }
+                ddlApplied += 1;
+                return;
+            }
+            if (edit.type === 'CREATE_SCHEMA') {
+                droppedSchemas.delete(edit.name);
+                await catalog.applyReplicatedEdit(edit);
+                ddlApplied += 1;
+                return;
+            }
 
-        const dbArchiveDir = path.join(path.resolve(walArchiveDir), dbName);
+            await catalog.applyReplicatedEdit(edit);
+            ddlApplied += 1;
+        };
+
+        let ddlCursor = 0;
+        const advanceDdlBeforeTx = async (txId) => {
+            while (ddlCursor < eligibleDdl.length && (eligibleDdl[ddlCursor].afterTxId ?? 0) < txId) {
+                // eslint-disable-next-line no-await-in-loop
+                await applySingleDdlEdit(eligibleDdl[ddlCursor].edit);
+                ddlCursor += 1;
+            }
+        };
+
         let sawBeyondTarget = false;
 
-        const applyArchiveEntry = async (lsmName, entry) => {
-            const { txId, isVersioned } = decodeVersionedKey(entry.key);
+        const applyWalEntry = async (lsmName, entry) => {
+            const { logicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
             if (isVersioned) {
                 if (txId > effectiveTargetTxId) {
                     sawBeyondTarget = true;
                     entriesSkipped += 1;
                     return;
                 }
+                await advanceDdlBeforeTx(txId);
                 txManager.observeReplayedTs(txId);
                 if (txManager.isCommitAborted(txId)) {
                     entriesSkipped += 1;
@@ -718,17 +1124,81 @@ async function replayArchivedSegmentsForDatabase(
                 return;
             }
 
-            const targetLsm = unifiedWal.lsmRegistry.get(lsmName);
-            if (!targetLsm) {
+            if (lsmName === 'primary') {
+                const parsed = parseRowKey(logicalKey);
+                if (parsed !== null) {
+                    const schemaName = parsed.schemaName ?? 'public';
+                    const qualifiedTable = `${schemaName}.${parsed.tableName}`;
+                    const table = catalog.resolveTable(schemaName, parsed.tableName);
+                    if (!table) {
+                        if (
+                            entry.type === 'del' &&
+                            (droppedTables.has(qualifiedTable) || droppedSchemas.has(schemaName))
+                        ) {
+                            lsm.applyExternalBatchSync([entry]);
+                            entriesApplied += 1;
+                            return;
+                        }
+                        throw new Error(
+                            `PITR failed for database "${dbName}": WAL entry at txId ${txId} references table "${qualifiedTable}" which has no schema in the restored catalog`
+                        );
+                    }
+                    if (
+                        entry.type === 'del' &&
+                        !droppedTables.has(qualifiedTable) &&
+                        !droppedSchemas.has(schemaName)
+                    ) {
+                        // Ignore raw physical deletions from a post-target DROP TABLE/SCHEMA whose DDL
+                        // fell beyond the PITR cutoff, preserving pre-drop rows intact.
+                        entriesSkipped += 1;
+                        return;
+                    }
+                }
+                lsm.applyExternalBatchSync([entry]);
+                entriesApplied += 1;
                 return;
             }
-            if (typeof targetLsm.applyExternalBatchSync === 'function') {
+
+            if (lsmName.startsWith('idx:')) {
+                const qualifiedIdx = lsmName.slice(4);
+                if (indexesToRebuild.has(qualifiedIdx) || droppedIndexes.has(qualifiedIdx)) {
+                    return;
+                }
+                const targetLsm = unifiedWal.lsmRegistry.get(lsmName);
+                if (!targetLsm) {
+                    throw new Error(
+                        `PITR failed for database "${dbName}": WAL entry at txId ${txId} references index "${qualifiedIdx}" which has no schema in the restored catalog`
+                    );
+                }
                 targetLsm.applyExternalBatchSync([entry]);
-            } else {
-                await targetLsm.memtable.batchPut([entry], { skipWal: true });
+                entriesApplied += 1;
+                return;
             }
+
+            const targetLsm = unifiedWal.lsmRegistry.get(lsmName);
+            if (!targetLsm) {
+                throw new Error(
+                    `PITR failed for database "${dbName}": WAL entry at txId ${txId} references unknown LSM "${lsmName}"`
+                );
+            }
+            targetLsm.applyExternalBatchSync([entry]);
             entriesApplied += 1;
         };
+
+        // Replay the base backup's own `unified.log` delta with the exact same targetTxId/schema checks
+        // instead of letting `unifiedWal.open()` replay unconditionally past the PITR cutoff.
+        const deltaWalStat = await fs.stat(path.join(dbDir, UNIFIED_WAL_FILENAME)).catch((err) => {
+            if (err.code === 'ENOENT') return null;
+            throw err;
+        });
+        if (deltaWalStat && deltaWalStat.size > 0) {
+            const deltaWal = new Wal(dbDir, UNIFIED_WAL_FILENAME);
+            await deltaWal.replay(
+                async (entry) => applyWalEntry('primary', entry),
+                async (lsmName, entry) => applyWalEntry(lsmName, entry),
+                { readOnly: false }
+            );
+        }
 
         for (const seg of segments) {
             if (seg.minTxId !== null && seg.minTxId > effectiveTargetTxId) {
@@ -738,12 +1208,46 @@ async function replayArchivedSegmentsForDatabase(
             const segWal = new Wal(dbArchiveDir, seg.filename);
             // eslint-disable-next-line no-await-in-loop
             await segWal.replay(
-                async (entry) => applyArchiveEntry('primary', entry),
-                async (lsmName, entry) => applyArchiveEntry(lsmName, entry),
+                async (entry) => applyWalEntry('primary', entry),
+                async (lsmName, entry) => applyWalEntry(lsmName, entry),
                 { readOnly: true }
             );
             replayedSegments += 1;
         }
+
+        // Apply any remaining eligible DDL edits that occurred after the last replayed transaction.
+        while (ddlCursor < eligibleDdl.length) {
+            // eslint-disable-next-line no-await-in-loop
+            await applySingleDdlEdit(eligibleDdl[ddlCursor].edit);
+            ddlCursor += 1;
+        }
+
+        // Backfill any indexes created/rebuilt after the base backup from the restored primary LSM
+        // (CREATE INDEX writes its initial backfill directly to index.lsm, bypassing unified.log).
+        const backfillCommitTs = txManager.lastCommittedTs > 0 ? txManager.lastCommittedTs : 1;
+        for (const qualifiedIdx of indexesToRebuild) {
+            const dotIdx = qualifiedIdx.indexOf('.');
+            const schemaName = dotIdx !== -1 ? qualifiedIdx.slice(0, dotIdx) : 'public';
+            const indexName = dotIdx !== -1 ? qualifiedIdx.slice(dotIdx + 1) : qualifiedIdx;
+            const indexDef = catalog.resolveIndex(schemaName, indexName);
+            if (!indexDef) continue;
+            const table = catalog.resolveTable(schemaName, indexDef.tableName);
+            if (!table) {
+                throw new Error(
+                    `PITR failed for database "${dbName}": index "${qualifiedIdx}" references missing table "${schemaName}.${indexDef.tableName}"`
+                );
+            }
+            // eslint-disable-next-line no-await-in-loop
+            const createdIndex = await indexManager.createIndex(
+                { ...indexDef.toJSON(), schema: schemaName },
+                table,
+                lsm,
+                { readTs: Infinity, commitTs: backfillCommitTs }
+            );
+            unifiedWal.register(`idx:${qualifiedIdx}`, createdIndex.lsm);
+        }
+
+        await unifiedWal.open({ skipReplay: true });
 
         // Ensure restored epoch ceiling and memtables are durably flushed to SSTables without re-archiving.
         if (dbMeta.lastCommittedTs > 0) {
@@ -756,6 +1260,7 @@ async function replayArchivedSegmentsForDatabase(
         return {
             targetTxId: Number.isFinite(effectiveTargetTxId) ? effectiveTargetTxId : null,
             segmentsReplayed: replayedSegments,
+            ddlApplied,
             entriesApplied,
             entriesSkipped
         };
@@ -889,6 +1394,12 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
     }
 
     const resolvedTargetDir = path.resolve(targetDataDir);
+    const parentDir = path.dirname(resolvedTargetDir);
+    if (parentDir === resolvedTargetDir) {
+        throw new ValidationError(`Cannot restore directly into filesystem root "${resolvedTargetDir}"`, '22023');
+    }
+
+    // Preflight 1: Verify backup metadata & file checksums BEFORE touching targetDataDir.
     const { resolvedBackupDir, meta } = verify
         ? { resolvedBackupDir: path.resolve(backupDir), meta: (await verifyBackup(backupDir)).meta }
         : await loadBackupMetadata(backupDir);
@@ -902,34 +1413,85 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
         );
     }
 
-    await prepareTargetDirectory(resolvedTargetDir, overwrite);
-
-    // Stage 1: Copy base backup files verbatim with fsync durability (never copying lockfiles).
-    const createdDirs = new Set();
-    for (const fileEntry of meta.files) {
-        if (path.basename(fileEntry.path) === LOCK_FILENAME) {
-            continue;
-        }
-        const srcPath = path.resolve(resolvedBackupDir, fileEntry.path);
-        const destPath = path.resolve(resolvedTargetDir, fileEntry.path);
-        const destDir = path.dirname(destPath);
-        if (!createdDirs.has(destDir)) {
-            // eslint-disable-next-line no-await-in-loop
-            await fs.mkdir(destDir, { recursive: true });
-            createdDirs.add(destDir);
-        }
-        // eslint-disable-next-line no-await-in-loop
-        const copied = await copyFileAtomicWithSha256(srcPath, destPath);
-        if (copied.sha256 !== fileEntry.sha256) {
-            throw new Error(`Checksum verification failed while copying ${fileEntry.path}`);
+    if (walArchiveDir) {
+        const canonicalArchive = await resolveCanonicalMaybeMissing(path.resolve(walArchiveDir));
+        if (isSameOrSubpath(canonicalTarget, canonicalArchive)) {
+            throw new ValidationError(
+                'Restore target directory cannot enclose walArchiveDir',
+                '22023'
+            );
         }
     }
-    await fs.mkdir(path.join(resolvedTargetDir, 'databases'), { recursive: true });
 
-    // Stage 2: Replay archived WAL segments after base backup for each restored database.
-    const perDbRecoverySummary = {};
+    // Preflight 2: Validate target directory state (existence, lockfile, overwrite) without mutating it.
+    const targetState = await validateRestoreTargetDirectory(resolvedTargetDir, overwrite);
+
+    // Preflight 3: Verify cluster/per-DB DDL archives, WAL segment checksums, and PITR stop targets
+    // BEFORE creating staging or touching targetDataDir.
+    const eligibleClusterDdl = [];
+    const databasesToRestore = {};
+    for (const [dbName, dbMeta] of Object.entries(meta.databases)) {
+        databasesToRestore[dbName] = { ...dbMeta };
+    }
+    const droppedDatabases = new Set();
+    const pitrPlanByDb = new Map();
+
     if (walArchiveDir) {
-        for (const [dbName, dbMeta] of Object.entries(meta.databases)) {
+        if (targetTimeMs !== null && targetTimeMs < meta.createdAtMs) {
+            throw new ValidationError(
+                `Cannot restore to targetTime earlier than base backup timestamp ${meta.createdAt}`,
+                '22023'
+            );
+        }
+
+        const allClusterDdl = await WalArchive.readClusterDdlArchive(walArchiveDir, { verify: true });
+        const baseClusterDdlSeq = meta.baseClusterDdlSeq ?? 0;
+        const candidateClusterDdl = allClusterDdl.filter((entry) => entry.seq > baseClusterDdlSeq);
+
+        const scopeDbSet = new Set(Object.keys(meta.databases));
+        for (const entry of candidateClusterDdl) {
+            let eligible;
+            if (targetTimeMs !== null) {
+                eligible = Number.isFinite(entry.timeMs) && entry.timeMs <= targetTimeMs;
+            } else if (targetTxId !== undefined) {
+                let maxWm = 0;
+                for (const [wmDb, wmVal] of Object.entries(entry.dbWatermarks || {})) {
+                    if (scopeDbSet.has(wmDb) && wmVal > maxWm) {
+                        maxWm = wmVal;
+                    }
+                }
+                eligible = maxWm < targetTxId;
+            } else {
+                eligible = true;
+            }
+            if (!eligible) {
+                break;
+            }
+            eligibleClusterDdl.push(entry);
+            if (meta.scope === 'cluster') {
+                const edit = entry.edit;
+                if (edit?.type === 'CREATE_DATABASE' && edit.name) {
+                    droppedDatabases.delete(edit.name);
+                    scopeDbSet.add(edit.name);
+                    if (!databasesToRestore[edit.name]) {
+                        databasesToRestore[edit.name] = {
+                            relativeDir: path.posix.join('databases', edit.name),
+                            lastCommittedTs: 0,
+                            epochCeiling: 0,
+                            baseArchiveSeq: 0,
+                            baseDdlSeq: 0,
+                            hasWalDelta: false,
+                            indexes: []
+                        };
+                    }
+                } else if (edit?.type === 'DROP_DATABASE' && edit.name) {
+                    droppedDatabases.add(edit.name);
+                    delete databasesToRestore[edit.name];
+                }
+            }
+        }
+
+        for (const [dbName, dbMeta] of Object.entries(databasesToRestore)) {
             // eslint-disable-next-line no-await-in-loop
             const allSegments = await WalArchive.readIndex(walArchiveDir, dbName);
             const candidateSegments = allSegments.filter((seg) => seg.seq > (dbMeta.baseArchiveSeq ?? 0));
@@ -938,7 +1500,16 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
                 const segPath = path.join(path.resolve(walArchiveDir), dbName, seg.filename);
                 // eslint-disable-next-line no-await-in-loop
                 await WalArchive.verifySegment(segPath, seg.sha256);
+                if (seg.catalogManifestFile && seg.catalogManifestSha256) {
+                    const manifestPath = path.join(path.resolve(walArchiveDir), dbName, seg.catalogManifestFile);
+                    // eslint-disable-next-line no-await-in-loop
+                    await WalArchive.verifySegment(manifestPath, seg.catalogManifestSha256);
+                }
             }
+
+            // eslint-disable-next-line no-await-in-loop
+            const allDdl = await WalArchive.readDdlArchive(walArchiveDir, dbName, { verify: true });
+            const ddlEntries = allDdl.filter((entry) => entry.seq > (dbMeta.baseDdlSeq ?? 0));
 
             // eslint-disable-next-line no-await-in-loop
             const effectiveTargetTxId = await resolvePitrTargetTxId(
@@ -951,26 +1522,117 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
                 targetTimeMs
             );
 
-            const dbDir = dbMeta.relativeDir === '.'
-                ? resolvedTargetDir
-                : path.join(resolvedTargetDir, dbMeta.relativeDir);
-
-            // eslint-disable-next-line no-await-in-loop
-            perDbRecoverySummary[dbName] = await replayArchivedSegmentsForDatabase(
-                dbName,
-                dbDir,
+            pitrPlanByDb.set(dbName, {
                 dbMeta,
                 candidateSegments,
-                walArchiveDir,
+                ddlEntries,
                 effectiveTargetTxId
-            );
+            });
         }
     }
 
-    return {
-        restoredDir: resolvedTargetDir,
-        backupMeta: meta,
-        pitrApplied: Boolean(walArchiveDir),
-        databases: perDbRecoverySummary
-    };
+    // Stage into a sibling temp directory so any failure leaves `resolvedTargetDir` completely intact.
+    await fs.mkdir(parentDir, { recursive: true });
+    const stagingDir = await fs.mkdtemp(path.join(parentDir, `.${path.basename(resolvedTargetDir)}.restore-staging-`));
+    let swapSucceeded = false;
+
+    try {
+        // Stage 1: Copy base backup files verbatim with fsync durability (never copying lockfiles).
+        const createdDirs = new Set();
+        for (const fileEntry of meta.files) {
+            if (path.basename(fileEntry.path) === LOCK_FILENAME) {
+                continue;
+            }
+            const srcPath = path.resolve(resolvedBackupDir, fileEntry.path);
+            const destPath = path.resolve(stagingDir, fileEntry.path);
+            const destDir = path.dirname(destPath);
+            if (!createdDirs.has(destDir)) {
+                // eslint-disable-next-line no-await-in-loop
+                await fs.mkdir(destDir, { recursive: true });
+                createdDirs.add(destDir);
+            }
+            // eslint-disable-next-line no-await-in-loop
+            const copied = await copyFileAtomicWithSha256(srcPath, destPath);
+            if (copied.sha256 !== fileEntry.sha256) {
+                throw new Error(`Checksum verification failed while copying ${fileEntry.path}`);
+            }
+        }
+        await fs.mkdir(path.join(stagingDir, 'databases'), { recursive: true });
+
+        // Stage 2: Replay cluster DDL edits and per-database WAL/DDL archives inside stagingDir.
+        const perDbRecoverySummary = {};
+        if (walArchiveDir) {
+            const roleEditTypes = new Set(['CREATE_ROLE', 'ALTER_ROLE', 'DROP_ROLE', 'GRANT_ROLE', 'REVOKE_ROLE']);
+            const clusterEditsToAppend = [];
+            for (const entry of eligibleClusterDdl) {
+                const edit = entry.edit;
+                if (!edit) continue;
+                if (meta.scope === 'cluster') {
+                    clusterEditsToAppend.push(edit);
+                } else if (
+                    roleEditTypes.has(edit.type) ||
+                    ((edit.type === 'ALTER_DATABASE' || edit.type === 'UPDATE_DATABASE_ACL') && edit.name === meta.database)
+                ) {
+                    clusterEditsToAppend.push(edit);
+                }
+            }
+
+            if (clusterEditsToAppend.length > 0) {
+                const clusterManifestPath = path.join(stagingDir, 'DATABASES_MANIFEST');
+                const appendPayload = Buffer.concat(clusterEditsToAppend.map((e) => formatManifestLine(e)));
+                const handle = await fs.open(clusterManifestPath, 'a+');
+                try {
+                    await writeAll(handle, appendPayload, clusterManifestPath);
+                    await handle.sync();
+                } finally {
+                    await handle.close();
+                }
+            }
+
+            if (meta.scope === 'cluster') {
+                for (const droppedDb of droppedDatabases) {
+                    if (droppedDb === DEFAULT_DB_NAME) continue;
+                    // eslint-disable-next-line no-await-in-loop
+                    await fs.rm(path.join(stagingDir, 'databases', droppedDb), { recursive: true, force: true });
+                }
+            }
+
+            for (const [dbName, plan] of pitrPlanByDb) {
+                const dbDir = plan.dbMeta.relativeDir === '.'
+                    ? stagingDir
+                    : path.join(stagingDir, plan.dbMeta.relativeDir);
+                // eslint-disable-next-line no-await-in-loop
+                await fs.mkdir(dbDir, { recursive: true });
+
+                // eslint-disable-next-line no-await-in-loop
+                perDbRecoverySummary[dbName] = await replayArchivedSegmentsForDatabase(
+                    dbName,
+                    dbDir,
+                    plan.dbMeta,
+                    plan.candidateSegments,
+                    walArchiveDir,
+                    plan.effectiveTargetTxId,
+                    {
+                        ddlEntries: plan.ddlEntries,
+                        targetTimeMs
+                    }
+                );
+            }
+        }
+
+        await fsyncDirectoryTree(stagingDir);
+        await atomicSwapStagingDir(stagingDir, resolvedTargetDir, targetState.mode);
+        swapSucceeded = true;
+
+        return {
+            restoredDir: resolvedTargetDir,
+            backupMeta: meta,
+            pitrApplied: Boolean(walArchiveDir),
+            databases: perDbRecoverySummary
+        };
+    } finally {
+        if (!swapSucceeded) {
+            await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+        }
+    }
 }
