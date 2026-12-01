@@ -433,6 +433,26 @@ export function hasRelationPrivilege(databaseManager, relation, roleName, privil
 }
 
 /**
+ * Checks whether `roleName` owns `relation` or holds any table/view privilege on it.
+ * @param {import('./DatabaseManager.js').DatabaseManager} databaseManager - Cluster database manager
+ * @param {import('../catalog/TableDescriptor.js').TableDescriptor|import('../catalog/ViewDescriptor.js').ViewDescriptor} relation - Table or view descriptor
+ * @param {string} roleName - Active role name
+ * @returns {boolean}
+ */
+export function hasAnyRelationPrivilege(databaseManager, relation, roleName) {
+    if (!relation) {
+        return false;
+    }
+    if (relation.isVirtual) {
+        return true;
+    }
+    if (isObjectOwner(databaseManager, roleName, relation.owner)) {
+        return true;
+    }
+    return TABLE_PRIVILEGES.some(priv => hasAclPrivilege(databaseManager, relation.acl, roleName, priv));
+}
+
+/**
  * Requires `roleName` to be a superuser, throwing SQLSTATE `42501` otherwise.
  * @param {import('./DatabaseManager.js').DatabaseManager} databaseManager - Cluster database manager
  * @param {string} roleName - Active role name
@@ -572,6 +592,19 @@ export function assertSchemaPrivilege(databaseManager, schema, roleName, privile
  */
 export function assertRelationPrivilege(databaseManager, relation, roleName, privilege) {
     if (!hasRelationPrivilege(databaseManager, relation, roleName, privilege)) {
+        const label = relation?.isView ? 'view' : 'table';
+        throw new ValidationError(`permission denied for ${label} ${relation?.name ?? ''}`, '42501');
+    }
+}
+
+/**
+ * Requires `roleName` to own `relation` or hold at least one privilege on it (`42501` otherwise).
+ * @param {import('./DatabaseManager.js').DatabaseManager} databaseManager - Cluster database manager
+ * @param {import('../catalog/TableDescriptor.js').TableDescriptor|import('../catalog/ViewDescriptor.js').ViewDescriptor} relation - Table or view descriptor
+ * @param {string} roleName - Active role name
+ */
+export function assertAnyRelationPrivilege(databaseManager, relation, roleName) {
+    if (!hasAnyRelationPrivilege(databaseManager, relation, roleName)) {
         const label = relation?.isView ? 'view' : 'table';
         throw new ValidationError(`permission denied for ${label} ${relation?.name ?? ''}`, '42501');
     }

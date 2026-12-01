@@ -847,17 +847,25 @@ describe('PgWire Protocol Integration', () => {
         });
 
         test('Should send session_authorization matching the connected user', async () => {
+            const adminClient = new PgWireClient(pgWirePort);
+            await adminClient.connect('postgres', 'relational');
+            await adminClient.query('CREATE ROLE myuser LOGIN');
+
             const client = new PgWireClient(pgWirePort);
-            const handshake = await client.connect('myuser', 'relational');
+            try {
+                const handshake = await client.connect('myuser', 'relational');
 
-            const paramMsgs = handshake.filter(m => m.type === 'S');
-            const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
+                const paramMsgs = handshake.filter(m => m.type === 'S');
+                const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
 
-            expect(params.session_authorization).toBe('myuser');
-            expect(params.application_name).toBe('');
-            expect(params.relational_version).toMatch(/^\d+\.\d+\.\d+/);
-
-            client.destroy();
+                expect(params.session_authorization).toBe('myuser');
+                expect(params.application_name).toBe('');
+                expect(params.relational_version).toMatch(/^\d+\.\d+\.\d+/);
+            } finally {
+                client.destroy();
+                await adminClient.query('DROP ROLE IF EXISTS myuser').catch(() => {});
+                adminClient.destroy();
+            }
         });
 
         test('Should echo application_name from startup params', async () => {

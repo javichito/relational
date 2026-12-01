@@ -3,6 +3,7 @@ import { TableDescriptor } from './TableDescriptor.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { GUC_DEFINITIONS, defaultGucRegistry } from '../execution-engine/GucRegistry.js';
 import { TimestampTZValue } from '../execution-engine/ValueUtils.js';
+import { getCurrentUser, getEffectiveRoles, isSuperuser } from '../execution-engine/AccessControl.js';
 import {
     PG_CATALOG_OID,
     INFORMATION_SCHEMA_OID,
@@ -697,9 +698,10 @@ export function registerVirtualSystemTables(catalog) {
  * @param {string} schemaName - Virtual schema name (`pg_catalog` or `information_schema`)
  * @param {string} tableName - Virtual table name
  * @param {Object} [hints={}] - Pushed-down equality predicate hints (column -> value)
+ * @param {Object|null} [session=null] - Active caller session for privilege-scoped views
  * @returns {AsyncGenerator<Array>} Stream of row value arrays
  */
-export async function* streamVirtualTableRows(catalog, schemaName, tableName, hints = {}) {
+export async function* streamVirtualTableRows(catalog, schemaName, tableName, hints = {}, session = null) {
     const key = `${schemaName}.${tableName}`;
 
     switch (key) {
@@ -1258,6 +1260,14 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
             const sessions = typeof catalog.listActiveSessions === 'function'
                 ? catalog.listActiveSessions()
                 : [];
+            const activeRole = getCurrentUser(session);
+            const hasRoleLookup = typeof catalog.getRole === 'function';
+            const viewerIsSuperuser = hasRoleLookup
+                ? isSuperuser(catalog, activeRole)
+                : activeRole === 'postgres';
+            const effectiveRoles = hasRoleLookup
+                ? getEffectiveRoles(catalog, activeRole)
+                : new Set([activeRole]);
             const toTs = (d) => (d instanceof Date ? new TimestampTZValue(d.toISOString()) : null);
             for (const s of sessions) {
                 if (hints.pid !== undefined && s.pid !== hints.pid) continue;
@@ -1267,13 +1277,14 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
 
                 const dbIdx = dbNames.indexOf(s.datname);
                 const datid = dbIdx >= 0 ? DATABASE_OID_BASE + dbIdx : DATABASE_OID_BASE;
-                const role = typeof catalog.getRole === 'function' ? catalog.getRole(s.usename) : null;
+                const role = hasRoleLookup ? catalog.getRole(s.usename) : null;
                 const usesysid = role?.oid ?? POSTGRES_ROLE_OID;
                 const waiting = s.txId !== null && typeof catalog.isTxWaitingOnLock === 'function'
                     ? catalog.isTxWaitingOnLock(s.txId)
                     : false;
                 const waitEventType = waiting ? 'Lock' : s.waitEventType;
                 const waitEvent = waiting ? 'tuple' : s.waitEvent;
+                const canInspectSession = viewerIsSuperuser || Boolean(s.usename && effectiveRoles.has(s.usename));
 
                 yield [
                     datid,
@@ -1282,8 +1293,8 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     usesysid,
                     s.usename,
                     s.applicationName || '',
-                    s.clientAddr,
-                    s.clientPort,
+                    canInspectSession ? s.clientAddr : null,
+                    canInspectSession ? s.clientPort : null,
                     toTs(s.backendStart),
                     toTs(s.xactStart),
                     toTs(s.queryStart),
@@ -1291,7 +1302,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     waitEventType,
                     waitEvent,
                     s.state,
-                    s.query,
+                    canInspectSession ? s.query : '<insufficient privilege>',
                     s.backendType
                 ];
             }

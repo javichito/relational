@@ -468,13 +468,14 @@ export function parseLogConfig(env = process.env) {
 
 /**
  * Parses configuration for the optional HTTP observability server (`METRICS_PORT` / `HEALTH_PORT`,
- * `METRICS_HOST` / `HEALTH_HOST` / `HOST`). Disabled unless a port env var is explicitly set.
+ * `METRICS_HOST` / `HEALTH_HOST`). Disabled unless a port env var is explicitly set, and binds
+ * loopback `'127.0.0.1'` by default so public `HOST` overrides do not expose `/metrics` unintentionally.
  * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
  * @returns {{ enabled: boolean, port: number, host: string }}
  */
 export function parseAdminServerConfig(env = process.env) {
     const rawPort = env.METRICS_PORT ?? env.HEALTH_PORT;
-    const host = env.METRICS_HOST || env.HEALTH_HOST || env.HOST || '127.0.0.1';
+    const host = env.METRICS_HOST || env.HEALTH_HOST || '127.0.0.1';
     if (rawPort === undefined || rawPort === null || String(rawPort).trim() === '') {
         return { enabled: false, port: 0, host };
     }

@@ -10,12 +10,20 @@ export class SystemTables {
     /**
      * List user tables across all schemas.
      * @param {import('./Catalog.js').Catalog} catalog
+     * @param {((schema: Object, table: Object) => boolean)|null} [isTableVisible=null] - Optional RBAC visibility predicate
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static getTablesList(catalog) {
+    static getTablesList(catalog, isTableVisible = null) {
         const rows = [];
         for (const schemaName of catalog.listSchemas().sort()) {
+            const schema = isTableVisible ? catalog.getSchema(schemaName) : null;
             for (const tableName of catalog.listTables(schemaName).sort()) {
+                if (isTableVisible) {
+                    const table = catalog.resolveTable(schemaName, tableName);
+                    if (!schema || !table || !isTableVisible(schema, table)) {
+                        continue;
+                    }
+                }
                 rows.push([schemaName, tableName]);
             }
         }
@@ -65,9 +73,10 @@ export class SystemTables {
      * @param {import('./Catalog.js').Catalog} catalog
      * @param {string} [tableName] - Optional table name, optionally schema-qualified (e.g. 'schema.table')
      * @param {string} [schemaName='public'] - Default schema name
+     * @param {((schema: Object, table: Object) => boolean)|null} [isTableVisible=null] - Optional RBAC visibility predicate
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static getIndexesList(catalog, tableName = null, schemaName = 'public') {
+    static getIndexesList(catalog, tableName = null, schemaName = 'public', isTableVisible = null) {
         let indexes;
         if (tableName) {
             let schema = schemaName;
@@ -83,6 +92,14 @@ export class SystemTables {
         } else {
             // If no table name is specified, list all indexes in the catalog
             indexes = catalog.listIndexes();
+            if (isTableVisible) {
+                indexes = indexes.filter((idx) => {
+                    const idxSchema = idx.schema || 'public';
+                    const schema = catalog.getSchema(idxSchema);
+                    const table = catalog.resolveTable(idxSchema, idx.tableName);
+                    return Boolean(schema && table && isTableVisible(schema, table));
+                });
+            }
         }
 
         indexes.sort((a, b) => a.name.localeCompare(b.name) || (a.schema || 'public').localeCompare(b.schema || 'public'));
@@ -106,9 +123,10 @@ export class SystemTables {
      * @param {import('./Catalog.js').Catalog} catalog
      * @param {string} [tableName] - Optional table name, optionally schema-qualified (e.g. 'schema.table')
      * @param {string} [schemaName='public'] - Default schema name
+     * @param {((schema: Object, table: Object) => boolean)|null} [isTableVisible=null] - Optional RBAC visibility predicate
      * @returns {{ rows: Array, columnNames: string[], columnTypes: string[] }}
      */
-    static getConstraintsList(catalog, tableName = null, schemaName = 'public') {
+    static getConstraintsList(catalog, tableName = null, schemaName = 'public', isTableVisible = null) {
         let constraints = [];
         if (tableName) {
             let schema = schemaName;
@@ -124,6 +142,9 @@ export class SystemTables {
         } else {
             for (const schema of catalog.schemas.values()) {
                 for (const table of schema.tables.values()) {
+                    if (isTableVisible && !isTableVisible(schema, table)) {
+                        continue;
+                    }
                     constraints.push(...ConstraintDescriptor.deriveFromTable(table));
                 }
             }

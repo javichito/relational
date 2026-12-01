@@ -63,14 +63,14 @@ export class PgWireServer {
 
         if (tlsConfig) {
             const minVersion = tlsConfig.minVersion || 'TLSv1.2';
-            // Validate PEM buffers upfront so misconfigured certs fail fast at startup
-            tls.createSecureContext({
+            // Validate PEM buffers upfront and share one SecureContext across all TLS upgrades
+            const secureContext = tls.createSecureContext({
                 key: tlsConfig.key,
                 cert: tlsConfig.cert,
                 ca: tlsConfig.ca,
                 minVersion
             });
-            this.tlsConfig = { ...tlsConfig, minVersion };
+            this.tlsConfig = { ...tlsConfig, minVersion, secureContext };
         } else {
             this.tlsConfig = null;
         }

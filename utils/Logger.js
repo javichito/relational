@@ -243,6 +243,15 @@ export function configureLogger(options = {}) {
 }
 
 /**
+ * Redacts `PASSWORD '...'` SQL string literals before emitting query text to logs.
+ * @param {string} sql - Raw SQL text
+ * @returns {string}
+ */
+export function redactSqlSecrets(sql) {
+    return String(sql || '').replace(/\b(PASSWORD\s*(?:=\s*)?)'(?:''|[^'])*'/gi, "$1'***'");
+}
+
+/**
  * Emits a slow-query structured log entry when `durationMs >= thresholdMs` and logging is enabled (`thresholdMs >= 0`).
  * @param {Logger} logger - Target logger instance
  * @param {Object} details - Execution metadata
@@ -268,7 +277,7 @@ export function logSlowQuery(logger, {
     if (!logger || thresholdMs < 0 || durationMs < thresholdMs) {
         return;
     }
-    const rawSql = String(sql || '');
+    const rawSql = redactSqlSecrets(sql);
     const truncatedSql = rawSql.length > 2048 ? `${rawSql.slice(0, 2048)}...` : rawSql;
     const fields = {
         event: 'slow_query',
