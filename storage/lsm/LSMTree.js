@@ -162,12 +162,30 @@ export class LSMTree {
         this.versionSet = new VersionSet(directory, {
             compactThreshold: options.manifestCompactThreshold
         });
+        this.compactionMaxConsecutiveFailures = (
+            Number.isInteger(options.compactionMaxConsecutiveFailures) &&
+            options.compactionMaxConsecutiveFailures > 0
+        ) ? options.compactionMaxConsecutiveFailures : 5;
+        this.compactionBackoffBaseMs = (
+            Number.isFinite(options.compactionBackoffBaseMs) &&
+            options.compactionBackoffBaseMs >= 0
+        ) ? options.compactionBackoffBaseMs : 50;
+        this.compactionBackoffMaxMs = (
+            Number.isFinite(options.compactionBackoffMaxMs) &&
+            options.compactionBackoffMaxMs >= 0
+        ) ? options.compactionBackoffMaxMs : 5000;
         this.flushing = false;
         this._flushingMemtable = null;
         this.compacting = false;
         this.activeWorker = null;
         this._flushLoopPromise = null;
         this._compactionPromise = null;
+        this._compactionConsecutiveFailures = 0;
+        this._lastCompactionError = null;
+        this._compactionNextRetryAt = 0;
+        this._compactionBackoffTimer = null;
+        this._compactionBackoffPromise = null;
+        this._resolveCompactionBackoff = null;
         /** @type {Set<{ sst: SSTable, promise: Promise<void> }>} */
         this._pendingDeletions = new Set();
         this._inFlightWrites = 0;
@@ -461,6 +479,186 @@ export class LSMTree {
         return fragmented.sort((a, b) => a - b);
     }
 
+    _getUnreferencedLiveBlobIds() {
+        const unreferenced = [];
+        for (const id of this.versionSet.liveBlobIds) {
+            const liveBytes = this._blobLiveBytes.get(id) ?? 0;
+            if (liveBytes === 0) {
+                unreferenced.push(id);
+            }
+        }
+        return unreferenced.sort((a, b) => a - b);
+    }
+
+    async _computeSstBlobBytes(sst) {
+        const counts = Object.create(null);
+        for await (const entry of sst.iterator(null, null, { resolveBlobs: false })) {
+            if (isBlobRef(entry.value)) {
+                counts[entry.value.blobId] = (counts[entry.value.blobId] || 0) + entry.value.recordLen;
+            }
+        }
+        return counts;
+    }
+
+    _recomputeBlobLiveBytes() {
+        this._blobLiveBytes.clear();
+        for (const blobId of this.versionSet.liveBlobIds) {
+            this._blobLiveBytes.set(blobId, 0);
+        }
+        for (const sst of this.sstables) {
+            if (!sst.blobBytes) continue;
+            for (const [bIdStr, bytes] of Object.entries(sst.blobBytes)) {
+                const bId = Number(bIdStr);
+                if (Number.isSafeInteger(bId) && bId > 0 && bytes > 0 && this.versionSet.liveBlobIds.has(bId)) {
+                    this._blobLiveBytes.set(bId, (this._blobLiveBytes.get(bId) || 0) + bytes);
+                }
+            }
+        }
+    }
+
+    _pickBlobGcCompaction() {
+        const fragmentedIds = this._getFragmentedBlobIds();
+        if (fragmentedIds.length === 0 || this.sstables.length === 0) {
+            return null;
+        }
+
+        // Prioritize the fragmented blob with the highest dead-byte footprint.
+        let targetBlobId = null;
+        let maxDeadBytes = -1;
+        for (const id of fragmentedIds) {
+            const blobFile = this.blobStore.get(id);
+            if (!blobFile) continue;
+            const dataBytes = Math.max(0, blobFile.fileSize - BLOB_HEADER_SIZE);
+            const liveBytes = this._blobLiveBytes.get(id) ?? 0;
+            const deadBytes = Math.max(0, dataBytes - liveBytes);
+            if (deadBytes > maxDeadBytes) {
+                maxDeadBytes = deadBytes;
+                targetBlobId = id;
+            }
+        }
+        if (targetBlobId === null) {
+            return null;
+        }
+
+        const l0Refs = (this.levels[0] || []).some((sst) => (sst.blobBytes?.[targetBlobId] || 0) > 0);
+        if (l0Refs && this.levels.length > 1) {
+            const inputsSrc = [...this.levels[0]];
+            let minKey = null;
+            let maxKey = null;
+            for (const f of inputsSrc) {
+                if (f.minKey !== null && (minKey === null || f.minKey < minKey)) minKey = f.minKey;
+                if (f.maxKey !== null && (maxKey === null || f.maxKey > maxKey)) maxKey = f.maxKey;
+            }
+            const inputsDst = (this.levels[1] || []).filter(
+                (f) => minKey === null || maxKey === null || f.minKey === null || f.maxKey === null ||
+                    !(f.maxKey < minKey || f.minKey > maxKey)
+            );
+            let isBottomMostLevel = true;
+            for (let lower = 2; lower < this.levels.length; lower++) {
+                const lowerFiles = this.levels[lower] || [];
+                for (const lf of lowerFiles) {
+                    if (
+                        minKey === null || maxKey === null || lf.minKey === null || lf.maxKey === null ||
+                        !(lf.maxKey < minKey || lf.minKey > maxKey)
+                    ) {
+                        isBottomMostLevel = false;
+                        break;
+                    }
+                }
+                if (!isBottomMostLevel) break;
+            }
+            return {
+                srcLevel: 0,
+                dstLevel: 1,
+                inputsSrc,
+                inputsDst,
+                minKey,
+                maxKey,
+                isBottomMostLevel,
+                isTrivialMove: false
+            };
+        }
+
+        for (let lvl = 1; lvl < this.levels.length; lvl++) {
+            const candidates = (this.levels[lvl] || []).filter(
+                (sst) => (sst.blobBytes?.[targetBlobId] || 0) > 0
+            );
+            if (candidates.length === 0) continue;
+
+            const isBottomLevel = lvl === this.levels.length - 1;
+            const dstLevel = isBottomLevel ? lvl : lvl + 1;
+            const dstFiles = isBottomLevel ? [] : (this.levels[dstLevel] || []);
+
+            let chosen = candidates[0];
+            let chosenOverlap = Infinity;
+            for (const c of candidates) {
+                let overlapBytes = 0;
+                for (const d of dstFiles) {
+                    if (
+                        c.minKey === null || c.maxKey === null || d.minKey === null || d.maxKey === null ||
+                        !(d.maxKey < c.minKey || d.minKey > c.maxKey)
+                    ) {
+                        overlapBytes += d.fileSize ?? 0;
+                    }
+                }
+                if (overlapBytes < chosenOverlap || (overlapBytes === chosenOverlap && c.id < chosen.id)) {
+                    chosenOverlap = overlapBytes;
+                    chosen = c;
+                }
+            }
+
+            const minKey = chosen.minKey;
+            const maxKey = chosen.maxKey;
+            const inputsDst = isBottomLevel
+                ? []
+                : dstFiles.filter(
+                    (d) => minKey === null || maxKey === null || d.minKey === null || d.maxKey === null ||
+                        !(d.maxKey < minKey || d.minKey > maxKey)
+                );
+
+            let isBottomMostLevel = true;
+            for (let lower = dstLevel + 1; lower < this.levels.length; lower++) {
+                const lowerFiles = this.levels[lower] || [];
+                for (const lf of lowerFiles) {
+                    if (
+                        minKey === null || maxKey === null || lf.minKey === null || lf.maxKey === null ||
+                        !(lf.maxKey < minKey || lf.minKey > maxKey)
+                    ) {
+                        isBottomMostLevel = false;
+                        break;
+                    }
+                }
+                if (!isBottomMostLevel) break;
+            }
+
+            return {
+                srcLevel: lvl,
+                dstLevel,
+                inputsSrc: [chosen],
+                inputsDst,
+                minKey,
+                maxKey,
+                isBottomMostLevel,
+                isTrivialMove: false
+            };
+        }
+
+        return null;
+    }
+
+    async _retireUnreferencedBlobs() {
+        const unreferenced = this._getUnreferencedLiveBlobIds();
+        if (unreferenced.length === 0 || this.closed) {
+            return false;
+        }
+        await this.versionSet.recordCompaction([], [], [], unreferenced, []);
+        for (const id of unreferenced) {
+            this._blobLiveBytes.delete(id);
+        }
+        await this.blobStore.retireBlobs(unreferenced);
+        return true;
+    }
+
     /**
      * Open the LSM directory, replay `LSM_MANIFEST`, clean up orphaned/temp files,
      * open live `.blob` and `.sst` files, and replay standalone WAL if enabled.
@@ -504,8 +702,7 @@ export class LSMTree {
                 for (const blobId of liveBlobIds) {
                     const blobFilename = diskBlobFiles.get(blobId) ?? formatBlobFilename(blobId);
                     // eslint-disable-next-line no-await-in-loop
-                    const blob = await this.blobStore.openBlob(path.join(this.directory, blobFilename), blobId);
-                    this._blobLiveBytes.set(blobId, Math.max(0, blob.fileSize - BLOB_HEADER_SIZE));
+                    await this.blobStore.openBlob(path.join(this.directory, blobFilename), blobId);
                 }
 
                 // Unlink any `.blob` file not present in LSM_MANIFEST (orphaned flush or retired GC file)
@@ -546,14 +743,29 @@ export class LSMTree {
                         await fs.unlink(path.join(this.directory, filename)).catch(() => {});
                     }
                 }
+
+                for (const sst of this.sstables) {
+                    if (sst.blobBytes === null) {
+                        if (this.versionSet.liveBlobIds.size > 0) {
+                            // eslint-disable-next-line no-await-in-loop
+                            sst.blobBytes = await this._computeSstBlobBytes(sst);
+                        } else {
+                            sst.blobBytes = {};
+                        }
+                        const fm = this.versionSet.getFileMeta(sst.id);
+                        if (fm) {
+                            fm.blobBytes = sst.blobBytes;
+                        }
+                    }
+                }
+                this._recomputeBlobLiveBytes();
             } else {
                 // Backward compatibility: adopt pre-existing `.blob` and `.sst` files sorted numerically descending
                 const sortedBlobs = [...diskBlobFiles.entries()].sort((a, b) => b[0] - a[0]);
                 const adoptedBlobIds = [];
                 for (const [blobId, blobFilename] of sortedBlobs) {
                     // eslint-disable-next-line no-await-in-loop
-                    const blob = await this.blobStore.openBlob(path.join(this.directory, blobFilename), blobId);
-                    this._blobLiveBytes.set(blobId, Math.max(0, blob.fileSize - BLOB_HEADER_SIZE));
+                    await this.blobStore.openBlob(path.join(this.directory, blobFilename), blobId);
                     adoptedBlobIds.push(blobId);
                 }
 
@@ -572,6 +784,12 @@ export class LSMTree {
                     );
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
+                    if (adoptedBlobIds.length > 0) {
+                        // eslint-disable-next-line no-await-in-loop
+                        sst.blobBytes = await this._computeSstBlobBytes(sst);
+                    } else {
+                        sst.blobBytes = {};
+                    }
                     this.levels[0].push(sst);
                     adoptedIds.push(id);
                     adoptedMeta.push({
@@ -579,7 +797,8 @@ export class LSMTree {
                         level: 0,
                         fileSize: sst.fileSize,
                         minKey: sst.minKey,
-                        maxKey: sst.maxKey
+                        maxKey: sst.maxKey,
+                        blobBytes: sst.blobBytes
                     });
                 }
                 this._sortLevels();
@@ -588,6 +807,7 @@ export class LSMTree {
                 if (adoptedIds.length > 0 || adoptedBlobIds.length > 0) {
                     await this.versionSet.adoptLegacyFiles(adoptedIds, adoptedBlobIds, adoptedMeta);
                 }
+                this._recomputeBlobLiveBytes();
             }
 
             if (!this.useExternalWal && this._standaloneWal) {
@@ -641,6 +861,87 @@ export class LSMTree {
         }
     }
 
+    _clearCompactionBackoffTimer() {
+        if (this._compactionBackoffTimer) {
+            clearTimeout(this._compactionBackoffTimer);
+            this._compactionBackoffTimer = null;
+        }
+        if (this._resolveCompactionBackoff) {
+            const resolve = this._resolveCompactionBackoff;
+            this._resolveCompactionBackoff = null;
+            this._compactionBackoffPromise = null;
+            resolve();
+        }
+    }
+
+    _waitForCompactionBackoff(delayMs, retriggerOnFire = false) {
+        if (this._compactionBackoffPromise) {
+            return this._compactionBackoffPromise;
+        }
+        const waitMs = Math.max(1, delayMs);
+        this._compactionBackoffPromise = new Promise((resolve) => {
+            this._resolveCompactionBackoff = resolve;
+            this._compactionBackoffTimer = setTimeout(() => {
+                this._compactionBackoffTimer = null;
+                this._compactionBackoffPromise = null;
+                this._resolveCompactionBackoff = null;
+                resolve();
+                if (retriggerOnFire && !this.closed) {
+                    this.triggerCompaction();
+                }
+            }, waitMs);
+            this._compactionBackoffTimer.unref?.();
+        });
+        return this._compactionBackoffPromise;
+    }
+
+    _buildL0StopFallbackJob() {
+        if (this.levels[0].length === 0 || this.levels.length <= 1) {
+            return null;
+        }
+        const inputsSrc = [...this.levels[0]];
+        let minKey = null;
+        let maxKey = null;
+        for (const f of inputsSrc) {
+            if (f.minKey !== null && (minKey === null || f.minKey < minKey)) minKey = f.minKey;
+            if (f.maxKey !== null && (maxKey === null || f.maxKey > maxKey)) maxKey = f.maxKey;
+        }
+        const inputsDst = (this.levels[1] || []).filter(
+            (f) => minKey === null || maxKey === null || f.minKey === null || f.maxKey === null ||
+                !(f.maxKey < minKey || f.minKey > maxKey)
+        );
+        let isBottomMostLevel = true;
+        for (let lower = 2; lower < this.levels.length; lower++) {
+            if (this.levels[lower].length > 0) {
+                isBottomMostLevel = false;
+                break;
+            }
+        }
+        return {
+            srcLevel: 0,
+            dstLevel: 1,
+            inputsSrc,
+            inputsDst,
+            minKey,
+            maxKey,
+            isBottomMostLevel,
+            isTrivialMove: false
+        };
+    }
+
+    _hasCompactionWork(reason) {
+        if (this.compactionPolicy.pickCompaction(this.levels) !== null) {
+            return true;
+        }
+        if (this._getFragmentedBlobIds().length > 0 && this.sstables.length >= 1) {
+            return true;
+        }
+        if (reason === 'L0_STOP' && this.levels[0].length > 0 && this.levels.length > 1) {
+            return true;
+        }
+        return false;
+    }
+
     _ensureCompactionForStall(reason) {
         if (this.closed) {
             return null;
@@ -648,43 +949,33 @@ export class LSMTree {
         if (this._compactionPromise) {
             return this._compactionPromise;
         }
-        this.triggerCompaction();
+        if (
+            this._compactionConsecutiveFailures >= this.compactionMaxConsecutiveFailures &&
+            this._lastCompactionError
+        ) {
+            throw this._lastCompactionError;
+        }
+        if (!this._hasCompactionWork(reason)) {
+            return null;
+        }
+        if (this._compactionConsecutiveFailures > 0) {
+            const remainingMs = this._compactionNextRetryAt - Date.now();
+            if (remainingMs > 0) {
+                return this._waitForCompactionBackoff(remainingMs, false);
+            }
+        }
+        this.triggerCompaction({ ignoreBackoff: true });
         if (this._compactionPromise) {
             return this._compactionPromise;
         }
-        if (reason === 'L0_STOP' && this.levels[0].length > 0 && this.levels.length > 1) {
-            const inputsSrc = [...this.levels[0]];
-            let minKey = null;
-            let maxKey = null;
-            for (const f of inputsSrc) {
-                if (f.minKey !== null && (minKey === null || f.minKey < minKey)) minKey = f.minKey;
-                if (f.maxKey !== null && (maxKey === null || f.maxKey > maxKey)) maxKey = f.maxKey;
+        if (reason === 'L0_STOP') {
+            const job = this._buildL0StopFallbackJob();
+            if (job) {
+                this._runCompactionJob({ mode: 'LEVELED', job, allowRetrigger: true }).catch((err) => {
+                    console.error('Background compaction error:', err);
+                });
+                return this._compactionPromise;
             }
-            const inputsDst = (this.levels[1] || []).filter(
-                (f) => minKey === null || maxKey === null || f.minKey === null || f.maxKey === null ||
-                    !(f.maxKey < minKey || f.minKey > maxKey)
-            );
-            let isBottomMostLevel = true;
-            for (let lower = 2; lower < this.levels.length; lower++) {
-                if (this.levels[lower].length > 0) {
-                    isBottomMostLevel = false;
-                    break;
-                }
-            }
-            const job = {
-                srcLevel: 0,
-                dstLevel: 1,
-                inputsSrc,
-                inputsDst,
-                minKey,
-                maxKey,
-                isBottomMostLevel,
-                isTrivialMove: false
-            };
-            this._runCompactionJob({ mode: 'LEVELED', job, allowRetrigger: true }).catch((err) => {
-                console.error('Background compaction error:', err);
-            });
-            return this._compactionPromise;
         }
         return null;
     }
@@ -1108,7 +1399,8 @@ export class LSMTree {
                     level: 0,
                     fileSize: buildResult.fileSize ?? 0,
                     minKey: buildResult.minKey ?? null,
-                    maxKey: buildResult.maxKey ?? null
+                    maxKey: buildResult.maxKey ?? null,
+                    blobBytes: buildResult.referencedBlobBytes ? { ...buildResult.referencedBlobBytes } : {}
                 };
                 sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics);
                 await sst.open();
@@ -1134,7 +1426,7 @@ export class LSMTree {
             // Register `.blob` handle before publishing SSTable so concurrent readers never see dangling pointers.
             if (newBlob) {
                 this.blobStore.register(newBlob);
-                const liveBytes = buildResult.referencedBlobBytes?.[blobId] ?? Math.max(0, newBlob.fileSize - BLOB_HEADER_SIZE);
+                const liveBytes = sst.blobBytes?.[blobId] ?? Math.max(0, newBlob.fileSize - BLOB_HEADER_SIZE);
                 this._blobLiveBytes.set(blobId, liveBytes);
             }
 
@@ -1227,29 +1519,42 @@ export class LSMTree {
     }
 
     /**
-     * Trigger asynchronous background leveled compaction (or full blob-GC compaction when fragmented).
+     * Trigger asynchronous background leveled compaction (including targeted blob-GC under leveled compaction).
+     * @param {Object} [options={}]
+     * @param {boolean} [options.ignoreBackoff=false] - Bypass retry delay check when driven by write-stall loop
      */
-    triggerCompaction() {
+    triggerCompaction(options = {}) {
+        const ignoreBackoff = Boolean(options?.ignoreBackoff);
         if (this.closed || this.compacting) {
             return;
         }
-        const job = this.compactionPolicy.pickCompaction(this.levels);
+        if (!ignoreBackoff && this._compactionConsecutiveFailures > 0) {
+            if (this._compactionConsecutiveFailures >= this.compactionMaxConsecutiveFailures) {
+                return;
+            }
+            const remainingMs = this._compactionNextRetryAt - Date.now();
+            if (remainingMs > 0) {
+                this._waitForCompactionBackoff(remainingMs, true);
+                return;
+            }
+        }
+        const job = this.compactionPolicy.pickCompaction(this.levels) ?? this._pickBlobGcCompaction();
         if (job) {
             this._runCompactionJob({ mode: 'LEVELED', job, allowRetrigger: true }).catch((err) => {
                 console.error('Background compaction error:', err);
             });
             return;
         }
-        if (this._getFragmentedBlobIds().length > 0 && this.sstables.length >= 1) {
-            this._runCompactionJob({ mode: 'MAJOR', minTables: 1, allowRetrigger: true }).catch((err) => {
-                console.error('Background compaction error:', err);
+        if (this._getUnreferencedLiveBlobIds().length > 0) {
+            this._retireUnreferencedBlobs().catch((err) => {
+                console.error('Background blob GC retirement error:', err);
             });
         }
     }
 
     /**
-     * Execute one pending leveled compaction step (L0 -> L1 or Ln -> Ln+1),
-     * returning `true` if a compaction ran or `false` when all levels are within budget.
+     * Execute one pending leveled compaction step (L0 -> L1 or Ln -> Ln+1, or blob-GC compaction),
+     * returning `true` if a compaction ran or `false` when all levels and blobs are within budget.
      * @returns {Promise<boolean>}
      */
     async compactLevel() {
@@ -1260,7 +1565,8 @@ export class LSMTree {
             // eslint-disable-next-line no-await-in-loop
             await this._compactionPromise;
         }
-        const job = this.compactionPolicy.pickCompaction(this.levels);
+        await this._retireUnreferencedBlobs();
+        const job = this.compactionPolicy.pickCompaction(this.levels) ?? this._pickBlobGcCompaction();
         if (!job) {
             return false;
         }
@@ -1341,15 +1647,22 @@ export class LSMTree {
                     if (!activeJob || activeJob.inputsSrc.length === 0) {
                         return;
                     }
-                    // Trivial move: promote a single non-overlapping SSTable down one level without rewriting.
-                    if (activeJob.isTrivialMove) {
+                    // Trivial move: promote a single non-overlapping SSTable down one level without rewriting
+                    // unless it references a fragmented blob file that needs GC.
+                    const fragmentedSetForMove = new Set(this._getFragmentedBlobIds());
+                    const movedReferencesFragmentedBlob = activeJob.isTrivialMove && activeJob.inputsSrc[0]?.blobBytes &&
+                        Object.entries(activeJob.inputsSrc[0].blobBytes).some(
+                            ([bIdStr, bytes]) => bytes > 0 && fragmentedSetForMove.has(Number(bIdStr))
+                        );
+                    if (activeJob.isTrivialMove && !movedReferencesFragmentedBlob) {
                         const moved = activeJob.inputsSrc[0];
                         const movedMeta = {
                             id: moved.id,
                             level: activeJob.dstLevel,
                             fileSize: moved.fileSize,
                             minKey: moved.minKey,
-                            maxKey: moved.maxKey
+                            maxKey: moved.maxKey,
+                            blobBytes: moved.blobBytes ?? {}
                         };
                         await this.versionSet.recordCompaction([moved.id], [moved.id], [], [], [movedMeta]);
 
@@ -1364,9 +1677,15 @@ export class LSMTree {
                         this.metrics.incrementCounter('lsm_compaction_count');
                         this.metrics.recordLatency('lsm_compaction_duration_ms', performance.now() - compactionStart);
 
+                        this._compactionConsecutiveFailures = 0;
+                        this._lastCompactionError = null;
+                        this._compactionNextRetryAt = 0;
+                        this._clearCompactionBackoffTimer();
+
                         shouldRetrigger = allowRetrigger && !this.closed && (
                             this.compactionPolicy.pickCompaction(this.levels) !== null ||
-                            this._getFragmentedBlobIds().length > 0
+                            this._getFragmentedBlobIds().length > 0 ||
+                            this._getUnreferencedLiveBlobIds().length > 0
                         );
                         return;
                     }
@@ -1386,8 +1705,21 @@ export class LSMTree {
                 const deletedIds = tablesToCompact.map(t => t.id);
 
                 const preCompactionBlobIds = new Set(this.versionSet.liveBlobIds);
+                const fragmentedSet = new Set(
+                    forceBlobGc ? preCompactionBlobIds : this._getFragmentedBlobIds(preCompactionBlobIds)
+                );
+                const inputReferencedBlobIds = new Set();
+                for (const sst of tablesToCompact) {
+                    if (sst.blobBytes) {
+                        for (const [bIdStr, bytes] of Object.entries(sst.blobBytes)) {
+                            if (bytes > 0) {
+                                inputReferencedBlobIds.add(Number(bIdStr));
+                            }
+                        }
+                    }
+                }
                 const gcBlobIds = isLeveled
-                    ? []
+                    ? [...inputReferencedBlobIds].filter((bId) => preCompactionBlobIds.has(bId) && fragmentedSet.has(bId))
                     : (forceBlobGc ? [...preCompactionBlobIds] : this._getFragmentedBlobIds(preCompactionBlobIds));
                 const gcBlobFiles = gcBlobIds
                     .map((blobId) => {
@@ -1482,7 +1814,8 @@ export class LSMTree {
                                 level: dstLevel,
                                 fileSize: out.fileSize ?? 0,
                                 minKey: out.minKey ?? null,
-                                maxKey: out.maxKey ?? null
+                                maxKey: out.maxKey ?? null,
+                                blobBytes: out.blobBytes ? { ...out.blobBytes } : {}
                             }
                         });
                     }
@@ -1503,7 +1836,10 @@ export class LSMTree {
                             level: dstLevel,
                             fileSize: workerResult?.fileSize ?? 0,
                             minKey: workerResult?.minKey ?? null,
-                            maxKey: workerResult?.maxKey ?? null
+                            maxKey: workerResult?.maxKey ?? null,
+                            blobBytes: workerResult?.referencedBlobBytes
+                                ? { ...workerResult.referencedBlobBytes }
+                                : {}
                         }
                     });
                 }
@@ -1538,17 +1874,34 @@ export class LSMTree {
                     throw err;
                 }
 
-                const referencedBlobBytes = workerResult?.referencedBlobBytes || {};
+                const compactedSet = new Set(tablesToCompact);
+                const survivingBlobBytes = new Map();
+                for (const sst of this.sstables) {
+                    if (compactedSet.has(sst) || !sst.blobBytes) continue;
+                    for (const [bIdStr, bytes] of Object.entries(sst.blobBytes)) {
+                        const bId = Number(bIdStr);
+                        if (Number.isSafeInteger(bId) && bId > 0 && bytes > 0) {
+                            survivingBlobBytes.set(bId, (survivingBlobBytes.get(bId) || 0) + bytes);
+                        }
+                    }
+                }
+                for (const newSst of newSsts) {
+                    if (!newSst.blobBytes) continue;
+                    for (const [bIdStr, bytes] of Object.entries(newSst.blobBytes)) {
+                        const bId = Number(bIdStr);
+                        if (Number.isSafeInteger(bId) && bId > 0 && bytes > 0) {
+                            survivingBlobBytes.set(bId, (survivingBlobBytes.get(bId) || 0) + bytes);
+                        }
+                    }
+                }
+
                 const addedBlobIds = workerResult?.blobId !== null && workerResult?.blobId !== undefined
                     ? [workerResult.blobId]
                     : [];
-                // Partial leveled compactions must never retire blobs because untouched SSTables may still reference them.
                 const deletedBlobIds = [];
-                if (!isLeveled) {
-                    for (const blobId of preCompactionBlobIds) {
-                        if (!(referencedBlobBytes[blobId] > 0)) {
-                            deletedBlobIds.push(blobId);
-                        }
+                for (const blobId of preCompactionBlobIds) {
+                    if ((survivingBlobBytes.get(blobId) || 0) === 0) {
+                        deletedBlobIds.push(blobId);
                     }
                 }
 
@@ -1573,24 +1926,6 @@ export class LSMTree {
                     this.blobStore.register(newBlob);
                 }
 
-                for (const deletedBlobId of deletedBlobIds) {
-                    this._blobLiveBytes.delete(deletedBlobId);
-                }
-                for (const [blobIdStr, liveBytes] of Object.entries(referencedBlobBytes)) {
-                    const numericBlobId = Number(blobIdStr);
-                    if (Number.isSafeInteger(numericBlobId) && numericBlobId > 0) {
-                        if (isLeveled) {
-                            const existing = this._blobLiveBytes.get(numericBlobId);
-                            if (existing === undefined) {
-                                this._blobLiveBytes.set(numericBlobId, liveBytes);
-                            }
-                        } else {
-                            this._blobLiveBytes.set(numericBlobId, liveBytes);
-                        }
-                    }
-                }
-
-                const compactedSet = new Set(tablesToCompact);
                 for (let lvl = 0; lvl < this.levels.length; lvl++) {
                     this.levels[lvl] = this.levels[lvl].filter(t => !compactedSet.has(t));
                 }
@@ -1599,6 +1934,7 @@ export class LSMTree {
                 }
                 this._sortLevels();
                 this._rebuildSstablesView();
+                this._recomputeBlobLiveBytes();
 
                 const tombstonesDropped = workerResult?.tombstonesDropped ?? 0;
                 const tombstonesPreserved = workerResult?.tombstonesPreserved ?? 0;
@@ -1646,10 +1982,27 @@ export class LSMTree {
                     await Promise.all(immediateCleanups);
                 }
 
+                this._compactionConsecutiveFailures = 0;
+                this._lastCompactionError = null;
+                this._compactionNextRetryAt = 0;
+                this._clearCompactionBackoffTimer();
+
                 shouldRetrigger = allowRetrigger && !this.closed && (
                     this.compactionPolicy.pickCompaction(this.levels) !== null ||
-                    this._getFragmentedBlobIds().length > 0
+                    this._getFragmentedBlobIds().length > 0 ||
+                    this._getUnreferencedLiveBlobIds().length > 0
                 );
+            } catch (err) {
+                if (!this.closed) {
+                    this._compactionConsecutiveFailures += 1;
+                    this._lastCompactionError = err;
+                    const delayMs = Math.min(
+                        this.compactionBackoffMaxMs,
+                        this.compactionBackoffBaseMs * (2 ** (this._compactionConsecutiveFailures - 1))
+                    );
+                    this._compactionNextRetryAt = Date.now() + delayMs;
+                }
+                throw err;
             } finally {
                 this.compacting = false;
                 this.activeWorker = null;
@@ -1965,6 +2318,7 @@ export class LSMTree {
      */
     async close() {
         this.closed = true;
+        this._clearCompactionBackoffTimer();
         this._notifyWriteCapacityWaiters();
 
         if (this.activeWorker) {

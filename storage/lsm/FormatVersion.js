@@ -47,16 +47,18 @@ export class UnsupportedFormatVersionError extends Error {
     }
 }
 
+const SSTABLE_CORRUPTION_SECTIONS = new Set(['data block', 'index block', 'bloom filter', 'footer', 'compression']);
+
 /**
- * Error thrown when an SSTable checksum mismatch or structural corruption is detected.
+ * Error thrown when an on-disk storage file checksum mismatch or structural corruption is detected.
  */
 export class CorruptionError extends Error {
     /**
-     * @param {string} file - SSTable file path
-     * @param {number} blockOffset - Byte offset of the corrupted section/block
+     * @param {string} file - Storage file path
+     * @param {number} blockOffset - Byte offset of the corrupted section/block/record
      * @param {number|null} expected - Expected unsigned 32-bit CRC (or null if structural)
      * @param {number|null} actual - Computed unsigned 32-bit CRC (or null if structural)
-     * @param {string} [section='data block'] - Corrupted SSTable section name
+     * @param {string} [section='data block'] - Corrupted storage section name
      * @param {string|null} [detail=null] - Additional structural error context
      */
     constructor(file, blockOffset, expected, actual, section = 'data block', detail = null) {
@@ -66,7 +68,10 @@ export class CorruptionError extends Error {
         const detailSuffix = detail && expected !== null && expected !== undefined && actual !== null && actual !== undefined
             ? ` (${detail})`
             : '';
-        super(`SSTable corruption detected in ${file} (${section}) at offset ${blockOffset}: ${crcPart}${detailSuffix}`);
+        const prefix = SSTABLE_CORRUPTION_SECTIONS.has(section)
+            ? 'SSTable corruption detected'
+            : 'Storage corruption detected';
+        super(`${prefix} in ${file} (${section}) at offset ${blockOffset}: ${crcPart}${detailSuffix}`);
         this.name = 'CorruptionError';
         this.file = file;
         this.blockOffset = blockOffset;

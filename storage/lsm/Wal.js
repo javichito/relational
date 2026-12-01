@@ -2,8 +2,10 @@ import fs from 'node:fs/promises';
 import path from 'path';
 import { encode as binaryEncode, decode as binaryDecode } from './BinaryCodec.js';
 import Mutex from '../../utils/Mutex.js';
+import { fsyncDirectory, writeAll } from './VersionSet.js';
 import {
     crc32,
+    CorruptionError,
     WAL_FORMAT_V1,
     WAL_FORMAT_V2,
     WAL_CURRENT_FORMAT_VERSION,
@@ -111,7 +113,19 @@ export class Wal {
      */
     async open() {
         await fs.mkdir(this.directory, { recursive: true });
+        let existed = false;
+        try {
+            await fs.stat(this.path);
+            existed = true;
+        } catch (err) {
+            if (err.code !== 'ENOENT') {
+                throw err;
+            }
+        }
         this.fd = await fs.open(this.path, 'a+');
+        if (!existed) {
+            await fsyncDirectory(this.directory);
+        }
         try {
             const stats = await this.fd.stat();
             this.bytesWritten = stats.size;
@@ -356,15 +370,8 @@ export class Wal {
                                 batchBytes + (headerBuf ? headerBuf.length : 0)
                             );
 
-                        let written = 0;
-                        while (written < combined.length) {
-                            // eslint-disable-next-line no-await-in-loop
-                            const { bytesWritten } = await this.fd.write(combined, written, combined.length - written);
-                            if (bytesWritten === 0) {
-                                throw new Error(`WAL write made no progress for ${this.path}`);
-                            }
-                            written += bytesWritten;
-                        }
+                        // eslint-disable-next-line no-await-in-loop
+                        await writeAll(this.fd, combined, this.path);
                         if (this.syncWrites) {
                             // Force durability to disk once for all waiters in the coalesced batch
                             // eslint-disable-next-line no-await-in-loop
@@ -446,6 +453,8 @@ export class Wal {
         let versionRejected = false;
 
         try {
+            const fileStats = await handle.stat();
+            const fileSize = fileStats.size;
             const CHUNK_SIZE = 64 * 1024;
             const readBuf = Buffer.alloc(CHUNK_SIZE);
             let buffer = Buffer.alloc(0);
@@ -457,6 +466,36 @@ export class Wal {
                 console.error(`WAL Corruption (${reason}) detected at offset ${offset}. Truncating remainder.`);
                 await handle.truncate(offset);
                 await handle.sync();
+            };
+
+            const isMidLogCorruption = async (knownRecordLen = null) => {
+                if (knownRecordLen !== null) {
+                    return offset + knownRecordLen < fileSize;
+                }
+                const remainingBytes = fileSize - (offset + 1);
+                if (remainingBytes <= 0) {
+                    return false;
+                }
+                if (remainingBytes > MAX_WAL_RECORD_SIZE) {
+                    return true;
+                }
+                const scanLen = Math.min(remainingBytes, 8 * 1024 * 1024);
+                const scanBuf = Buffer.allocUnsafe(scanLen);
+                let totalRead = 0;
+                while (totalRead < scanLen) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const { bytesRead: n } = await handle.read(scanBuf, totalRead, scanLen - totalRead, offset + 1 + totalRead);
+                    if (n === 0) break;
+                    totalRead += n;
+                }
+                return this._hasValidRecordInBuffer(scanBuf.subarray(0, totalRead));
+            };
+
+            const handleCorruption = async (reason, knownRecordLen = null, expectedCrc = null, actualCrc = null) => {
+                if (await isMidLogCorruption(knownRecordLen)) {
+                    throw new CorruptionError(this.path, offset, expectedCrc, actualCrc, 'wal', reason);
+                }
+                await truncateTail(reason);
             };
 
             let headerParsed = false;
@@ -513,7 +552,7 @@ export class Wal {
 
                         if (count > MAX_BATCH_ENTRIES) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail(`Batch count ${count} exceeds limit`);
+                            await handleCorruption(`Batch count ${count} exceeds limit`);
                             return recordCount;
                         }
 
@@ -557,7 +596,7 @@ export class Wal {
 
                         if (corrupt) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail('Invalid batch entry header or length');
+                            await handleCorruption('Invalid batch entry header or length');
                             return recordCount;
                         }
                         if (needMore) break;
@@ -567,10 +606,11 @@ export class Wal {
 
                         const dataBuf = buffer.subarray(0, totalBatchLen - 4);
                         const storedCrc = buffer.readUInt32BE(totalBatchLen - 4);
+                        const actualCrc = crc32(dataBuf);
 
-                        if (crc32(dataBuf) !== storedCrc) {
+                        if (actualCrc !== storedCrc) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail('Batch CRC mismatch');
+                            await handleCorruption('Batch CRC mismatch', totalBatchLen, storedCrc, actualCrc);
                             return recordCount;
                         }
 
@@ -604,7 +644,7 @@ export class Wal {
 
                         if (lsmCount > MAX_LSM_GROUPS) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail(`Multi-LSM group count ${lsmCount} exceeds limit`);
+                            await handleCorruption(`Multi-LSM group count ${lsmCount} exceeds limit`);
                             return recordCount;
                         }
 
@@ -669,7 +709,7 @@ export class Wal {
 
                         if (corrupt) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail('Invalid Multi-LSM entry header or length');
+                            await handleCorruption('Invalid Multi-LSM entry header or length');
                             return recordCount;
                         }
                         if (needMore) break;
@@ -679,10 +719,11 @@ export class Wal {
 
                         const dataBuf = buffer.subarray(0, totalBatchLen - 4);
                         const storedCrc = buffer.readUInt32BE(totalBatchLen - 4);
+                        const actualCrc = crc32(dataBuf);
 
-                        if (crc32(dataBuf) !== storedCrc) {
+                        if (actualCrc !== storedCrc) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail('Multi-LSM CRC mismatch');
+                            await handleCorruption('Multi-LSM CRC mismatch', totalBatchLen, storedCrc, actualCrc);
                             return recordCount;
                         }
 
@@ -735,7 +776,7 @@ export class Wal {
                             totalRecordLen > MAX_WAL_RECORD_SIZE
                         ) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail('Single entry length exceeds limit');
+                            await handleCorruption('Single entry length exceeds limit');
                             return recordCount;
                         }
 
@@ -743,10 +784,11 @@ export class Wal {
 
                         const dataBuf = buffer.subarray(0, totalRecordLen - 4);
                         const storedCrc = buffer.readUInt32BE(totalRecordLen - 4);
+                        const actualCrc = crc32(dataBuf);
 
-                        if (crc32(dataBuf) !== storedCrc) {
+                        if (actualCrc !== storedCrc) {
                             // eslint-disable-next-line no-await-in-loop
-                            await truncateTail('Single entry CRC mismatch');
+                            await handleCorruption('Single entry CRC mismatch', totalRecordLen, storedCrc, actualCrc);
                             return recordCount;
                         }
 
@@ -769,7 +811,7 @@ export class Wal {
                     } else {
                         // Reject unknown record type bytes immediately so corrupt bytes never misparse lengths
                         // eslint-disable-next-line no-await-in-loop
-                        await truncateTail(`Invalid record type ${type}`);
+                        await handleCorruption(`Invalid record type ${type}`);
                         return recordCount;
                     }
 
@@ -780,7 +822,7 @@ export class Wal {
                 // Guard against an incomplete/malformed tail exceeding the maximum allowed record size
                 if (buffer.length > MAX_WAL_RECORD_SIZE) {
                     // eslint-disable-next-line no-await-in-loop
-                    await truncateTail(`Buffered tail exceeds ${MAX_WAL_RECORD_SIZE} bytes`);
+                    await handleCorruption(`Buffered tail exceeds ${MAX_WAL_RECORD_SIZE} bytes`);
                     return recordCount;
                 }
             }
@@ -846,6 +888,126 @@ export class Wal {
             this.formatVersion = this._targetFormatVersion;
             this._headerWritten = (this.formatVersion === WAL_FORMAT_V1);
         }
+    }
+
+    _hasValidRecordInBuffer(scanBuf) {
+        for (let p = 0; p + 13 <= scanBuf.length; p++) {
+            const type = scanBuf.readUInt8(p);
+            if (type === 0 || type === 1) {
+                const keyLen = scanBuf.readUInt32BE(p + 1);
+                const valLen = scanBuf.readUInt32BE(p + 5);
+                const totalLen = 9 + keyLen + valLen + 4;
+                if (
+                    keyLen > 0 &&
+                    keyLen <= MAX_KEY_LENGTH &&
+                    valLen <= MAX_VALUE_LENGTH &&
+                    totalLen <= MAX_WAL_RECORD_SIZE &&
+                    p + totalLen <= scanBuf.length
+                ) {
+                    const storedCrc = scanBuf.readUInt32BE(p + totalLen - 4);
+                    if (crc32(scanBuf.subarray(p, p + totalLen - 4)) === storedCrc) {
+                        return true;
+                    }
+                }
+            } else if (type === 2) {
+                const count = scanBuf.readUInt32BE(p + 1);
+                if (count > 0 && count <= MAX_BATCH_ENTRIES) {
+                    let temp = p + 5;
+                    let ok = true;
+                    for (let i = 0; i < count; i++) {
+                        if (temp + 9 > scanBuf.length) {
+                            ok = false;
+                            break;
+                        }
+                        const entryType = scanBuf.readUInt8(temp);
+                        if (entryType !== 0 && entryType !== 1) {
+                            ok = false;
+                            break;
+                        }
+                        const keyLen = scanBuf.readUInt32BE(temp + 1);
+                        const valLen = scanBuf.readUInt32BE(temp + 5);
+                        const entryLen = 1 + 8 + keyLen + valLen;
+                        if (
+                            keyLen === 0 ||
+                            keyLen > MAX_KEY_LENGTH ||
+                            valLen > MAX_VALUE_LENGTH ||
+                            (temp - p) + entryLen + 4 > MAX_WAL_RECORD_SIZE ||
+                            temp + entryLen + 4 > scanBuf.length
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        temp += entryLen;
+                    }
+                    if (ok && temp + 4 <= scanBuf.length) {
+                        const storedCrc = scanBuf.readUInt32BE(temp);
+                        if (crc32(scanBuf.subarray(p, temp)) === storedCrc) {
+                            return true;
+                        }
+                    }
+                }
+            } else if (type === 3) {
+                const lsmCount = scanBuf.readUInt16BE(p + 1);
+                if (lsmCount > 0 && lsmCount <= MAX_LSM_GROUPS) {
+                    let temp = p + 3;
+                    let ok = true;
+                    for (let g = 0; g < lsmCount; g++) {
+                        if (temp + 2 > scanBuf.length) {
+                            ok = false;
+                            break;
+                        }
+                        const nameLen = scanBuf.readUInt16BE(temp);
+                        if (
+                            nameLen === 0 ||
+                            (temp - p) + 2 + nameLen + 4 + 4 > MAX_WAL_RECORD_SIZE ||
+                            temp + 2 + nameLen + 4 > scanBuf.length
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        const entryCount = scanBuf.readUInt32BE(temp + 2 + nameLen);
+                        if (entryCount > MAX_BATCH_ENTRIES) {
+                            ok = false;
+                            break;
+                        }
+                        temp += 2 + nameLen + 4;
+                        for (let i = 0; i < entryCount; i++) {
+                            if (temp + 9 > scanBuf.length) {
+                                ok = false;
+                                break;
+                            }
+                            const entryType = scanBuf.readUInt8(temp);
+                            if (entryType !== 0 && entryType !== 1) {
+                                ok = false;
+                                break;
+                            }
+                            const keyLen = scanBuf.readUInt32BE(temp + 1);
+                            const valLen = scanBuf.readUInt32BE(temp + 5);
+                            const entryLen = 1 + 8 + keyLen + valLen;
+                            if (
+                                keyLen === 0 ||
+                                keyLen > MAX_KEY_LENGTH ||
+                                valLen > MAX_VALUE_LENGTH ||
+                                (temp - p) + entryLen + 4 > MAX_WAL_RECORD_SIZE ||
+                                temp + entryLen + 4 > scanBuf.length
+                            ) {
+                                ok = false;
+                                break;
+                            }
+                            temp += entryLen;
+                        }
+                        if (!ok) break;
+                    }
+                    if (ok && temp + 4 <= scanBuf.length) {
+                        const storedCrc = scanBuf.readUInt32BE(temp);
+                        if (crc32(scanBuf.subarray(p, temp)) === storedCrc) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**

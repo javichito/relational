@@ -49,6 +49,9 @@ export class SSTable {
         this.minKey = typeof meta?.minKey === 'string' ? meta.minKey : null;
         this.maxKey = typeof meta?.maxKey === 'string' ? meta.maxKey : null;
         this.fileSize = Number.isFinite(meta?.fileSize) && meta.fileSize >= 0 ? meta.fileSize : 0;
+        this.blobBytes = (meta?.blobBytes && typeof meta.blobBytes === 'object' && !Array.isArray(meta.blobBytes))
+            ? { ...meta.blobBytes }
+            : null;
         this.mtimeMs = null;
         /** @type {fs.FileHandle|null} */
         this.fd = null;

@@ -31,6 +31,24 @@ export function parseSstId(filename) {
 }
 
 /**
+ * Write an entire Buffer to an open FileHandle, looping across POSIX short writes.
+ * @param {fs.FileHandle} fd - Open writable FileHandle
+ * @param {Buffer} buf - Buffer to write completely
+ * @param {string} [context='file'] - Diagnostic label for error messages
+ */
+export async function writeAll(fd, buf, context = 'file') {
+    let written = 0;
+    while (written < buf.length) {
+        // eslint-disable-next-line no-await-in-loop
+        const { bytesWritten } = await fd.write(buf, written, buf.length - written);
+        if (bytesWritten === 0) {
+            throw new Error(`Short write (0 bytes) while writing ${context}`);
+        }
+        written += bytesWritten;
+    }
+}
+
+/**
  * Fsync a directory handle so file renames and creations survive power loss.
  * @param {string} dirPath - Directory path to sync
  */
@@ -89,9 +107,11 @@ export class VersionSet {
         // Discard any incomplete manifest compaction artifact left by a prior crash
         await fs.unlink(`${this.manifestPath}.tmp`).catch(() => {});
 
+        let fileExisted = false;
         let existed = false;
         try {
             const stat = await fs.stat(this.manifestPath);
+            fileExisted = true;
             existed = stat.size > 0;
         } catch (err) {
             if (err.code !== 'ENOENT') {
@@ -100,6 +120,9 @@ export class VersionSet {
         }
 
         this._handle = await fs.open(this.manifestPath, 'a+');
+        if (!fileExisted) {
+            await fsyncDirectory(this.directory);
+        }
         this.liveIds.clear();
         this.fileMeta.clear();
         this.liveBlobIds.clear();
@@ -159,12 +182,41 @@ export class VersionSet {
         }
     }
 
+    _normalizeBlobBytes(rawBlobBytes) {
+        if (!rawBlobBytes || typeof rawBlobBytes !== 'object' || Array.isArray(rawBlobBytes)) {
+            return null;
+        }
+        const normalized = {};
+        for (const [bIdStr, bytes] of Object.entries(rawBlobBytes)) {
+            const bId = Number(bIdStr);
+            if (Number.isSafeInteger(bId) && bId > 0 && Number.isFinite(bytes) && bytes > 0) {
+                normalized[bId] = Math.trunc(bytes);
+            }
+        }
+        return normalized;
+    }
+
     _normalizeMeta(id, rawMeta = null) {
         const level = Number.isInteger(rawMeta?.level) && rawMeta.level >= 0 ? rawMeta.level : 0;
         const fileSize = Number.isFinite(rawMeta?.fileSize) && rawMeta.fileSize >= 0 ? rawMeta.fileSize : 0;
         const minKey = typeof rawMeta?.minKey === 'string' ? rawMeta.minKey : null;
         const maxKey = typeof rawMeta?.maxKey === 'string' ? rawMeta.maxKey : null;
-        return { id, level, fileSize, minKey, maxKey };
+        const blobBytes = this._normalizeBlobBytes(rawMeta?.blobBytes);
+        return { id, level, fileSize, minKey, maxKey, blobBytes };
+    }
+
+    _serializeMeta(meta) {
+        const out = {
+            id: meta.id,
+            level: meta.level,
+            fileSize: meta.fileSize,
+            minKey: meta.minKey,
+            maxKey: meta.maxKey
+        };
+        if (meta.blobBytes) {
+            out.blobBytes = meta.blobBytes;
+        }
+        return out;
     }
 
     /**
@@ -263,7 +315,7 @@ export class VersionSet {
                 nextSstId: this.nextSstId,
                 nextBlobId: this.nextBlobId,
                 files: sortedIds,
-                filesMeta: sortedIds.map((id) => this._normalizeMeta(id, this.fileMeta.get(id))),
+                filesMeta: sortedIds.map((id) => this._serializeMeta(this._normalizeMeta(id, this.fileMeta.get(id)))),
                 blobs: this.getLiveBlobIdsSortedDesc()
             };
             await this._appendUnlocked(edit);
@@ -291,11 +343,7 @@ export class VersionSet {
             }
             const edit = {
                 type: 'ADD',
-                id,
-                level: normalized.level,
-                fileSize: normalized.fileSize,
-                minKey: normalized.minKey,
-                maxKey: normalized.maxKey,
+                ...this._serializeMeta(normalized),
                 nextSstId: this.nextSstId,
                 nextBlobId: this.nextBlobId,
                 ...(hasBlob ? { blobId } : {})
@@ -328,6 +376,14 @@ export class VersionSet {
                     metaById.set(m.id, m);
                 }
             }
+            for (const blobId of deletedBlobIds) {
+                this.liveBlobIds.delete(blobId);
+                this.advanceNextBlobId(blobId);
+            }
+            for (const blobId of addedBlobIds) {
+                this.liveBlobIds.add(blobId);
+                this.advanceNextBlobId(blobId);
+            }
             const persistedMeta = [];
             for (let i = 0; i < addedIds.length; i++) {
                 const id = addedIds[i];
@@ -336,15 +392,7 @@ export class VersionSet {
                 this.liveIds.add(id);
                 this.fileMeta.set(id, normalized);
                 this.advanceNextId(id);
-                persistedMeta.push(normalized);
-            }
-            for (const blobId of deletedBlobIds) {
-                this.liveBlobIds.delete(blobId);
-                this.advanceNextBlobId(blobId);
-            }
-            for (const blobId of addedBlobIds) {
-                this.liveBlobIds.add(blobId);
-                this.advanceNextBlobId(blobId);
+                persistedMeta.push(this._serializeMeta(normalized));
             }
             const edit = {
                 type: 'COMPACT',
@@ -505,15 +553,7 @@ export class VersionSet {
             throw new Error(`Cannot append to closed LSM_MANIFEST in ${this.directory}`);
         }
         const payload = Buffer.from(JSON.stringify(edit) + '\n', 'utf8');
-        let written = 0;
-        while (written < payload.length) {
-            // eslint-disable-next-line no-await-in-loop
-            const { bytesWritten } = await this._handle.write(payload, written, payload.length - written);
-            if (bytesWritten === 0) {
-                throw new Error(`Short write to LSM_MANIFEST in ${this.directory}`);
-            }
-            written += bytesWritten;
-        }
+        await writeAll(this._handle, payload, `LSM_MANIFEST in ${this.directory}`);
         await this._handle.sync();
         this.editCount += 1;
     }
@@ -536,7 +576,7 @@ export class VersionSet {
             nextSstId: this.nextSstId,
             nextBlobId: this.nextBlobId,
             files: sortedIds,
-            filesMeta: sortedIds.map((id) => this._normalizeMeta(id, this.fileMeta.get(id))),
+            filesMeta: sortedIds.map((id) => this._serializeMeta(this._normalizeMeta(id, this.fileMeta.get(id)))),
             blobs: this.getLiveBlobIdsSortedDesc()
         };
         const payload = Buffer.from(JSON.stringify(snapshot) + '\n', 'utf8');
@@ -544,15 +584,7 @@ export class VersionSet {
         let tmpHandle = null;
         try {
             tmpHandle = await fs.open(tmpPath, 'w');
-            let written = 0;
-            while (written < payload.length) {
-                // eslint-disable-next-line no-await-in-loop
-                const { bytesWritten } = await tmpHandle.write(payload, written, payload.length - written);
-                if (bytesWritten === 0) {
-                    throw new Error(`Short write to ${tmpPath}`);
-                }
-                written += bytesWritten;
-            }
+            await writeAll(tmpHandle, payload, tmpPath);
             await tmpHandle.sync();
             await tmpHandle.close();
             tmpHandle = null;
