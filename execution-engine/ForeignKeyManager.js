@@ -1559,7 +1559,18 @@ export class ForeignKeyManager {
         }
 
         if (lsmBatches.size > 0) {
-            await unifiedWal.multiLSMBatch(lsmBatches);
+            if (txManager && commitTs !== null) {
+                txManager.registerPendingCommit(commitTs);
+            }
+            try {
+                await unifiedWal.multiLSMBatch(lsmBatches);
+            } catch (err) {
+                if (txManager && commitTs !== null) {
+                    txManager.abortPendingCommit(commitTs);
+                    await txManager.persistAbortedCommits().catch(() => {});
+                }
+                throw err;
+            }
         }
         if (txManager && commitTs !== null) {
             txManager.publishCommitTs(commitTs);

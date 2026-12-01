@@ -59,6 +59,9 @@ export class SecondaryIndex {
      * @param {string} [indexDef.schema='public'] - Schema name
      * @param {Object} [options]
      * @param {(() => number|null)|null} [options.getSafeGcTs=null] - MVCC GC watermark provider
+     * @param {((txId: number) => boolean)|null} [options.isCommitInvisible=null] - Predicate hiding in-flight or aborted commits
+     * @param {((txId: number) => boolean)|null} [options.isCommitAborted=null] - Aborted MVCC commit predicate
+     * @param {(() => number[])|null} [options.getAbortedCommitTs=null] - Aborted MVCC commit timestamp snapshot provider
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
@@ -71,6 +74,9 @@ export class SecondaryIndex {
         this.directory = path.join(baseDir, 'indexes', `${schemaName}.${indexDef.name}`);
         this.lsm = new LSMTree(this.directory, {
             getSafeGcTs: options.getSafeGcTs ?? null,
+            isCommitInvisible: options.isCommitInvisible ?? null,
+            isCommitAborted: options.isCommitAborted ?? null,
+            getAbortedCommitTs: options.getAbortedCommitTs ?? null,
             blockCache: options.blockCache,
             tombstoneRetentionMs: options.tombstoneRetentionMs ?? 0,
             writeController: options.writeController ?? null,
@@ -85,6 +91,16 @@ export class SecondaryIndex {
      */
     setSafeGcTsProvider(provider) {
         this.lsm.setSafeGcTsProvider(provider);
+    }
+
+    /**
+     * Configure or clear the aborted/invisible commit providers on this index's LSM tree.
+     * @param {((txId: number) => boolean)|null} isCommitAbortedProvider
+     * @param {(() => number[])|null} [getAbortedCommitTsProvider=null]
+     * @param {((txId: number) => boolean)|null} [isCommitInvisibleProvider=null]
+     */
+    setIsCommitAbortedProvider(isCommitAbortedProvider, getAbortedCommitTsProvider = null, isCommitInvisibleProvider = null) {
+        this.lsm.setIsCommitAbortedProvider(isCommitAbortedProvider, getAbortedCommitTsProvider, isCommitInvisibleProvider);
     }
 
     get state() {

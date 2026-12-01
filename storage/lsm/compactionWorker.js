@@ -120,6 +120,7 @@ parentPort.on('message', async (task) => {
             targetFileSizeBytes = 0,
             isBottomMostLevel = true,
             safeGcTs = null,
+            abortedCommitTs = [],
             tombstoneRetentionMs = 0,
             nowMs = Date.now(),
             enableValueSeparation = true,
@@ -166,13 +167,17 @@ parentPort.on('message', async (task) => {
             if (!res.done) it.next = res.value;
         }
 
+        const abortedSet = Array.isArray(abortedCommitTs) && abortedCommitTs.length > 0
+            ? new Set(abortedCommitTs)
+            : null;
         const tombstoneStats = { tombstonesDropped: 0, tombstonesPreserved: 0 };
-        const mergeIter = (safeGcTs !== null && safeGcTs !== undefined)
+        const rawMergeIter = (safeGcTs !== null && safeGcTs !== undefined)
             ? Merger.mergeWithGc(iterators, safeGcTs, {
                 isBottomMostLevel,
                 tombstoneRetentionMs,
                 nowMs,
-                stats: tombstoneStats
+                stats: tombstoneStats,
+                abortedCommitTs: abortedSet
             })
             : Merger.merge(iterators, {
                 dropTombstones: isBottomMostLevel,
@@ -180,6 +185,18 @@ parentPort.on('message', async (task) => {
                 nowMs,
                 stats: tombstoneStats
             });
+
+        const mergeIter = (abortedSet && (safeGcTs === null || safeGcTs === undefined))
+            ? (async function* () {
+                for await (const entry of rawMergeIter) {
+                    const { txId, isVersioned } = decodeVersionedKey(entry.key);
+                    if (isVersioned && abortedSet.has(txId)) {
+                        continue;
+                    }
+                    yield entry;
+                }
+            })()
+            : rawMergeIter;
 
         const baseBuildOpts = {
             enableValueSeparation,

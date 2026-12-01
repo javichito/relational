@@ -134,6 +134,7 @@ export class Merger {
      * @param {number} [options.tombstoneRetentionMs=0] - Minimum age (ms) before dropping a bottommost tombstone
      * @param {number} [options.nowMs=Date.now()] - Reference timestamp used for retention checks
      * @param {{ tombstonesDropped: number, tombstonesPreserved: number }|null} [options.stats=null] - Optional GC counters
+     * @param {Set<number>|null} [options.abortedCommitTs=null] - Aborted commit timestamps to drop unconditionally
      * @yields {{ key: string, value: any }}
      */
     static async *mergeWithGc(iterators, safeGcTs, options = {}) {
@@ -141,6 +142,9 @@ export class Merger {
         const tombstoneRetentionMs = options?.tombstoneRetentionMs ?? 0;
         const nowMs = options?.nowMs ?? Date.now();
         const stats = options?.stats ?? null;
+        const abortedCommitTs = options?.abortedCommitTs instanceof Set && options.abortedCommitTs.size > 0
+            ? options.abortedCommitTs
+            : null;
 
         let currentLogicalKey = null;
         let legacyEntry = null;
@@ -205,6 +209,9 @@ export class Merger {
             includeSourceMtime: true
         })) {
             const { logicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
+            if (isVersioned && abortedCommitTs && abortedCommitTs.has(txId)) {
+                continue;
+            }
 
             if (logicalKey !== currentLogicalKey) {
                 yield* flushGroup();

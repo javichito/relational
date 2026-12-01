@@ -51,7 +51,10 @@ export class SsiManager {
             insertedTables: new Set(),
             writtenIndexKeys: new Map(),
             inConflicts: new Set(),
-            outConflicts: new Set()
+            outConflicts: new Set(),
+            hasCommittedInConflict: false,
+            hasCommittedOutConflict: false,
+            _edgesApplied: false
         });
     }
 
@@ -71,7 +74,7 @@ export class SsiManager {
         }
         reader.readKeys.add(key);
 
-        for (const writer of this.committedSxacts.values()) {
+        for (const writer of this._iterCommittedOrCommitting()) {
             if (writer.txId === txId || writer.commitTs <= reader.readTs) {
                 continue;
             }
@@ -97,7 +100,7 @@ export class SsiManager {
         }
         reader.readTables.add(qualifiedTable);
 
-        for (const writer of this.committedSxacts.values()) {
+        for (const writer of this._iterCommittedOrCommitting()) {
             if (writer.txId === txId || writer.commitTs <= reader.readTs) {
                 continue;
             }
@@ -128,7 +131,7 @@ export class SsiManager {
         reader.readIndexRangeKeys.add(rangeSig);
         reader.readIndexRanges.push({ indexName, startKey, endKey });
 
-        for (const writer of this.committedSxacts.values()) {
+        for (const writer of this._iterCommittedOrCommitting()) {
             if (writer.txId === txId || writer.commitTs <= reader.readTs) {
                 continue;
             }
@@ -170,8 +173,8 @@ export class SsiManager {
             writeSummary.writtenTables.size > 0 ||
             writeSummary.insertedTables.size > 0;
 
-        // Outgoing edges (tx --rw--> O) against committed writers newer than tx's snapshot
-        for (const other of this.committedSxacts.values()) {
+        // Outgoing edges (tx --rw--> O) against committed or in-flight committing writers newer than tx's snapshot
+        for (const other of this._iterCommittedOrCommitting()) {
             if (other.txId === txId) {
                 continue;
             }
@@ -220,10 +223,10 @@ export class SsiManager {
             allOut.add(id);
         }
 
-        // Dangerous structure criterion (a): tx is the pivot (in -> tx -> committed out)
+        // Dangerous structure criterion (a): tx is the pivot (in -> tx -> committed/committing out)
         if (allIn.size > 0) {
             for (const outId of allOut) {
-                if (this.committedSxacts.has(outId)) {
+                if (this._getCommittedOrCommitting(outId)) {
                     throw new ValidationError(
                         'could not serialize access due to read/write dependencies among transactions',
                         '40001'
@@ -232,10 +235,10 @@ export class SsiManager {
             }
         }
 
-        // Dangerous structure criterion (b): an already-committed predecessor p is the pivot
+        // Dangerous structure criterion (b): an already-committed/committing predecessor p is the pivot
         // (x -> p -> tx) where x is still concurrent with tx (active or committed after tx.readTs).
         for (const inId of allIn) {
-            const pred = this.committedSxacts.get(inId);
+            const pred = this._getCommittedOrCommitting(inId);
             if (!pred || pred.inConflicts.size === 0) {
                 continue;
             }
@@ -256,10 +259,11 @@ export class SsiManager {
             }
         }
 
-        // Dangerous structure criterion (c): an already-committed successor p is the pivot (tx -> p -> y)
+        // Dangerous structure criterion (c): an already-committed/committing successor p is the pivot (tx -> p -> y),
+        // honoring sticky summary flags preserved across _pruneCommitted().
         for (const outId of allOut) {
-            const succ = this.committedSxacts.get(outId);
-            if (succ && succ.outConflicts.size > 0) {
+            const succ = this._getCommittedOrCommitting(outId);
+            if (succ && (succ.outConflicts.size > 0 || succ.hasCommittedOutConflict)) {
                 throw new ValidationError(
                     'could not serialize access due to read/write dependencies among transactions',
                     '40001'
@@ -268,6 +272,33 @@ export class SsiManager {
         }
 
         return { newIn, newOut };
+    }
+
+    /**
+     * Stage a validated `SERIALIZABLE` transaction as `COMMITTING` while WAL/replication
+     * durability is in flight, keeping it in `activeSxacts` so failed durability aborts cleanly
+     * without leaking into `committedSxacts` while still exposing its write set to concurrent validators.
+     * @param {number} txId - Committing transaction identifier
+     * @param {{ writtenKeys: Set<string>, writtenTables: Set<string>, insertedTables: Set<string>, writtenIndexKeys: Map<string, Set<string>> }} writeSummary
+     * @param {number} commitTs - Allocated candidate commit timestamp
+     * @param {{ newIn: Set<number>, newOut: Set<number> }|null} validatedEdges - Result from `validateCommit()`
+     */
+    stageCommit(txId, writeSummary, commitTs, validatedEdges) {
+        const tx = this.activeSxacts.get(txId);
+        if (!tx) {
+            return;
+        }
+
+        tx.writtenKeys = writeSummary.writtenKeys;
+        tx.writtenTables = writeSummary.writtenTables;
+        tx.insertedTables = writeSummary.insertedTables;
+        tx.writtenIndexKeys = writeSummary.writtenIndexKeys;
+        tx.commitTs = commitTs;
+        tx.state = 'COMMITTING';
+
+        if (!tx._edgesApplied && validatedEdges) {
+            this._applyValidatedEdges(tx, validatedEdges);
+        }
     }
 
     /**
@@ -291,19 +322,8 @@ export class SsiManager {
         tx.commitTs = commitTs;
         tx.state = 'COMMITTED';
 
-        if (validatedEdges) {
-            for (const inId of validatedEdges.newIn) {
-                const other = this.activeSxacts.get(inId) || this.committedSxacts.get(inId);
-                if (other) {
-                    this._addEdge(other, tx);
-                }
-            }
-            for (const outId of validatedEdges.newOut) {
-                const other = this.committedSxacts.get(outId);
-                if (other) {
-                    this._addEdge(tx, other);
-                }
-            }
+        if (!tx._edgesApplied && validatedEdges) {
+            this._applyValidatedEdges(tx, validatedEdges);
         }
 
         this.activeSxacts.delete(txId);
@@ -350,6 +370,40 @@ export class SsiManager {
     close() {
         this.activeSxacts.clear();
         this.committedSxacts.clear();
+    }
+
+    *_iterCommittedOrCommitting() {
+        yield* this.committedSxacts.values();
+        for (const active of this.activeSxacts.values()) {
+            if (active.state === 'COMMITTING') {
+                yield active;
+            }
+        }
+    }
+
+    _getCommittedOrCommitting(txId) {
+        const committed = this.committedSxacts.get(txId);
+        if (committed) {
+            return committed;
+        }
+        const active = this.activeSxacts.get(txId);
+        return active && active.state === 'COMMITTING' ? active : null;
+    }
+
+    _applyValidatedEdges(tx, validatedEdges) {
+        tx._edgesApplied = true;
+        for (const inId of validatedEdges.newIn) {
+            const other = this.activeSxacts.get(inId) || this.committedSxacts.get(inId);
+            if (other) {
+                this._addEdge(other, tx);
+            }
+        }
+        for (const outId of validatedEdges.newOut) {
+            const other = this._getCommittedOrCommitting(outId);
+            if (other) {
+                this._addEdge(tx, other);
+            }
+        }
     }
 
     /**
@@ -452,6 +506,23 @@ export class SsiManager {
         }
 
         for (const txId of toPrune) {
+            const pruned = this.committedSxacts.get(txId);
+            if (pruned) {
+                // Preserve sticky conflict summary flags on surviving neighbors so read-only
+                // dangerous-structure Criterion (c) still detects cycles after pruning.
+                for (const inId of pruned.inConflicts) {
+                    const inTx = this.committedSxacts.get(inId) || this.activeSxacts.get(inId);
+                    if (inTx) {
+                        inTx.hasCommittedOutConflict = true;
+                    }
+                }
+                for (const outId of pruned.outConflicts) {
+                    const outTx = this.committedSxacts.get(outId) || this.activeSxacts.get(outId);
+                    if (outTx) {
+                        outTx.hasCommittedInConflict = true;
+                    }
+                }
+            }
             this.committedSxacts.delete(txId);
             this._detachTxFromNeighbors(txId);
         }

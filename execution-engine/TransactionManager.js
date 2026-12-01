@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'path';
 import { fsyncDirectory } from '../storage/lsm/VersionSet.js';
+import Mutex from '../utils/Mutex.js';
 
 export const TX_EPOCH_FILENAME = 'TX_EPOCH';
 export const DEFAULT_EPOCH_BLOCK_SIZE = 1000;
@@ -32,6 +33,16 @@ export class TransactionManager {
         this.activeSnapshots = new Map();
         /** @type {Array<{ ts: number, completed: boolean }>} */
         this.pendingCommits = [];
+        /** @type {Set<number>} In-flight commit timestamps awaiting WAL/replication durability */
+        this.pendingIncompleteTs = new Set();
+        /** @type {Set<number>} Commit timestamps whose durability failed after memtable staging */
+        this.abortedCommitTs = new Set();
+        /** @type {Set<number>} Aborted commit timestamps that may still reside in WAL or SSTables */
+        this.unreclaimedAbortedTs = new Set();
+        /** @type {Set<number>} Aborted commit timestamps that may have flushed to an SSTable */
+        this.sstableAbortedTs = new Set();
+        this._persistMutex = new Mutex();
+        this._opened = false;
         this.closed = false;
     }
 
@@ -49,6 +60,10 @@ export class TransactionManager {
 
         let ceiling = 0;
         this.hadEpochFile = false;
+        this.pendingIncompleteTs.clear();
+        this.abortedCommitTs.clear();
+        this.unreclaimedAbortedTs.clear();
+        this.sstableAbortedTs.clear();
 
         try {
             const raw = await fs.readFile(this.epochPath, 'utf8');
@@ -57,6 +72,15 @@ export class TransactionManager {
                 if (Number.isSafeInteger(parsed.ceiling) && parsed.ceiling >= 0) {
                     ceiling = parsed.ceiling;
                     this.hadEpochFile = true;
+                }
+                if (Array.isArray(parsed.abortedCommitTs)) {
+                    for (const ts of parsed.abortedCommitTs) {
+                        if (Number.isSafeInteger(ts) && ts > 0) {
+                            this.abortedCommitTs.add(ts);
+                            this.unreclaimedAbortedTs.add(ts);
+                            this.sstableAbortedTs.add(ts);
+                        }
+                    }
                 }
             }
         } catch (err) {
@@ -69,6 +93,7 @@ export class TransactionManager {
         this.lastCommittedTs = ceiling;
         this.lastAllocatedTs = ceiling;
         this._nextTxId = ceiling + 1;
+        this._opened = true;
     }
 
     /**
@@ -189,14 +214,139 @@ export class TransactionManager {
      */
     registerPendingCommit(commitTs) {
         this.pendingCommits.push({ ts: commitTs, completed: false });
+        this.pendingIncompleteTs.add(commitTs);
     }
 
     /**
-     * Removes a failed/aborted in-flight commit timestamp from the ordered commit queue
-     * and advances the committed watermark over any already-durable followers behind it.
-     * @param {number} commitTs - Timestamp previously registered via `registerPendingCommit()`
+     * Check whether a commit timestamp aborted during durability or replication and must stay invisible.
+     * @param {number} txId - MVCC commit timestamp
+     * @returns {boolean}
      */
-    abortPendingCommit(commitTs) {
+    isCommitAborted(txId) {
+        return this.abortedCommitTs.has(txId);
+    }
+
+    /**
+     * Check whether a commit timestamp is either still awaiting durability or aborted,
+     * so internal latest-version (`readTs = Infinity`) checks never observe uncommitted data.
+     * @param {number} txId - MVCC commit timestamp
+     * @returns {boolean}
+     */
+    isCommitInvisible(txId) {
+        return this.abortedCommitTs.has(txId) || this.pendingIncompleteTs.has(txId);
+    }
+
+    /**
+     * Return a snapshot array of aborted commit timestamps so compaction can purge lingering entries.
+     * @returns {number[]}
+     */
+    getAbortedCommitTs() {
+        return [...this.abortedCommitTs];
+    }
+
+    /**
+     * Record a commit timestamp as aborted after staged memtable writes failed durability.
+     * @param {number} commitTs - Aborted MVCC commit timestamp
+     * @param {Object} [options={}]
+     * @param {boolean} [options.unreclaimed=false] - True when entries may still reside in WAL or SSTables
+     * @param {boolean} [options.inSstable=false] - True when a concurrent flush may have written entries to an SSTable
+     */
+    markCommitAborted(commitTs, options = {}) {
+        if (!Number.isSafeInteger(commitTs) || commitTs <= 0) {
+            return;
+        }
+        this.abortedCommitTs.add(commitTs);
+        if (options.unreclaimed) {
+            this.unreclaimedAbortedTs.add(commitTs);
+        }
+        if (options.inSstable) {
+            this.sstableAbortedTs.add(commitTs);
+            this.unreclaimedAbortedTs.add(commitTs);
+        }
+    }
+
+    /**
+     * Record that an in-flight commit timestamp could not be fully removed from memtables
+     * during rollback (e.g., an SSTable flush had already begun) and must remain protected
+     * until SSTable compaction purges it.
+     * @param {number} commitTs - Commit timestamp
+     */
+    markAbortedInSstable(commitTs) {
+        if (!Number.isSafeInteger(commitTs) || commitTs <= 0) {
+            return;
+        }
+        this.sstableAbortedTs.add(commitTs);
+        this.unreclaimedAbortedTs.add(commitTs);
+    }
+
+    /**
+     * Durably persist `abortedCommitTs` into `TX_EPOCH` so failed sync-replication or WAL commits
+     * remain invisible even if local WAL replay runs after a crash before checkpoint.
+     * @returns {Promise<void>}
+     */
+    async persistAbortedCommits() {
+        if (!this._opened || this.closed) {
+            return;
+        }
+        await this._persistCeiling(this.persistedCeiling);
+    }
+
+    /**
+     * Clear WAL-only unreclaimed markers for aborted timestamps that existed before a
+     * completed checkpoint truncated the WAL and flushed all memtables.
+     * @param {number[]} abortedBeforeCheckpoint - Snapshot of aborted timestamps taken before checkpoint
+     * @returns {number} Number of aborted timestamps pruned from memory
+     */
+    reclaimWalAbortedCommits(abortedBeforeCheckpoint) {
+        if (!Array.isArray(abortedBeforeCheckpoint) || abortedBeforeCheckpoint.length === 0) {
+            return 0;
+        }
+        for (const ts of abortedBeforeCheckpoint) {
+            if (!this.sstableAbortedTs.has(ts)) {
+                this.unreclaimedAbortedTs.delete(ts);
+            }
+        }
+        return this.pruneAbortedCommits();
+    }
+
+    /**
+     * Prune aborted commit timestamps strictly below `safeGcTs` once no WAL or SSTable
+     * references remain.
+     * @param {number} [safeGcTs=this.getSafeGcTs()] - Safe garbage-collection timestamp watermark
+     * @param {Object} [options={}]
+     * @param {boolean} [options.clearUnreclaimed=false] - True after checkpoint and full major compaction
+     * @returns {number} Number of pruned entries
+     */
+    pruneAbortedCommits(safeGcTs = this.getSafeGcTs(), options = {}) {
+        if (options.clearUnreclaimed) {
+            this.unreclaimedAbortedTs.clear();
+            this.sstableAbortedTs.clear();
+        }
+        let pruned = 0;
+        for (const ts of this.abortedCommitTs) {
+            if (ts < safeGcTs && !this.unreclaimedAbortedTs.has(ts)) {
+                this.abortedCommitTs.delete(ts);
+                pruned += 1;
+            }
+        }
+        return pruned;
+    }
+
+    /**
+     * Removes a failed/aborted in-flight commit timestamp from the ordered commit queue,
+     * marks it aborted so any lingering staged versions remain invisible, and advances
+     * the committed watermark over any already-durable followers behind it.
+     * @param {number} commitTs - Timestamp previously registered via `registerPendingCommit()`
+     * @param {Object} [options={}]
+     * @param {boolean} [options.unreclaimed=true] - Keep persisted until checkpoint/compaction reclaims disk copies
+     * @param {boolean} [options.inSstable=false] - True if entries may have flushed to an SSTable
+     */
+    abortPendingCommit(commitTs, options = {}) {
+        this.pendingIncompleteTs.delete(commitTs);
+        this.markCommitAborted(commitTs, {
+            unreclaimed: options.unreclaimed ?? true,
+            inSstable: options.inSstable ?? false
+        });
         const idx = this.pendingCommits.findIndex((entry) => entry.ts === commitTs);
         if (idx !== -1) {
             this.pendingCommits.splice(idx, 1);
@@ -210,6 +360,7 @@ export class TransactionManager {
                 this.lastAllocatedTs = head.ts;
             }
         }
+        this.pruneAbortedCommits();
     }
 
     /**
@@ -220,6 +371,7 @@ export class TransactionManager {
      * @param {number} commitTs - Timestamp returned by `allocateCommitTs()`
      */
     publishCommitTs(commitTs) {
+        this.pendingIncompleteTs.delete(commitTs);
         if (this.pendingCommits.length === 0) {
             if (commitTs > this.lastCommittedTs) {
                 this.lastCommittedTs = commitTs;
@@ -233,6 +385,15 @@ export class TransactionManager {
         const entry = this.pendingCommits.find((item) => item.ts === commitTs);
         if (entry) {
             entry.completed = true;
+        } else if (commitTs > this.lastCommittedTs) {
+            // Keep unregistered commits ordered behind earlier in-flight pending commits
+            const insertIdx = this.pendingCommits.findIndex((item) => item.ts > commitTs);
+            const completedEntry = { ts: commitTs, completed: true };
+            if (insertIdx === -1) {
+                this.pendingCommits.push(completedEntry);
+            } else {
+                this.pendingCommits.splice(insertIdx, 0, completedEntry);
+            }
         }
         while (this.pendingCommits.length > 0 && this.pendingCommits[0].completed) {
             const head = this.pendingCommits.shift();
@@ -269,31 +430,41 @@ export class TransactionManager {
     }
 
     /**
-     * Atomically persist a new durable epoch ceiling via temp-file write, fsync, rename, and dir fsync.
+     * Atomically persist the durable epoch ceiling and any unreclaimed aborted commit timestamps
+     * via temp-file write, fsync, rename, and dir fsync.
      * @param {number} newCeiling
      * @private
      */
     async _persistCeiling(newCeiling) {
-        const tmpPath = `${this.epochPath}.tmp`;
-        const payload = `${JSON.stringify({ ceiling: newCeiling })}\n`;
-        let handle = null;
-        try {
-            handle = await fs.open(tmpPath, 'w');
-            await handle.writeFile(payload, 'utf8');
-            await handle.sync();
-            await handle.close();
-            handle = null;
+        return this._persistMutex.runExclusive(async () => {
+            const tmpPath = `${this.epochPath}.tmp`;
+            const targetCeiling = Math.max(this.persistedCeiling, newCeiling);
+            const persistedAborted = [...this.abortedCommitTs]
+                .filter((ts) => this.unreclaimedAbortedTs.has(ts))
+                .sort((a, b) => a - b);
+            const stateObj = persistedAborted.length > 0
+                ? { ceiling: targetCeiling, abortedCommitTs: persistedAborted }
+                : { ceiling: targetCeiling };
+            const payload = `${JSON.stringify(stateObj)}\n`;
+            let handle = null;
+            try {
+                handle = await fs.open(tmpPath, 'w');
+                await handle.writeFile(payload, 'utf8');
+                await handle.sync();
+                await handle.close();
+                handle = null;
 
-            await fs.rename(tmpPath, this.epochPath);
-            await fsyncDirectory(this.dataDir);
-            this.persistedCeiling = newCeiling;
-        } catch (err) {
-            if (handle) {
-                await handle.close().catch(() => {});
+                await fs.rename(tmpPath, this.epochPath);
+                await fsyncDirectory(this.dataDir);
+                this.persistedCeiling = targetCeiling;
+            } catch (err) {
+                if (handle) {
+                    await handle.close().catch(() => {});
+                }
+                await fs.unlink(tmpPath).catch(() => {});
+                throw err;
             }
-            await fs.unlink(tmpPath).catch(() => {});
-            throw err;
-        }
+        });
     }
 
     /**

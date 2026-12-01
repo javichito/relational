@@ -66,6 +66,30 @@ export function decodeVersionedKey(rawKey) {
 }
 
 /**
+ * Determine whether an MVCC version written at `txId` is visible to a snapshot at `readTs`,
+ * excluding any commit timestamp known to be in-flight or aborted during durability/replication.
+ * @param {number} txId - Version commit timestamp (`0` for legacy unversioned entries)
+ * @param {number} readTs - Snapshot read timestamp
+ * @param {((txId: number) => boolean)|Set<number>|null} [invisibleCommits=null] - Predicate or Set of invisible commits
+ * @returns {boolean}
+ */
+export function isVersionVisible(txId, readTs, invisibleCommits = null) {
+    if (txId > readTs) {
+        return false;
+    }
+    if (txId > 0 && invisibleCommits) {
+        if (typeof invisibleCommits === 'function') {
+            if (invisibleCommits(txId)) {
+                return false;
+            }
+        } else if (typeof invisibleCommits.has === 'function' && invisibleCommits.has(txId)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * Check whether an LSM value represents an MVCC delete tombstone.
  * Works for both plain objects and null-prototype objects decoded by BinaryCodec.
  * @param {any} value - Decoded LSM value
