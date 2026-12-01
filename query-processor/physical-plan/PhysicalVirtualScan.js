@@ -58,7 +58,7 @@ export class PhysicalVirtualScan extends PhysicalNode {
 
         const schemaName = this.tableDescriptor?.schema ?? 'pg_catalog';
         let yielded = 0;
-        for await (const row of streamVirtualTableRows(ctx.catalog, schemaName, this.tableName, this.pushedHints)) {
+        for await (const row of streamVirtualTableRows(ctx.catalog, schemaName, this.tableName, this.pushedHints, ctx.session)) {
             if (maxYields !== null && yielded >= maxYields) break;
             yield row;
             yielded++;

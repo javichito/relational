@@ -2,6 +2,7 @@ import { SystemTables } from '../../catalog/SystemTables.js';
 import { getPgTypeMeta, getColumnDefaultDisplay } from '../../catalog/VirtualSystemTables.js';
 import { resolveFieldDescriptor } from './PgTypeOids.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
+import { getCurrentUser, hasDatabasePrivilege } from '../../execution-engine/AccessControl.js';
 
 const CURRENT_SCHEMA_RE = /^\s*SELECT\s+current_schema\s*\(\s*\)(?:\s+(?:AS\s+)?[a-z_][a-z0-9_$]*)?\s*;?\s*$/i;
 
@@ -425,13 +426,17 @@ export class IntrospectionHandler {
      * @param {{ searchPath?: string[] }|null} session - Connection session state
      * @param {Object} catalog - Database catalog or catalog reader
      * @param {Array<*>|null} [params=null] - Extended Query bound parameter values
+     * @param {Object|null} [databaseManager=null] - Cluster database manager for RBAC checks
      * @returns {Object|null} Formatted result object or null
      */
-    static handle(query, session, catalog, params = null) {
+    static handle(query, session, catalog, params = null, databaseManager = null) {
         if (!query) return null;
         const searchPath = session?.searchPath || ['public'];
         if (query.startsWith('\\')) {
-            return this._handleBackslashCommand(query, session, searchPath, catalog);
+            const activeRole = getCurrentUser(session);
+            const dbManager = databaseManager || session?.databaseManager ||
+                (typeof catalog?.getDatabaseMeta === 'function' && typeof catalog?.getRole === 'function' ? catalog : null);
+            return this._handleBackslashCommand(query, session, searchPath, catalog, activeRole, dbManager);
         }
 
         const kind = classifyIntrospectionQuery(query);
@@ -835,9 +840,11 @@ export class IntrospectionHandler {
      * @param {Object|null} session
      * @param {string[]} searchPath
      * @param {Object} catalog
+     * @param {string} [activeRole='postgres']
+     * @param {Object|null} [databaseManager=null]
      * @returns {Object|null}
      */
-    static _handleBackslashCommand(query, session, searchPath, catalog) {
+    static _handleBackslashCommand(query, session, searchPath, catalog, activeRole = 'postgres', databaseManager = null) {
         const trimmed = query.replace(/;+\s*$/, '').trim();
 
         // \c[onnect] <database> — switch active database
@@ -856,6 +863,9 @@ export class IntrospectionHandler {
                 const err = new ValidationError(`Database ${targetDb} doesn't exist`);
                 err.sqlState = '3D000';
                 throw err;
+            }
+            if (databaseManager && !hasDatabasePrivilege(databaseManager, targetDb, activeRole, 'CONNECT')) {
+                throw new ValidationError(`permission denied for database "${targetDb}"`, '42501');
             }
             if (session) {
                 session.currentDatabase = targetDb;

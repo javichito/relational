@@ -1,0 +1,450 @@
+# RBAC & Security Hardening SQL Tests (#266)
+
+statement ok
+CREATE ROLE sec_owner LOGIN
+
+statement ok
+CREATE ROLE sec_reader LOGIN
+
+statement ok
+CREATE ROLE sec_writer LOGIN
+
+statement ok
+CREATE ROLE sec_updater LOGIN
+
+statement ok
+CREATE ROLE sec_outsider LOGIN
+
+statement ok
+CREATE SCHEMA sec_ns AUTHORIZATION sec_owner
+
+statement ok
+SET SESSION AUTHORIZATION sec_owner
+
+statement ok
+CREATE TABLE sec_ns.seq_items (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL
+)
+
+statement ok
+INSERT INTO sec_ns.seq_items (name) VALUES ('seed')
+
+statement ok
+CREATE TABLE sec_ns.secret_tbl (
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE
+)
+
+statement ok
+CREATE INDEX idx_sec_code ON sec_ns.secret_tbl (code)
+
+statement ok
+INSERT INTO sec_ns.secret_tbl VALUES (1, 'alpha'), (2, 'beta')
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+statement ok
+ANALYZE sec_ns.secret_tbl
+
+# 1. Sequence privilege enforcement (nextval, currval, setval)
+# Unprivileged outsider without schema USAGE or table privileges
+statement ok
+SET SESSION AUTHORIZATION sec_outsider
+
+statement error
+SELECT nextval('sec_ns.seq_items_id_seq')
+
+statement error
+SELECT currval('sec_ns.seq_items_id_seq')
+
+statement error
+SELECT setval('sec_ns.seq_items_id_seq', 50)
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# Reader with schema USAGE + table SELECT still cannot use sequences
+statement ok
+SET SESSION AUTHORIZATION sec_owner
+
+statement ok
+GRANT USAGE ON SCHEMA sec_ns TO sec_reader
+
+statement ok
+GRANT SELECT ON sec_ns.seq_items TO sec_reader
+
+statement ok
+SET SESSION AUTHORIZATION sec_reader
+
+statement error
+SELECT nextval('sec_ns.seq_items_id_seq')
+
+statement error
+SELECT currval('sec_ns.seq_items_id_seq')
+
+statement error
+SELECT setval('sec_ns.seq_items_id_seq', 50)
+
+# Writer with schema USAGE + table INSERT can insert with SERIAL default, nextval, currval, but NOT setval
+statement ok
+SET SESSION AUTHORIZATION sec_owner
+
+statement ok
+GRANT USAGE ON SCHEMA sec_ns TO sec_writer
+
+statement ok
+GRANT INSERT ON sec_ns.seq_items TO sec_writer
+
+statement ok
+SET SESSION AUTHORIZATION sec_writer
+
+statement ok
+INSERT INTO sec_ns.seq_items (name) VALUES ('by_writer')
+
+query I
+SELECT currval('sec_ns.seq_items_id_seq')
+----
+2
+
+query I
+SELECT nextval('sec_ns.seq_items_id_seq')
+----
+3
+
+statement error
+SELECT setval('sec_ns.seq_items_id_seq', 99)
+
+# Updater with schema USAGE + table UPDATE can call setval, nextval, currval
+statement ok
+SET SESSION AUTHORIZATION sec_owner
+
+statement ok
+GRANT USAGE ON SCHEMA sec_ns TO sec_updater
+
+statement ok
+GRANT UPDATE ON sec_ns.seq_items TO sec_updater
+
+statement ok
+SET SESSION AUTHORIZATION sec_updater
+
+query I
+SELECT setval('sec_ns.seq_items_id_seq', 50)
+----
+50
+
+query I
+SELECT currval('sec_ns.seq_items_id_seq')
+----
+50
+
+query I
+SELECT nextval('sec_ns.seq_items_id_seq')
+----
+51
+
+# Revoking schema USAGE blocks sequence calls even with table UPDATE
+statement ok
+SET SESSION AUTHORIZATION sec_owner
+
+statement ok
+REVOKE USAGE ON SCHEMA sec_ns FROM sec_updater
+
+statement ok
+SET SESSION AUTHORIZATION sec_updater
+
+statement error
+SELECT nextval('sec_ns.seq_items_id_seq')
+
+statement error
+SELECT currval('sec_ns.seq_items_id_seq')
+
+statement error
+SELECT setval('sec_ns.seq_items_id_seq', 60)
+
+# Owner can use all sequence functions
+statement ok
+SET SESSION AUTHORIZATION sec_owner
+
+query I
+SELECT setval('sec_ns.seq_items_id_seq', 75)
+----
+75
+
+query I
+SELECT currval('sec_ns.seq_items_id_seq')
+----
+75
+
+query I
+SELECT nextval('sec_ns.seq_items_id_seq')
+----
+76
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# 2. SHOW TABLES / INDEXES / CONSTRAINTS / COLUMNS / STATS & DESCRIBE privilege filtering
+# sec_outsider has neither schema USAGE nor table privileges
+statement ok
+SET SESSION AUTHORIZATION sec_outsider
+
+query TT
+SHOW TABLES
+----
+
+statement error
+SHOW COLUMNS FROM sec_ns.secret_tbl
+
+statement error
+SHOW INDEXES FROM sec_ns.secret_tbl
+
+statement error
+SHOW CONSTRAINTS FROM sec_ns.secret_tbl
+
+statement error
+SHOW TABLE STATS sec_ns.secret_tbl
+
+statement error
+SHOW COLUMN STATS sec_ns.secret_tbl
+
+statement error
+DESCRIBE sec_ns.secret_tbl
+
+# sec_reader has schema USAGE on sec_ns and SELECT on sec_ns.seq_items, but NOT sec_ns.secret_tbl
+statement ok
+SET SESSION AUTHORIZATION sec_reader
+
+query TT
+SHOW TABLES
+----
+sec_ns	seq_items
+
+statement error
+SHOW COLUMNS FROM sec_ns.secret_tbl
+
+statement error
+SHOW INDEXES FROM sec_ns.secret_tbl
+
+statement error
+SHOW CONSTRAINTS FROM sec_ns.secret_tbl
+
+statement error
+SHOW TABLE STATS sec_ns.secret_tbl
+
+statement error
+SHOW COLUMN STATS sec_ns.secret_tbl
+
+statement error
+DESCRIBE sec_ns.secret_tbl
+
+# Grant SELECT on sec_ns.secret_tbl -> introspection now succeeds
+statement ok
+SET SESSION AUTHORIZATION sec_owner
+
+statement ok
+GRANT SELECT ON sec_ns.secret_tbl TO sec_reader
+
+statement ok
+SET SESSION AUTHORIZATION sec_reader
+
+query TT
+SHOW TABLES
+----
+sec_ns	secret_tbl
+sec_ns	seq_items
+
+query ITTTT
+SHOW COLUMNS FROM sec_ns.secret_tbl
+----
+1	id	INTEGER	YES	YES
+2	code	TEXT	YES	NO
+
+query TTTT
+SHOW INDEXES FROM sec_ns.secret_tbl
+----
+idx_sec_code	secret_tbl	code	NO
+secret_tbl_code_key	secret_tbl	code	YES
+
+query TTTT
+SHOW CONSTRAINTS FROM sec_ns.secret_tbl
+----
+secret_tbl_code_key	secret_tbl	UNIQUE	code
+secret_tbl_code_not_null	secret_tbl	NOT_NULL	code
+secret_tbl_pkey	secret_tbl	PRIMARY_KEY	id
+
+query I
+SHOW TABLE STATS sec_ns.secret_tbl
+----
+2
+
+query TNIT
+SHOW COLUMN STATS sec_ns.secret_tbl
+----
+code	0	2	["alpha","beta"]
+
+query TTTTT
+DESCRIBE sec_ns.secret_tbl
+----
+id	INTEGER	YES	PRIMARY_KEY	NULL
+code	TEXT	YES	NOT_NULL, UNIQUE	secret_tbl_code_key, idx_sec_code
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# 3. SET / RESET log_min_duration_statement is superuser-only
+statement ok
+SET log_min_duration_statement = 250
+
+statement ok
+SET SESSION AUTHORIZATION sec_reader
+
+statement error
+SET log_min_duration_statement = 0
+
+statement error
+SET LOCAL log_min_duration_statement = 10
+
+statement error
+RESET log_min_duration_statement
+
+# RESET ALL must not reset superuser-only log_min_duration_statement
+statement ok
+RESET ALL
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+query T
+SHOW log_min_duration_statement
+----
+250
+
+statement ok
+RESET log_min_duration_statement
+
+# 4. SET LOCAL SESSION AUTHORIZATION reverts on COMMIT, ROLLBACK, and SAVEPOINT
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL SESSION AUTHORIZATION sec_reader
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+sec_reader	sec_reader
+
+statement ok
+COMMIT
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+postgres	postgres
+
+# ROLLBACK TO SAVEPOINT restores intermediate SET LOCAL SESSION AUTHORIZATION
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL SESSION AUTHORIZATION sec_reader
+
+statement ok
+SAVEPOINT sp_auth
+
+statement ok
+SET LOCAL SESSION AUTHORIZATION sec_writer
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+sec_writer	sec_writer
+
+statement ok
+ROLLBACK TO SAVEPOINT sp_auth
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+sec_reader	sec_reader
+
+statement ok
+COMMIT
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+postgres	postgres
+
+# ROLLBACK reverts SET LOCAL SESSION AUTHORIZATION
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL SESSION AUTHORIZATION sec_reader
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+postgres	postgres
+
+# Non-local SET SESSION AUTHORIZATION before SET LOCAL SESSION AUTHORIZATION is preserved on COMMIT
+statement ok
+BEGIN
+
+statement ok
+SET SESSION AUTHORIZATION sec_reader
+
+statement ok
+SET LOCAL SESSION AUTHORIZATION sec_writer
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+sec_writer	sec_writer
+
+statement ok
+COMMIT
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+sec_reader	sec_reader
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+query TT
+SELECT CURRENT_USER, SESSION_USER
+----
+postgres	postgres
+
+# Cleanup
+statement ok
+DROP TABLE sec_ns.secret_tbl
+
+statement ok
+DROP TABLE sec_ns.seq_items
+
+statement ok
+DROP SCHEMA sec_ns
+
+statement ok
+DROP ROLE sec_outsider
+
+statement ok
+DROP ROLE sec_updater
+
+statement ok
+DROP ROLE sec_writer
+
+statement ok
+DROP ROLE sec_reader
+
+statement ok
+DROP ROLE sec_owner

@@ -1,6 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import ValidationError from './errors/ValidationError.js';
-import { getCurrentUser, getSessionUser } from './AccessControl.js';
+import {
+    getCurrentUser,
+    getSessionUser,
+    hasRelationPrivilege,
+    hasSchemaPrivilege,
+    isObjectOwner,
+    isSuperuser
+} from './AccessControl.js';
 import { checkCancellation, createUserCancelError } from './QueryCancellation.js';
 import { formatLsn, diffLsn, ZERO_LSN } from '../storage/replication/lsn.js';
 import {
@@ -571,6 +578,76 @@ function resolveSerialSequenceName(tableNameArg, colNameArg, catalog, searchPath
 }
 
 /**
+ * Locates the schema and owning table for a serial-backed sequence key (`schema.seq_name`).
+ * @param {Object} catalog - Database catalog or transactional overlay
+ * @param {string} seqKey - Canonical sequence key
+ * @returns {{ schemaName: string, schema: Object, table: Object }|null}
+ */
+function findSequenceOwnerTable(catalog, seqKey) {
+    if (!catalog?.schemas) {
+        return null;
+    }
+    for (const [schemaName, schema] of catalog.schemas.entries()) {
+        for (const table of schema.tables.values()) {
+            for (const col of table.columns || []) {
+                const candidateKey = col.sequenceName || (col.isSerial ? `${schemaName}.${table.name}_${col.name}_seq` : null);
+                if (candidateKey === seqKey) {
+                    return { schemaName, schema, table };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Enforces sequence access privileges (`nextval`, `currval`, `setval`): the active role must be
+ * superuser, owning table owner, or hold schema `USAGE` plus `USAGE` (`INSERT`/`UPDATE`) for
+ * `nextval`/`currval` or `UPDATE` for `setval` on the owning table.
+ * @param {Object} catalog - Database catalog
+ * @param {string} seqKey - Canonical `schema.seq` key
+ * @param {string} seqName - Original SQL sequence argument for diagnostics
+ * @param {Object|null} session - Active session state
+ * @param {'USAGE'|'UPDATE'} requiredPriv - Required sequence operation privilege
+ */
+function assertSequencePrivilege(catalog, seqKey, seqName, session, requiredPriv) {
+    const roleLookup = typeof catalog?.getRole === 'function' ? catalog : null;
+    if (!roleLookup) {
+        return;
+    }
+    const activeRole = getCurrentUser(session);
+    if (isSuperuser(roleLookup, activeRole)) {
+        return;
+    }
+    const ownerInfo = findSequenceOwnerTable(catalog, seqKey);
+    if (ownerInfo) {
+        const { schema, table } = ownerInfo;
+        if (schema && !hasSchemaPrivilege(roleLookup, schema, activeRole, 'USAGE')) {
+            throw new ValidationError(`permission denied for schema ${schema.name}`, '42501');
+        }
+        const isOwner = isObjectOwner(roleLookup, activeRole, table.owner);
+        const hasUpdate = hasRelationPrivilege(roleLookup, table, activeRole, 'UPDATE');
+        const hasInsert = hasRelationPrivilege(roleLookup, table, activeRole, 'INSERT');
+        const allowed = requiredPriv === 'UPDATE'
+            ? (isOwner || hasUpdate)
+            : (isOwner || hasUpdate || hasInsert);
+        if (!allowed) {
+            throw new ValidationError(`permission denied for sequence ${seqName}`, '42501');
+        }
+        return;
+    }
+    const dotIdx = seqKey.indexOf('.');
+    const schemaName = dotIdx !== -1 ? seqKey.slice(0, dotIdx) : 'public';
+    const schema = typeof catalog.getSchema === 'function' ? catalog.getSchema(schemaName) : null;
+    if (schema && !hasSchemaPrivilege(roleLookup, schema, activeRole, 'USAGE')) {
+        throw new ValidationError(`permission denied for schema ${schema.name}`, '42501');
+    }
+    if (!schema || !isObjectOwner(roleLookup, activeRole, schema.owner)) {
+        throw new ValidationError(`permission denied for sequence ${seqName}`, '42501');
+    }
+}
+
+/**
  * Evaluates a synchronous scalar SQL function. Returns `{ handled: true, value }` when
  * `functionName` is recognized, or `{ handled: false }` otherwise.
  * @param {string} functionName - Uppercase SQL function name
@@ -1052,6 +1129,7 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             if (!seq) {
                 throw new ValidationError(`relation "${seqName}" does not exist`, '42P01');
             }
+            assertSequencePrivilege(catalog, seq.key, seqName, session, 'USAGE');
             if (session) {
                 if (!session.sequenceValues || !session.sequenceValues.has(seq.key)) {
                     throw new ValidationError(`currval of sequence "${seqName}" is not yet defined in this session`, '55000');
@@ -1429,6 +1507,13 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
                 throw new ValidationError('Catalog unavailable for nextval');
             }
             const seqName = valueToString(args[0]);
+            const resolvedSeq = typeof catalog.resolveSequenceKey === 'function'
+                ? catalog.resolveSequenceKey(seqName, searchPath)
+                : null;
+            if (!resolvedSeq) {
+                throw new ValidationError(`relation "${seqName}" does not exist`, '42P01');
+            }
+            assertSequencePrivilege(catalog, resolvedSeq.key, seqName, session, 'USAGE');
             const { key, value } = await catalog.nextval(seqName, searchPath);
             if (session) {
                 if (!session.sequenceValues) session.sequenceValues = new Map();
@@ -1453,6 +1538,13 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
                 }
                 isCalled = args[2];
             }
+            const resolvedSeq = typeof catalog.resolveSequenceKey === 'function'
+                ? catalog.resolveSequenceKey(seqName, searchPath)
+                : null;
+            if (!resolvedSeq) {
+                throw new ValidationError(`relation "${seqName}" does not exist`, '42P01');
+            }
+            assertSequencePrivilege(catalog, resolvedSeq.key, seqName, session, 'UPDATE');
             const { key, value } = await catalog.setval(seqName, nextVal, isCalled, searchPath);
             if (session && isCalled) {
                 if (!session.sequenceValues) session.sequenceValues = new Map();

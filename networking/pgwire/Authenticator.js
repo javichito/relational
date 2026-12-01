@@ -347,6 +347,12 @@ export class Authenticator {
         }
 
         if (this.method === 'md5') {
+            // SQL roles created with CREATE/ALTER ROLE carry SCRAM-SHA-256 verifiers that cannot
+            // be downgraded to MD5; allow SCRAM for them even when PG_USER/PG_PASSWORD sets md5.
+            const scramVerifier = parseScramVerifier(roleRecord?.passwordHash);
+            if (scramVerifier) {
+                return { action: 'scram-sha-256', verifier: scramVerifier };
+            }
             const md5Hash = (typeof roleRecord?.passwordHash === 'string' && roleRecord.passwordHash.startsWith('md5'))
                 ? roleRecord.passwordHash
                 : null;
@@ -365,7 +371,8 @@ export class Authenticator {
         }
 
         // 'auto' mode: enforce SCRAM/MD5 whenever the role (or static env config) carries credentials,
-        // while keeping passwordless local development roles accessible without configuration friction.
+        // reject unknown roles via dummy SCRAM challenge to prevent trust bypass and enumeration,
+        // and keep existing passwordless local roles accessible.
         if (roleRecord?.passwordHash) {
             const scramVerifier = parseScramVerifier(roleRecord.passwordHash);
             if (scramVerifier) {
@@ -378,6 +385,10 @@ export class Authenticator {
 
         if (this.user && this.password) {
             return { action: 'md5', md5Hash: null };
+        }
+
+        if (!roleRecord) {
+            return { action: 'scram-sha-256', verifier: null };
         }
 
         return { action: 'trust' };

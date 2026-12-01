@@ -73,6 +73,7 @@ import {
     isMemberOf,
     isObjectOwner,
     hasSchemaPrivilege,
+    hasAnyRelationPrivilege,
     assertSuperuser,
     assertCanCreateDb,
     assertCanCreateRole,
@@ -82,6 +83,7 @@ import {
     assertDatabasePrivilege,
     assertSchemaPrivilege,
     assertRelationPrivilege,
+    assertAnyRelationPrivilege,
     assertObjectOwner,
     assertCanGrantOrRevokeOnObject
 } from './AccessControl.js';
@@ -464,11 +466,17 @@ function rollbackToSavepoint(session, gucs, name) {
     tx.viewOverlay = cloneViewOverlay(sp.viewOverlay);
     tx.catalogOverlay = cloneCatalogOverlay(sp.catalogOverlay);
     tx.localGucs = new Map(sp.localGucs);
+    tx.localSessionUser = sp.localSessionUser;
     tx.deferredConstraints = new Map(sp.deferredConstraints || []);
     tx.deferredAll = sp.deferredAll ?? null;
+    if (sp.sessionUser !== undefined && session) {
+        session.user = sp.sessionUser;
+    }
     if (sp.gucSnapshot && gucs) {
         gucs.restore(sp.gucSnapshot);
         session.searchPath = gucs.getSearchPathArray();
+        syncSessionRoleState(session, gucs, databaseManager);
+    } else if (session) {
         syncSessionRoleState(session, gucs, databaseManager);
     }
     if (tx.lockManager) {
@@ -1050,14 +1058,43 @@ function rollbackTransactionState(session, gucs) {
     const tx = session.transaction;
     if (tx) {
         releaseTransactionSnapshot(tx);
+        if (tx.preTxSessionUser !== undefined) {
+            session.user = tx.preTxSessionUser;
+        }
         if (tx.preTxGucs && gucs) {
             gucs.restore(tx.preTxGucs);
             session.searchPath = gucs.getSearchPathArray();
+            syncSessionRoleState(session, gucs, databaseManager);
+        } else {
             syncSessionRoleState(session, gucs, databaseManager);
         }
     }
     session.transaction = null;
     getSessionRegistry().markTransactionEnd(session);
+}
+
+/**
+ * Restores SET LOCAL GUCs/SESSION AUTHORIZATION and clears transaction state after COMMIT.
+ * @param {Object} tx - Committed transaction object
+ * @param {Object} session - Client session state object
+ * @param {GucRegistry} gucs - Session GUC registry
+ */
+function finalizeCommittedSessionState(tx, session, gucs) {
+    releaseTransactionSnapshot(tx);
+    if (tx.localGucs) {
+        for (const [k, prevVal] of tx.localGucs.entries()) {
+            gucs.values.set(k, prevVal);
+        }
+    }
+    if (tx.localSessionUser !== undefined && session) {
+        session.user = tx.localSessionUser;
+    }
+    gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
+    session.searchPath = gucs.getSearchPathArray();
+    syncSessionRoleState(session, gucs, databaseManager);
+    session.transaction = null;
+    getSessionRegistry().markTransactionEnd(session);
+    getMetricsRegistry().recordTransaction('commit');
 }
 
 /**
@@ -3367,6 +3404,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             tx.lockManager = lockManager;
             tx.ssiManager = ssiManager;
             tx.preTxGucs = gucs.snapshot();
+            tx.preTxSessionUser = getSessionUser(session);
+            tx.localSessionUser = undefined;
             tx.viewOverlay = new Map();
             tx.catalogOverlay = createEmptyCatalogOverlay();
             session.transaction = tx;
@@ -3921,18 +3960,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 // after publishCommitTs (waking waiters always observe the new version) and
                 // SSI state is retained as COMMITTED rather than aborted.
                 tx.committed = true;
-                releaseTransactionSnapshot(tx);
-                if (tx.localGucs) {
-                    for (const [k, prevVal] of tx.localGucs.entries()) {
-                        gucs.values.set(k, prevVal);
-                    }
-                }
-                gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
-                session.searchPath = gucs.getSearchPathArray();
-                syncSessionRoleState(session, gucs, databaseManager);
-                session.transaction = null;
-                getSessionRegistry().markTransactionEnd(session);
-                getMetricsRegistry().recordTransaction('commit');
+                finalizeCommittedSessionState(tx, session, gucs);
                 return { deferred: false, response: `{"status":"ok"}\0` };
             });
 
@@ -3951,18 +3979,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     }
                 }
                 tx.committed = true;
-                releaseTransactionSnapshot(tx);
-                if (tx.localGucs) {
-                    for (const [k, prevVal] of tx.localGucs.entries()) {
-                        gucs.values.set(k, prevVal);
-                    }
-                }
-                gucs.set('transaction_isolation', gucs.get('default_transaction_isolation'));
-                session.searchPath = gucs.getSearchPathArray();
-                syncSessionRoleState(session, gucs, databaseManager);
-                session.transaction = null;
-                getSessionRegistry().markTransactionEnd(session);
-                getMetricsRegistry().recordTransaction('commit');
+                finalizeCommittedSessionState(tx, session, gucs);
                 return `{"status":"ok"}\0`;
             }
 
@@ -3996,6 +4013,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             heldLocks: tx.lockManager ? tx.lockManager.snapshotHeldLocks(tx.txId) : new Map(),
             gucSnapshot: gucs.snapshot(),
             localGucs: new Map(tx.localGucs),
+            sessionUser: getSessionUser(session),
+            localSessionUser: tx.localSessionUser,
             deferredConstraints: new Map(tx.deferredConstraints || []),
             deferredAll: tx.deferredAll ?? null
         });
@@ -5692,10 +5711,26 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         if (!databaseManager.getRole(targetRole)) {
             throw new ValidationError(`role "${targetRole}" does not exist`, '22023');
         }
+        const tx = session?.transaction;
+        const prevSessionUser = getSessionUser(session);
+        const prevRoleVal = tx ? gucs.get('role') : undefined;
         if (session) {
             session.user = targetRole;
         }
         gucs.reset('role');
+        if (tx) {
+            if (ast.scope === 'LOCAL') {
+                if (tx.localSessionUser === undefined) {
+                    tx.localSessionUser = prevSessionUser;
+                }
+                if (prevRoleVal !== undefined && !tx.localGucs.has('role')) {
+                    tx.localGucs.set('role', prevRoleVal);
+                }
+            } else {
+                tx.localSessionUser = undefined;
+                tx.localGucs.delete('role');
+            }
+        }
         syncSessionRoleState(session, gucs, databaseManager);
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'RESET_STATEMENT' || ast.type === 'DISCARD_STATEMENT') {
@@ -5703,7 +5738,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             for (const item of gucs.getAll()) {
                 const def = gucs.getDefinition(item.name);
                 if (!def.readOnly) {
-                    if (def.name === 'synchronous_standby_names' && !isSuperuser(databaseManager, currentUser)) {
+                    if (
+                        (def.name === 'synchronous_standby_names' || def.name === 'log_min_duration_statement') &&
+                        !isSuperuser(databaseManager, currentUser)
+                    ) {
                         continue;
                     }
                     gucs.reset(def.name);
@@ -5737,8 +5775,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             return `{"status":"ok"}\0`;
         }
         const paramName = ast.variable.toLowerCase();
-        if (paramName === 'synchronous_standby_names') {
-            assertSuperuser(databaseManager, currentUser, 'permission denied to set parameter "synchronous_standby_names"');
+        if (paramName === 'synchronous_standby_names' || paramName === 'log_min_duration_statement') {
+            assertSuperuser(databaseManager, currentUser, `permission denied to set parameter "${paramName}"`);
         }
         gucs.reset(paramName);
         if (paramName === 'synchronous_standby_names' && !session?.transaction) {
@@ -5760,8 +5798,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         if (tx && paramName === 'transaction_isolation' && tx.hasExecutedStatement) {
             throw new ValidationError('SET TRANSACTION ISOLATION LEVEL must be called before any query', '25001');
         }
-        if (paramName === 'synchronous_standby_names') {
-            assertSuperuser(databaseManager, currentUser, 'permission denied to set parameter "synchronous_standby_names"');
+        if (paramName === 'synchronous_standby_names' || paramName === 'log_min_duration_statement') {
+            assertSuperuser(databaseManager, currentUser, `permission denied to set parameter "${paramName}"`);
         }
         const prevVal = tx ? (gucs.has(paramName) ? gucs.get(paramName) : undefined) : undefined;
         if (ast.isDefault) {
@@ -5839,32 +5877,45 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 };
                 break;
             }
-            case 'TABLES':
-                result = SystemTables.getTablesList(effectiveCatalog);
+            case 'TABLES': {
+                const isTableVisible = (schema, table) =>
+                    hasSchemaPrivilege(databaseManager, schema, currentUser, 'USAGE') &&
+                    hasAnyRelationPrivilege(databaseManager, table, currentUser);
+                result = SystemTables.getTablesList(effectiveCatalog, isTableVisible);
                 break;
+            }
             case 'COLUMNS': {
-                const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath);
+                const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
                 if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+                assertAnyRelationPrivilege(databaseManager, resolved.table, currentUser);
                 result = SystemTables.getColumnsList(effectiveCatalog, ast.tableName, resolved.schema);
                 break;
             }
             case 'INDEXES': {
                 if (ast.tableName) {
-                    const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath);
+                    const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
                     if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+                    assertAnyRelationPrivilege(databaseManager, resolved.table, currentUser);
                     result = SystemTables.getIndexesList(effectiveCatalog, ast.tableName, resolved.schema);
                 } else {
-                    result = SystemTables.getIndexesList(effectiveCatalog);
+                    const isTableVisible = (schema, table) =>
+                        hasSchemaPrivilege(databaseManager, schema, currentUser, 'USAGE') &&
+                        hasAnyRelationPrivilege(databaseManager, table, currentUser);
+                    result = SystemTables.getIndexesList(effectiveCatalog, null, 'public', isTableVisible);
                 }
                 break;
             }
             case 'CONSTRAINTS': {
                 if (ast.tableName) {
-                    const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath);
+                    const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
                     if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+                    assertAnyRelationPrivilege(databaseManager, resolved.table, currentUser);
                     result = SystemTables.getConstraintsList(effectiveCatalog, ast.tableName, resolved.schema);
                 } else {
-                    result = SystemTables.getConstraintsList(effectiveCatalog);
+                    const isTableVisible = (schema, table) =>
+                        hasSchemaPrivilege(databaseManager, schema, currentUser, 'USAGE') &&
+                        hasAnyRelationPrivilege(databaseManager, table, currentUser);
+                    result = SystemTables.getConstraintsList(effectiveCatalog, null, 'public', isTableVisible);
                 }
                 break;
             }
@@ -5875,10 +5926,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return formatShowResult(result);
 
     } else if (ast.type === 'SHOW_TABLE_STATS_STATEMENT') {
-        const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
         if (!resolved) {
             throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         }
+        assertAnyRelationPrivilege(databaseManager, resolved.table, currentUser);
         const rowCount = catalog.getRowCount(`${resolved.schema}.${ast.tableName}`);
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
 
@@ -5974,10 +6026,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return `{"status":"ok"}\0`;
 
     } else if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
-        const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
         if (!resolved) {
             throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         }
+        assertAnyRelationPrivilege(databaseManager, resolved.table, currentUser);
         const colStats = effectiveCatalog.getColumnStats(`${resolved.schema}.${ast.tableName}`);
         const rows = [];
         for (const [colName, stats] of [...colStats].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -5998,8 +6051,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return `{"status":"ok","rows":[${rowsStr}],"column_names":[${colNamesStr}],"column_types":[${colTypesStr}]}\0`;
 
     } else if (ast.type === 'DESCRIBE_STATEMENT') {
-        const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath);
+        const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
         if (!resolved) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+        assertAnyRelationPrivilege(databaseManager, resolved.table, currentUser);
         const result = SystemTables.describeTable(effectiveCatalog, ast.tableName, resolved.schema);
         if (!result) throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
 

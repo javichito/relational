@@ -433,7 +433,8 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
 
     const getSequence = (seqName, searchPath = ['public']) => {
         const resolved = resolveSequenceKey(seqName, searchPath);
-        return resolved ? resolved.seq : null;
+        if (!resolved) return null;
+        return { key: resolved.key, value: resolved.seq.value, isCalled: resolved.seq.isCalled };
     };
 
     const nextval = async (seqName, searchPath = ['public']) => {

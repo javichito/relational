@@ -283,6 +283,7 @@ export class ProtocolHandler {
         // Prevents recursive re-entry when a query callback fires synchronously inside handleData
         this._draining = false;
         this._onDataBound = this.handleData.bind(this);
+        this._onSocketData = (chunk) => runWithDatabaseManager(this.databaseManager, () => this._onDataBound(chunk));
 
         if (this.handshakeTimeoutMs > 0) {
             this._handshakeTimer = setTimeout(() => {
@@ -302,7 +303,7 @@ export class ProtocolHandler {
             }
         }
 
-        this.socket.on('data', (chunk) => runWithDatabaseManager(this.databaseManager, () => this._onDataBound(chunk)));
+        this.socket.on('data', this._onSocketData);
         this.socket.on('close', () => {
             this.replicationHandler?.stop();
             this._abortActiveCopyIn(new Error('Client socket closed during COPY IN'));
@@ -635,7 +636,7 @@ export class ProtocolHandler {
 
                         // Password payload is a null-terminated string
                         const clientHash = payload.toString('utf8', 0, payload.length - 1);
-                        const username = this.startupParams.user || '';
+                        const username = this.startupParams.user || 'postgres';
                         const ok = this._pendingMd5Hash
                             ? this.authenticator.verifyMD5Hash(this.authSalt, this._pendingMd5Hash, clientHash)
                             : this.authenticator.verifyMD5Response(this.authSalt, username, clientHash);
@@ -820,31 +821,58 @@ export class ProtocolHandler {
     /**
      * Upgrades the underlying raw TCP socket in-place to a server-side `tls.TLSSocket`
      * after responding with `'S'` to a PostgreSQL `SSLRequest`.
-     * Uses `tls.createServer().emit('connection', rawSocket)` so Node's full TLS server
-     * certificate-verification pipeline (`authorized` / `rejectUnauthorized`) runs identically
-     * to a native TLS listener without opening a second port.
+     * Uses a shared `SecureContext` with `tls.TLSSocket` directly instead of constructing
+     * a throwaway `tls.Server` per connection.
      * @private
      */
     _upgradeSocketToTls() {
         const rawSocket = this.socket;
         if (typeof rawSocket.off === 'function') {
-            rawSocket.off('data', this._onDataBound);
+            rawSocket.off('data', this._onSocketData);
         } else {
-            rawSocket.removeListener('data', this._onDataBound);
+            rawSocket.removeListener('data', this._onSocketData);
         }
 
         rawSocket.write(Buffer.from('S'));
 
-        const upgradeServer = tls.createServer({
+        const secureContext = this.tlsConfig.secureContext || tls.createSecureContext({
             key: this.tlsConfig.key,
             cert: this.tlsConfig.cert,
             ...(this.tlsConfig.ca !== undefined ? { ca: this.tlsConfig.ca } : {}),
-            requestCert: Boolean(this.tlsConfig.requestCert),
-            rejectUnauthorized: Boolean(this.tlsConfig.rejectUnauthorized),
             minVersion: this.tlsConfig.minVersion || 'TLSv1.2'
         });
 
-        upgradeServer.on('secureConnection', (tlsSocket) => {
+        const tlsSocket = new tls.TLSSocket(rawSocket, {
+            isServer: true,
+            secureContext,
+            requestCert: Boolean(this.tlsConfig.requestCert),
+            rejectUnauthorized: Boolean(this.tlsConfig.rejectUnauthorized)
+        });
+
+        tlsSocket.once('secure', () => {
+            if (this.tlsConfig.rejectUnauthorized) {
+                // Standalone TLSSocket instances do not run tls.Server's internal onServerSocketSecure
+                // hook that populates .authorized, so inspect the underlying OpenSSL verifyError and peer cert.
+                const verifyErr = typeof tlsSocket._handle?.verifyError === 'function'
+                    ? tlsSocket._handle.verifyError()
+                    : null;
+                const peerCert = typeof tlsSocket.getPeerCertificate === 'function'
+                    ? tlsSocket.getPeerCertificate()
+                    : null;
+                const hasPeerCert = Boolean(peerCert && Object.keys(peerCert).length > 0);
+                const isAuthorized = Boolean(tlsSocket.authorized || (hasPeerCert && !verifyErr));
+                if (!isAuthorized) {
+                    this._clearHandshakeTimer();
+                    cleanupSession(this.session);
+                    this._resolveIdleWaiters();
+                    const rawAuthErr = verifyErr || tlsSocket.authorizationError;
+                    const authErr = rawAuthErr instanceof Error
+                        ? rawAuthErr
+                        : new Error(String(rawAuthErr || 'TLS client certificate unauthorized'));
+                    tlsSocket.destroy(authErr);
+                    return;
+                }
+            }
             this.socket = tlsSocket;
             this.isTlsUpgraded = true;
             if (this.session) {
@@ -857,33 +885,26 @@ export class ProtocolHandler {
                 });
             }
 
-            tlsSocket.on('data', this._onDataBound);
-            tlsSocket.on('error', (err) => {
-                this._clearHandshakeTimer();
-                this._clearIdleInTxTimer();
-                cleanupSession(this.session);
-                console.error(`PGWire TLS error: ${err.message}`);
-                tlsSocket.destroy();
-            });
-            tlsSocket.on('close', () => {
-                this._clearHandshakeTimer();
-                this._clearIdleInTxTimer();
-                cleanupSession(this.session);
-                this._resolveIdleWaiters();
-            });
+            tlsSocket.on('data', this._onSocketData);
         });
 
-        upgradeServer.on('tlsClientError', (err, tlsSocket) => {
+        tlsSocket.on('error', (err) => {
             this._clearHandshakeTimer();
+            this._clearIdleInTxTimer();
             cleanupSession(this.session);
             this._resolveIdleWaiters();
-            console.error(`PGWire TLS handshake error: ${err.message}`);
-            if (tlsSocket && !tlsSocket.destroyed) {
+            console.error(`PGWire TLS error: ${err.message}`);
+            if (!tlsSocket.destroyed) {
                 tlsSocket.destroy();
             }
         });
 
-        upgradeServer.emit('connection', rawSocket);
+        tlsSocket.on('close', () => {
+            this._clearHandshakeTimer();
+            this._clearIdleInTxTimer();
+            cleanupSession(this.session);
+            this._resolveIdleWaiters();
+        });
     }
 
     /**
@@ -907,8 +928,33 @@ export class ProtocolHandler {
 
         const username = this.startupParams.user || 'postgres';
         const databaseManager = getDatabaseManager();
+        const startupRoleRecord = databaseManager.getRole(username);
+        const isNonTrustAuth = Boolean(this.authenticator && this.authenticator.method !== 'trust');
+        const isStaticBootstrapUser = Boolean(
+            this.authenticator?.user &&
+            this.authenticator?.password &&
+            username === this.authenticator.user
+        );
+        if (isNonTrustAuth && !startupRoleRecord && !isStaticBootstrapUser) {
+            getMetricsRegistry().recordConnectionRejected('auth_failed');
+            this._clearHandshakeTimer();
+            this.socket.write(
+                MessageBuilder.errorResponse('FATAL', '28P01', `password authentication failed for user "${username}"`)
+            );
+            this.socket.end();
+            return false;
+        }
+        if (startupRoleRecord && startupRoleRecord.canLogin === false) {
+            getMetricsRegistry().recordConnectionRejected('auth_failed');
+            this._clearHandshakeTimer();
+            this.socket.write(
+                MessageBuilder.errorResponse('FATAL', '28000', `role "${username}" is not permitted to log in`)
+            );
+            this.socket.end();
+            return false;
+        }
         if (wantsReplication) {
-            const roleRecord = databaseManager.getRole(username);
+            const roleRecord = startupRoleRecord;
             if (!roleRecord || (!roleRecord.isSuperuser && !roleRecord.canReplication)) {
                 getMetricsRegistry().recordConnectionRejected('connect_denied');
                 this._clearHandshakeTimer();

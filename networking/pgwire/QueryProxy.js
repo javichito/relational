@@ -4,6 +4,7 @@ import executeSql, {
     ValidationError,
     DivisionByZeroError,
     getCatalogReader,
+    getDatabaseManager,
     markTransactionAborted
 } from '../../execution-engine/index.js';
 import { RELATIONAL_VERSION } from '../../utils/version.js';
@@ -238,7 +239,8 @@ export class QueryProxy {
                 query,
                 session,
                 getCatalogReader(session?.currentDatabase),
-                options?.params ?? null
+                options?.params ?? null,
+                getDatabaseManager()
             );
             if (introspectionResult) {
                 return callback(null, introspectionResult);
