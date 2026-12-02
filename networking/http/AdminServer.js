@@ -23,7 +23,10 @@ export class AdminServer {
         databaseManager = null,
         sessionRegistry = getSessionRegistry(),
         metricsRegistry = getMetricsRegistry(),
-        logger = getLogger().child({ component: 'admin' })
+        logger = getLogger().child({ component: 'admin' }),
+        requestTimeoutMs = 30_000,
+        headersTimeoutMs = 10_000,
+        keepAliveTimeoutMs = 5_000
     } = {}) {
         this.port = port;
         this.host = host;
@@ -31,6 +34,9 @@ export class AdminServer {
         this.sessionRegistry = sessionRegistry;
         this.metricsRegistry = metricsRegistry;
         this.logger = logger;
+        this.requestTimeoutMs = requestTimeoutMs;
+        this.headersTimeoutMs = headersTimeoutMs;
+        this.keepAliveTimeoutMs = keepAliveTimeoutMs;
         this.ready = false;
         this.shuttingDown = false;
         this.server = null;
@@ -121,6 +127,9 @@ export class AdminServer {
         }
         this.metricsRegistry.startEventLoopMonitor();
         this.server = http.createServer((req, res) => this._handleRequest(req, res));
+        this.server.requestTimeout = this.requestTimeoutMs;
+        this.server.headersTimeout = this.headersTimeoutMs;
+        this.server.keepAliveTimeout = this.keepAliveTimeoutMs;
 
         return new Promise((resolve, reject) => {
             const onErr = (err) => {
@@ -143,7 +152,8 @@ export class AdminServer {
     }
 
     /**
-     * Stops monitoring event-loop lag and closes the HTTP server.
+     * Stops monitoring event-loop lag and closes the HTTP server, forcefully closing
+     * keep-alive sockets (e.g. Prometheus scrapers) so shutdown never stalls.
      * @returns {Promise<void>}
      */
     async close() {
@@ -155,6 +165,9 @@ export class AdminServer {
         this.server = null;
         await new Promise((resolve) => {
             srv.close(() => resolve());
+            // Terminate keep-alive sockets immediately so Prometheus scrapers cannot block shutdown
+            srv.closeIdleConnections?.();
+            srv.closeAllConnections?.();
         });
     }
 }

@@ -48,13 +48,15 @@ import {
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { rm } from 'node:fs/promises';
 import { randomUUID } from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Binder } from '../query-processor/binder/Binder.js';
 import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 import { parseLockTimeoutMs } from './LockManager.js';
-import { createStatementTimeoutError, createUserCancelError } from './QueryCancellation.js';
+import { checkCancellation, createStatementTimeoutError, createUserCancelError } from './QueryCancellation.js';
+import { SpillFileWriter, readSpillRecords, createSpillDir } from '../query-processor/physical-plan/SpillUtils.js';
 import { createEmptyWriteSummary } from './SsiManager.js';
 import { ForeignKeyManager, validateAndResolveForeignKeys } from './ForeignKeyManager.js';
 import { migrateTablePrimaryKey, validateExistingForeignKeyRows } from './AlterTableManager.js';
@@ -3325,8 +3327,61 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             throw new ValidationError('COPY FROM STDIN requires a PgWire COPY stream', '0A000');
         }
 
+        const COPY_IN_BATCH_SIZE = 500;
+        const COPY_IN_AUTOCOMMIT_SPILL_THRESHOLD = 2000;
         const streamParser = new CopyStreamParser(copyOptions);
-        const parsedRows = [];
+        const inTransaction = Boolean(session && session.transaction);
+        const preCopyWriteOverlay = inTransaction ? cloneWriteOverlay(session.transaction.writeOverlay) : null;
+        let batchRows = [];
+        let totalRowCount = 0;
+        let spillDir = null;
+        let spillWriter = null;
+        let spillFilePath = null;
+
+        const insertArgs = {
+            table,
+            schemaName,
+            tableName: table.name,
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            indexManager,
+            unifiedWal,
+            commitMutex,
+            txManager,
+            lockManager,
+            ssiManager,
+            gucs,
+            session
+        };
+
+        const flushBatchIfNeeded = async (force = false) => {
+            if (batchRows.length === 0) return;
+            if (inTransaction) {
+                if (!force && batchRows.length < COPY_IN_BATCH_SIZE) return;
+                const toFlush = batchRows;
+                batchRows = [];
+                await insertValidatedRows({ ...insertArgs, rows: toFlush });
+                return;
+            }
+            // In autocommit, we cannot commit partial batches before CopyDone without violating
+            // statement atomicity, so spill validated rows once the in-memory threshold is exceeded.
+            if (!force && batchRows.length < COPY_IN_AUTOCOMMIT_SPILL_THRESHOLD) {
+                return;
+            }
+            if (force && !spillWriter) {
+                return;
+            }
+            if (!spillWriter) {
+                spillDir = await createSpillDir('copy');
+                spillFilePath = path.join(spillDir, 'rows.ndjson');
+                spillWriter = new SpillFileWriter(spillFilePath);
+            }
+            for (const r of batchRows) {
+                // eslint-disable-next-line no-await-in-loop
+                await spillWriter.writeRecord(toStorageRow(r));
+            }
+            batchRows = [];
+        };
 
         const processDecodedRow = async (rawFields) => {
             if (rawFields.length !== targetColIndices.length) {
@@ -3360,11 +3415,14 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             }
 
             enforceCheckConstraints(table, fullRow, effectiveTables, session, effectiveCatalog);
-            parsedRows.push(fullRow);
+            batchRows.push(fullRow);
+            totalRowCount += 1;
+            await flushBatchIfNeeded(false);
         };
 
         try {
             for await (const chunk of chunkIterable) {
+                checkCancellation(session);
                 if (streamParser.eofReached) {
                     // Drain remaining frames cleanly until client sends CopyDone ('c').
                     continue;
@@ -3381,32 +3439,41 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 // eslint-disable-next-line no-await-in-loop
                 await processDecodedRow(rawFields);
             }
+
+            if (inTransaction) {
+                await flushBatchIfNeeded(true);
+            } else if (spillWriter) {
+                await flushBatchIfNeeded(true);
+                await spillWriter.close();
+                spillWriter = null;
+                const allRows = [];
+                for await (const storedRow of readSpillRecords(spillFilePath)) {
+                    allRows.push(fromStorageRow(storedRow));
+                }
+                if (allRows.length > 0) {
+                    await insertValidatedRows({ ...insertArgs, rows: allRows });
+                }
+            } else if (batchRows.length > 0) {
+                await insertValidatedRows({ ...insertArgs, rows: batchRows });
+            }
+        } catch (copyErr) {
+            if (inTransaction && preCopyWriteOverlay && session?.transaction) {
+                session.transaction.writeOverlay = preCopyWriteOverlay;
+            }
+            throw copyErr;
         } finally {
             if (typeof finishDrain === 'function') {
                 finishDrain();
             }
+            if (spillWriter) {
+                await spillWriter.close().catch(() => {});
+            }
+            if (spillDir) {
+                await rm(spillDir, { recursive: true, force: true }).catch(() => {});
+            }
         }
 
-        if (parsedRows.length > 0) {
-            await insertValidatedRows({
-                rows: parsedRows,
-                table,
-                schemaName,
-                tableName: table.name,
-                catalog: effectiveCatalog,
-                lsm: effectiveLsm,
-                indexManager,
-                unifiedWal,
-                commitMutex,
-                txManager,
-                lockManager,
-                ssiManager,
-                gucs,
-                session
-            });
-        }
-
-        const rowCount = parsedRows.length;
+        const rowCount = totalRowCount;
         const command = `COPY ${rowCount}`;
         if (execOptions?.returnObject) {
             return { status: 'ok', copyCompleted: true, command, rowCount };

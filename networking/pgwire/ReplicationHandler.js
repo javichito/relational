@@ -12,11 +12,14 @@ import { formatSstFilename } from '../../storage/lsm/VersionSet.js';
 import { computeFileSha256 } from '../../storage/lsm/WalArchive.js';
 import { TX_EPOCH_FILENAME } from '../../execution-engine/TransactionManager.js';
 import { formatLsn, parseLsn, ZERO_LSN } from '../../storage/replication/lsn.js';
+import { getLogger } from '../../utils/Logger.js';
 import { MessageBuilder } from './MessageBuilder.js';
 
 const PG_EPOCH_OFFSET_US = 946684800000000n;
 const BACKUP_CHUNK_BYTES = 256 * 1024;
 const KEEPALIVE_INTERVAL_MS = 5000;
+export const DEFAULT_MAX_CATCHUP_BUFFER_FRAMES = 4096;
+export const DEFAULT_MAX_CATCHUP_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /**
  * Strips optional surrounding double quotes from a PostgreSQL replication identifier.
@@ -61,7 +64,9 @@ export class ReplicationHandler {
         backendPid = null,
         usename = 'postgres',
         applicationName = 'standby',
-        clientAddr = null
+        clientAddr = null,
+        maxCatchupBufferFrames = DEFAULT_MAX_CATCHUP_BUFFER_FRAMES,
+        maxCatchupBufferBytes = DEFAULT_MAX_CATCHUP_BUFFER_BYTES
     }) {
         this.socket = socket;
         this.databaseManager = databaseManager;
@@ -70,6 +75,9 @@ export class ReplicationHandler {
         this.usename = usename || 'postgres';
         this.applicationName = applicationName || 'standby';
         this.clientAddr = clientAddr;
+        this.maxCatchupBufferFrames = maxCatchupBufferFrames;
+        this.maxCatchupBufferBytes = maxCatchupBufferBytes;
+        this.logger = getLogger().child({ component: 'replication' });
 
         this.standbyId = crypto.randomUUID();
         this.slotName = null;
@@ -467,11 +475,40 @@ export class ReplicationHandler {
 
         let catchingUp = true;
         const bufferedLive = [];
+        let bufferedLiveBytes = 0;
         // Subscribe BEFORE historical read so concurrent primary commits between catch-up and live handoff cannot drop.
         this._unsubscribe = replLog.subscribe((frameMeta) => {
             if (this.stopped || !this.streaming) return;
             if (catchingUp) {
+                const frameBytes = frameMeta?.rawFrame?.length || 0;
+                if (
+                    bufferedLive.length >= this.maxCatchupBufferFrames ||
+                    (bufferedLiveBytes + frameBytes) > this.maxCatchupBufferBytes
+                ) {
+                    this.logger.error('Replication catch-up buffer limit exceeded; closing standby stream', {
+                        standby_id: this.standbyId,
+                        buffered_frames: bufferedLive.length,
+                        buffered_bytes: bufferedLiveBytes,
+                        max_frames: this.maxCatchupBufferFrames,
+                        max_bytes: this.maxCatchupBufferBytes
+                    });
+                    bufferedLive.length = 0;
+                    bufferedLiveBytes = 0;
+                    this.stop();
+                    if (this.socket && !this.socket.destroyed) {
+                        try {
+                            this.socket.write(
+                                MessageBuilder.errorResponse('ERROR', '53300', 'replication catch-up buffer exceeded maximum capacity')
+                            );
+                        } catch {
+                            // Ignore write errors before destroying slow standby socket
+                        }
+                        this.socket.destroy();
+                    }
+                    return;
+                }
                 bufferedLive.push(frameMeta);
+                bufferedLiveBytes += frameBytes;
             } else {
                 this._enqueueSend(() => this._sendXLogFrame(frameMeta));
             }
@@ -484,15 +521,26 @@ export class ReplicationHandler {
             }
             // Enqueue all buffered live frames synchronously before clearing `catchingUp`
             // so newly arriving listener frames always follow buffered frames in strict LSN order.
-            for (const queuedFrame of bufferedLive) {
-                if (this.stopped || !this.streaming) return;
+            for (let i = 0; i < bufferedLive.length; i++) {
+                if (this.stopped || !this.streaming) {
+                    bufferedLive.length = 0;
+                    bufferedLiveBytes = 0;
+                    return;
+                }
+                const queuedFrame = bufferedLive[i];
+                bufferedLive[i] = null;
                 this._enqueueSend(() => this._sendXLogFrame(queuedFrame));
             }
+            bufferedLive.length = 0;
+            bufferedLiveBytes = 0;
             catchingUp = false;
             await this._sendQueue;
         } catch (err) {
             if (!this.stopped) {
-                console.error('ReplicationHandler catch-up error:', err.message);
+                this.logger.error('ReplicationHandler catch-up error', {
+                    error: err.message,
+                    standby_id: this.standbyId
+                });
             }
             this.stop();
             return;

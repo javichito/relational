@@ -39,6 +39,7 @@ import {
 } from '../utils/config.js';
 import { copyFileAtomicWithSha256, fsyncFile, WalArchive } from '../storage/lsm/WalArchive.js';
 import { createBackup, fsyncDirectoryTree } from '../storage/lsm/BackupManager.js';
+import { sweepStaleSpillDirs } from '../query-processor/physical-plan/SpillUtils.js';
 import { hashPasswordScramSha256 } from '../networking/pgwire/Authenticator.js';
 import { getSessionRegistry } from './SessionRegistry.js';
 import {
@@ -249,6 +250,7 @@ export class DatabaseManager {
 
         await this._dirLock.acquire();
         try {
+            await sweepStaleSpillDirs().catch(() => {});
             await mkdir(this.rootDataDir, { recursive: true });
             await mkdir(this.databasesDir, { recursive: true });
 

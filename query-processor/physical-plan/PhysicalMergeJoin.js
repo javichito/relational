@@ -1,5 +1,4 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { compareValues } from '../../execution-engine/ValueUtils.js';
@@ -8,6 +7,7 @@ import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import {
+    createSpillDir,
     estimateValueBytes,
     serializeSpillValue,
     deserializeSpillValue,
@@ -291,7 +291,7 @@ export class PhysicalMergeJoin extends PhysicalNode {
                                 groupSpilled = true;
                                 if (!spillDir) {
                                     // eslint-disable-next-line no-await-in-loop -- create temp dir once per spilled run
-                                    spillDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'relational-mergejoin-'));
+                                    spillDir = await createSpillDir('mergejoin');
                                 }
                                 spillFile = path.join(spillDir, `group-${spilledGroups}.ndjson`);
                                 spilledGroups++;

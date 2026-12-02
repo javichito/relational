@@ -1,5 +1,4 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
@@ -11,6 +10,7 @@ import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import { PhysicalFilter } from './PhysicalFilter.js';
 import {
+    createSpillDir,
     estimateValueBytes,
     serializeSpillValue,
     deserializeSpillValue,
@@ -305,7 +305,7 @@ export class PhysicalSort extends PhysicalNode {
         const flushBufferAsRun = async () => {
             if (runBuffer.length === 0) return;
             if (!spillDir) {
-                spillDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'relational-sort-'));
+                spillDir = await createSpillDir('sort');
             }
             sortInMemoryRun(runBuffer);
             const runPath = path.join(spillDir, `run-${runSeq++}.ndjson`);

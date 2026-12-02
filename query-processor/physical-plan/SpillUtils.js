@@ -1,5 +1,8 @@
 import fs from 'fs';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'readline';
+import { isProcessAlive } from '../../utils/DataDirLock.js';
 import {
     isDecimal,
     isTemporal,
@@ -10,6 +13,15 @@ import {
 } from '../../execution-engine/ValueUtils.js';
 
 export const SPILL_WRITE_FLUSH_BYTES = 16 * 1024;
+export const SPILL_OWNER_FILENAME = '.owner.json';
+export const DEFAULT_SPILL_MAX_AGE_MS = 60 * 60 * 1000;
+export const SPILL_DIR_PREFIXES = Object.freeze([
+    'relational-hashjoin-',
+    'relational-sort-',
+    'relational-agg-',
+    'relational-mergejoin-',
+    'relational-copy-'
+]);
 
 /**
  * Approximates in-memory heap footprint of a runtime SQL value, row, or group entry in bytes
@@ -276,4 +288,96 @@ export async function* readSpillRecords(filePath) {
 export async function closeAllWriters(writers) {
     if (!writers) return;
     await Promise.allSettled(writers.map(w => w.close()));
+}
+
+/**
+ * Creates a temporary operator spill directory under `baseDir` (default `os.tmpdir()`)
+ * and stamps an owner PID marker so startup sweeps can reclaim orphaned crash directories
+ * without deleting active spill directories of live concurrent processes.
+ *
+ * @param {'hashjoin'|'sort'|'agg'|'mergejoin'|'copy'} kind - Operator spill category
+ * @param {string} [baseDir=os.tmpdir()] - Parent temporary directory
+ * @returns {Promise<string>} Created temporary spill directory path
+ */
+export async function createSpillDir(kind, baseDir = os.tmpdir()) {
+    const dir = await fs.promises.mkdtemp(path.join(baseDir, `relational-${kind}-`));
+    const ownerPayload = JSON.stringify({
+        pid: process.pid,
+        createdAt: Date.now()
+    });
+    await fs.promises.writeFile(path.join(dir, SPILL_OWNER_FILENAME), ownerPayload, 'utf8').catch(() => {});
+    return dir;
+}
+
+/**
+ * Sweeps orphaned `relational-{hashjoin,sort,agg,mergejoin,copy}-*` spill directories
+ * left behind by crashed processes. Never deletes directories owned by live processes
+ * or legacy directories younger than `maxAgeMs`.
+ *
+ * @param {Object} [options={}]
+ * @param {string} [options.baseDir=os.tmpdir()] - Directory to scan for spill subdirectories
+ * @param {number} [options.maxAgeMs=DEFAULT_SPILL_MAX_AGE_MS] - Age threshold for unmarked spill directories
+ * @param {number} [options.nowMs=Date.now()] - Current epoch timestamp override (for deterministic testing)
+ * @param {(pid: number) => boolean} [options.isPidAlive=isProcessAlive] - Process liveness probe
+ * @returns {Promise<string[]>} Absolute paths of removed stale spill directories
+ */
+export async function sweepStaleSpillDirs({
+    baseDir = os.tmpdir(),
+    maxAgeMs = DEFAULT_SPILL_MAX_AGE_MS,
+    nowMs = Date.now(),
+    isPidAlive = isProcessAlive
+} = {}) {
+    let entries;
+    try {
+        entries = await fs.promises.readdir(baseDir, { withFileTypes: true });
+    } catch {
+        return [];
+    }
+
+    const removed = [];
+    for (const entry of entries) {
+        if (!entry.isDirectory()) {
+            continue;
+        }
+        if (!SPILL_DIR_PREFIXES.some(prefix => entry.name.startsWith(prefix))) {
+            continue;
+        }
+
+        const fullPath = path.join(baseDir, entry.name);
+        try {
+            let shouldRemove = false;
+            let hasOwnerPid = false;
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                const rawOwner = await fs.promises.readFile(path.join(fullPath, SPILL_OWNER_FILENAME), 'utf8');
+                const owner = JSON.parse(rawOwner);
+                if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) {
+                    hasOwnerPid = true;
+                    // Never sweep directories owned by this process or any live sibling process
+                    if (owner.pid !== process.pid && !isPidAlive(owner.pid)) {
+                        shouldRemove = true;
+                    }
+                }
+            } catch {
+                // Missing or unreadable owner file falls back to mtime age threshold
+            }
+
+            if (!hasOwnerPid) {
+                // eslint-disable-next-line no-await-in-loop
+                const stat = await fs.promises.stat(fullPath);
+                if ((nowMs - stat.mtimeMs) >= maxAgeMs) {
+                    shouldRemove = true;
+                }
+            }
+
+            if (shouldRemove) {
+                // eslint-disable-next-line no-await-in-loop
+                await fs.promises.rm(fullPath, { recursive: true, force: true });
+                removed.push(fullPath);
+            }
+        } catch {
+            // Ignore concurrent removals or permission errors on unrelated temp dirs
+        }
+    }
+    return removed;
 }
