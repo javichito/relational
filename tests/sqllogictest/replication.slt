@@ -49,6 +49,11 @@ SELECT COUNT(*) FROM pg_catalog.pg_stat_wal_receiver
 ----
 0
 
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_replication_slots
+----
+0
+
 # Replication GUCs
 query T
 SHOW synchronous_commit

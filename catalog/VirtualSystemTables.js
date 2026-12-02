@@ -594,6 +594,25 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'sender_port', dataType: 'INTEGER' },
                     { name: 'conninfo', dataType: 'TEXT' }
                 ]
+            },
+            {
+                name: 'pg_replication_slots',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_replication_slots'],
+                columns: [
+                    { name: 'slot_name', dataType: 'TEXT', notNull: true },
+                    { name: 'plugin', dataType: 'TEXT' },
+                    { name: 'slot_type', dataType: 'TEXT', notNull: true },
+                    { name: 'datoid', dataType: 'INTEGER' },
+                    { name: 'database', dataType: 'TEXT' },
+                    { name: 'temporary', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'active', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'active_pid', dataType: 'INTEGER' },
+                    { name: 'xmin', dataType: 'TEXT' },
+                    { name: 'catalog_xmin', dataType: 'TEXT' },
+                    { name: 'restart_lsn', dataType: 'TEXT' },
+                    { name: 'confirmed_flush_lsn', dataType: 'TEXT' },
+                    { name: 'wal_status', dataType: 'TEXT' }
+                ]
             }
         ]
     },
@@ -1365,6 +1384,32 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     wr.sender_host,
                     wr.sender_port,
                     wr.conninfo
+                ];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_replication_slots': {
+            const slots = typeof catalog.getReplicationSlots === 'function'
+                ? catalog.getReplicationSlots()
+                : [];
+            for (const slot of slots) {
+                if (hints.slot_name !== undefined && slot.slot_name !== hints.slot_name) continue;
+                if (hints.slot_type !== undefined && slot.slot_type !== hints.slot_type) continue;
+                yield [
+                    slot.slot_name,
+                    slot.plugin,
+                    slot.slot_type,
+                    slot.datoid,
+                    slot.database,
+                    slot.temporary,
+                    slot.active,
+                    slot.active_pid,
+                    slot.xmin,
+                    slot.catalog_xmin,
+                    slot.restart_lsn,
+                    slot.confirmed_flush_lsn,
+                    slot.wal_status
                 ];
             }
             return;

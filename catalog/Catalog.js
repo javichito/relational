@@ -75,6 +75,7 @@ export class Catalog {
         this._manifestMutex = new Mutex();
         this._sequenceMutex = new Mutex();
         this._editsSinceCompaction = 0;
+        this.lastReplicatedLsn = 0n;
         this._onManifestEdit = null;
         /** @type {Set<(event: { type: string, tableKey: string|null }) => void>} */
         this._changeListeners = new Set();
@@ -180,6 +181,7 @@ export class Catalog {
         this.oidToObject.clear();
         this.pendingOps.clear();
         this.nextOid = FIRST_NORMAL_OID;
+        this.lastReplicatedLsn = 0n;
 
         const { replayedCount } = await replayJsonlManifest(
             this._manifestHandle,
@@ -230,8 +232,23 @@ export class Catalog {
      * @param {Object} edit - Version edit object
      */
     _applyEdit(edit) {
+        if (edit._replLsn !== undefined && edit._replLsn !== null) {
+            const replLsn = BigInt(edit._replLsn);
+            if (replLsn > this.lastReplicatedLsn) {
+                this.lastReplicatedLsn = replLsn;
+            }
+        }
         let droppedIndexTableName = null;
         switch (edit.type) {
+            case 'REPL_LSN': {
+                if (edit.lsn !== undefined && edit.lsn !== null) {
+                    const replLsn = BigInt(edit.lsn);
+                    if (replLsn > this.lastReplicatedLsn) {
+                        this.lastReplicatedLsn = replLsn;
+                    }
+                }
+                break;
+            }
             case 'NEXT_OID': {
                 if (typeof edit.nextOid === 'number' && edit.nextOid > this.nextOid) {
                     this.nextOid = edit.nextOid;
@@ -363,7 +380,9 @@ export class Catalog {
                 for (const col of columns) {
                     if (col.isSerial) {
                         const seqKey = col.sequenceName || `${schemaName}.${edit.name}_${col.name}_seq`;
-                        this.sequences.set(seqKey, { value: 1n, isCalled: false });
+                        if (!this.sequences.has(seqKey)) {
+                            this.sequences.set(seqKey, { value: 1n, isCalled: false });
+                        }
                     }
                 }
                 this.stats.initTable(`${schemaName}.${edit.name}`);
@@ -675,14 +694,166 @@ export class Catalog {
     }
 
     /**
-     * Applies a replicated catalog version edit received from a primary on a standby
-     * and persists it locally without re-emitting a replication event.
+     * Checks whether a replicated catalog edit has already taken effect in memory so crash
+     * recovery or reconnect replays remain idempotent without writing duplicate MANIFEST records
+     * or clobbering existing objects/sequences.
      * @param {Object} edit - Version edit object
+     * @returns {boolean}
+     * @private
      */
-    async applyReplicatedEdit(edit) {
-        this._applyEdit(edit);
-        await this._appendEdit(edit, { skipReplication: true });
+    _isReplicatedEditAlreadyApplied(edit) {
+        if (!edit || typeof edit !== 'object') {
+            return true;
+        }
+        switch (edit.type) {
+            case 'REPL_LSN':
+                return edit.lsn !== undefined && BigInt(edit.lsn) <= this.lastReplicatedLsn;
+            case 'NEXT_OID':
+                return typeof edit.nextOid === 'number' && edit.nextOid <= this.nextOid;
+            case 'CREATE_SCHEMA':
+                return this.schemas.has(edit.name);
+            case 'DROP_SCHEMA':
+                return !this.schemas.has(edit.name);
+            case 'ALTER_SCHEMA_OWNER': {
+                const schema = this.schemas.get(edit.name);
+                return !schema || schema.owner === edit.owner;
+            }
+            case 'ALTER_TABLE_OWNER': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                return !table || table.owner === edit.owner;
+            }
+            case 'ALTER_VIEW_OWNER': {
+                const view = this.resolveView(edit.schema ?? 'public', edit.name);
+                return !view || view.owner === edit.owner;
+            }
+            case 'CREATE_TABLE': {
+                const schemaName = edit.schema ?? 'public';
+                return Boolean(this.resolveTable(schemaName, edit.name));
+            }
+            case 'DROP_TABLE': {
+                const schemaName = edit.schema ?? 'public';
+                return !this.resolveTable(schemaName, edit.name);
+            }
+            case 'CREATE_VIEW': {
+                const schemaName = edit.schema ?? 'public';
+                const existing = this.resolveView(schemaName, edit.name);
+                if (!existing) {
+                    return false;
+                }
+                const sameAliases = JSON.stringify(existing.columnAliases ?? null) === JSON.stringify(edit.columnAliases ?? null);
+                const sameCols = JSON.stringify(existing.columns.map(c => c.toJSON())) === JSON.stringify(edit.columns || []);
+                return existing.querySql === edit.querySql &&
+                    existing.owner === (edit.owner || existing.owner) &&
+                    sameAliases &&
+                    sameCols;
+            }
+            case 'DROP_VIEW': {
+                const schemaName = edit.schema ?? 'public';
+                return !this.resolveView(schemaName, edit.name);
+            }
+            case 'SET_SEQUENCE': {
+                const seq = this.sequences.get(edit.name);
+                if (!seq) return false;
+                return seq.value === BigInt(edit.value) && seq.isCalled === Boolean(edit.isCalled);
+            }
+            case 'CREATE_INDEX': {
+                const schemaName = edit.schema ?? edit.index?.schema ?? 'public';
+                return this.indexes.has(this._indexKey(edit.index.name, schemaName));
+            }
+            case 'DROP_INDEX': {
+                const schemaName = edit.schema ?? 'public';
+                const key = this._indexKey(edit.name, schemaName);
+                return !this.indexes.has(key) && !this.pendingOps.has(key);
+            }
+            case 'BEGIN_CREATE_INDEX': {
+                const schemaName = edit.schema ?? edit.indexDef?.schema ?? 'public';
+                const key = this._indexKey(edit.name, schemaName);
+                return this.indexes.has(key) || this.pendingOps.get(key)?.type === 'CREATE';
+            }
+            case 'BEGIN_DROP_INDEX': {
+                const schemaName = edit.schema ?? 'public';
+                const key = this._indexKey(edit.name, schemaName);
+                return (!this.indexes.has(key) && !this.pendingOps.has(key)) || this.pendingOps.get(key)?.type === 'DROP';
+            }
+            case 'BEGIN_DROP_SCHEMA':
+                return !this.schemas.has(edit.name) || this.pendingOps.has(`schema:${edit.name}`);
+            case 'END_DROP_SCHEMA':
+                return !this.pendingOps.has(`schema:${edit.name}`);
+            case 'BEGIN_ALTER_PK': {
+                const schemaName = edit.schema ?? 'public';
+                return this.pendingOps.has(`alter_pk:${schemaName}.${edit.name}`);
+            }
+            case 'END_ALTER_PK': {
+                const schemaName = edit.schema ?? 'public';
+                return !this.pendingOps.has(`alter_pk:${schemaName}.${edit.name}`);
+            }
+            case 'UPDATE_TABLE_CONSTRAINTS': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.resolveTable(schemaName, edit.name);
+                if (!table) return true;
+                if (edit.foreignKeys !== undefined && JSON.stringify(table.foreignKeys) !== JSON.stringify(edit.foreignKeys)) {
+                    return false;
+                }
+                if (edit.primaryKeyColumns !== undefined && JSON.stringify(table.getPrimaryKeyColumns()) !== JSON.stringify(edit.primaryKeyColumns)) {
+                    return false;
+                }
+                if (edit.primaryKeyConstraintName !== undefined && table.primaryKeyConstraintName !== edit.primaryKeyConstraintName) {
+                    return false;
+                }
+                return true;
+            }
+            case 'UPDATE_ACL': {
+                const aclStr = JSON.stringify(edit.acl ?? null);
+                const grantStr = JSON.stringify(edit.grantOptions ?? null);
+                if (edit.objectType === 'SCHEMA') {
+                    const s = this.schemas.get(edit.name);
+                    if (!s || s.isVirtual) return true;
+                    return JSON.stringify(serializeAclMap(s.acl)) === aclStr &&
+                        JSON.stringify(serializeAclMap(s.grantOptions)) === grantStr;
+                }
+                if (edit.objectType === 'TABLE') {
+                    const t = this.resolveTable(edit.schema ?? 'public', edit.name);
+                    if (!t || t.isVirtual) return true;
+                    return JSON.stringify(serializeAclMap(t.acl)) === aclStr &&
+                        JSON.stringify(serializeAclMap(t.grantOptions)) === grantStr;
+                }
+                if (edit.objectType === 'VIEW') {
+                    const v = this.resolveView(edit.schema ?? 'public', edit.name);
+                    if (!v) return true;
+                    return JSON.stringify(serializeAclMap(v.acl)) === aclStr &&
+                        JSON.stringify(serializeAclMap(v.grantOptions)) === grantStr;
+                }
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Applies a replicated catalog version edit received from a primary on a standby
+     * idempotently and persists it locally without re-emitting a replication event.
+     * @param {Object} edit - Version edit object
+     * @param {bigint|string|number|null} [lsn=null] - Replication LSN of the enclosing frame
+     * @returns {Promise<boolean>} True if applied, false if skipped as already applied
+     */
+    async applyReplicatedEdit(edit, lsn = null) {
+        const lsnBig = (lsn !== null && lsn !== undefined) ? BigInt(lsn) : null;
+        if (lsnBig !== null && lsnBig <= this.lastReplicatedLsn) {
+            return false;
+        }
+        if (this._isReplicatedEditAlreadyApplied(edit)) {
+            if (lsnBig !== null && lsnBig > this.lastReplicatedLsn) {
+                this.lastReplicatedLsn = lsnBig;
+            }
+            return false;
+        }
+
+        const persistedEdit = lsnBig !== null ? { ...edit, _replLsn: lsnBig.toString() } : edit;
+        this._applyEdit(persistedEdit);
+        await this._appendEdit(persistedEdit, { skipReplication: true });
         await this._maybeCompactManifest();
+        return true;
     }
 
     /**
@@ -718,6 +889,9 @@ export class Catalog {
 
     async _compactManifestUnlocked() {
         const edits = [{ type: 'NEXT_OID', nextOid: this.nextOid }];
+        if (this.lastReplicatedLsn > 0n) {
+            edits.push({ type: 'REPL_LSN', lsn: this.lastReplicatedLsn.toString() });
+        }
 
         for (const schema of this.schemas.values()) {
             if (schema.isVirtual) continue;
@@ -1587,9 +1761,10 @@ export class Catalog {
     /**
      * Create a new index.
      * @param {Object} indexDef - Index definition from AST
+     * @param {Object} [options={}] - Optional replication metadata (`commitTs`)
      * @returns {Promise<IndexDescriptor>}
      */
-    async createIndex(indexDef) {
+    async createIndex(indexDef, options = {}) {
         const schemaName = indexDef.schema ?? 'public';
         if (isVirtualSchemaName(schemaName)) {
             throw catalogError(`Cannot create index in system schema ${schemaName}`, '42501');
@@ -1608,7 +1783,8 @@ export class Catalog {
         const edit = {
             type: 'CREATE_INDEX',
             schema: schemaName,
-            index: index.toJSON()
+            index: index.toJSON(),
+            ...(Number.isSafeInteger(options.commitTs) && options.commitTs > 0 ? { commitTs: options.commitTs } : {})
         };
 
         await this._commitEdit(edit);

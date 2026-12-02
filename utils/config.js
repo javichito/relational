@@ -510,13 +510,68 @@ export function parseWalArchiveConfig(env = process.env) {
 
 export const VALID_REPLICATION_ROLES = new Set(['primary', 'standby']);
 export const VALID_SYNCHRONOUS_COMMIT_MODES = new Set(['off', 'local', 'remote_write', 'on', 'remote_apply']);
+export const DEFAULT_REPL_SEGMENT_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_WAL_KEEP_SIZE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Parses and validates optional TLS client settings for a standby's replication connection.
+ * @param {NodeJS.ProcessEnv} env - Environment variables to inspect
+ * @returns {Object|null}
+ */
+function parseReplicationTlsConfig(env) {
+    const rawSslMode = (env.PRIMARY_SSL_MODE ?? env.REPL_SSL_MODE ?? '').trim().toLowerCase();
+    if (rawSslMode && !VALID_SSL_MODES.has(rawSslMode)) {
+        throw new Error(
+            `Invalid PRIMARY_SSL_MODE value "${env.PRIMARY_SSL_MODE ?? env.REPL_SSL_MODE}": expected one of ${[...VALID_SSL_MODES].join(', ')}`
+        );
+    }
+    if (rawSslMode === 'disable') {
+        return null;
+    }
+
+    const caPath = (env.PRIMARY_SSL_CA ?? env.REPL_SSL_CA ?? '').trim();
+    const certPath = (env.PRIMARY_SSL_CERT ?? env.REPL_SSL_CERT ?? '').trim();
+    const keyPath = (env.PRIMARY_SSL_KEY ?? env.REPL_SSL_KEY ?? '').trim();
+    const servername = (env.PRIMARY_SSL_SERVERNAME ?? env.REPL_SSL_SERVERNAME ?? '').trim();
+
+    if (Boolean(certPath) !== Boolean(keyPath)) {
+        throw new Error('Both PRIMARY_SSL_CERT and PRIMARY_SSL_KEY must be specified to enable client TLS certificates');
+    }
+
+    if (!rawSslMode && !caPath && !certPath) {
+        return null;
+    }
+
+    const mode = rawSslMode || 'require';
+    const requireTls = mode === 'require' || mode === 'verify-ca' || mode === 'verify-full';
+    const verifyServer = mode === 'verify-ca' || mode === 'verify-full';
+    if (verifyServer && !caPath) {
+        throw new Error(`PRIMARY_SSL_MODE=${mode} requires PRIMARY_SSL_CA`);
+    }
+
+    const ca = caPath ? fs.readFileSync(caPath) : undefined;
+    const cert = certPath ? fs.readFileSync(certPath) : undefined;
+    const key = keyPath ? fs.readFileSync(keyPath) : undefined;
+
+    return {
+        mode,
+        requireTls,
+        rejectUnauthorized: verifyServer,
+        minVersion: 'TLSv1.2',
+        ...(ca !== undefined ? { ca } : {}),
+        ...(cert !== undefined ? { cert, key } : {}),
+        ...(servername ? { servername } : {})
+    };
+}
 
 /**
  * Parses streaming replication configuration from environment variables
  * (`REPL_ROLE`, `PRIMARY_HOST`, `PRIMARY_PORT`, `PRIMARY_USER`, `PRIMARY_PASSWORD`,
- * `REPL_APP_NAME`, `SYNCHRONOUS_COMMIT`, `SYNCHRONOUS_STANDBY_NAMES`, `REPL_SYNC_TIMEOUT_MS`).
+ * `REPL_APP_NAME`, `REPL_SLOT_NAME`, `REPL_CREATE_SLOT`, `PRIMARY_SSL_*`,
+ * `SYNCHRONOUS_COMMIT`, `SYNCHRONOUS_STANDBY_NAMES`, `REPL_SYNC_TIMEOUT_MS`,
+ * `REPL_SEGMENT_BYTES`, `WAL_KEEP_SIZE`, `MAX_REPL_LOG_BYTES`).
  * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to inspect
- * @returns {{ role: 'primary'|'standby'|null, primaryConnInfo: Object|null, synchronousCommit: string, synchronousStandbyNames: string[], syncTimeoutMs: number }}
+ * @returns {{ role: 'primary'|'standby'|null, primaryConnInfo: Object|null, synchronousCommit: string, synchronousStandbyNames: string[], syncTimeoutMs: number, segmentMaxBytes: number, walKeepSizeBytes: number, maxReplLogBytes: number }}
  */
 export function parseReplicationConfig(env = process.env) {
     const rawRole = env.REPL_ROLE !== undefined && env.REPL_ROLE !== null
@@ -535,12 +590,17 @@ export function parseReplicationConfig(env = process.env) {
         if (primaryPort < 1) {
             throw new Error(`Invalid PRIMARY_PORT value "${rawPrimaryPort}": expected 1..65535`);
         }
+        const slotName = env.REPL_SLOT_NAME ? String(env.REPL_SLOT_NAME).trim() : null;
+        const tlsConfig = parseReplicationTlsConfig(env);
         primaryConnInfo = {
             host: primaryHost,
             port: primaryPort,
             user: env.PRIMARY_USER ? String(env.PRIMARY_USER).trim() : 'postgres',
             password: env.PRIMARY_PASSWORD !== undefined ? String(env.PRIMARY_PASSWORD) : '',
-            applicationName: env.REPL_APP_NAME ? String(env.REPL_APP_NAME).trim() : 'standby'
+            applicationName: env.REPL_APP_NAME ? String(env.REPL_APP_NAME).trim() : 'standby',
+            ...(slotName ? { slotName } : {}),
+            ...(env.REPL_CREATE_SLOT === 'true' ? { createSlot: true } : {}),
+            ...(tlsConfig ? { tls: tlsConfig } : {})
         };
     }
 
@@ -569,11 +629,35 @@ export function parseReplicationConfig(env = process.env) {
         MAX_SOCKET_TIMEOUT_MS
     );
 
+    const segmentMaxBytes = parseNonNegativeIntSetting(
+        env.REPL_SEGMENT_BYTES,
+        DEFAULT_REPL_SEGMENT_BYTES,
+        'REPL_SEGMENT_BYTES'
+    );
+    if (segmentMaxBytes > 0 && segmentMaxBytes < 256) {
+        throw new Error(`Invalid REPL_SEGMENT_BYTES value "${env.REPL_SEGMENT_BYTES}": must be 0 or >= 256`);
+    }
+
+    const walKeepSizeBytes = parseNonNegativeIntSetting(
+        env.WAL_KEEP_SIZE,
+        DEFAULT_WAL_KEEP_SIZE_BYTES,
+        'WAL_KEEP_SIZE'
+    );
+
+    const maxReplLogBytes = parseNonNegativeIntSetting(
+        env.MAX_REPL_LOG_BYTES,
+        0,
+        'MAX_REPL_LOG_BYTES'
+    );
+
     return {
         role,
         primaryConnInfo,
         synchronousCommit,
         synchronousStandbyNames,
-        syncTimeoutMs
+        syncTimeoutMs,
+        segmentMaxBytes,
+        walKeepSizeBytes,
+        maxReplLogBytes
     };
 }

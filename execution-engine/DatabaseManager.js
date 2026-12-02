@@ -1,7 +1,8 @@
-import { mkdir, rm, readdir, cp } from 'node:fs/promises';
+import crypto from 'node:crypto';
+import { mkdir, rm, readdir, rename } from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../utils/Mutex.js';
-import { writeAll } from '../storage/lsm/VersionSet.js';
+import { fsyncDirectory, writeAll } from '../storage/lsm/VersionSet.js';
 import {
     formatManifestLine,
     openManifestHandle,
@@ -36,8 +37,8 @@ import {
     parseTombstoneRetentionMs,
     parseWriteControllerConfig
 } from '../utils/config.js';
-import { WalArchive } from '../storage/lsm/WalArchive.js';
-import { createBackup } from '../storage/lsm/BackupManager.js';
+import { copyFileAtomicWithSha256, fsyncFile, WalArchive } from '../storage/lsm/WalArchive.js';
+import { createBackup, fsyncDirectoryTree } from '../storage/lsm/BackupManager.js';
 import { hashPasswordScramSha256 } from '../networking/pgwire/Authenticator.js';
 import { getSessionRegistry } from './SessionRegistry.js';
 import {
@@ -141,6 +142,7 @@ export class DatabaseManager {
         this.roles = new Map();
         this.nextRoleOid = ROLE_OID_BASE;
         this.pendingOps = new Map();
+        this.lastReplicatedClusterLsn = 0n;
         this._manifestHandle = null;
         this._manifestMutex = new Mutex();
         this._ddlMutex = new Mutex();
@@ -299,7 +301,21 @@ export class DatabaseManager {
      * @private
      */
     _applyManifestEditInMemory(edit) {
+        if (edit._replLsn !== undefined && edit._replLsn !== null) {
+            const replLsn = BigInt(edit._replLsn);
+            if (replLsn > this.lastReplicatedClusterLsn) {
+                this.lastReplicatedClusterLsn = replLsn;
+            }
+        }
         switch (edit.type) {
+            case 'REPL_LSN':
+                if (edit.lsn !== undefined && edit.lsn !== null) {
+                    const replLsn = BigInt(edit.lsn);
+                    if (replLsn > this.lastReplicatedClusterLsn) {
+                        this.lastReplicatedClusterLsn = replLsn;
+                    }
+                }
+                break;
             case 'NEXT_ROLE_OID':
                 if (typeof edit.nextRoleOid === 'number' && edit.nextRoleOid > this.nextRoleOid) {
                     this.nextRoleOid = edit.nextRoleOid;
@@ -421,6 +437,7 @@ export class DatabaseManager {
     async _replayManifest() {
         this.persistedDatabases = new Set([DEFAULT_DATABASE]);
         this.pendingOps.clear();
+        this.lastReplicatedClusterLsn = 0n;
         this._seedDefaultClusterMetadata();
 
         const { replayedCount } = await replayJsonlManifest(
@@ -499,6 +516,9 @@ export class DatabaseManager {
 
     async _compactManifestUnlocked() {
         const edits = [{ type: 'NEXT_ROLE_OID', nextRoleOid: this.nextRoleOid }];
+        if (this.lastReplicatedClusterLsn > 0n) {
+            edits.push({ type: 'REPL_LSN', lsn: this.lastReplicatedClusterLsn.toString() });
+        }
 
         for (const role of this.roles.values()) {
             edits.push({
@@ -816,6 +836,7 @@ export class DatabaseManager {
             catalog.isTxWaitingOnLock = (txId) => lockManager.isWaiting(txId);
             catalog.getReplicationStandbys = () => this.replicationManager.getStandbyStats();
             catalog.getWalReceiverStats = () => this.replicationManager.getWalReceiverStats();
+            catalog.getReplicationSlots = () => this.replicationManager.getReplicationSlots();
             catalog.getReplicationManager = () => this.replicationManager;
             const planExecutor = new PlanExecutor(
                 catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager, lockManager, ssiManager
@@ -1401,13 +1422,118 @@ export class DatabaseManager {
     }
 
     /**
+     * Checks whether a replicated cluster manifest edit has already taken effect in memory
+     * so crash recovery or reconnect replays remain idempotent without duplicate manifest writes.
+     * @param {Object} edit - Cluster manifest edit record
+     * @returns {boolean}
+     * @private
+     */
+    _isClusterEditAlreadyApplied(edit) {
+        if (!edit || typeof edit !== 'object') {
+            return true;
+        }
+        switch (edit.type) {
+            case 'REPL_LSN':
+                return edit.lsn !== undefined && BigInt(edit.lsn) <= this.lastReplicatedClusterLsn;
+            case 'NEXT_ROLE_OID':
+                return typeof edit.nextRoleOid === 'number' && edit.nextRoleOid <= this.nextRoleOid;
+            case 'BEGIN_CREATE_DATABASE':
+                return this.persistedDatabases.has(edit.name) || this.pendingOps.get(edit.name) === 'CREATE';
+            case 'CREATE_DATABASE':
+                return this.persistedDatabases.has(edit.name) && this.databases.has(edit.name);
+            case 'BEGIN_DROP_DATABASE':
+                return (!this.persistedDatabases.has(edit.name) && !this.databases.has(edit.name)) ||
+                    this.pendingOps.get(edit.name) === 'DROP';
+            case 'DROP_DATABASE':
+                return !this.persistedDatabases.has(edit.name) &&
+                    !this.databases.has(edit.name) &&
+                    !this.pendingOps.has(edit.name);
+            case 'CREATE_ROLE':
+                return this.roles.has(edit.name);
+            case 'DROP_ROLE':
+                return !this.roles.has(edit.name);
+            case 'GRANT_ROLE': {
+                const grantee = this.roles.get(edit.grantee);
+                return Boolean(grantee && grantee.memberOf.has(edit.role));
+            }
+            case 'REVOKE_ROLE': {
+                const grantee = this.roles.get(edit.grantee);
+                return !grantee || !grantee.memberOf.has(edit.role);
+            }
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Recursively fsyncs all regular files and directories inside `dirPath`.
+     * @param {string} dirPath
+     * @private
+     */
+    async _fsyncTree(dirPath) {
+        const entries = await readdir(dirPath, { withFileTypes: true });
+        for (const entry of entries) {
+            const fullPath = path.join(dirPath, entry.name);
+            if (entry.isDirectory()) {
+                // eslint-disable-next-line no-await-in-loop
+                await this._fsyncTree(fullPath);
+            } else if (entry.isFile()) {
+                // eslint-disable-next-line no-await-in-loop
+                await fsyncFile(fullPath);
+            }
+        }
+        await fsyncDirectory(dirPath);
+    }
+
+    /**
+     * Recursively copies staged entries into a local staging directory with per-file and
+     * per-directory fsync so subsequent atomic directory swaps stay same-filesystem.
+     * @param {string} srcDir
+     * @param {string} dstDir
+     * @param {Set<string>} skipTopLevel
+     * @private
+     */
+    async _copyStagedTreeWithFsync(srcDir, dstDir, skipTopLevel) {
+        await mkdir(dstDir, { recursive: true });
+        const entries = await readdir(srcDir, { withFileTypes: true });
+        for (const entry of entries) {
+            if (skipTopLevel && skipTopLevel.has(entry.name)) {
+                continue;
+            }
+            const srcPath = path.join(srcDir, entry.name);
+            const dstPath = path.join(dstDir, entry.name);
+            if (entry.isDirectory()) {
+                // eslint-disable-next-line no-await-in-loop
+                await this._copyStagedTreeWithFsync(srcPath, dstPath, null);
+            } else if (entry.isFile()) {
+                // eslint-disable-next-line no-await-in-loop
+                await copyFileAtomicWithSha256(srcPath, dstPath);
+            }
+        }
+        await fsyncDirectory(dstDir);
+    }
+
+    /**
      * Applies a replicated cluster-level `DATABASES_MANIFEST` edit on a standby node idempotently.
      * @param {Object} edit - Parsed cluster manifest edit
+     * @param {bigint|string|number|null} [lsn=null] - Replication LSN of the enclosing frame
      */
-    async applyClusterEditFromReplication(edit) {
+    async applyClusterEditFromReplication(edit, lsn = null) {
         return this._ddlMutex.runExclusive(async () => {
-            await this._appendEdit(edit, { skipReplication: true });
-            this._applyManifestEditInMemory(edit);
+            const lsnBig = (lsn !== null && lsn !== undefined) ? BigInt(lsn) : null;
+            if (lsnBig !== null && lsnBig <= this.lastReplicatedClusterLsn) {
+                return;
+            }
+            if (this._isClusterEditAlreadyApplied(edit)) {
+                if (lsnBig !== null && lsnBig > this.lastReplicatedClusterLsn) {
+                    this.lastReplicatedClusterLsn = lsnBig;
+                }
+                return;
+            }
+
+            const persistedEdit = lsnBig !== null ? { ...edit, _replLsn: lsnBig.toString() } : edit;
+            await this._appendEdit(persistedEdit, { skipReplication: true });
+            this._applyManifestEditInMemory(persistedEdit);
             await this._maybeCompactManifest();
 
             if (edit.type === 'CREATE_DATABASE' && !this.databases.has(edit.name)) {
@@ -1442,7 +1568,9 @@ export class DatabaseManager {
 
     /**
      * Replaces all cluster data and database contexts on a standby from a validated
-     * `BASE_BACKUP` staging directory while retaining `postmaster.pid` and `replication/`.
+     * `BASE_BACKUP` staging directory using fsync + atomic directory swap (preserving the
+     * previous cluster state until the swap rename succeeds) while retaining `postmaster.pid`,
+     * `replication/`, and `wal_archive/`.
      * @param {string} stagingDir - Validated staging directory containing a cluster backup
      */
     async reloadFromStagingDir(stagingDir) {
@@ -1470,41 +1598,114 @@ export class DatabaseManager {
                 this._manifestHandle = null;
             }
 
-            const existingEntries = await readdir(this.rootDataDir);
-            for (const entry of existingEntries) {
-                if (entry === LOCK_FILENAME || entry === REPLICATION_DIRNAME || entry === 'wal_archive') {
-                    continue;
-                }
-                // eslint-disable-next-line no-await-in-loop
-                await rm(path.join(this.rootDataDir, entry), { recursive: true, force: true });
+            const preservedTopLevel = new Set([LOCK_FILENAME, REPLICATION_DIRNAME, 'wal_archive']);
+            const skipStaged = new Set(['BACKUP_META.json', LOCK_FILENAME, REPLICATION_DIRNAME, 'wal_archive']);
+            const suffix = `${Date.now()}_${process.pid}_${crypto.randomUUID().slice(0, 8)}`;
+
+            const resolvedRoot = path.resolve(this.rootDataDir);
+            const resolvedStaging = path.resolve(stagingDir);
+            const relFromRoot = path.relative(resolvedRoot, resolvedStaging);
+            const isInsideRoot = relFromRoot !== '' && !relFromRoot.startsWith('..') && !path.isAbsolute(relFromRoot);
+
+            let sourceDir = resolvedStaging;
+            let localStageDir = null;
+            if (isInsideRoot) {
+                // Ensure every staged file and directory is durable before swapping into live rootDataDir
+                await this._fsyncTree(sourceDir);
+            } else {
+                localStageDir = path.join(this.rootDataDir, `.reload_stage_${suffix}`);
+                await this._copyStagedTreeWithFsync(resolvedStaging, localStageDir, skipStaged);
+                await fsyncDirectoryTree(localStageDir);
+                sourceDir = localStageDir;
             }
 
-            const stagedEntries = await readdir(stagingDir);
-            for (const entry of stagedEntries) {
-                if (entry === 'BACKUP_META.json' || entry === LOCK_FILENAME || entry === REPLICATION_DIRNAME) {
-                    continue;
+            const oldBackupDir = path.join(this.rootDataDir, `.reload_old_${suffix}`);
+            await mkdir(oldBackupDir, { recursive: true });
+            const movedOldEntries = [];
+            const movedNewEntries = [];
+
+            try {
+                const existingEntries = await readdir(this.rootDataDir);
+                for (const entry of existingEntries) {
+                    if (preservedTopLevel.has(entry) || entry.startsWith('.reload_')) {
+                        continue;
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    await rename(path.join(this.rootDataDir, entry), path.join(oldBackupDir, entry));
+                    movedOldEntries.push(entry);
                 }
-                // eslint-disable-next-line no-await-in-loop
-                await cp(path.join(stagingDir, entry), path.join(this.rootDataDir, entry), {
-                    recursive: true,
-                    force: true
-                });
+
+                const stagedEntries = await readdir(sourceDir);
+                for (const entry of stagedEntries) {
+                    if (skipStaged.has(entry) || entry.startsWith('.reload_')) {
+                        continue;
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    await rename(path.join(sourceDir, entry), path.join(this.rootDataDir, entry));
+                    movedNewEntries.push(entry);
+                }
+
+                await mkdir(this.databasesDir, { recursive: true });
+                await fsyncDirectory(this.rootDataDir);
+
+                this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir);
+                await this._replayManifest();
+                this.persistedDatabases.add(DEFAULT_DATABASE);
+
+                const defaultCtx = await this._initDatabaseContext(DEFAULT_DATABASE, this.rootDataDir);
+                this.databases.set(DEFAULT_DATABASE, defaultCtx);
+
+                for (const dbName of this.persistedDatabases) {
+                    if (dbName === DEFAULT_DATABASE) continue;
+                    const dbDir = path.join(this.databasesDir, dbName);
+                    // eslint-disable-next-line no-await-in-loop
+                    const ctx = await this._initDatabaseContext(dbName, dbDir);
+                    this.databases.set(dbName, ctx);
+                }
+            } catch (swapErr) {
+                if (this._manifestHandle) {
+                    await this._manifestHandle.close().catch(() => {});
+                    this._manifestHandle = null;
+                }
+                for (const ctx of this.databases.values()) {
+                    ctx.lockManager?.close();
+                    ctx.ssiManager?.close();
+                    ctx.txManager?.close();
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.unifiedWal.close().catch(() => {});
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.indexManager.close().catch(() => {});
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.lsm.close().catch(() => {});
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.catalog.close().catch(() => {});
+                }
+                this.databases.clear();
+
+                for (const entry of movedNewEntries) {
+                    if (localStageDir) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await rm(path.join(this.rootDataDir, entry), { recursive: true, force: true }).catch(() => {});
+                    } else {
+                        // eslint-disable-next-line no-await-in-loop
+                        await rename(path.join(this.rootDataDir, entry), path.join(sourceDir, entry)).catch(() => {});
+                    }
+                }
+                for (const entry of movedOldEntries) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await rename(path.join(oldBackupDir, entry), path.join(this.rootDataDir, entry)).catch(() => {});
+                }
+                await fsyncDirectory(this.rootDataDir).catch(() => {});
+                await rm(oldBackupDir, { recursive: true, force: true }).catch(() => {});
+                if (localStageDir) {
+                    await rm(localStageDir, { recursive: true, force: true }).catch(() => {});
+                }
+                throw swapErr;
             }
 
-            await mkdir(this.databasesDir, { recursive: true });
-            this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir);
-            await this._replayManifest();
-            this.persistedDatabases.add(DEFAULT_DATABASE);
-
-            const defaultCtx = await this._initDatabaseContext(DEFAULT_DATABASE, this.rootDataDir);
-            this.databases.set(DEFAULT_DATABASE, defaultCtx);
-
-            for (const dbName of this.persistedDatabases) {
-                if (dbName === DEFAULT_DATABASE) continue;
-                const dbDir = path.join(this.databasesDir, dbName);
-                // eslint-disable-next-line no-await-in-loop
-                const ctx = await this._initDatabaseContext(dbName, dbDir);
-                this.databases.set(dbName, ctx);
+            await rm(oldBackupDir, { recursive: true, force: true }).catch(() => {});
+            if (localStageDir) {
+                await rm(localStageDir, { recursive: true, force: true }).catch(() => {});
             }
         });
     }

@@ -186,7 +186,7 @@ async function validateRestoreTargetDirectory(targetDir, overwrite) {
  * @param {string} dirPath - Root directory to fsync
  * @returns {Promise<void>}
  */
-async function fsyncDirectoryTree(dirPath) {
+export async function fsyncDirectoryTree(dirPath) {
     const entries = await fs.readdir(dirPath, { withFileTypes: true });
     for (const entry of entries) {
         if (entry.isDirectory()) {
@@ -246,7 +246,7 @@ async function atomicSwapStagingDir(stagingDir, targetDir, targetMode) {
  * @param {string} filePath - Path to read
  * @returns {Promise<Buffer|null>}
  */
-async function readOptionalFileBuffer(filePath) {
+export async function readOptionalFileBuffer(filePath) {
     try {
         return await fs.readFile(filePath);
     } catch (err) {
@@ -348,12 +348,86 @@ function releaseLsmFiles(pin) {
  * Release all primary and secondary index pins captured for one database.
  * @param {Object|null} snapshot - Database snapshot object containing `primaryPin` and `indexPins`
  */
-function releaseDatabasePins(snapshot) {
+export function releaseDatabasePins(snapshot) {
     if (!snapshot) return;
     releaseLsmFiles(snapshot.primaryPin);
     for (const idxPin of snapshot.indexPins || []) {
         releaseLsmFiles(idxPin.pin);
     }
+}
+
+/**
+ * Serializes the synthetic `LSM_MANIFEST` SNAPSHOT buffer for a pinned LSM tree.
+ * @param {Object} pin - Snapshot produced by `pinLsmFiles()`
+ * @returns {Buffer}
+ */
+export function buildLsmSnapshotManifestBuffer(pin) {
+    const manifestRecord = {
+        type: 'SNAPSHOT',
+        nextSstId: pin.nextSstId,
+        nextBlobId: pin.nextBlobId,
+        files: pin.fileIds,
+        filesMeta: pin.filesMeta,
+        blobs: pin.blobIds
+    };
+    return Buffer.from(`${JSON.stringify(manifestRecord)}\n`, 'utf8');
+}
+
+/**
+ * Captures a consistent, ref-counted snapshot of a single database's metadata, WAL delta,
+ * primary LSM files, and secondary index LSM files while briefly holding commit/WAL locks.
+ * Callers must pass the returned snapshot to `releaseDatabasePins()` in a `finally` block.
+ * @param {Object} ctx - Live database context from `DatabaseManager`
+ * @returns {Promise<Object>}
+ */
+export async function captureDatabaseSnapshot(ctx) {
+    return ctx.commitMutex.runExclusive(async () => {
+        return ctx.unifiedWal._checkpointMutex.runExclusive(async () => {
+            return ctx.unifiedWal._writeMutex.runExclusive(async () => {
+                await ctx.unifiedWal.wal.flushPending();
+
+                const catalogManifestBytes = await ctx.catalog._manifestMutex.runExclusive(async () => {
+                    return await readOptionalFileBuffer(ctx.catalog.manifestPath);
+                });
+
+                const rawEpochBytes = await readOptionalFileBuffer(path.join(ctx.dataDir, TX_EPOCH_FILENAME));
+                const minEpoch = Math.max(ctx.txManager.persistedCeiling, ctx.txManager.lastCommittedTs);
+                const epochBytes = rawEpochBytes ?? Buffer.from(`${JSON.stringify({ ceiling: minEpoch })}\n`, 'utf8');
+                const walDeltaBytes = await readOptionalFileBuffer(ctx.unifiedWal.wal.path);
+
+                const primaryPin = pinLsmFiles(ctx.lsm);
+                const indexPins = [];
+                try {
+                    for (const idx of ctx.indexManager.getAllIndexes()) {
+                        const idxSchema = idx.indexDef.schema ?? 'public';
+                        indexPins.push({
+                            qualifiedName: `${idxSchema}.${idx.indexDef.name}`,
+                            dirBasename: path.basename(idx.directory),
+                            pin: pinLsmFiles(idx.lsm)
+                        });
+                    }
+                } catch (err) {
+                    releaseLsmFiles(primaryPin);
+                    for (const idxEntry of indexPins) {
+                        releaseLsmFiles(idxEntry.pin);
+                    }
+                    throw err;
+                }
+
+                return {
+                    catalogManifestBytes,
+                    epochBytes,
+                    walDeltaBytes,
+                    lastCommittedTs: ctx.txManager.lastCommittedTs,
+                    epochCeiling: ctx.txManager.persistedCeiling,
+                    baseArchiveSeq: ctx.unifiedWal.getLastArchivedSeq(),
+                    baseDdlSeq: ctx.walArchive?.getLastDdlSeq() ?? 0,
+                    primaryPin,
+                    indexPins
+                };
+            });
+        });
+    });
 }
 
 /**
@@ -368,16 +442,8 @@ function releaseDatabasePins(snapshot) {
 async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecords) {
     await fs.mkdir(targetLsmDir, { recursive: true });
 
-    const manifestRecord = {
-        type: 'SNAPSHOT',
-        nextSstId: pin.nextSstId,
-        nextBlobId: pin.nextBlobId,
-        files: pin.fileIds,
-        filesMeta: pin.filesMeta,
-        blobs: pin.blobIds
-    };
     const manifestDest = path.join(targetLsmDir, MANIFEST_FILENAME);
-    const manifestHash = await writeFileAtomicWithSha256(manifestDest, `${JSON.stringify(manifestRecord)}\n`);
+    const manifestHash = await writeFileAtomicWithSha256(manifestDest, buildLsmSnapshotManifestBuffer(pin));
     fileRecords.push({
         path: toPosixRelative(path.relative(backupRootDir, manifestDest)),
         sizeBytes: manifestHash.sizeBytes,
@@ -597,53 +663,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
             }
 
             // eslint-disable-next-line no-await-in-loop
-            snapshot = await ctx.commitMutex.runExclusive(async () => {
-                return ctx.unifiedWal._checkpointMutex.runExclusive(async () => {
-                    return ctx.unifiedWal._writeMutex.runExclusive(async () => {
-                        await ctx.unifiedWal.wal.flushPending();
-
-                        const catalogManifestBytes = await ctx.catalog._manifestMutex.runExclusive(async () => {
-                            return await readOptionalFileBuffer(ctx.catalog.manifestPath);
-                        });
-
-                        const rawEpochBytes = await readOptionalFileBuffer(path.join(ctx.dataDir, TX_EPOCH_FILENAME));
-                        const minEpoch = Math.max(ctx.txManager.persistedCeiling, ctx.txManager.lastCommittedTs);
-                        const epochBytes = rawEpochBytes ?? Buffer.from(`${JSON.stringify({ ceiling: minEpoch })}\n`, 'utf8');
-                        const walDeltaBytes = await readOptionalFileBuffer(ctx.unifiedWal.wal.path);
-
-                        const primaryPin = pinLsmFiles(ctx.lsm);
-                        const indexPins = [];
-                        try {
-                            for (const idx of ctx.indexManager.getAllIndexes()) {
-                                const idxSchema = idx.indexDef.schema ?? 'public';
-                                indexPins.push({
-                                    qualifiedName: `${idxSchema}.${idx.indexDef.name}`,
-                                    dirBasename: path.basename(idx.directory),
-                                    pin: pinLsmFiles(idx.lsm)
-                                });
-                            }
-                        } catch (err) {
-                            releaseLsmFiles(primaryPin);
-                            for (const idxEntry of indexPins) {
-                                releaseLsmFiles(idxEntry.pin);
-                            }
-                            throw err;
-                        }
-
-                        return {
-                            catalogManifestBytes,
-                            epochBytes,
-                            walDeltaBytes,
-                            lastCommittedTs: ctx.txManager.lastCommittedTs,
-                            epochCeiling: ctx.txManager.persistedCeiling,
-                            baseArchiveSeq: ctx.unifiedWal.getLastArchivedSeq(),
-                            baseDdlSeq: ctx.walArchive?.getLastDdlSeq() ?? 0,
-                            primaryPin,
-                            indexPins
-                        };
-                    });
-                });
-            });
+            snapshot = await captureDatabaseSnapshot(ctx);
 
             // All database write/checkpoint locks are now released; stream immutable files lock-free.
             const relativeDir = dbName === DEFAULT_DB_NAME ? '.' : path.join('databases', dbName);

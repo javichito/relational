@@ -1159,6 +1159,9 @@ async function withStatementSnapshot(txManager, session, fn) {
  */
 async function evaluateInsertDefault(table, colDef, schemaName, catalog, tables, searchPath, session) {
     if (colDef && colDef.isSerial && !colDef.hasDefault) {
+        if (databaseManager.isStandby()) {
+            throw new ValidationError('cannot execute nextval() in a read-only transaction', '25006');
+        }
         const seqKey = colDef.sequenceName || `${schemaName}.${table.name}_${colDef.name}_seq`;
         const { key, value } = await catalog.nextval(seqKey, searchPath);
         if (session) {
@@ -3930,7 +3933,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             const index = await indexManager.createIndex(indexDef, liveTable, lsm, { readTs, commitTs: idxCommitTs });
                             unifiedWal.register(`idx:${indexDef.schema}.${indexDef.name}`, index.lsm);
                             // eslint-disable-next-line no-await-in-loop
-                            await catalog.createIndex(indexDef);
+                            await catalog.createIndex(indexDef, { commitTs: idxCommitTs });
                             const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, idxCommitTs);
                             if (replRec?.flushPromise) {
                                 // eslint-disable-next-line no-await-in-loop
@@ -4433,7 +4436,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 const index = await indexManager.createIndex(indexDef, createdTable, lsm, { readTs, commitTs });
                 unifiedWal.register(`idx:${targetSchema}.${indexDef.name}`, index.lsm);
                 // eslint-disable-next-line no-await-in-loop
-                await catalog.createIndex(indexDef);
+                await catalog.createIndex(indexDef, { commitTs });
                 const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, commitTs);
                 if (replRec?.flushPromise) {
                     // eslint-disable-next-line no-await-in-loop
@@ -5376,7 +5379,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 unifiedWal.register(`idx:${schemaName}.${indexDef.name}`, index.lsm);
 
                 // Persist to catalog (clears pending) and publish the new commitTs
-                await catalog.createIndex(indexDef);
+                await catalog.createIndex(indexDef, { commitTs });
                 const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, commitTs);
                 if (replRec?.flushPromise) {
                     await replRec.flushPromise;
