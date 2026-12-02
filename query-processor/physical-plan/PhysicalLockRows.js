@@ -65,7 +65,8 @@ export class PhysicalLockRows extends PhysicalNode {
             : 'EXCLUSIVE';
         const tx = ctx.session?.transaction || null;
         const isAutocommit = !tx;
-        const lockTxId = tx ? tx.txId : (ctx.txManager ? ctx.txManager.allocateEphemeralTxId() : null);
+        const ownsEphemeralLock = isAutocommit && !ctx.session?._ephemeralTxId;
+        const lockTxId = tx ? tx.txId : (ctx.session?._ephemeralTxId ?? (ctx.txManager ? ctx.txManager.allocateEphemeralTxId() : null));
 
         if (lockTxId === null) {
             yield* this.children[0].execute(ctx);
@@ -236,7 +237,7 @@ export class PhysicalLockRows extends PhysicalNode {
             }
         } finally {
             // Autocommit SELECT ... FOR UPDATE releases ephemeral locks on completion, early LIMIT break, or error
-            if (isAutocommit) {
+            if (ownsEphemeralLock) {
                 ctx.lockManager.releaseAll(lockTxId);
             }
         }

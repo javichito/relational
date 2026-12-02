@@ -16,6 +16,7 @@ import { Catalog } from '../catalog/Catalog.js';
 import { POSTGRES_ROLE_OID, ROLE_OID_BASE } from '../catalog/oid.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
+import { buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { decodeVersionedKey } from '../storage/lsm/mvccUtils.js';
 import { ReplicationManager } from '../storage/replication/ReplicationManager.js';
 import { REPLICATION_DIRNAME } from '../storage/replication/ReplicationLog.js';
@@ -674,7 +675,13 @@ export class DatabaseManager {
                 }
             });
             catalog.setManifestEditHook(async (edit) => {
-                if (edit.type === 'STATS_SNAPSHOT' || edit.type === 'COLUMN_STATS_SNAPSHOT') {
+                if (
+                    edit.type === 'STATS_SNAPSHOT' ||
+                    edit.type === 'COLUMN_STATS_SNAPSHOT' ||
+                    edit.type === 'BEGIN_TX_DDL' ||
+                    edit.type === 'END_TX_DDL' ||
+                    edit.type === 'ABORT_TX_DDL'
+                ) {
                     return;
                 }
                 if (walArchive && !this.isStandby()) {
@@ -708,7 +715,7 @@ export class DatabaseManager {
                 unifiedWal.register(`idx:${idxSchema}.${index.indexDef.name}`, index.lsm);
             }
 
-            const deleteLsmKeysByRange = async (startKey, endKey) => {
+            const deleteLsmKeysByRange = async (startKey, endKey, beforeTs = null) => {
                 let deleteBatch = [];
                 const BATCH_SIZE = 1000;
                 const writeDeletes = async (batch) => {
@@ -721,6 +728,12 @@ export class DatabaseManager {
                 };
                 // Scan raw keys so every historical MVCC version and tombstone is physically removed
                 for await (const entry of lsm.scanRaw(startKey, endKey)) {
+                    if (beforeTs !== null) {
+                        const { txId } = decodeVersionedKey(entry.key);
+                        if (txId >= beforeTs) {
+                            continue;
+                        }
+                    }
                     deleteBatch.push({ type: 'del', key: entry.key });
                     if (deleteBatch.length >= BATCH_SIZE) {
                         await writeDeletes(deleteBatch);
@@ -732,7 +745,27 @@ export class DatabaseManager {
                 }
             };
 
+            // Roll back any unclosed transactional DDL commit before opening UnifiedWal so
+            // uncommitted staged MVCC rows become invisible and orphan index dirs are purged.
+            for (const incompleteTx of catalog.getIncompleteTxDdls()) {
+                const allocated = incompleteTx.allocatedTs || [];
+                for (const ts of allocated) {
+                    txManager.markCommitAborted(ts, { unreclaimed: true, inSstable: true });
+                }
+                if (allocated.length > 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await txManager.persistAbortedCommits();
+                }
+                for (const idx of incompleteTx.createdIndexes || []) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await indexManager.cleanupOrphanedIndex(idx.name, idx.schema ?? 'public');
+                }
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.abortTxDdl(incompleteTx.txId);
+            }
+
             const pendingSchemaDrops = [];
+            const pendingTableDrops = [];
             const pendingAlterPks = [];
 
             // Complete or roll back any interrupted DDL recorded in this database's MANIFEST
@@ -747,21 +780,37 @@ export class DatabaseManager {
                     const idxSchema = pending.schema ?? 'public';
                     unifiedWal.unregister(`idx:${idxSchema}.${pending.name}`);
                     // eslint-disable-next-line no-await-in-loop
-                    await indexManager.dropIndex(pending.name, true, idxSchema);
+                    await indexManager.cleanupOrphanedIndex(pending.name, idxSchema);
                     // eslint-disable-next-line no-await-in-loop
                     await catalog.dropIndex(pending.name, true, idxSchema);
+                } else if (pending.type === 'DROP_TABLE') {
+                    const tblSchema = pending.schema ?? 'public';
+                    for (const idxName of pending.indexNames || []) {
+                        if (!catalog.resolveIndex(tblSchema, idxName)) {
+                            unifiedWal.unregister(`idx:${tblSchema}.${idxName}`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await indexManager.cleanupOrphanedIndex(idxName, tblSchema);
+                        }
+                    }
+                    if (!pending.droppedLogical && catalog.resolveTable(tblSchema, pending.name)) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await catalog.dropTable(pending.name, true, tblSchema);
+                    }
+                    pendingTableDrops.push({ schema: tblSchema, name: pending.name, beforeTs: pending.beforeTs ?? null });
                 } else if (pending.type === 'DROP_SCHEMA') {
                     const schemaName = pending.schemaName;
                     for (const idxName of pending.indexNames || []) {
-                        unifiedWal.unregister(`idx:${schemaName}.${idxName}`);
-                        // eslint-disable-next-line no-await-in-loop
-                        await indexManager.dropIndex(idxName, true, schemaName);
+                        if (!catalog.resolveIndex(schemaName, idxName)) {
+                            unifiedWal.unregister(`idx:${schemaName}.${idxName}`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await indexManager.cleanupOrphanedIndex(idxName, schemaName);
+                        }
                     }
-                    if (catalog.getSchema(schemaName)) {
+                    if (!pending.droppedLogical && catalog.getSchema(schemaName)) {
                         // eslint-disable-next-line no-await-in-loop
                         await catalog.dropSchema(schemaName, true);
                     }
-                    pendingSchemaDrops.push(schemaName);
+                    pendingSchemaDrops.push({ schemaName, beforeTs: pending.beforeTs ?? null });
                 } else if (pending.type === 'ALTER_PK') {
                     pendingAlterPks.push(pending);
                 }
@@ -794,11 +843,19 @@ export class DatabaseManager {
             }
             await txManager.finalizeRecovery();
 
-            // Delete rows for interrupted DROP SCHEMA after UnifiedWal replay so any replayed
-            // rows from the dropped schema are also durably removed.
-            for (const schemaName of pendingSchemaDrops) {
+            // Delete rows for interrupted DROP TABLE / DROP SCHEMA after UnifiedWal replay so any
+            // replayed rows from the dropped relation are also durably removed.
+            for (const { schema: tblSchema, name: tblName, beforeTs } of pendingTableDrops) {
+                const { startKey, endKey } = buildRowScanRange(tblName, tblSchema);
                 // eslint-disable-next-line no-await-in-loop
-                await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`);
+                await deleteLsmKeysByRange(startKey, endKey, beforeTs);
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.clearTableDropPending(tblSchema, tblName);
+            }
+
+            for (const { schemaName, beforeTs } of pendingSchemaDrops) {
+                // eslint-disable-next-line no-await-in-loop
+                await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`, beforeTs);
                 // eslint-disable-next-line no-await-in-loop
                 await catalog.clearSchemaDropPending(schemaName);
             }
@@ -836,6 +893,7 @@ export class DatabaseManager {
             catalog.findPidByTxId = (txId) => sessionRegistry.findPidByTxId(txId);
             catalog.getLockSnapshot = () => lockManager.getLocksSnapshot();
             catalog.isTxWaitingOnLock = (txId) => lockManager.isWaiting(txId);
+            catalog.getWaitLockType = (txId) => lockManager.getWaitLockType(txId);
             catalog.getReplicationStandbys = () => this.replicationManager.getStandbyStats();
             catalog.getWalReceiverStats = () => this.replicationManager.getWalReceiverStats();
             catalog.getReplicationSlots = () => this.replicationManager.getReplicationSlots();
@@ -1030,9 +1088,10 @@ export class DatabaseManager {
      * @param {string} name - Database name to drop
      * @param {boolean} [ifExists=false] - Succeed silently if database does not exist
      * @param {string} [activeDatabase=DEFAULT_DATABASE] - Caller's active database (cannot be dropped)
+     * @param {Object|null} [callerSession=null] - Caller session excluded from active-session conflict check
      * @returns {Promise<boolean>} True if a database was dropped, false if skipped via IF EXISTS
      */
-    async dropDatabase(name, ifExists = false, activeDatabase = DEFAULT_DATABASE) {
+    async dropDatabase(name, ifExists = false, activeDatabase = DEFAULT_DATABASE, callerSession = null) {
         return this._ddlMutex.runExclusive(async () => {
             if (name === DEFAULT_DATABASE) {
                 const err = new ValidationError(`Cannot drop system database ${name}`);
@@ -1053,6 +1112,24 @@ export class DatabaseManager {
                 const err = new ValidationError(`Database ${name} doesn't exist`);
                 err.sqlState = '3D000';
                 throw err;
+            }
+
+            const sessionRegistry = getSessionRegistry();
+            for (const entry of sessionRegistry.sessions.values()) {
+                const sess = entry.session;
+                if (!sess) {
+                    continue;
+                }
+                if (callerSession && (sess === callerSession || (callerSession.backendPid != null && entry.pid === callerSession.backendPid))) {
+                    continue;
+                }
+                if (sess.databaseManager && sess.databaseManager !== this) {
+                    continue;
+                }
+                const sessDb = sess.currentDatabase || DEFAULT_DATABASE;
+                if (sessDb === name) {
+                    throw new ValidationError(`database "${name}" is being accessed by other users`, '55006');
+                }
             }
 
             // Wait for any in-flight transactions/DDL on the target database before tearing down files

@@ -45,7 +45,7 @@ statement ok
 SELECT id FROM obs_slt_tbl WHERE id = 1 FOR UPDATE
 
 query TTB
-SELECT l.locktype, l.mode, l.granted FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid = l.relation WHERE c.relname = 'obs_slt_tbl'
+SELECT l.locktype, l.mode, l.granted FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid = l.relation WHERE c.relname = 'obs_slt_tbl' AND l.locktype = 'tuple'
 ----
 tuple	ExclusiveLock	true
 

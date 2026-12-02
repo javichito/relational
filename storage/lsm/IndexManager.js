@@ -1,6 +1,6 @@
 import { SecondaryIndex } from './SecondaryIndex.js';
 import { buildRowKey, buildRowScanRange, resolveSchemaAndName } from './keyUtils.js';
-import { fromStorageRow, serializeKeyValue } from '../../execution-engine/ValueUtils.js';
+import { encodeCompositePrimaryKey, fromStorageRow, serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { mkdir, rm } from 'node:fs/promises';
 import path from 'path';
 
@@ -150,7 +150,13 @@ export class IndexManager {
             throw new Error(`Cannot create index: IndexManager state is ${this.#state}`);
         }
 
-        const { readTs = Infinity, commitTs = null } = options;
+        const {
+            readTs = Infinity,
+            commitTs = null,
+            writeOverlay = null,
+            skipDiskScan = false,
+            usePkForDiskRows = false
+        } = options;
 
         // Validate columns exist
         for (const colName of indexDef.columns) {
@@ -203,17 +209,7 @@ export class IndexManager {
             const BATCH_SIZE = 1000;
             let batch = [];
 
-            const { startKey, endKey } = buildRowScanRange(rawTableName, schemaName);
-            for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
-                // Primary LSM stores serialized type wrappers ({ __bigint, __decimal, ... });
-                // restore runtime values so unique checks and index encoders match INSERT/UPDATE.
-                const row = fromStorageRow(entry.value);
-
-                // Extract encoded PK from storage key
-                const keyParts = entry.key.split(':');
-                const encodedPK = keyParts.slice(2).join(':');
-
-                // Check unique constraint during backfill (O(1) with Set)
+            const appendRowToIndex = async (row, encodedPK) => {
                 if (normalizedDef.unique) {
                     const indexedValues = normalizedDef.columns.map(colName => {
                         const colIdx = table.columns.findIndex(c => c.name === colName);
@@ -238,6 +234,54 @@ export class IndexManager {
                     await index.lsm.batch(batch);
                     batch = [];
                 }
+            };
+
+            const supersededKeys = new Set();
+            const overlayPuts = [];
+            if (writeOverlay && writeOverlay.size > 0) {
+                for (const [ovKey, ovEntry] of writeOverlay.entries()) {
+                    if (ovEntry.schemaName === schemaName && ovEntry.tableName === rawTableName) {
+                        supersededKeys.add(ovKey);
+                        if (ovEntry.baseKey) {
+                            supersededKeys.add(ovEntry.baseKey);
+                        }
+                        if (ovEntry.type === 'put') {
+                            overlayPuts.push(ovEntry);
+                        }
+                    }
+                }
+            }
+
+            if (!skipDiskScan) {
+                const pkCols = usePkForDiskRows && typeof table.getPrimaryKeyColumns === 'function'
+                    ? table.getPrimaryKeyColumns()
+                    : [];
+                const pkColIndices = pkCols.map(cName => table.columns.findIndex(c => c.name === cName));
+                const pkColDefs = pkColIndices.map(i => table.columns[i]);
+
+                const { startKey, endKey } = buildRowScanRange(rawTableName, schemaName);
+                for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+                    if (supersededKeys.has(entry.key)) {
+                        continue;
+                    }
+                    // Primary LSM stores serialized type wrappers ({ __bigint, __decimal, ... });
+                    // restore runtime values so unique checks and index encoders match INSERT/UPDATE.
+                    const row = fromStorageRow(entry.value);
+                    let encodedPK;
+                    if (usePkForDiskRows && pkColIndices.length > 0 && pkColIndices.every(i => i >= 0)) {
+                        const pkVals = pkColIndices.map(i => row[i]);
+                        encodedPK = encodeCompositePrimaryKey(pkVals, pkColDefs);
+                    } else {
+                        const keyParts = entry.key.split(':');
+                        encodedPK = keyParts.slice(2).join(':');
+                    }
+                    await appendRowToIndex(row, encodedPK);
+                }
+            }
+
+            for (const ovEntry of overlayPuts) {
+                // eslint-disable-next-line no-await-in-loop
+                await appendRowToIndex(ovEntry.row, ovEntry.encodedPk);
             }
 
             if (batch.length > 0) {

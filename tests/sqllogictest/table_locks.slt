@@ -1,0 +1,220 @@
+# Table-level locking (`LOCK TABLE`) syntax, pg_locks visibility, and savepoint lock release
+
+# Contextual keywords `lock` and `mode` remain usable as identifiers
+statement ok
+CREATE TABLE lock (id INT PRIMARY KEY, mode INT);
+
+statement ok
+INSERT INTO lock VALUES (1, 10), (2, 20);
+
+query II rowsort
+SELECT id, mode FROM lock;
+----
+1 10
+2 20
+
+statement ok
+DROP TABLE lock;
+
+# Setup user tables and view
+statement ok
+CREATE TABLE tbl_a (id INT PRIMARY KEY, val TEXT);
+
+statement ok
+CREATE TABLE tbl_b (id INT PRIMARY KEY, a_id INT);
+
+statement ok
+INSERT INTO tbl_a VALUES (1, 'one'), (2, 'two');
+
+statement ok
+INSERT INTO tbl_b VALUES (10, 1);
+
+statement ok
+CREATE VIEW v_a AS SELECT id, val FROM tbl_a;
+
+# LOCK TABLE outside a transaction block fails with 25P01
+statement error LOCK TABLE can only be used in transaction blocks
+LOCK TABLE tbl_a IN ACCESS EXCLUSIVE MODE;
+
+# Non-existent relation fails with 42P01
+statement ok
+BEGIN;
+
+statement error does not exist
+LOCK TABLE no_such_table IN ACCESS SHARE MODE;
+
+statement ok
+ROLLBACK;
+
+# Locking a view fails with 42809
+statement ok
+BEGIN;
+
+statement error is not a table
+LOCK TABLE v_a IN ACCESS SHARE MODE;
+
+statement ok
+ROLLBACK;
+
+# All 8 PostgreSQL lock modes, omitted default (ACCESS EXCLUSIVE), ONLY, multi-table, NOWAIT
+statement ok
+BEGIN;
+
+statement ok
+LOCK tbl_a IN ACCESS SHARE MODE;
+
+query TTT rowsort
+SELECT c.relname, l.mode, l.locktype
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('tbl_a', 'tbl_b') AND l.locktype = 'relation' AND l.granted;
+----
+tbl_a AccessShareLock relation
+
+statement ok
+LOCK TABLE ONLY tbl_a IN ROW SHARE MODE;
+
+statement ok
+LOCK TABLE tbl_a, tbl_b IN ROW EXCLUSIVE MODE NOWAIT;
+
+query TTT rowsort
+SELECT c.relname, l.mode, l.locktype
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('tbl_a', 'tbl_b') AND l.locktype = 'relation' AND l.granted;
+----
+tbl_a AccessShareLock relation
+tbl_a RowExclusiveLock relation
+tbl_a RowShareLock relation
+tbl_b RowExclusiveLock relation
+
+statement ok
+LOCK TABLE tbl_a IN SHARE UPDATE EXCLUSIVE MODE;
+
+statement ok
+LOCK TABLE tbl_a IN SHARE MODE;
+
+statement ok
+LOCK TABLE tbl_a IN SHARE ROW EXCLUSIVE MODE;
+
+statement ok
+LOCK TABLE tbl_a IN EXCLUSIVE MODE;
+
+statement ok
+LOCK TABLE tbl_a;
+
+query I
+SELECT COUNT(*)
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname = 'tbl_a' AND l.mode = 'AccessExclusiveLock' AND l.transactionid IS NULL;
+----
+1
+
+statement ok
+COMMIT;
+
+# Locks are released after COMMIT
+query I
+SELECT COUNT(*)
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('tbl_a', 'tbl_b') AND l.locktype = 'relation';
+----
+0
+
+# Automatic table locks acquired by DML/SELECT/SAVEPOINT + ROLLBACK TO SAVEPOINT
+statement ok
+BEGIN;
+
+query IT rowsort
+SELECT id, val FROM tbl_a;
+----
+1 one
+2 two
+
+statement ok
+SAVEPOINT sp1;
+
+statement ok
+UPDATE tbl_b SET a_id = 2 WHERE id = 10;
+
+statement ok
+LOCK TABLE tbl_a IN EXCLUSIVE MODE;
+
+query TT rowsort
+SELECT c.relname, l.mode
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('tbl_a', 'tbl_b') AND l.locktype = 'relation' AND l.granted;
+----
+tbl_a AccessShareLock
+tbl_a ExclusiveLock
+tbl_b RowExclusiveLock
+
+statement ok
+ROLLBACK TO SAVEPOINT sp1;
+
+query TT rowsort
+SELECT c.relname, l.mode
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('tbl_a', 'tbl_b') AND l.locktype = 'relation' AND l.granted;
+----
+tbl_a AccessShareLock
+
+statement ok
+COMMIT;
+
+# DDL inside explicit transaction also records table locks and releases them on ROLLBACK/COMMIT
+statement ok
+BEGIN;
+
+statement ok
+CREATE INDEX idx_tbl_a_val ON tbl_a (val);
+
+query TT rowsort
+SELECT c.relname, l.mode
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname = 'tbl_a' AND l.locktype = 'relation' AND l.granted;
+----
+tbl_a ShareLock
+
+statement ok
+TRUNCATE TABLE tbl_b;
+
+query TT rowsort
+SELECT c.relname, l.mode
+FROM pg_catalog.pg_locks l
+JOIN pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('tbl_a', 'tbl_b') AND l.locktype = 'relation' AND l.granted;
+----
+tbl_a ShareLock
+tbl_b AccessExclusiveLock
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT COUNT(*) FROM tbl_b;
+----
+1
+
+query I
+SELECT COUNT(*)
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('tbl_a', 'tbl_b') AND l.locktype = 'relation';
+----
+0
+
+# Cleanup
+statement ok
+DROP VIEW v_a;
+
+statement ok
+DROP TABLE tbl_b;
+
+statement ok
+DROP TABLE tbl_a;

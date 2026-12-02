@@ -4574,6 +4574,8 @@ export default class Parser {
             ast = this.parsePromoteStatement();
         } else if (this._isContextualWord('TRUNCATE')) {
             ast = this.parseTruncateStatement();
+        } else if (this._isContextualWord('LOCK')) {
+            ast = this.parseLockTableStatement();
         } else if (this._isContextualWord('COPY')) {
             ast = this.parseCopyStatement();
         } else if (this._isContextualWord('RESET')) {
@@ -4684,6 +4686,93 @@ export default class Parser {
             targets,
             restartIdentity,
             cascade
+        };
+    }
+
+    /**
+     * Parses `LOCK [TABLE] [ONLY] table [, ...] [IN <lockmode> MODE] [NOWAIT] [;]`.
+     * Uses contextual matching so `lock` remains unreserved for table/column identifiers.
+     * @returns {{ type: 'LOCK_TABLE_STATEMENT', targets: Array<{ schemaName: string|null, tableName: string }>, lockMode: string, nowait: boolean }}
+     */
+    parseLockTableStatement() {
+        this._eatContextualWord('LOCK');
+        if (this._isContextualWord('TABLE')) {
+            this.eat(this.currentToken.type);
+        }
+
+        const targets = [];
+        do {
+            if (targets.length > 0) {
+                this.eat(TOKEN_TYPES.COMMA);
+            }
+            if (this._isContextualWord('ONLY')) {
+                this.eat(this.currentToken.type);
+            }
+            targets.push(this.parseQualifiedTableName());
+        } while (this.currentToken.type === TOKEN_TYPES.COMMA);
+
+        let lockMode = 'ACCESS EXCLUSIVE';
+        if (this._isContextualWord('IN')) {
+            this.eat(this.currentToken.type);
+            if (this._isContextualWord('ACCESS')) {
+                this.eat(this.currentToken.type);
+                if (this._isContextualWord('SHARE')) {
+                    this.eat(this.currentToken.type);
+                    lockMode = 'ACCESS SHARE';
+                } else if (this._isContextualWord('EXCLUSIVE')) {
+                    this.eat(this.currentToken.type);
+                    lockMode = 'ACCESS EXCLUSIVE';
+                } else {
+                    throw new Error(`Parser error: Expected 'SHARE' or 'EXCLUSIVE' after 'ACCESS' in LOCK TABLE`);
+                }
+            } else if (this._isContextualWord('ROW')) {
+                this.eat(this.currentToken.type);
+                if (this._isContextualWord('SHARE')) {
+                    this.eat(this.currentToken.type);
+                    lockMode = 'ROW SHARE';
+                } else if (this._isContextualWord('EXCLUSIVE')) {
+                    this.eat(this.currentToken.type);
+                    lockMode = 'ROW EXCLUSIVE';
+                } else {
+                    throw new Error(`Parser error: Expected 'SHARE' or 'EXCLUSIVE' after 'ROW' in LOCK TABLE`);
+                }
+            } else if (this._isContextualWord('SHARE')) {
+                this.eat(this.currentToken.type);
+                if (this._isContextualWord('UPDATE')) {
+                    this.eat(this.currentToken.type);
+                    this._eatContextualWord('EXCLUSIVE', `Parser error: Expected 'EXCLUSIVE' after 'SHARE UPDATE' in LOCK TABLE`);
+                    lockMode = 'SHARE UPDATE EXCLUSIVE';
+                } else if (this._isContextualWord('ROW')) {
+                    this.eat(this.currentToken.type);
+                    this._eatContextualWord('EXCLUSIVE', `Parser error: Expected 'EXCLUSIVE' after 'SHARE ROW' in LOCK TABLE`);
+                    lockMode = 'SHARE ROW EXCLUSIVE';
+                } else {
+                    lockMode = 'SHARE';
+                }
+            } else if (this._isContextualWord('EXCLUSIVE')) {
+                this.eat(this.currentToken.type);
+                lockMode = 'EXCLUSIVE';
+            } else {
+                throw new Error(`Parser error: Unexpected lock mode '${this.currentToken.value}' in LOCK TABLE`);
+            }
+            this._eatContextualWord('MODE', `Parser error: Expected 'MODE' after lock mode '${lockMode}' in LOCK TABLE`);
+        }
+
+        let nowait = false;
+        if (this._isContextualWord('NOWAIT')) {
+            this.eat(this.currentToken.type);
+            nowait = true;
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'LOCK_TABLE_STATEMENT',
+            targets,
+            lockMode,
+            nowait
         };
     }
 

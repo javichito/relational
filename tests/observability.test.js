@@ -367,7 +367,7 @@ describe('Server-Wide Production Observability (#227)', () => {
             let lockRows = [];
             for (let attempt = 0; attempt < 40; attempt++) {
                 const res = await c3.sendQuery(
-                    "SELECT l.pid, l.mode, l.granted FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid = l.relation WHERE c.relname = 'obs_lock_tbl' ORDER BY l.granted DESC, l.pid ASC;"
+                    "SELECT l.pid, l.mode, l.granted FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid = l.relation WHERE c.relname = 'obs_lock_tbl' AND l.locktype = 'tuple' ORDER BY l.granted DESC, l.pid ASC;"
                 );
                 lockRows = res.filter(m => m.type === 'D').map(m => m.values);
                 if (lockRows.some(r => r[2] === 'true') && lockRows.some(r => r[2] === 'false')) {
