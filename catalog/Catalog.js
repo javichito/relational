@@ -1939,7 +1939,9 @@ export class Catalog {
                 type: c.dataType,
                 notNull: c.notNull,
                 primaryKey: c.primaryKey,
-                maxLength: c.maxLength
+                maxLength: c.maxLength,
+                precision: c.precision ?? null,
+                scale: c.scale ?? null
             })),
             primaryKey: table.primaryKey,
             primaryKeyColumns: table.getPrimaryKeyColumns(),

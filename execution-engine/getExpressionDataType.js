@@ -187,7 +187,8 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             }
             return 'INTEGER';
         }
-        if (fnName === 'CURRENT_TIMESTAMP' || fnName === 'NOW' || fnName === 'TO_TIMESTAMP') return 'TIMESTAMP';
+        if (fnName === 'CURRENT_TIMESTAMP' || fnName === 'NOW') return 'TIMESTAMPTZ';
+        if (fnName === 'TO_TIMESTAMP') return 'TIMESTAMP';
         if (fnName === 'CURRENT_DATE' || fnName === 'TO_DATE') return 'DATE';
         if (fnName === 'CURRENT_TIME') return 'TIME';
         if (fnName === 'EXTRACT' || fnName === 'DATE_PART') return 'DOUBLE PRECISION';
@@ -243,6 +244,14 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
 
     if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
         return expression.targetType?.dataType || expression.dataType || 'UNKNOWN';
+    }
+
+    if (expression.type === 'AT_TIME_ZONE_EXPRESSION' || expression.type === 'BoundAtTimeZoneExpression') {
+        if (expression.dataType) return expression.dataType;
+        const innerType = expression.expression
+            ? getExpressionDataType(expression.expression, tableColumns, fromClause, selectExpressions, tables)
+            : 'TIMESTAMPTZ';
+        return (innerType === 'TIMESTAMP' || innerType === 'DATE') ? 'TIMESTAMPTZ' : 'TIMESTAMP';
     }
 
     if (expression.type === 'BoundCoalesceExpression' || expression.type === 'COALESCE_EXPRESSION') {

@@ -7,7 +7,8 @@ import {
     parseTime,
     parseTimestamp,
     parseTimestampTZ,
-    parseInterval
+    parseInterval,
+    getSessionTimeZone
 } from './ValueUtils.js';
 
 const INTEGER_REGEX = /^[+-]?\d+$/;
@@ -41,9 +42,10 @@ export function isParameterDescriptor(raw) {
  * as leading-zero codes (`'00123'`) or literal `$2` payloads are never mangled.
  * @param {string} str - UTF-8 text parameter value from Bind
  * @param {string|null|undefined} targetType - Expected SQL type name (from client OID or Binder)
+ * @param {Object|null} [session=null] - Active session for timezone-sensitive TIMESTAMPTZ parsing
  * @returns {*} Coerced runtime value
  */
-export function coerceTextParameter(str, targetType) {
+export function coerceTextParameter(str, targetType, session = null) {
     if (!targetType) {
         return str;
     }
@@ -170,7 +172,7 @@ export function coerceTextParameter(str, targetType) {
 
         case 'TIMESTAMPTZ':
             try {
-                return parseTimestampTZ(str.trim());
+                return parseTimestampTZ(str.trim(), getSessionTimeZone(session));
             } catch (err) {
                 throw new ValidationError(err.message, err.sqlState || '22007');
             }
@@ -192,9 +194,10 @@ export function coerceTextParameter(str, targetType) {
  * for the current query execution, coercing text parameters according to the bound type.
  * @param {{ index: number, dataType?: string }} paramNode - Parameter AST node
  * @param {Array<*>|null|undefined} params - Bound parameter values or descriptors (0-indexed for $1..$N)
+ * @param {Object|null} [session=null] - Active session for timezone-sensitive text parameter coercion
  * @returns {*} Typed runtime value or null
  */
-export function resolveParameterValue(paramNode, params) {
+export function resolveParameterValue(paramNode, params, session = null) {
     const idx = paramNode?.index;
     if (!Number.isInteger(idx) || idx < 1) {
         throw new ValidationError(`There is no parameter $${idx}`, '42P02');
@@ -213,7 +216,7 @@ export function resolveParameterValue(paramNode, params) {
             return value;
         }
         const targetType = paramDataType || (paramNode.dataType && paramNode.dataType !== 'UNKNOWN' ? paramNode.dataType : null);
-        return typeof value === 'string' ? coerceTextParameter(value, targetType) : value;
+        return typeof value === 'string' ? coerceTextParameter(value, targetType, session) : value;
     }
 
     if (raw === null || raw === undefined) {
@@ -221,7 +224,7 @@ export function resolveParameterValue(paramNode, params) {
     }
     if (typeof raw === 'string') {
         const targetType = paramNode.dataType && paramNode.dataType !== 'UNKNOWN' ? paramNode.dataType : null;
-        return coerceTextParameter(raw, targetType);
+        return coerceTextParameter(raw, targetType, session);
     }
     return raw;
 }

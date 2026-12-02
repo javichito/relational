@@ -150,6 +150,8 @@ export class ExpressionBinder {
                 schema,
                 dataType: column.dataType,
                 ...(column.maxLength != null ? { maxLength: column.maxLength } : {}),
+                ...(column.precision != null ? { precision: column.precision } : {}),
+                ...(column.scale != null ? { scale: column.scale } : {}),
                 ...(outerLevel > 0 ? { outerLevel } : {})
             };
         }
@@ -163,6 +165,8 @@ export class ExpressionBinder {
                 schema,
                 dataType: column.dataType,
                 ...(column.maxLength != null ? { maxLength: column.maxLength } : {}),
+                ...(column.precision != null ? { precision: column.precision } : {}),
+                ...(column.scale != null ? { scale: column.scale } : {}),
                 ...(outerLevel > 0 ? { outerLevel } : {})
             };
         }
@@ -277,7 +281,45 @@ export class ExpressionBinder {
             return this.bindNullIfExpression(expr, context, aliases, expectedType);
         }
 
+        if (expr.type === 'AT_TIME_ZONE_EXPRESSION') {
+            return this.bindAtTimeZoneExpression(expr, context, aliases);
+        }
+
         return expr;
+    }
+
+    /**
+     * Binds `expr AT TIME ZONE tz`, inferring `TIMESTAMPTZ` or `TIMESTAMP` from operand type.
+     * @param {Object} expr - AST node with type `AT_TIME_ZONE_EXPRESSION`
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context
+     * @param {Map} [aliases] - Optional select aliases
+     * @returns {Object} BoundAtTimeZoneExpression node
+     */
+    bindAtTimeZoneExpression(expr, context, aliases) {
+        const boundExpr = this.bindExpression(expr.expression, context, aliases);
+        const boundTz = this.bindExpression(expr.timezone, context, aliases, 'TEXT');
+
+        if (boundExpr.type === 'BoundParameter' && !this._isConcreteType(boundExpr.dataType)) {
+            boundExpr.dataType = 'TIMESTAMPTZ';
+        }
+        if (boundTz.type === 'BoundParameter' && !this._isConcreteType(boundTz.dataType)) {
+            boundTz.dataType = 'TEXT';
+        }
+        if (this._isConcreteType(boundTz.dataType) && !TypeSystem.isText(boundTz.dataType)) {
+            throw new ValidationError(`AT TIME ZONE timezone argument must be text, got ${boundTz.dataType}`, '42883');
+        }
+
+        const resultType = TypeSystem.resolveAtTimeZoneType(boundExpr.dataType);
+        if (!resultType) {
+            throw new ValidationError(`AT TIME ZONE cannot be applied to type ${boundExpr.dataType}`, '42883');
+        }
+
+        return {
+            type: 'BoundAtTimeZoneExpression',
+            expression: boundExpr,
+            timezone: boundTz,
+            dataType: resultType
+        };
     }
 
     bindBinaryExpression(expr, context, aliases, expectedType = null) {
@@ -1142,6 +1184,10 @@ export class ExpressionBinder {
             return this.hasAggregates(expr.left);
         }
 
+        if (expr.type === 'BoundAtTimeZoneExpression') {
+            return this.hasAggregates(expr.expression) || this.hasAggregates(expr.timezone);
+        }
+
         if (expr.type === 'BoundInListExpression') {
             return this.hasAggregates(expr.left) ||
                 (expr.values || []).some(v => this.hasAggregates(v));
@@ -1201,7 +1247,13 @@ export class ExpressionBinder {
         if (a.type === 'BoundCastExpression') {
             return a.targetType?.dataType === b.targetType?.dataType &&
                 a.targetType?.maxLength === b.targetType?.maxLength &&
+                (a.targetType?.precision ?? null) === (b.targetType?.precision ?? null) &&
+                (a.targetType?.scale ?? null) === (b.targetType?.scale ?? null) &&
                 this.areBoundExpressionsEqual(a.expression, b.expression);
+        }
+        if (a.type === 'BoundAtTimeZoneExpression') {
+            return this.areBoundExpressionsEqual(a.expression, b.expression) &&
+                this.areBoundExpressionsEqual(a.timezone, b.timezone);
         }
         if (a.type === 'BoundArrayLiteral') {
             const aElems = a.elements || [];

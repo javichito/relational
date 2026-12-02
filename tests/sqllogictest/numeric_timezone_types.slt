@@ -1,0 +1,260 @@
+# ==============================================================================
+# NUMERIC(precision, scale), Session TimeZone, AT TIME ZONE, and NOW()/CURRENT_TIMESTAMP
+# ==============================================================================
+
+# 1. NUMERIC(p, s) DDL validation errors
+statement error
+CREATE TABLE bad_num_zero (a NUMERIC(0));
+
+statement error
+CREATE TABLE bad_num_neg (a NUMERIC(-2, 1));
+
+statement error
+CREATE TABLE bad_num_over (a NUMERIC(1001, 2));
+
+statement error
+CREATE TABLE bad_num_scale_gt_prec (a NUMERIC(4, 5));
+
+statement error
+CREATE TABLE bad_num_neg_scale (a NUMERIC(4, -1));
+
+statement error
+CREATE TABLE bad_int_scale (a INTEGER(10, 2));
+
+# 2. NUMERIC(p, s) creation, rounding, overflow, and catalog introspection
+statement ok
+CREATE TABLE prices (
+    id INT PRIMARY KEY,
+    exact_price NUMERIC(6, 2),
+    whole_amt NUMERIC(5),
+    free_num NUMERIC,
+    dec_val DECIMAL(7, 3),
+    label VARCHAR(12)
+);
+
+statement ok
+INSERT INTO prices VALUES (1, 12.345, 12.5, 987654321.123456, 1.2345, 'row1');
+
+statement ok
+INSERT INTO prices VALUES (2, -12.345, -12.5, -0.0001, -9999.9994, 'row2');
+
+statement ok
+INSERT INTO prices VALUES (3, 9999.99, 99999, 'NaN'::NUMERIC(6, 2), 0.0005, 'row3');
+
+query IRRRRT
+SELECT id, exact_price, whole_amt, free_num, dec_val, label FROM prices ORDER BY id;
+----
+1 12.35 13 987654321.123456 1.235 row1
+2 -12.35 -13 -0.0001 -9999.999 row2
+3 9999.99 99999 NaN 0.001 row3
+
+# Overflow on INSERT (integer part > precision - scale)
+statement error
+INSERT INTO prices VALUES (4, 10000.00, 1, 1, 1, 'overflow');
+
+# Rounding into overflow (9999.995 -> 10000.00 overflows NUMERIC(6, 2))
+statement error
+INSERT INTO prices VALUES (5, 9999.995, 1, 1, 1, 'round_ovf');
+
+statement error
+INSERT INTO prices VALUES (6, 1.00, 100000, 1, 1, 'whole_ovf');
+
+# UPDATE enforcement (rounds and rejects overflow)
+statement ok
+UPDATE prices SET exact_price = 45.678 WHERE id = 1;
+
+query R
+SELECT exact_price FROM prices WHERE id = 1;
+----
+45.68
+
+statement error
+UPDATE prices SET exact_price = -10000 WHERE id = 1;
+
+# Explicit CAST / ::NUMERIC(p, s) enforcement
+query RRR
+SELECT 12.345::NUMERIC(6, 2), (-12.345)::NUMERIC(6, 2), CAST(99.5 AS NUMERIC(5));
+----
+12.35 -12.35 100
+
+statement error
+SELECT 1000::NUMERIC(5, 2);
+
+statement error
+SELECT 999.999::NUMERIC(5, 2);
+
+# information_schema.columns & pg_attribute typmod & SHOW COLUMNS
+query TTIII
+SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale
+FROM information_schema.columns
+WHERE table_name = 'prices'
+ORDER BY ordinal_position;
+----
+id integer NULL 32 0
+exact_price numeric NULL 6 2
+whole_amt numeric NULL 5 0
+free_num numeric NULL NULL NULL
+dec_val numeric NULL 7 3
+label varchar 12 NULL NULL
+
+query TI
+SELECT a.attname, a.atttypmod
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+WHERE c.relname = 'prices' AND a.attnum > 0
+ORDER BY a.attnum;
+----
+id -1
+exact_price 393222
+whole_amt 327684
+free_num -1
+dec_val 458759
+label 16
+
+query ITTTT
+SHOW COLUMNS FROM prices;
+----
+1 id INTEGER YES YES
+2 exact_price NUMERIC(6, 2) NO NO
+3 whole_amt NUMERIC(5, 0) NO NO
+4 free_num NUMERIC NO NO
+5 dec_val NUMERIC(7, 3) NO NO
+6 label VARCHAR(12) NO NO
+
+# 3. Session TimeZone wiring, TIMESTAMPTZ formatting, casts, DATE_TRUNC, EXTRACT
+statement ok
+CREATE TABLE events (
+    id INT PRIMARY KEY,
+    local_ts TIMESTAMP,
+    utc_ts TIMESTAMPTZ
+);
+
+# Default UTC session timezone
+query T
+SHOW TimeZone;
+----
+UTC
+
+statement ok
+INSERT INTO events VALUES (1, TIMESTAMP '2024-06-15 12:00:00', TIMESTAMPTZ '2024-06-15T12:00:00Z');
+
+statement ok
+INSERT INTO events VALUES (2, TIMESTAMP '2024-01-15 12:00:00', TIMESTAMPTZ '2024-01-15T12:00:00Z');
+
+query ITT
+SELECT id, local_ts, utc_ts FROM events ORDER BY id;
+----
+1 2024-06-15T12:00:00 2024-06-15T12:00:00.000Z
+2 2024-01-15T12:00:00 2024-01-15T12:00:00.000Z
+
+# Switch to fixed offset +02:00
+statement ok
+SET TimeZone = '+02:00';
+
+query ITT
+SELECT id, utc_ts, CAST(utc_ts AS TIMESTAMP) FROM events ORDER BY id;
+----
+1 2024-06-15T14:00:00.000+02:00 2024-06-15T14:00:00.000000
+2 2024-01-15T14:00:00.000+02:00 2024-01-15T14:00:00.000000
+
+# TIMESTAMP -> TIMESTAMPTZ interprets local wall-clock time in active session TimeZone (+02:00)
+query TT
+SELECT CAST(TIMESTAMP '2024-06-15 14:00:00' AS TIMESTAMPTZ), CAST('2024-06-15 14:00:00' AS TIMESTAMPTZ);
+----
+2024-06-15T14:00:00.000+02:00 2024-06-15T14:00:00.000+02:00
+
+# Switch to IANA timezone America/New_York (EDT -04:00 in June, EST -05:00 in January)
+statement ok
+SET TimeZone TO 'America/New_York';
+
+query ITT
+SELECT id, utc_ts, CAST(utc_ts AS TIMESTAMP) FROM events ORDER BY id;
+----
+1 2024-06-15T08:00:00.000-04:00 2024-06-15T08:00:00.000000
+2 2024-01-15T07:00:00.000-05:00 2024-01-15T07:00:00.000000
+
+# DATE cast respects session timezone
+query TT
+SELECT CAST(TIMESTAMPTZ '2024-06-15T02:00:00Z' AS DATE), CAST(TIMESTAMPTZ '2024-06-15T12:00:00Z' AS DATE);
+----
+2024-06-14 2024-06-15
+
+# DATE_TRUNC and EXTRACT on TIMESTAMPTZ in America/New_York
+query TTRRRI
+SELECT
+    DATE_TRUNC('day', TIMESTAMPTZ '2024-06-15T02:30:00Z'),
+    DATE_TRUNC('hour', TIMESTAMPTZ '2024-06-15T12:34:56Z'),
+    EXTRACT(HOUR FROM TIMESTAMPTZ '2024-06-15T12:34:56Z'),
+    EXTRACT(TIMEZONE_HOUR FROM TIMESTAMPTZ '2024-06-15T12:34:56Z'),
+    EXTRACT(TIMEZONE FROM TIMESTAMPTZ '2024-01-15T12:34:56Z'),
+    CAST(EXTRACT(EPOCH FROM TIMESTAMPTZ '2024-06-15T12:00:00Z') AS BIGINT);
+----
+2024-06-14T00:00:00.000-04:00 2024-06-15T08:00:00.000-04:00 8 -4 -18000 1718452800
+
+# 4. AT TIME ZONE expressions
+statement ok
+SET TIME ZONE 'UTC';
+
+# TIMESTAMP AT TIME ZONE tz -> TIMESTAMPTZ
+query TT
+SELECT
+    TIMESTAMP '2024-06-15 12:00:00' AT TIME ZONE 'America/New_York',
+    TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York';
+----
+2024-06-15T16:00:00.000Z 2024-01-15T17:00:00.000Z
+
+# TIMESTAMPTZ AT TIME ZONE tz -> TIMESTAMP
+query TTT
+SELECT
+    TIMESTAMPTZ '2024-06-15T16:00:00Z' AT TIME ZONE 'America/New_York',
+    TIMESTAMPTZ '2024-01-15T17:00:00Z' AT TIME ZONE 'America/New_York',
+    TIMESTAMPTZ '2024-06-15T12:00:00Z' AT TIME ZONE '+02:00';
+----
+2024-06-15T12:00:00.000000 2024-01-15T12:00:00.000000 2024-06-15T14:00:00.000000
+
+# Null propagation and error handling on AT TIME ZONE
+query TT
+SELECT NULL AT TIME ZONE 'UTC', TIMESTAMP '2024-06-15 12:00:00' AT TIME ZONE NULL;
+----
+NULL NULL
+
+statement error
+SELECT TIMESTAMP '2024-06-15 12:00:00' AT TIME ZONE 'Mars/Olympus';
+
+statement error
+SELECT 123 AT TIME ZONE 'UTC';
+
+# AT TIME ZONE with table columns, GROUP BY, and ORDER BY
+query IT
+SELECT id, utc_ts AT TIME ZONE 'Asia/Tokyo' AS tokyo_ts
+FROM events
+GROUP BY id, utc_ts AT TIME ZONE 'Asia/Tokyo'
+ORDER BY id;
+----
+1 2024-06-15T21:00:00.000000
+2 2024-01-15T21:00:00.000000
+
+# 5. NOW() and CURRENT_TIMESTAMP return TIMESTAMPTZ
+statement ok
+SET TimeZone = '+05:30';
+
+query BB
+SELECT
+    EXTRACT(TIMEZONE FROM NOW()) = 19800,
+    EXTRACT(TIMEZONE FROM CURRENT_TIMESTAMP) = 19800;
+----
+true true
+
+query B
+SELECT (NOW() AT TIME ZONE 'UTC') IS NOT NULL;
+----
+true
+
+statement ok
+RESET TimeZone;
+
+statement ok
+DROP TABLE events;
+
+statement ok
+DROP TABLE prices;

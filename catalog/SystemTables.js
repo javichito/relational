@@ -1,4 +1,5 @@
 import { ConstraintDescriptor } from './ConstraintDescriptor.js';
+import { formatColumnTypeDisplay } from './ColumnDescriptor.js';
 
 /**
  * SystemTables - Virtual table provider for schema introspection.
@@ -56,7 +57,7 @@ export class SystemTables {
         const rows = table.columns.map((col, idx) => [
             idx + 1,
             col.name,
-            col.maxLength ? `${col.dataType}(${col.maxLength})` : col.dataType,
+            formatColumnTypeDisplay(col),
             col.notNull || col.primaryKey ? 'YES' : 'NO',
             col.primaryKey ? 'YES' : 'NO'
         ]);
@@ -212,7 +213,7 @@ export class SystemTables {
             const colIndexes = indexMap.get(col.name) || [];
             return [
                 col.name,
-                col.maxLength ? `${col.dataType}(${col.maxLength})` : col.dataType,
+                formatColumnTypeDisplay(col),
                 col.notNull || col.primaryKey ? 'YES' : 'NO',
                 colConstraints.join(', ') || null,
                 colIndexes.join(', ') || null

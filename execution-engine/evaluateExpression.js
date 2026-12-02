@@ -8,12 +8,14 @@ import {
     Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
     addIntervalToTemporal, addDaysToDate, diffDatesInDays, diffTimestampsToInterval,
-    getCurrentDate, getCurrentTime, getCurrentTimestamp, serializeKeyValue,
+    getCurrentDate, getCurrentTime, getCurrentTimestampTZ, serializeKeyValue,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
     JsonValue, JsonbValue, ArrayValue,
     isUuid, isBytea, isJson, isJsonb, isJsonOrJsonb, isArrayValue, isArrayTypeName, getArrayBaseType,
     parseUuid, parseBytea, parseJson, parseJsonb, parseArrayLiteral,
-    canonicalJsonStringify, compareJsonValues, validateAndCastValue
+    canonicalJsonStringify, compareJsonValues, validateAndCastValue,
+    getSessionTimeZone, validateAndResolveTimeZone, formatTimestampTZ, formatArrayText,
+    timestampToTimestampTz, timestampTzToTimestamp, enforceNumericPrecisionScale, NUMERIC_STRING_REGEX
 } from "./ValueUtils.js";
 import * as TypeSystem from "../query-processor/binder/TypeSystem.js";
 import { buildAggregateExprKey } from "./AggregateUtils.js";
@@ -204,7 +206,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
     const evalChild = (child, nextSelectExprs = selectExpressions, nextOrderBy = isOrderBy) =>
         evaluateExpression(tables, child, row, tableColumns, nextSelectExprs, fromClause, nextOrderBy, session, params);
     if (expression.type === 'PARAMETER' || expression.type === 'BoundParameter') {
-        return resolveParameterValue(expression, params);
+        return resolveParameterValue(expression, params, session);
     }
 
     if (expression.type === 'LITERAL' || expression.type === 'BoundLiteral') {
@@ -229,7 +231,11 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         if (expression.dataType === 'DATE') return isDate(expression.value) ? expression.value : parseDate(expression.value);
         if (expression.dataType === 'TIME') return isTime(expression.value) ? expression.value : parseTime(expression.value);
         if (expression.dataType === 'TIMESTAMP') return isTimestamp(expression.value) ? expression.value : parseTimestamp(expression.value);
-        if (expression.dataType === 'TIMESTAMPTZ') return isTimestampTZ(expression.value) ? expression.value : parseTimestampTZ(expression.value);
+        if (expression.dataType === 'TIMESTAMPTZ') {
+            return isTimestampTZ(expression.value)
+                ? expression.value
+                : parseTimestampTZ(expression.value, getSessionTimeZone(session));
+        }
         if (expression.dataType === 'INTERVAL') return isInterval(expression.value) ? expression.value : parseInterval(expression.value);
         if (expression.dataType === 'UUID') return isUuid(expression.value) ? expression.value : parseUuid(expression.value);
         if (expression.dataType === 'BYTEA') return isBytea(expression.value) ? expression.value : parseBytea(expression.value);
@@ -238,7 +244,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         if (isArrayTypeName(expression.dataType)) {
             return isArrayValue(expression.value)
                 ? expression.value
-                : parseArrayLiteral(expression.value, getArrayBaseType(expression.dataType));
+                : parseArrayLiteral(expression.value, getArrayBaseType(expression.dataType), session);
         }
 
         return expression.value;
@@ -252,7 +258,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const elems = (expression.elements || []).map(el => {
             const v = evalChild(el);
             if (v === null || v === undefined) return null;
-            return elemColDef ? validateAndCastValue(v, elemColDef) : v;
+            return elemColDef ? validateAndCastValue(v, elemColDef, session) : v;
         });
         return new ArrayValue(elems, elementType);
     }
@@ -284,7 +290,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 case 'TIMESTAMP':
                     return parseTimestamp(expression.value);
                 case 'TIMESTAMPTZ':
-                    return parseTimestampTZ(expression.value);
+                    return parseTimestampTZ(expression.value, getSessionTimeZone(session));
                 case 'INTERVAL':
                     return parseInterval(expression.value);
                 case 'NUMERIC':
@@ -701,7 +707,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                     return concatJsonValues(left, right);
                 }
                 if (left === null || right === null) return null;
-                return valueToString(left) + valueToString(right);
+                return valueToString(left, session) + valueToString(right, session);
             }
             case '->':
                 return extractJsonField(left, right, false);
@@ -972,17 +978,17 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 if (argsEvaluated.length > 0) {
                     throw new ValidationError(`${functionName} takes no arguments`, '42883');
                 }
-                return getCurrentTimestamp();
+                return getCurrentTimestampTZ();
             case 'CURRENT_DATE':
                 if (argsEvaluated.length > 0) {
                     throw new ValidationError('CURRENT_DATE takes no arguments', '42883');
                 }
-                return getCurrentDate();
+                return getCurrentDate(new Date(), getSessionTimeZone(session));
             case 'CURRENT_TIME':
                 if (argsEvaluated.length > 0) {
                     throw new ValidationError('CURRENT_TIME takes no arguments', '42883');
                 }
-                return getCurrentTime();
+                return getCurrentTime(new Date(), getSessionTimeZone(session));
             case 'PG_GET_USERBYID': {
                 if (argsEvaluated.length !== 1) {
                     throw new ValidationError(`pg_get_userbyid takes 1 argument, got ${argsEvaluated.length}`);
@@ -1031,10 +1037,48 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
 
     if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
         const inner = evalChild(expression.expression);
-        return applyCast(inner, expression.targetType);
+        return applyCast(inner, expression.targetType, session);
+    }
+
+    if (expression.type === 'AT_TIME_ZONE_EXPRESSION' || expression.type === 'BoundAtTimeZoneExpression') {
+        const inner = evalChild(expression.expression);
+        const tz = evalChild(expression.timezone);
+        return evaluateAtTimeZoneValue(inner, tz, session);
     }
 
     throw new Error(`Unknown expression type: ${expression.type}`);
+}
+
+/**
+ * Evaluates PostgreSQL `expr AT TIME ZONE tz` semantics.
+ * `TIMESTAMP AT TIME ZONE tz` interprets local wall-clock time in `tz` and yields `TIMESTAMPTZ`;
+ * `TIMESTAMPTZ AT TIME ZONE tz` converts the UTC instant to local wall-clock `TIMESTAMP` in `tz`.
+ * @param {*} value - Temporal or string operand
+ * @param {*} timezone - Timezone specification string
+ * @param {object|null} [session=null] - Active session
+ * @returns {*} Converted TimestampValue or TimestampTZValue (or null if either input is null)
+ */
+function evaluateAtTimeZoneValue(value, timezone, session = null) {
+    if (value === null || value === undefined || timezone === null || timezone === undefined) {
+        return null;
+    }
+    const tzName = String(timezone).trim();
+    validateAndResolveTimeZone(tzName);
+
+    if (isTimestampTZ(value)) {
+        return timestampTzToTimestamp(value, tzName);
+    }
+    if (isTimestamp(value)) {
+        return timestampToTimestampTz(value, tzName);
+    }
+    if (isDate(value)) {
+        return timestampToTimestampTz(parseTimestamp(`${value.value}T00:00:00`), tzName);
+    }
+    if (typeof value === 'string') {
+        const tstz = parseTimestampTZ(value, getSessionTimeZone(session));
+        return timestampTzToTimestamp(tstz, tzName);
+    }
+    throw new ValidationError('AT TIME ZONE requires a TIMESTAMP, TIMESTAMPTZ, or DATE operand', '42883');
 }
 
 /**
@@ -1057,7 +1101,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     if (!expression) return null;
 
     if (expression.type === 'PARAMETER' || expression.type === 'BoundParameter') {
-        return resolveParameterValue(expression, params);
+        return resolveParameterValue(expression, params, session);
     }
 
     if (expression.type === 'LITERAL' || expression.type === 'BoundLiteral') {
@@ -1335,7 +1379,13 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
 
     if (expression.type === 'CAST_EXPRESSION' || expression.type === 'BoundCastExpression') {
         const inner = await evaluateExpressionAsync(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
-        return applyCast(inner, expression.targetType);
+        return applyCast(inner, expression.targetType, session);
+    }
+
+    if (expression.type === 'AT_TIME_ZONE_EXPRESSION' || expression.type === 'BoundAtTimeZoneExpression') {
+        const inner = await evaluateExpressionAsync(tables, expression.expression, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const tz = await evaluateExpressionAsync(tables, expression.timezone, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        return evaluateAtTimeZoneValue(inner, tz, session);
     }
 
     if (expression.type === 'ARRAY_LITERAL' || expression.type === 'BoundArrayLiteral') {
@@ -1348,7 +1398,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
             // eslint-disable-next-line no-await-in-loop
             const v = await evaluateExpressionAsync(tables, el, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
             if (v === null || v === undefined) elems.push(null);
-            else elems.push(elemColDef ? validateAndCastValue(v, elemColDef) : v);
+            else elems.push(elemColDef ? validateAndCastValue(v, elemColDef, session) : v);
         }
         return new ArrayValue(elems, elementType);
     }
@@ -1395,11 +1445,12 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
  * Applies a type cast to a runtime value.
  * NULL input always returns NULL per SQL standard.
  * @param {*} value - The runtime value to cast.
- * @param {{ dataType: string, maxLength?: number }} targetType - Target type specification.
+ * @param {{ dataType: string, maxLength?: number, precision?: number, scale?: number }} targetType - Target type specification.
+ * @param {object|null} [session=null] - Active session for timezone conversions.
  * @returns {*} The cast value.
  * @throws {ValidationError} If the value cannot be converted to the target type.
  */
-function applyCast(value, targetType) {
+function applyCast(value, targetType, session = null) {
     if (value === null || value === undefined) return null;
 
     const target = targetType.dataType;
@@ -1410,7 +1461,9 @@ function applyCast(value, targetType) {
         case 'CHAR':
         case 'STRING': {
             let str;
-            if (isTemporal(value)) str = value.toString();
+            if (isTimestampTZ(value)) str = formatTimestampTZ(value, getSessionTimeZone(session));
+            else if (isArrayValue(value)) str = formatArrayText(value, getSessionTimeZone(session));
+            else if (isTemporal(value)) str = value.toString();
             else if (isDecimal(value)) str = value.toString();
             else if (typeof value === 'bigint') str = value.toString();
             else str = String(value);
@@ -1471,17 +1524,45 @@ function applyCast(value, targetType) {
         }
         case 'NUMERIC':
         case 'DECIMAL': {
-            if (isDecimal(value)) return value;
-            if (typeof value === 'number' || typeof value === 'bigint') return new Decimal(value.toString());
-            if (typeof value === 'boolean') return new Decimal(value ? 1 : 0);
-            if (typeof value === 'string') {
-                try {
-                    return new Decimal(value);
-                } catch {
-                    throw new ValidationError(`Invalid input syntax for type numeric: "${value}"`);
+            let dec;
+            if (isDecimal(value)) {
+                dec = value;
+            } else if (typeof value === 'number') {
+                if (Number.isNaN(value)) {
+                    dec = new Decimal(NaN);
+                } else if (!Number.isFinite(value)) {
+                    throw new ValidationError(`Value ${value} is out of range for NUMERIC`, '22003');
+                } else {
+                    dec = new Decimal(value.toString());
                 }
+            } else if (typeof value === 'bigint') {
+                dec = new Decimal(value.toString());
+            } else if (typeof value === 'boolean') {
+                dec = new Decimal(value ? 1 : 0);
+            } else if (typeof value === 'string') {
+                const trimmed = value.trim();
+                if (/^nan$/i.test(trimmed)) {
+                    dec = new Decimal(NaN);
+                } else if (!NUMERIC_STRING_REGEX.test(trimmed)) {
+                    throw new ValidationError(`Invalid input syntax for type numeric: "${value}"`, '22P02');
+                } else {
+                    try {
+                        dec = new Decimal(trimmed);
+                    } catch {
+                        throw new ValidationError(`Invalid input syntax for type numeric: "${value}"`, '22P02');
+                    }
+                    if (!dec.isFinite()) {
+                        throw new ValidationError(`Numeric value overflow: "${value}"`, '22003');
+                    }
+                }
+            } else {
+                throw new ValidationError(`Cannot cast ${typeof value} to NUMERIC`);
             }
-            throw new ValidationError(`Cannot cast ${typeof value} to NUMERIC`);
+            const precision = targetType.precision ?? targetType.maxLength ?? null;
+            if (precision !== null && precision !== undefined) {
+                return enforceNumericPrecisionScale(dec, precision, targetType.scale ?? 0);
+            }
+            return dec;
         }
         case 'REAL':
         case 'FLOAT4': {
@@ -1539,8 +1620,11 @@ function applyCast(value, targetType) {
                 try { return parseDate(value); }
                 catch { throw new ValidationError(`Invalid input syntax for type date: "${value}"`); }
             }
-            if (isTimestamp(value) || isTimestampTZ(value)) {
-                // Extract date part from timestamp
+            if (isTimestampTZ(value)) {
+                const localTs = timestampTzToTimestamp(value, getSessionTimeZone(session));
+                return parseDate(localTs.toString().substring(0, 10));
+            }
+            if (isTimestamp(value)) {
                 return parseDate(value.toString().substring(0, 10));
             }
             throw new ValidationError(`Cannot cast to DATE`);
@@ -1556,7 +1640,7 @@ function applyCast(value, targetType) {
         case 'TIMESTAMP': {
             if (isTimestamp(value)) return value;
             if (isTimestampTZ(value)) {
-                return parseTimestamp(value.value);
+                return timestampTzToTimestamp(value, getSessionTimeZone(session));
             }
             if (typeof value === 'string') {
                 try { return parseTimestamp(value); }
@@ -1568,15 +1652,16 @@ function applyCast(value, targetType) {
             throw new ValidationError(`Cannot cast to TIMESTAMP`);
         }
         case 'TIMESTAMPTZ': {
+            const timeZone = getSessionTimeZone(session);
             if (isTimestampTZ(value)) return value;
             if (isTimestamp(value)) {
-                return parseTimestampTZ(`${value.value}Z`);
+                return timestampToTimestampTz(value, timeZone);
             }
             if (isDate(value)) {
-                return parseTimestampTZ(`${value.toString()}T00:00:00Z`);
+                return timestampToTimestampTz(parseTimestamp(`${value.toString()}T00:00:00`), timeZone);
             }
             if (typeof value === 'string') {
-                try { return parseTimestampTZ(value); }
+                try { return parseTimestampTZ(value, timeZone); }
                 catch { throw new ValidationError(`Invalid input syntax for type timestamptz: "${value}"`); }
             }
             throw new ValidationError(`Cannot cast to TIMESTAMPTZ`);
@@ -1607,8 +1692,10 @@ function applyCast(value, targetType) {
                     name: 'cast',
                     dataType: target,
                     maxLength: targetType.maxLength ?? null,
+                    precision: targetType.precision ?? null,
+                    scale: targetType.scale ?? null,
                     notNull: false
-                });
+                }, session);
             }
             throw new ValidationError(`Unsupported cast target type: ${target}`);
         }

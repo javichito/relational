@@ -1,4 +1,5 @@
 import { SystemTables } from '../../catalog/SystemTables.js';
+import { computeAttTypmod } from '../../catalog/ColumnDescriptor.js';
 import { getPgTypeMeta, getColumnDefaultDisplay } from '../../catalog/VirtualSystemTables.js';
 import { resolveFieldDescriptor } from './PgTypeOids.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
@@ -591,8 +592,7 @@ export class IntrospectionHandler {
                     const col = table.columns[i];
                     if (!sqlLikeMatch(col.name, colPattern)) continue;
                     const meta = getPgTypeMeta(col.dataType);
-                    const isCharType = meta.oid === 1042 || meta.oid === 1043;
-                    const atttypmod = (isCharType && col.maxLength) ? col.maxLength + 4 : -1;
+                    const atttypmod = computeAttTypmod(col);
                     const adsrc = getColumnDefaultDisplay(col, schema.name, table.name);
                     rows.push([
                         schema.name,

@@ -233,7 +233,8 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
     }
 
     // Temporal & Utility
-    if (name === 'CURRENT_TIMESTAMP' || name === 'NOW' || name === 'TO_TIMESTAMP') return 'TIMESTAMP';
+    if (name === 'CURRENT_TIMESTAMP' || name === 'NOW') return 'TIMESTAMPTZ';
+    if (name === 'TO_TIMESTAMP') return 'TIMESTAMP';
     if (name === 'CURRENT_DATE' || name === 'TO_DATE') return 'DATE';
     if (name === 'CURRENT_TIME') return 'TIME';
     if (name === 'EXTRACT' || name === 'DATE_PART') return 'DOUBLE PRECISION';
@@ -295,4 +296,22 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
     if (name === 'PG_WAL_LSN_DIFF') return 'BIGINT';
 
     return 'ANY';
+}
+
+/**
+ * Resolves the result type of `expr AT TIME ZONE tz`.
+ * `TIMESTAMP`/`DATE` -> `TIMESTAMPTZ`; `TIMESTAMPTZ`/string/unknown -> `TIMESTAMP`.
+ * Returns `null` when the operand type does not support `AT TIME ZONE`.
+ * @param {string|null|undefined} sourceType - Bound data type of the left operand
+ * @returns {string|null}
+ */
+export function resolveAtTimeZoneType(sourceType) {
+    const upper = (sourceType || '').toUpperCase();
+    if (upper === 'TIMESTAMP' || upper === 'DATE' || !upper || upper === 'NULL') {
+        return 'TIMESTAMPTZ';
+    }
+    if (upper === 'TIMESTAMPTZ' || upper === 'UNKNOWN' || upper === 'ANY' || TypeCategories.STRING.includes(upper)) {
+        return 'TIMESTAMP';
+    }
+    return null;
 }

@@ -1044,7 +1044,7 @@ export default class Parser {
      * @returns {Object} Expression AST node
      */
     parseConcat() {
-        let node = this.parseAdditive();
+        let node = this.parseAtTimeZone();
         while ([
             TOKEN_TYPES.CONCAT,
             TOKEN_TYPES.ARROW,
@@ -1055,7 +1055,30 @@ export default class Parser {
             const tok = this.currentToken;
             this.eat(tok.type);
             const op = tok.type === TOKEN_TYPES.CONCAT ? '||' : tok.value;
-            node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseAdditive() };
+            node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseAtTimeZone() };
+        }
+        return node;
+    }
+
+    /**
+     * Parses PostgreSQL `expr AT TIME ZONE tz` expressions (left-associative).
+     * @returns {Object} Expression AST node
+     */
+    parseAtTimeZone() {
+        let node = this.parseAdditive();
+        while (
+            this._isContextualWord('AT') &&
+            this._peekNextToken().type === TOKEN_TYPES.KEYWORD &&
+            this._peekNextToken().value === 'TIME'
+        ) {
+            this.eat(this.currentToken.type); // AT
+            this.eat(TOKEN_TYPES.KEYWORD); // TIME
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'ZONE') {
+                throw new Error(`Parser error: Expected 'ZONE' after 'AT TIME', got ${this.currentToken.value}`);
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // ZONE
+            const timezone = this.parseAdditive();
+            node = { type: 'AT_TIME_ZONE_EXPRESSION', expression: node, timezone };
         }
         return node;
     }
@@ -2105,6 +2128,7 @@ export default class Parser {
 
         // Handle length/precision specifier: VARCHAR(n), CHAR(n), NUMERIC(p), NUMERIC(p,s), FLOAT(p)
         let maxLength = null;
+        let precision = null;
         let scale = null;
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
@@ -2126,6 +2150,43 @@ export default class Parser {
                     err.sqlState = '22023';
                     throw err;
                 }
+            } else if (columnType === 'NUMERIC') {
+                const parseSignedInt = (errMsg) => {
+                    let sign = 1;
+                    if (this.currentToken.type === TOKEN_TYPES.MINUS) {
+                        sign = -1;
+                        this.eat(TOKEN_TYPES.MINUS);
+                    } else if (this.currentToken.type === TOKEN_TYPES.PLUS) {
+                        this.eat(TOKEN_TYPES.PLUS);
+                    }
+                    if (this.currentToken.type !== TOKEN_TYPES.NUMBER || !Number.isInteger(this.currentToken.value)) {
+                        throw new Error(errMsg);
+                    }
+                    const val = sign * this.currentToken.value;
+                    this.eat(TOKEN_TYPES.NUMBER);
+                    return val;
+                };
+
+                precision = parseSignedInt('Parser error: Expected precision specifier in NUMERIC type definition');
+                if (precision < 1 || precision > 1000) {
+                    const err = new Error(`NUMERIC precision ${precision} must be between 1 and 1000`);
+                    err.sqlState = '22023';
+                    throw err;
+                }
+
+                if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    scale = parseSignedInt('Parser error: Expected scale specifier in NUMERIC type definition');
+                    if (scale < 0 || scale > precision) {
+                        const err = new Error(`NUMERIC scale ${scale} must be between 0 and precision ${precision}`);
+                        err.sqlState = '22023';
+                        throw err;
+                    }
+                } else {
+                    scale = 0;
+                }
+
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
             } else {
                 if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
                     throw new Error('Parser error: Expected length specifier in type definition');
@@ -2139,17 +2200,8 @@ export default class Parser {
                 }
                 this.eat(TOKEN_TYPES.NUMBER);
 
-                // Handle optional scale for NUMERIC/DECIMAL: NUMERIC(precision, scale)
                 if (this.currentToken.type === TOKEN_TYPES.COMMA) {
-                    this.eat(TOKEN_TYPES.COMMA);
-                    if (this.currentToken.type !== TOKEN_TYPES.NUMBER) {
-                        throw new Error('Parser error: Expected scale specifier in type definition');
-                    }
-                    scale = this.currentToken.value;
-                    if (typeof scale !== 'number' || scale < 0 || !Number.isInteger(scale)) {
-                        throw new Error('Parser error: Scale specifier must be a non-negative integer');
-                    }
-                    this.eat(TOKEN_TYPES.NUMBER);
+                    throw new Error(`Parser error: Type ${columnType} does not support scale modifier`);
                 }
 
                 this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
@@ -2175,6 +2227,7 @@ export default class Parser {
         }
 
         const result = { dataType: columnType, maxLength };
+        if (precision !== null) result.precision = precision;
         if (scale !== null) result.scale = scale;
         if (isSerial) {
             result.isSerial = true;
@@ -2537,6 +2590,8 @@ export default class Parser {
                 name: colName,
                 dataType: typeInfo.dataType,
                 ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
+                ...(typeInfo.precision !== undefined && typeInfo.precision !== null && { precision: typeInfo.precision }),
+                ...(typeInfo.scale !== undefined && typeInfo.scale !== null && { scale: typeInfo.scale }),
                 ...(isPrimaryKey && { primaryKey: true }),
                 ...((isNotNull || isPrimaryKey || typeInfo.isSerial) && { notNull: true }),
                 ...(typeInfo.isSerial && { isSerial: true }),

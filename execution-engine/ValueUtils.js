@@ -423,17 +423,18 @@ export function parseJsonb(input) {
  * Formats an `ArrayValue` using PostgreSQL's canonical `{elem1,elem2,...}` text representation.
  * Quotes elements that are empty, equal case-insensitively to `NULL`, or contain delimiters/whitespace.
  * @param {ArrayValue} arrVal - Array wrapper instance
+ * @param {string} [timeZone='UTC'] - Active session timezone for TIMESTAMPTZ formatting
  * @returns {string}
  */
-export function formatArrayText(arrVal) {
+export function formatArrayText(arrVal, timeZone = 'UTC') {
     const parts = (arrVal.elements || []).map((elem) => {
         if (elem === null || elem === undefined) {
             return 'NULL';
         }
         if (isArrayValue(elem)) {
-            return formatArrayText(elem);
+            return formatArrayText(elem, timeZone);
         }
-        const s = String(elem);
+        const s = isTimestampTZ(elem) ? formatTimestampTZ(elem, timeZone) : String(elem);
         const needsQuote = s.length === 0 ||
             s.toUpperCase() === 'NULL' ||
             /[\s{},;"\\]/.test(s);
@@ -450,10 +451,11 @@ export function formatArrayText(arrVal) {
  * validating and casting non-NULL elements to `elementType`.
  * @param {string} input - Raw `{...}` array literal string
  * @param {string} [elementType='TEXT'] - Target element SQL type name
- * @param {Object} [elemColDefOptions={}] - Optional column modifiers (`maxLength`, etc.)
+ * @param {Object} [elemColDefOptions={}] - Optional column modifiers (`maxLength`, `precision`, `scale`, etc.)
+ * @param {Object|null} [session=null] - Active session for timezone-sensitive elements
  * @returns {ArrayValue}
  */
-export function parseArrayLiteral(input, elementType = 'TEXT', elemColDefOptions = {}) {
+export function parseArrayLiteral(input, elementType = 'TEXT', elemColDefOptions = {}, session = null) {
     if (typeof input !== 'string') {
         throw valueError(`malformed array literal: "${input}"`, '22P02');
     }
@@ -529,7 +531,7 @@ export function parseArrayLiteral(input, elementType = 'TEXT', elemColDefOptions
         if (!quoted && raw.toUpperCase() === 'NULL') {
             return null;
         }
-        return baseType === 'ANY' ? raw : validateAndCastValue(raw, elemColDef);
+        return baseType === 'ANY' ? raw : validateAndCastValue(raw, elemColDef, session);
     });
     return new ArrayValue(coerced, baseType);
 }
@@ -586,8 +588,299 @@ const TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
 // ISO 8601 timestamp: YYYY-MM-DD[T ]HH:MM:SS[.fraction] with optional timezone suffix (discarded for TIMESTAMP WITHOUT TIME ZONE per PostgreSQL & pgjdbc compatibility)
 const TIMESTAMP_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|z|[+-]\d{2}(?::\d{2})?))?$/;
 
-// ISO 8601 timestamp with timezone: ends with Z or ±HH[:MM] (pgjdbc sends 2-digit offsets like +01)
-const TIMESTAMPTZ_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|z|[+-]\d{2}(?::\d{2})?))$/;
+// ISO 8601 timestamp with optional timezone suffix (defaults to session TimeZone when omitted)
+const TIMESTAMPTZ_REGEX = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|z|[+-]\d{2}(?::\d{2})?))?$/;
+
+const MAX_TIMEZONE_FORMATTER_CACHE = 128;
+const TIMEZONE_FORMATTER_CACHE = new Map();
+
+/**
+ * Returns the active session timezone string, defaulting to `'UTC'`.
+ * @param {Object|null|undefined} session - Active session object
+ * @returns {string}
+ */
+export function getSessionTimeZone(session) {
+    return session?.gucs?.getOrNull?.('timezone') || 'UTC';
+}
+
+/**
+ * Builds a UTC epoch millisecond timestamp from calendar/clock fields without the
+ * JS Date `0..99 -> 1900..1999` two-digit year shift.
+ * @param {number} year
+ * @param {number} month - 1..12
+ * @param {number} day - 1..31
+ * @param {number} hour
+ * @param {number} minute
+ * @param {number} second
+ * @returns {number}
+ */
+function makeUtcMsFromComponents(year, month, day, hour, minute, second) {
+    const d = new Date(0);
+    d.setUTCFullYear(year, month - 1, day);
+    d.setUTCHours(hour, minute, second, 0);
+    return d.getTime();
+}
+
+/**
+ * Resolves and validates a PostgreSQL timezone name or offset (`'UTC'`, `'GMT'`,
+ * `'+02:00'`, `'-05:00'`, `'localtime'`, or IANA name via `Intl.DateTimeFormat`).
+ * @param {string} tzName - Timezone name or numeric offset
+ * @returns {{ kind: 'utc'|'fixed'|'iana', name: string, offsetMinutes?: number, formatter?: Intl.DateTimeFormat }}
+ */
+export function validateAndResolveTimeZone(tzName) {
+    const str = String(tzName ?? '').trim();
+    if (!str) {
+        throw valueError(`time zone "${tzName}" not recognized`, '22023');
+    }
+    const upper = str.toUpperCase();
+    if (upper === 'UTC' || upper === 'Z') {
+        return { kind: 'utc', name: 'UTC', offsetMinutes: 0 };
+    }
+    if (upper === 'GMT') {
+        return { kind: 'fixed', name: 'GMT', offsetMinutes: 0 };
+    }
+
+    const effectiveName = str.toLowerCase() === 'localtime'
+        ? (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
+        : str;
+
+    const offsetMatch = /^([+-]?)(\d{1,2})(?::?(\d{2}))?$/.exec(effectiveName);
+    if (offsetMatch) {
+        const hours = Number(offsetMatch[2]);
+        const mins = offsetMatch[3] ? Number(offsetMatch[3]) : 0;
+        if (hours > 15 || mins > 59) {
+            throw valueError(`time zone displacement out of range: "${tzName}"`, '22023');
+        }
+        const sign = offsetMatch[1] === '-' ? -1 : 1;
+        return { kind: 'fixed', name: effectiveName, offsetMinutes: sign * (hours * 60 + mins) };
+    }
+
+    let formatter = TIMEZONE_FORMATTER_CACHE.get(effectiveName);
+    if (!formatter) {
+        try {
+            formatter = new Intl.DateTimeFormat('en-CA', {
+                timeZone: effectiveName,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false,
+                hourCycle: 'h23'
+            });
+        } catch {
+            throw valueError(`time zone "${tzName}" not recognized`, '22023');
+        }
+        if (TIMEZONE_FORMATTER_CACHE.size >= MAX_TIMEZONE_FORMATTER_CACHE) {
+            TIMEZONE_FORMATTER_CACHE.delete(TIMEZONE_FORMATTER_CACHE.keys().next().value);
+        }
+        TIMEZONE_FORMATTER_CACHE.set(effectiveName, formatter);
+    }
+    return { kind: 'iana', name: effectiveName, formatter };
+}
+
+/**
+ * Formats an integer minute offset east of UTC as `±HH:MM`.
+ * @param {number} offsetMinutes
+ * @returns {string}
+ */
+function formatOffsetMinutes(offsetMinutes) {
+    const sign = offsetMinutes >= 0 ? '+' : '-';
+    const abs = Math.abs(offsetMinutes);
+    const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+    const mm = String(abs % 60).padStart(2, '0');
+    return `${sign}${hh}:${mm}`;
+}
+
+/**
+ * Projects a UTC epoch millisecond instant into local calendar/clock fields in `tzSpec`.
+ * @param {number} utcMs - UTC epoch milliseconds
+ * @param {ReturnType<typeof validateAndResolveTimeZone>} tzSpec
+ * @returns {{ year: number, month: number, day: number, hour: number, minute: number, second: number, offsetMinutes: number }}
+ */
+function getZonedPartsFromUtcMs(utcMs, tzSpec) {
+    if (tzSpec.kind === 'utc' || tzSpec.kind === 'fixed') {
+        const shifted = new Date(utcMs + tzSpec.offsetMinutes * 60_000);
+        return {
+            year: shifted.getUTCFullYear(),
+            month: shifted.getUTCMonth() + 1,
+            day: shifted.getUTCDate(),
+            hour: shifted.getUTCHours(),
+            minute: shifted.getUTCMinutes(),
+            second: shifted.getUTCSeconds(),
+            offsetMinutes: tzSpec.offsetMinutes
+        };
+    }
+
+    const parts = tzSpec.formatter.formatToParts(new Date(utcMs));
+    let year = 0;
+    let month = 1;
+    let day = 1;
+    let hour = 0;
+    let minute = 0;
+    let second = 0;
+    for (const p of parts) {
+        if (p.type === 'year') year = parseInt(p.value, 10);
+        else if (p.type === 'month') month = parseInt(p.value, 10);
+        else if (p.type === 'day') day = parseInt(p.value, 10);
+        else if (p.type === 'hour') hour = parseInt(p.value, 10) % 24;
+        else if (p.type === 'minute') minute = parseInt(p.value, 10);
+        else if (p.type === 'second') second = parseInt(p.value, 10);
+    }
+    const localAsUtcMs = makeUtcMsFromComponents(year, month, day, hour, minute, second);
+    const wholeSecUtcMs = utcMs - (((utcMs % 1000) + 1000) % 1000);
+    const offsetMinutes = Math.round((localAsUtcMs - wholeSecUtcMs) / 60_000);
+    return { year, month, day, hour, minute, second, offsetMinutes };
+}
+
+/**
+ * Converts local wall-clock components interpreted in `tzSpec` to UTC epoch milliseconds,
+ * resolving DST transitions via two-pass fixed-point iteration.
+ * @param {number} year
+ * @param {number} month
+ * @param {number} day
+ * @param {number} hour
+ * @param {number} minute
+ * @param {number} second
+ * @param {ReturnType<typeof validateAndResolveTimeZone>} tzSpec
+ * @returns {number} UTC epoch milliseconds
+ */
+function localDateTimeToUtcMs(year, month, day, hour, minute, second, tzSpec) {
+    const naiveUtcMs = makeUtcMsFromComponents(year, month, day, hour, minute, second);
+    if (tzSpec.kind === 'utc' || tzSpec.kind === 'fixed') {
+        return naiveUtcMs - tzSpec.offsetMinutes * 60_000;
+    }
+    const p1 = getZonedPartsFromUtcMs(naiveUtcMs, tzSpec);
+    const cand1 = naiveUtcMs - p1.offsetMinutes * 60_000;
+    const p2 = getZonedPartsFromUtcMs(cand1, tzSpec);
+    if (p2.offsetMinutes === p1.offsetMinutes) {
+        return cand1;
+    }
+    return naiveUtcMs - p2.offsetMinutes * 60_000;
+}
+
+/**
+ * Extracts UTC instant milliseconds and microsecond remainder from a `TimestampTZValue`.
+ * @param {TimestampTZValue} tstzVal
+ * @returns {{ utcMs: number, micros: number, hasFrac: boolean }}
+ */
+function extractTimestampTZInstant(tstzVal) {
+    const raw = String(tstzVal.value);
+    const utcMs = Date.parse(raw);
+    if (Number.isNaN(utcMs)) {
+        throw valueError(`Invalid TIMESTAMPTZ value: '${raw}'`, '22007');
+    }
+    const fracMatch = /\.(\d{1,9})(?:Z|[+-]\d{2}(?::\d{2})?)$/i.exec(raw);
+    const hasFrac = Boolean(fracMatch);
+    const micros = fracMatch ? parseInt(fracMatch[1].slice(0, 6).padEnd(6, '0'), 10) : 0;
+    return { utcMs, micros, hasFrac };
+}
+
+/**
+ * Formats a `TimestampTZValue` (stored as UTC) in the requested timezone.
+ * Preserves canonical `YYYY-MM-DDTHH:MM:SS.sssZ` output when `timeZone` is `'UTC'`.
+ * @param {TimestampTZValue} tstzVal
+ * @param {string} [timeZone='UTC']
+ * @returns {string}
+ */
+export function formatTimestampTZ(tstzVal, timeZone = 'UTC') {
+    const tz = timeZone || 'UTC';
+    if (tz.toUpperCase() === 'UTC') {
+        return tstzVal.toString();
+    }
+    const tzSpec = validateAndResolveTimeZone(tz);
+    const { utcMs } = extractTimestampTZInstant(tstzVal);
+    const parts = getZonedPartsFromUtcMs(utcMs, tzSpec);
+    const ms = ((utcMs % 1000) + 1000) % 1000;
+    const y = String(parts.year).padStart(4, '0');
+    const mo = String(parts.month).padStart(2, '0');
+    const d = String(parts.day).padStart(2, '0');
+    const h = String(parts.hour).padStart(2, '0');
+    const mi = String(parts.minute).padStart(2, '0');
+    const s = String(parts.second).padStart(2, '0');
+    const msStr = String(ms).padStart(3, '0');
+    return `${y}-${mo}-${d}T${h}:${mi}:${s}.${msStr}${formatOffsetMinutes(parts.offsetMinutes)}`;
+}
+
+/**
+ * Decomposes a `TimestampTZValue` into local calendar/clock components in `timeZone`,
+ * retaining the true UTC epoch milliseconds and timezone offset in minutes.
+ * @param {TimestampTZValue} tstzVal
+ * @param {string} [timeZone='UTC']
+ * @returns {{ kind: 'TIMESTAMPTZ', year: number, month: number, day: number, hour: number, minute: number, second: number, micros: number, utcMs: number, offsetMinutes: number }}
+ */
+export function getZonedDateTimeParts(tstzVal, timeZone = 'UTC') {
+    const tzSpec = validateAndResolveTimeZone(timeZone || 'UTC');
+    const { utcMs, micros } = extractTimestampTZInstant(tstzVal);
+    const parts = getZonedPartsFromUtcMs(utcMs, tzSpec);
+    return {
+        kind: 'TIMESTAMPTZ',
+        ...parts,
+        micros,
+        utcMs
+    };
+}
+
+/**
+ * Converts local calendar/clock components in `timeZone` into a UTC `TimestampTZValue`.
+ * @param {{ year: number, month: number, day: number, hour: number, minute: number, second: number, micros?: number }} parts
+ * @param {string} [timeZone='UTC']
+ * @returns {TimestampTZValue}
+ */
+export function zonedComponentsToTimestampTz(parts, timeZone = 'UTC') {
+    const tzSpec = validateAndResolveTimeZone(timeZone || 'UTC');
+    const utcSecMs = localDateTimeToUtcMs(
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, tzSpec
+    );
+    const ms = Math.floor((parts.micros || 0) / 1000);
+    return new TimestampTZValue(new Date(utcSecMs + ms).toISOString());
+}
+
+/**
+ * Converts a `TimestampTZValue` (UTC instant) into a `TimestampValue` representing
+ * local wall-clock time in `timeZone`.
+ * @param {TimestampTZValue} tstzVal
+ * @param {string} [timeZone='UTC']
+ * @returns {TimestampValue}
+ */
+export function timestampTzToTimestamp(tstzVal, timeZone = 'UTC') {
+    const tzSpec = validateAndResolveTimeZone(timeZone || 'UTC');
+    const { utcMs, micros, hasFrac } = extractTimestampTZInstant(tstzVal);
+    const parts = getZonedPartsFromUtcMs(utcMs, tzSpec);
+    const y = String(parts.year).padStart(4, '0');
+    const mo = String(parts.month).padStart(2, '0');
+    const d = String(parts.day).padStart(2, '0');
+    const h = String(parts.hour).padStart(2, '0');
+    const mi = String(parts.minute).padStart(2, '0');
+    const s = String(parts.second).padStart(2, '0');
+    const frac = (hasFrac || micros > 0) ? `.${String(micros).padStart(6, '0')}` : '';
+    return new TimestampValue(`${y}-${mo}-${d}T${h}:${mi}:${s}${frac}`);
+}
+
+/**
+ * Converts a `TimestampValue` (local wall-clock time in `timeZone`) into a UTC `TimestampTZValue`.
+ * @param {TimestampValue} tsVal
+ * @param {string} [timeZone='UTC']
+ * @returns {TimestampTZValue}
+ */
+export function timestampToTimestampTz(tsVal, timeZone = 'UTC') {
+    const m = TIMESTAMP_REGEX.exec(String(tsVal.value));
+    if (!m) {
+        throw valueError(`Invalid TIMESTAMP value: '${tsVal.value}'`, '22007');
+    }
+    const year = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    const hour = parseInt(m[4], 10);
+    const minute = parseInt(m[5], 10);
+    const second = parseInt(m[6], 10);
+    const frac = m[7] || '';
+    const ms = frac ? parseInt(frac.slice(0, 3).padEnd(3, '0'), 10) : 0;
+    const tzSpec = validateAndResolveTimeZone(timeZone || 'UTC');
+    const utcSecMs = localDateTimeToUtcMs(year, month, day, hour, minute, second, tzSpec);
+    return new TimestampTZValue(new Date(utcSecMs + ms).toISOString());
+}
 
 // PostgreSQL-style interval: '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'
 const INTERVAL_PARTS_REGEX = /([+-]?\d+(?:\.\d+)?)\s*(years?|months?|mons?|days?|hours?|minutes?|seconds?|mins?|secs?)/gi;
@@ -785,51 +1078,58 @@ export const parseTimestamp = (str) => {
 
 /**
  * Parses and validates an ISO 8601 timestamp with timezone string.
- * Accepts both full `±HH:MM` and short `±HH` offsets (e.g. `+01` from pgjdbc)
- * as well as date-only forms with a timezone suffix, converting to UTC for storage.
+ * Accepts explicit `Z` or `±HH[:MM]` offsets, and when no offset is present
+ * interprets the wall-clock timestamp in `timeZone` (default `'UTC'`), storing as UTC.
  * @param {string} str - Timestamp with timezone string.
+ * @param {string} [timeZone='UTC'] - Fallback session timezone when input omits an offset.
  * @returns {TimestampTZValue} Parsed timestamp value in UTC.
  * @throws {Error} If the timestamp is invalid.
  */
-export const parseTimestampTZ = (str) => {
+export const parseTimestampTZ = (str, timeZone = 'UTC') => {
     const match = TIMESTAMPTZ_REGEX.exec(str);
     let yyyy, mo, dd, hh, mi, ss, fraction, rawTz;
     if (match) {
-        [, yyyy, mo, dd, hh, mi, ss, fraction = '', rawTz] = match;
+        [, yyyy, mo, dd, hh, mi, ss, fraction = '', rawTz = null] = match;
     } else {
         const dateOnly = DATE_ONLY_TIMESTAMP_REGEX.exec(str);
-        if (!dateOnly || !dateOnly[4]) {
-            throw valueError(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH[:MM]).`, '22007');
+        if (!dateOnly) {
+            throw valueError(`Invalid TIMESTAMPTZ format: '${str}'. Expected YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH[:MM]].`, '22007');
         }
-        [, yyyy, mo, dd, rawTz] = dateOnly;
+        [, yyyy, mo, dd, rawTz = null] = dateOnly;
         hh = '00';
         mi = '00';
         ss = '00';
         fraction = '';
     }
 
-    const normalizedTz = parseTimezoneOffset(rawTz, 'TIMESTAMPTZ', str);
+    const year = parseInt(yyyy, 10);
+    const month = parseInt(mo, 10);
+    const day = parseInt(dd, 10);
+    const hour = parseInt(hh, 10);
+    const minute = parseInt(mi, 10);
+    const second = parseInt(ss, 10);
+
     validateDateTimeComponents(
-        parseInt(yyyy, 10),
-        parseInt(mo, 10),
-        parseInt(dd, 10),
-        parseInt(hh, 10),
-        parseInt(mi, 10),
-        parseInt(ss, 10),
+        year, month, day, hour, minute, second,
         'TIMESTAMPTZ',
         str
     );
 
-    const msFraction = fraction ? `.${fraction.slice(0, 3).padEnd(3, '0')}` : '';
-    const isoString = `${yyyy}-${mo}-${dd}T${hh}:${mi}:${ss}${msFraction}${normalizedTz}`;
-
-    // Parse to convert to UTC (now safe after validation and offset normalization)
-    const date = new Date(isoString);
-    if (isNaN(date.getTime())) {
-        throw valueError(`Invalid TIMESTAMPTZ value: '${str}'.`, '22007');
+    if (rawTz) {
+        const normalizedTz = parseTimezoneOffset(rawTz, 'TIMESTAMPTZ', str);
+        const msFraction = fraction ? `.${fraction.slice(0, 3).padEnd(3, '0')}` : '';
+        const isoString = `${yyyy}-${mo}-${dd}T${hh}:${mi}:${ss}${msFraction}${normalizedTz}`;
+        const date = new Date(isoString);
+        if (isNaN(date.getTime())) {
+            throw valueError(`Invalid TIMESTAMPTZ value: '${str}'.`, '22007');
+        }
+        return new TimestampTZValue(date.toISOString());
     }
-    // Store as UTC in ISO 8601 format
-    return new TimestampTZValue(date.toISOString());
+
+    const tzSpec = validateAndResolveTimeZone(timeZone || 'UTC');
+    const utcSecMs = localDateTimeToUtcMs(year, month, day, hour, minute, second, tzSpec);
+    const ms = fraction ? parseInt(fraction.slice(0, 3).padEnd(3, '0'), 10) : 0;
+    return new TimestampTZValue(new Date(utcSecMs + ms).toISOString());
 };
 
 const FULL_MONTH_NAMES = [
@@ -1119,27 +1419,34 @@ export function toTimestampFromFormat(str, fmt) {
 }
 
 /**
- * Returns the current UTC date as a `DateValue` (`YYYY-MM-DD`).
+ * Returns the current date in `timeZone` as a `DateValue` (`YYYY-MM-DD`).
  * @param {Date} [now=new Date()] - Reference clock instant
+ * @param {string} [timeZone='UTC'] - Session timezone
  * @returns {DateValue}
  */
-export function getCurrentDate(now = new Date()) {
-    const y = String(now.getUTCFullYear()).padStart(4, '0');
-    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
-    const d = String(now.getUTCDate()).padStart(2, '0');
+export function getCurrentDate(now = new Date(), timeZone = 'UTC') {
+    const tzSpec = validateAndResolveTimeZone(timeZone || 'UTC');
+    const parts = getZonedPartsFromUtcMs(now.getTime(), tzSpec);
+    const y = String(parts.year).padStart(4, '0');
+    const m = String(parts.month).padStart(2, '0');
+    const d = String(parts.day).padStart(2, '0');
     return new DateValue(`${y}-${m}-${d}`);
 }
 
 /**
- * Returns the current UTC time as a `TimeValue` (`HH:MM:SS.ssssss`).
+ * Returns the current time in `timeZone` as a `TimeValue` (`HH:MM:SS.ssssss`).
  * @param {Date} [now=new Date()] - Reference clock instant
+ * @param {string} [timeZone='UTC'] - Session timezone
  * @returns {TimeValue}
  */
-export function getCurrentTime(now = new Date()) {
-    const hh = String(now.getUTCHours()).padStart(2, '0');
-    const mm = String(now.getUTCMinutes()).padStart(2, '0');
-    const ss = String(now.getUTCSeconds()).padStart(2, '0');
-    const ms = String(now.getUTCMilliseconds()).padStart(3, '0');
+export function getCurrentTime(now = new Date(), timeZone = 'UTC') {
+    const tzSpec = validateAndResolveTimeZone(timeZone || 'UTC');
+    const utcMs = now.getTime();
+    const parts = getZonedPartsFromUtcMs(utcMs, tzSpec);
+    const hh = String(parts.hour).padStart(2, '0');
+    const mm = String(parts.minute).padStart(2, '0');
+    const ss = String(parts.second).padStart(2, '0');
+    const ms = String(((utcMs % 1000) + 1000) % 1000).padStart(3, '0');
     return new TimeValue(`${hh}:${mm}:${ss}.${ms}000`);
 }
 
@@ -1159,6 +1466,15 @@ export function getCurrentTimestamp(now = new Date()) {
     return new TimestampValue(`${y}-${m}-${d}T${hh}:${mm}:${ss}.${ms}000`);
 }
 
+/**
+ * Returns the current instant as a `TimestampTZValue` stored in UTC.
+ * @param {Date} [now=new Date()] - Reference clock instant
+ * @returns {TimestampTZValue}
+ */
+export function getCurrentTimestampTZ(now = new Date()) {
+    return new TimestampTZValue(now.toISOString());
+}
+
 const ISO_DURATION_REGEX = /^([+-])?p(?:([+-]?\d+)y)?(?:([+-]?\d+)m)?(?:([+-]?\d+)d)?(?:t(?:([+-]?\d+)h)?(?:([+-]?\d+)m)?(?:([+-]?\d+(?:\.\d+)?)s)?)?$/;
 
 /**
@@ -1166,7 +1482,7 @@ const ISO_DURATION_REGEX = /^([+-])?p(?:([+-]?\d+)y)?(?:([+-]?\d+)m)?(?:([+-]?\d
  * @param {{ years?: number, months?: number, days?: number, hours?: number, minutes?: number, seconds?: number }} parts
  * @returns {string}
  */
-function formatIsoInterval({ years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0 }) {
+export function formatIsoInterval({ years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0 }) {
     const roundedSec = Math.abs(seconds) < 1e-9 ? 0 : Number(seconds.toFixed(6));
     let iso = 'P';
     if (years) iso += `${years}Y`;
@@ -1250,7 +1566,7 @@ export const parseInterval = (str) => {
  * @param {IntervalValue} intervalVal
  * @returns {{ years: number, months: number, days: number, hours: number, minutes: number, seconds: number }}
  */
-function decomposeInterval(intervalVal) {
+export function decomposeInterval(intervalVal) {
     const raw = intervalVal.value.trim();
     const lower = raw.toLowerCase();
     if (lower.startsWith('p') || lower.startsWith('-p') || lower.startsWith('+p')) {
@@ -1612,10 +1928,12 @@ export const toStorageRow = (row) => {
 /**
  * Converts a value to JSON-serializable format for client responses.
  * @param {*} val - The value to convert.
+ * @param {Object|null} [session=null] - Active session for timezone-aware TIMESTAMPTZ formatting.
  * @returns {*} JSON-serializable representation.
  */
-export const toOutputValue = (val) => {
+export const toOutputValue = (val, session = null) => {
     if (isDecimal(val)) {
+        if (val.isNaN()) return 'NaN';
         // Match common SQL behavior: very small/large numbers use scientific notation
         const num = val.toNumber();
         if (Math.abs(num) < 1e-6 && num !== 0) {
@@ -1624,8 +1942,10 @@ export const toOutputValue = (val) => {
         return val.toString();
     }
     if (typeof val === 'bigint') return val.toString();
+    if (isTimestampTZ(val)) return formatTimestampTZ(val, getSessionTimeZone(session));
     if (isTemporal(val)) return val.toString();
-    if (isUuid(val) || isBytea(val) || isJsonOrJsonb(val) || isArrayValue(val)) return val.toString();
+    if (isArrayValue(val)) return formatArrayText(val, getSessionTimeZone(session));
+    if (isUuid(val) || isBytea(val) || isJsonOrJsonb(val)) return val.toString();
     return val;
 };
 
@@ -1713,6 +2033,10 @@ export const compareValues = (a, b) => {
     if (isDecimal(a) || isDecimal(b)) {
         const decA = isDecimal(a) ? a : new Decimal(typeof a === 'bigint' ? a.toString() : a);
         const decB = isDecimal(b) ? b : new Decimal(typeof b === 'bigint' ? b.toString() : b);
+        if (decA.isNaN() || decB.isNaN()) {
+            if (decA.isNaN() && decB.isNaN()) return 0;
+            return decA.isNaN() ? 1 : -1;
+        }
         if (decA.lt(decB)) return -1;
         if (decA.gt(decB)) return 1;
         return 0;
@@ -1809,6 +2133,7 @@ export function serializeKeyValue(value) {
     }
 
     if (isDecimal(value)) {
+        if (value.isNaN()) return 'num:NaN';
         return value.isZero() ? 'num:0' : `num:${value.toExponential()}`;
     }
 
@@ -1854,7 +2179,35 @@ export { Decimal };
 // Type Validation and Casting
 // ============================================================================
 
-const NUMERIC_STRING_REGEX = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+export const NUMERIC_STRING_REGEX = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Enforces `NUMERIC(precision, scale)` rounding (half-away-from-zero) and integer-part
+ * overflow checks (`integerDigits > precision - scale` -> SQLSTATE `22003`).
+ * @param {Decimal} dec - Finite or NaN Decimal value
+ * @param {number} precision - Total significant digits (1..1000)
+ * @param {number} [scale=0] - Fractional digits (0..precision)
+ * @returns {Decimal} Rounded Decimal value
+ */
+export function enforceNumericPrecisionScale(dec, precision, scale = 0) {
+    if (dec.isNaN()) {
+        return dec;
+    }
+    if (!dec.isFinite()) {
+        throw valueError('numeric field overflow', '22003');
+    }
+    const s = scale ?? 0;
+    const rounded = dec.toDecimalPlaces(s, Decimal.ROUND_HALF_UP);
+    const intDigits = rounded.isZero() ? 0 : (rounded.e >= 0 ? rounded.e + 1 : 0);
+    const maxIntDigits = precision - s;
+    if (intDigits > maxIntDigits) {
+        throw valueError(
+            `numeric field overflow: a field with precision ${precision}, scale ${s} must round to an absolute value less than 10^${maxIntDigits}`,
+            '22003'
+        );
+    }
+    return rounded;
+}
 
 const INTEGER_ASSIGNMENT_LIMITS = Object.freeze({
     SMALLINT: { min: -32768n, max: 32767n, asBigInt: false, rangeLabel: '(-32768 to 32767)' },
@@ -1907,13 +2260,15 @@ function coerceIntegerAssignment(value, valueType, colDef, targetType) {
  * value (e.g. coercing integer types to BigInt if needed or capping string length).
  * 
  * @param {*} value - The input value to validate
- * @param {object} colDef - The column definition (notNull, dataType, name, length)
+ * @param {object} colDef - The column definition (notNull, dataType, name, length, precision, scale)
+ * @param {object|null} [session=null] - Active session for timezone-aware temporal conversions
  * @throws {ValidationError} - If the value violates constraints
  * @returns {*} - The validated and properly typed value
  */
-export function validateAndCastValue(value, colDef) {
+export function validateAndCastValue(value, colDef, session = null) {
     const columnType = colDef.dataType;
     const valueType = getValueType(value);
+    const timeZone = getSessionTimeZone(session);
 
     // NOT NULL constraint check
     if (colDef.notNull && (value === null || value === undefined)) {
@@ -1937,20 +2292,40 @@ export function validateAndCastValue(value, colDef) {
             throw valueError(`Cannot store ${valueType} into BOOLEAN column ${colDef.name}`, '42804');
         }
     } else if (columnType === 'DECIMAL' || columnType === 'NUMERIC') {
+        let dec;
         if (valueType === 'STRING') {
             const trimmed = value.trim();
-            if (!NUMERIC_STRING_REGEX.test(trimmed)) {
-                throw valueError(`Invalid input syntax for type numeric: "${value}"`, '22P02');
+            if (trimmed.toLowerCase() === 'nan') {
+                dec = new Decimal(NaN);
+            } else {
+                if (!NUMERIC_STRING_REGEX.test(trimmed)) {
+                    throw valueError(`Invalid input syntax for type numeric: "${value}"`, '22P02');
+                }
+                dec = new Decimal(trimmed);
+                if (!dec.isFinite()) {
+                    throw valueError(`Value is out of range for ${columnType}`, '22003');
+                }
             }
-            const dec = new Decimal(trimmed);
-            if (!dec.isFinite()) {
+        } else if (isNumeric(value)) {
+            if (isDecimal(value)) {
+                dec = value;
+            } else if (typeof value === 'bigint') {
+                dec = new Decimal(value.toString());
+            } else if (Number.isNaN(value)) {
+                dec = new Decimal(NaN);
+            } else if (!Number.isFinite(value)) {
                 throw valueError(`Value is out of range for ${columnType}`, '22003');
+            } else {
+                dec = new Decimal(value);
             }
-            return dec;
-        }
-        if (!isNumeric(value) && valueType !== 'NULL') {
+        } else if (valueType !== 'NULL') {
             throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
         }
+        const precision = colDef.precision ?? colDef.maxLength ?? null;
+        if (precision !== null && precision !== undefined) {
+            return enforceNumericPrecisionScale(dec, precision, colDef.scale ?? 0);
+        }
+        return dec;
     } else if (columnType === 'REAL') {
         let floatVal;
         if (valueType === 'STRING') {
@@ -2048,7 +2423,7 @@ export function validateAndCastValue(value, colDef) {
         } else if (isTimestamp(value)) {
             return value;
         } else if (isTimestampTZ(value)) {
-            return parseTimestamp(value.value);
+            return timestampTzToTimestamp(value, timeZone);
         } else if (isDate(value)) {
             return new TimestampValue(`${value.value}T00:00:00`);
         } else if (valueType === 'STRING') {
@@ -2062,11 +2437,11 @@ export function validateAndCastValue(value, colDef) {
         } else if (isTimestampTZ(value)) {
             return value;
         } else if (isTimestamp(value)) {
-            return parseTimestampTZ(`${value.value}Z`);
+            return timestampToTimestampTz(value, timeZone);
         } else if (isDate(value)) {
-            return parseTimestampTZ(`${value.value}T00:00:00Z`);
+            return timestampToTimestampTz(new TimestampValue(`${value.value}T00:00:00`), timeZone);
         } else if (valueType === 'STRING') {
-            return parseTimestampTZ(value);
+            return parseTimestampTZ(value, timeZone);
         } else {
             throw valueError(`Cannot store ${valueType} into TIMESTAMPTZ column ${colDef.name}`, '42804');
         }
@@ -2117,15 +2492,26 @@ export function validateAndCastValue(value, colDef) {
             return null;
         }
         const elemType = getArrayBaseType(columnType);
-        const elemColDef = { name: colDef.name, dataType: elemType, notNull: false, maxLength: colDef.maxLength ?? null };
+        const elemColDef = {
+            name: colDef.name,
+            dataType: elemType,
+            notNull: false,
+            maxLength: colDef.maxLength ?? null,
+            precision: colDef.precision ?? null,
+            scale: colDef.scale ?? null
+        };
         if (isArrayValue(value)) {
             const coerced = value.elements.map(elem =>
-                (elem === null || elem === undefined) ? null : validateAndCastValue(elem, elemColDef)
+                (elem === null || elem === undefined) ? null : validateAndCastValue(elem, elemColDef, session)
             );
             return new ArrayValue(coerced, elemType);
         }
         if (valueType === 'STRING') {
-            return parseArrayLiteral(value, elemType, { maxLength: colDef.maxLength ?? null });
+            return parseArrayLiteral(value, elemType, {
+                maxLength: colDef.maxLength ?? null,
+                precision: colDef.precision ?? null,
+                scale: colDef.scale ?? null
+            }, session);
         }
         throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
     }

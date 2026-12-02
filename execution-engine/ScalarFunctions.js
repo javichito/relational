@@ -17,7 +17,9 @@ import {
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
     isUuid, isBytea, isJsonOrJsonb, isArrayValue,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseBytea, parseJson, parseJsonb,
-    getCurrentDate, toDateFromFormat, toTimestampFromFormat
+    getCurrentDate, toDateFromFormat, toTimestampFromFormat,
+    getSessionTimeZone, formatTimestampTZ, formatArrayText,
+    getZonedDateTimeParts, zonedComponentsToTimestampTz, decomposeInterval
 } from './ValueUtils.js';
 
 const ASYNC_SCALAR_FUNCTIONS = new Set(['NEXTVAL', 'SETVAL', 'SLEEP', 'PG_SLEEP', 'PG_PROMOTE']);
@@ -34,12 +36,19 @@ export function isAsyncScalarFunction(functionName) {
 /**
  * Converts a non-null SQL runtime value to its canonical string representation.
  * @param {*} val - Runtime SQL value
+ * @param {Object|null} [session=null] - Active session for timezone formatting
  * @returns {string}
  */
-export function valueToString(val) {
+export function valueToString(val, session = null) {
+    if (isTimestampTZ(val)) {
+        return formatTimestampTZ(val, getSessionTimeZone(session));
+    }
+    if (isArrayValue(val)) {
+        return formatArrayText(val, getSessionTimeZone(session));
+    }
     if (
         isTemporal(val) || isDecimal(val) || typeof val === 'bigint' ||
-        isUuid(val) || isBytea(val) || isJsonOrJsonb(val) || isArrayValue(val)
+        isUuid(val) || isBytea(val) || isJsonOrJsonb(val)
     ) {
         return val.toString();
     }
@@ -49,14 +58,16 @@ export function valueToString(val) {
 /**
  * Converts a runtime SQL value into a plain JS JSON-compatible value for `to_json`/`to_jsonb`.
  * @param {*} val - Runtime SQL value
+ * @param {Object|null} [session=null] - Active session for timezone formatting
  * @returns {*} JSON-compatible JavaScript value
  */
-function sqlValueToJsonCompatible(val) {
+function sqlValueToJsonCompatible(val, session = null) {
     if (val === null || val === undefined) return null;
     if (isJsonOrJsonb(val)) return val.parsed;
-    if (isArrayValue(val)) return val.elements.map(sqlValueToJsonCompatible);
+    if (isArrayValue(val)) return val.elements.map(el => sqlValueToJsonCompatible(el, session));
     if (isDecimal(val)) return Number(val.toString());
     if (typeof val === 'bigint') return Number.isSafeInteger(Number(val)) ? Number(val) : val.toString();
+    if (isTimestampTZ(val)) return formatTimestampTZ(val, getSessionTimeZone(session));
     if (isTemporal(val) || isUuid(val) || isBytea(val)) return val.toString();
     return val;
 }
@@ -145,9 +156,10 @@ function requireDecimal(val, fnName) {
  * Extracts structured calendar/clock components from a DATE, TIME, TIMESTAMP, TIMESTAMPTZ, or ISO string.
  * @param {*} source - Temporal value or ISO string
  * @param {string} fnName - Calling function name for error messages
- * @returns {{ kind: string, year: number, month: number, day: number, hour: number, minute: number, second: number, micros: number, utcMs: number|null }}
+ * @param {string} [timeZone='UTC'] - Session timezone for TIMESTAMPTZ field extraction
+ * @returns {{ kind: string, year: number, month: number, day: number, hour: number, minute: number, second: number, micros: number, utcMs: number|null, offsetMinutes?: number }}
  */
-function decomposeTemporal(source, fnName) {
+function decomposeTemporal(source, fnName, timeZone = 'UTC') {
     let val = source;
     if (typeof val === 'string') {
         const s = val.trim();
@@ -156,7 +168,7 @@ function decomposeTemporal(source, fnName) {
         } else if (/^\d{2}:\d{2}:\d{2}/.test(s)) {
             val = parseTime(s);
         } else if (/(Z|[+-]\d{2}(?::\d{2})?)$/i.test(s)) {
-            val = parseTimestampTZ(s);
+            val = parseTimestampTZ(s, timeZone);
         } else {
             val = parseTimestamp(s);
         }
@@ -189,7 +201,11 @@ function decomposeTemporal(source, fnName) {
         };
     }
 
-    if (isTimestamp(val) || isTimestampTZ(val)) {
+    if (isTimestampTZ(val)) {
+        return getZonedDateTimeParts(val, timeZone);
+    }
+
+    if (isTimestamp(val)) {
         const raw = val.value.replace(/Z$/, '');
         const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/.exec(raw);
         if (!m) {
@@ -204,7 +220,7 @@ function decomposeTemporal(source, fnName) {
         const micros = m[7] ? parseInt(m[7].slice(0, 6).padEnd(6, '0'), 10) : 0;
         const ms = Math.floor(micros / 1000);
         return {
-            kind: isTimestampTZ(val) ? 'TIMESTAMPTZ' : 'TIMESTAMP',
+            kind: 'TIMESTAMP',
             year, month, day,
             hour, minute, second, micros,
             utcMs: Date.UTC(year, month - 1, day, hour, minute, second, ms)
@@ -212,51 +228,6 @@ function decomposeTemporal(source, fnName) {
     }
 
     throw new ValidationError(`Invalid temporal argument for ${fnName}`, '42883');
-}
-
-/**
- * Parses an IntervalValue's string into component fields for EXTRACT/DATE_PART.
- * @param {IntervalValue} intervalVal
- * @returns {{ years: number, months: number, days: number, hours: number, minutes: number, seconds: number }}
- */
-function decomposeInterval(intervalVal) {
-    const str = intervalVal.value;
-    const result = { years: 0, months: 0, days: 0, hours: 0, minutes: 0, seconds: 0 };
-
-    // ISO 8601 duration format: P[nY][nM][nD][T[nH][nM][nS]]
-    const iso = /^(-?)P(?:(-?\d+)Y)?(?:(-?\d+)M)?(?:(-?\d+)D)?(?:T(?:(-?\d+)H)?(?:(-?\d+)M)?(?:(-?\d+(?:\.\d+)?)S)?)?$/i.exec(str);
-    if (iso && str.includes('P')) {
-        const sign = iso[1] === '-' ? -1 : 1;
-        if (iso[2]) result.years = sign * parseInt(iso[2], 10);
-        if (iso[3]) result.months = sign * parseInt(iso[3], 10);
-        if (iso[4]) result.days = sign * parseInt(iso[4], 10);
-        if (iso[5]) result.hours = sign * parseInt(iso[5], 10);
-        if (iso[6]) result.minutes = sign * parseInt(iso[6], 10);
-        if (iso[7]) result.seconds = sign * parseFloat(iso[7]);
-        return result;
-    }
-
-    // PostgreSQL text interval format (e.g. '1 year 2 mons 3 days 04:05:06')
-    const partRegex = /(-?\d+(?:\.\d+)?)\s*(years?|mons?|months?|days?|hours?|minutes?|mins?|seconds?|secs?)/gi;
-    let m;
-    while ((m = partRegex.exec(str)) !== null) {
-        const val = parseFloat(m[1]);
-        const unit = m[2].toLowerCase();
-        if (unit.startsWith('year')) result.years += val;
-        else if (unit.startsWith('mon')) result.months += val;
-        else if (unit.startsWith('day')) result.days += val;
-        else if (unit.startsWith('hour')) result.hours += val;
-        else if (unit.startsWith('min')) result.minutes += val;
-        else if (unit.startsWith('sec')) result.seconds += val;
-    }
-    const hms = /(-?)(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(str);
-    if (hms) {
-        const sign = hms[1] === '-' ? -1 : 1;
-        result.hours += sign * parseInt(hms[2], 10);
-        result.minutes += sign * parseInt(hms[3], 10);
-        result.seconds += sign * parseFloat(hms[4]);
-    }
-    return result;
 }
 
 /**
@@ -279,9 +250,10 @@ function getIsoWeek(year, month, day) {
  * @param {string} field - Unit name (case-insensitive)
  * @param {*} source - Temporal value
  * @param {string} fnName - 'EXTRACT' or 'DATE_PART'
+ * @param {string} [timeZone='UTC'] - Session timezone for TIMESTAMPTZ evaluation
  * @returns {number}
  */
-function evaluateExtract(field, source, fnName) {
+function evaluateExtract(field, source, fnName, timeZone = 'UTC') {
     const unit = String(field).trim().toLowerCase();
 
     if (isInterval(source)) {
@@ -307,7 +279,7 @@ function evaluateExtract(field, source, fnName) {
         }
     }
 
-    const parts = decomposeTemporal(source, fnName);
+    const parts = decomposeTemporal(source, fnName, timeZone);
     const totalSeconds = parts.second + parts.micros / 1_000_000;
 
     switch (unit) {
@@ -371,6 +343,24 @@ function evaluateExtract(field, source, fnName) {
             const subSec = (parts.micros % 1_000_000) / 1_000_000;
             return baseSec + subSec;
         }
+        case 'timezone': {
+            if (parts.kind !== 'TIMESTAMPTZ') {
+                throw new ValidationError(`timestamp units "${field}" not recognized`, '22023');
+            }
+            return parts.offsetMinutes * 60;
+        }
+        case 'timezone_hour': {
+            if (parts.kind !== 'TIMESTAMPTZ') {
+                throw new ValidationError(`timestamp units "${field}" not recognized`, '22023');
+            }
+            return Math.trunc(parts.offsetMinutes / 60);
+        }
+        case 'timezone_minute': {
+            if (parts.kind !== 'TIMESTAMPTZ') {
+                throw new ValidationError(`timestamp units "${field}" not recognized`, '22023');
+            }
+            return parts.offsetMinutes % 60;
+        }
         default:
             throw new ValidationError(`timestamp units "${field}" not recognized`, '22023');
     }
@@ -390,11 +380,12 @@ function padZero(n, width = 2) {
  * Evaluates DATE_TRUNC(field, source).
  * @param {string} field - Precision unit name
  * @param {*} source - Temporal value or string
+ * @param {string} [timeZone='UTC'] - Session timezone for TIMESTAMPTZ truncation
  * @returns {TimestampValue|TimestampTZValue}
  */
-function evaluateDateTrunc(field, source) {
+function evaluateDateTrunc(field, source, timeZone = 'UTC') {
     const unit = String(field).trim().toLowerCase();
-    const parts = decomposeTemporal(source, 'DATE_TRUNC');
+    const parts = decomposeTemporal(source, 'DATE_TRUNC', timeZone);
     if (parts.kind === 'TIME') {
         throw new ValidationError('DATE_TRUNC is not supported on TIME values', '22023');
     }
@@ -454,26 +445,30 @@ function evaluateDateTrunc(field, source) {
             throw new ValidationError(`timestamp units "${field}" not recognized`, '22023');
     }
 
+    if (parts.kind === 'TIMESTAMPTZ') {
+        return zonedComponentsToTimestampTz({ year, month, day, hour, minute, second, micros }, timeZone);
+    }
     const frac = micros > 0 ? `.${padZero(micros, 6)}` : '';
     const base = `${padZero(year, 4)}-${padZero(month)}-${padZero(day)}T${padZero(hour)}:${padZero(minute)}:${padZero(second)}${frac}`;
-    return parts.kind === 'TIMESTAMPTZ' ? new TimestampTZValue(`${base}Z`) : new TimestampValue(base);
+    return new TimestampValue(base);
 }
 
 /**
  * Evaluates PostgreSQL symbolic calendar difference AGE(ts1 [, ts2]).
  * @param {*} arg1 - First timestamp/date
  * @param {*} [arg2] - Optional second timestamp/date (defaults to CURRENT_DATE when omitted)
+ * @param {string} [timeZone='UTC'] - Session timezone
  * @returns {IntervalValue}
  */
-function evaluateAge(arg1, arg2 = undefined) {
+function evaluateAge(arg1, arg2 = undefined, timeZone = 'UTC') {
     let later;
     let earlier;
     if (arg2 === undefined) {
-        later = decomposeTemporal(getCurrentDate(), 'AGE');
-        earlier = decomposeTemporal(arg1, 'AGE');
+        later = decomposeTemporal(getCurrentDate(new Date(), timeZone), 'AGE', timeZone);
+        earlier = decomposeTemporal(arg1, 'AGE', timeZone);
     } else {
-        later = decomposeTemporal(arg1, 'AGE');
-        earlier = decomposeTemporal(arg2, 'AGE');
+        later = decomposeTemporal(arg1, 'AGE', timeZone);
+        earlier = decomposeTemporal(arg2, 'AGE', timeZone);
     }
 
     let negative = false;
@@ -679,7 +674,7 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             let out = '';
             for (const a of args) {
                 if (a !== null && a !== undefined) {
-                    out += valueToString(a);
+                    out += valueToString(a, session);
                 }
             }
             return { handled: true, value: out };
@@ -691,11 +686,11 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             if (args[0] === null || args[0] === undefined) {
                 return { handled: true, value: null };
             }
-            const sep = valueToString(args[0]);
+            const sep = valueToString(args[0], session);
             const parts = [];
             for (let i = 1; i < args.length; i++) {
                 if (args[i] !== null && args[i] !== undefined) {
-                    parts.push(valueToString(args[i]));
+                    parts.push(valueToString(args[i], session));
                 }
             }
             return { handled: true, value: parts.join(sep) };
@@ -996,7 +991,7 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
                 return { handled: true, value: null };
             }
-            return { handled: true, value: evaluateExtract(args[0], args[1], functionName) };
+            return { handled: true, value: evaluateExtract(args[0], args[1], functionName, getSessionTimeZone(session)) };
         }
         case 'DATE_TRUNC': {
             if (args.length !== 2) {
@@ -1005,14 +1000,15 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
                 return { handled: true, value: null };
             }
-            return { handled: true, value: evaluateDateTrunc(args[0], args[1]) };
+            return { handled: true, value: evaluateDateTrunc(args[0], args[1], getSessionTimeZone(session)) };
         }
         case 'AGE': {
             if (args.length < 1 || args.length > 2) {
                 throw new ValidationError(`AGE takes 1 or 2 arguments, got ${args.length}`, '42883');
             }
             if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
-            return { handled: true, value: args.length === 1 ? evaluateAge(args[0]) : evaluateAge(args[0], args[1]) };
+            const tz = getSessionTimeZone(session);
+            return { handled: true, value: args.length === 1 ? evaluateAge(args[0], undefined, tz) : evaluateAge(args[0], args[1], tz) };
         }
         case 'TO_DATE': {
             if (args.length !== 2) {

@@ -51,6 +51,8 @@ function isExprCacheable(expr, depth) {
         }
         case 'BoundCastExpression':
             return isExprCacheable(expr.expression, depth);
+        case 'BoundAtTimeZoneExpression':
+            return isExprCacheable(expr.expression, depth) && isExprCacheable(expr.timezone, depth);
         case 'BoundBetweenExpression':
             return isExprCacheable(expr.left, depth) &&
                 isExprCacheable(expr.lowerBound, depth) &&
@@ -178,6 +180,13 @@ export function substituteOuterLevelOneRefs(expr, resolveOuterCol) {
         case 'BoundCastExpression': {
             const inner = substituteOuterLevelOneRefs(expr.expression, resolveOuterCol);
             return inner === expr.expression ? expr : { ...expr, expression: inner };
+        }
+        case 'BoundAtTimeZoneExpression': {
+            const inner = substituteOuterLevelOneRefs(expr.expression, resolveOuterCol);
+            const tz = substituteOuterLevelOneRefs(expr.timezone, resolveOuterCol);
+            return (inner === expr.expression && tz === expr.timezone)
+                ? expr
+                : { ...expr, expression: inner, timezone: tz };
         }
         case 'BoundBetweenExpression': {
             const left = substituteOuterLevelOneRefs(expr.left, resolveOuterCol);
@@ -513,7 +522,7 @@ export class PlanExecutor {
                 if ((++rowCount & 0xff) === 0) {
                     checkCancellation(session);
                 }
-                const outRow = row.map(v => (v === null || v === undefined) ? null : toOutputValue(v));
+                const outRow = row.map(v => (v === null || v === undefined) ? null : toOutputValue(v, session));
                 // eslint-disable-next-line no-await-in-loop -- propagate downstream socket backpressure row-by-row
                 await onRow(outRow);
             }
@@ -525,7 +534,7 @@ export class PlanExecutor {
                 ...meta
             };
         }
-        return this.formatSetOperationResult(resultRows, leftSelectList, Boolean(options?.returnObject));
+        return this.formatSetOperationResult(resultRows, leftSelectList, Boolean(options?.returnObject), session);
     }
 
     /**
@@ -894,7 +903,7 @@ export class PlanExecutor {
      * @param {Array} selectList - Select list from leftmost operand for column names/types.
      * @returns {string} Wire-protocol JSON string.
      */
-    formatSetOperationResult(resultRows, selectList, returnObject = false) {
+    formatSetOperationResult(resultRows, selectList, returnObject = false, session = null) {
         const columnNames = selectList.map(exp => resolveSelectColumnName(exp, true));
         const columnTypes = selectList.map(se => {
             try {
@@ -906,7 +915,7 @@ export class PlanExecutor {
 
         if (returnObject) {
             const rows = resultRows.map(row =>
-                row.map(value => (value === null || value === undefined) ? null : toOutputValue(value))
+                row.map(value => (value === null || value === undefined) ? null : toOutputValue(value, session))
             );
             return {
                 status: 'ok',
@@ -918,7 +927,7 @@ export class PlanExecutor {
 
         const formattedRows = resultRows.map(row => {
             return '[' + row.map(value =>
-                (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value))
+                (value === null || value === undefined) ? 'null' : JSON.stringify(toOutputValue(value, session))
             ).join(', ') + ']';
         }).join(', ');
 
@@ -1287,7 +1296,7 @@ export class PlanExecutor {
             : selectExpressions.map(exp =>
                 evaluateExpression(tablesRef, exp.boundExpression || exp.expression, row, columns, selectExpressions, { from: fromClause }, false, session, params)
             );
-        return rawValues.map(value => (value === null || value === undefined) ? null : toOutputValue(value));
+        return rawValues.map(value => (value === null || value === undefined) ? null : toOutputValue(value, session));
     }
 
     formatResult(resultRows, selectExpressions, columns, fromClause, session = null, command = null, rowCount = null, params = null, returnObject = false) {
@@ -1346,7 +1355,7 @@ export class PlanExecutor {
         }
 
         const meta = this.buildSelectColumnMetadata(selectExpressions, [], null, false, false, effectiveCtx);
-        const outputRow = values.map(value => (value === null || value === undefined) ? null : toOutputValue(value));
+        const outputRow = values.map(value => (value === null || value === undefined) ? null : toOutputValue(value, session));
 
         if (options?.returnObject) {
             return {

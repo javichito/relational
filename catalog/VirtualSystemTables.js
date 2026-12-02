@@ -1,4 +1,4 @@
-import { ColumnDescriptor, formatDefaultExpr } from './ColumnDescriptor.js';
+import { ColumnDescriptor, computeAttTypmod, formatDefaultExpr } from './ColumnDescriptor.js';
 import { TableDescriptor } from './TableDescriptor.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { GUC_DEFINITIONS, defaultGucRegistry } from '../execution-engine/GucRegistry.js';
@@ -652,6 +652,8 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'is_nullable', dataType: 'TEXT', notNull: true },
                     { name: 'data_type', dataType: 'TEXT', notNull: true },
                     { name: 'character_maximum_length', dataType: 'INTEGER' },
+                    { name: 'numeric_precision', dataType: 'INTEGER' },
+                    { name: 'numeric_scale', dataType: 'INTEGER' },
                     { name: 'is_identity', dataType: 'TEXT', notNull: true },
                     { name: 'is_updatable', dataType: 'TEXT', notNull: true }
                 ]
@@ -868,7 +870,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     const col = table.columns[i];
                     if (hints.attname !== undefined && col.name !== hints.attname) continue;
                     const meta = SQL_TYPE_TO_PG_META.get(col.dataType?.toUpperCase()) ?? DEFAULT_PG_TYPE_META;
-                    const typmod = col.maxLength ? col.maxLength + 4 : -1;
+                    const typmod = computeAttTypmod(col);
                     yield [
                         table.oid,
                         col.name,
@@ -1522,19 +1524,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     for (let i = 0; i < t.columns.length; i++) {
                         const col = t.columns[i];
                         if (hints.column_name !== undefined && col.name !== hints.column_name) continue;
-                        yield [
-                            'relational',
-                            s.name,
-                            t.name,
-                            col.name,
-                            i + 1,
-                            getColumnDefaultDisplay(col, s.name, t.name),
-                            (col.notNull || col.primaryKey) ? 'NO' : 'YES',
-                            col.dataType.toLowerCase(),
-                            col.maxLength ?? null,
-                            'NO',
-                            'YES'
-                        ];
+                        yield _buildInfoSchemaColumnRow(s.name, t.name, col, i + 1, 'YES');
                     }
                 }
 
@@ -1546,19 +1536,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         for (let i = 0; i < v.columns.length; i++) {
                             const col = v.columns[i];
                             if (hints.column_name !== undefined && col.name !== hints.column_name) continue;
-                            yield [
-                                'relational',
-                                s.name,
-                                v.name,
-                                col.name,
-                                i + 1,
-                                null,
-                                'YES',
-                                col.dataType.toLowerCase(),
-                                col.maxLength ?? null,
-                                'NO',
-                                'NO'
-                            ];
+                            yield _buildInfoSchemaColumnRow(s.name, v.name, col, i + 1, 'NO');
                         }
                     }
                 }
@@ -1569,6 +1547,46 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
         default:
             throw new Error(`Unknown virtual system table: ${key}`);
     }
+}
+
+function _buildInfoSchemaColumnRow(schemaName, tableName, col, ordinal, isUpdatable) {
+    const upperType = (col.dataType || '').toUpperCase();
+    const isCharType = ['CHAR', 'CHARACTER', 'BPCHAR', 'VARCHAR', 'CHARACTER VARYING'].includes(upperType);
+    const charMaxLen = isCharType ? (col.maxLength ?? null) : null;
+    let numPrecision = null;
+    let numScale = null;
+    if (upperType === 'NUMERIC' || upperType === 'DECIMAL') {
+        numPrecision = col.precision ?? col.maxLength ?? null;
+        numScale = numPrecision !== null ? (col.scale ?? 0) : null;
+    } else if (upperType === 'SMALLINT' || upperType === 'INT2') {
+        numPrecision = 16;
+        numScale = 0;
+    } else if (upperType === 'INTEGER' || upperType === 'INT' || upperType === 'INT4') {
+        numPrecision = 32;
+        numScale = 0;
+    } else if (upperType === 'BIGINT' || upperType === 'INT8') {
+        numPrecision = 64;
+        numScale = 0;
+    } else if (upperType === 'REAL' || upperType === 'FLOAT4') {
+        numPrecision = 24;
+    } else if (['DOUBLE PRECISION', 'FLOAT', 'FLOAT8', 'DOUBLE'].includes(upperType)) {
+        numPrecision = 53;
+    }
+    return [
+        'relational',
+        schemaName,
+        tableName,
+        col.name,
+        ordinal,
+        isUpdatable === 'YES' ? getColumnDefaultDisplay(col, schemaName, tableName) : null,
+        (isUpdatable === 'YES' && (col.notNull || col.primaryKey)) ? 'NO' : 'YES',
+        col.dataType.toLowerCase(),
+        charMaxLen,
+        numPrecision,
+        numScale,
+        'NO',
+        isUpdatable
+    ];
 }
 
 function* _iterateAllTables(catalog) {
