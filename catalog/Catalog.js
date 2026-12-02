@@ -69,6 +69,7 @@ export class Catalog {
         this.oidToObject = new Map();
         this.nextOid = FIRST_NORMAL_OID;
         this.pendingOps = new Map();  // Track incomplete DDL operations
+        this._incompleteTxDdls = [];
         this.stats = new Statistics();
         this._state = Catalog.State.CLOSED;
         this._manifestHandle = null;
@@ -180,15 +181,51 @@ export class Catalog {
         this.sequences.clear();
         this.oidToObject.clear();
         this.pendingOps.clear();
+        this._incompleteTxDdls = [];
         this.nextOid = FIRST_NORMAL_OID;
         this.lastReplicatedLsn = 0n;
 
+        let activeTxDdl = null;
         const { replayedCount } = await replayJsonlManifest(
             this._manifestHandle,
             this.manifestPath,
-            (edit) => this._applyEdit(edit),
+            (edit) => {
+                if (edit.type === 'BEGIN_TX_DDL') {
+                    if (activeTxDdl) {
+                        this._incompleteTxDdls.push(activeTxDdl.meta);
+                    }
+                    activeTxDdl = { meta: edit, edits: [] };
+                    return;
+                }
+                if (edit.type === 'END_TX_DDL') {
+                    if (activeTxDdl && (edit.txId === undefined || activeTxDdl.meta.txId === edit.txId)) {
+                        for (const bufferedEdit of activeTxDdl.edits) {
+                            this._applyEdit(bufferedEdit);
+                        }
+                        activeTxDdl = null;
+                    }
+                    return;
+                }
+                if (edit.type === 'ABORT_TX_DDL') {
+                    if (activeTxDdl && (edit.txId === undefined || activeTxDdl.meta.txId === edit.txId)) {
+                        activeTxDdl = null;
+                    }
+                    if (edit.txId !== undefined) {
+                        this._incompleteTxDdls = this._incompleteTxDdls.filter(m => m.txId !== edit.txId);
+                    }
+                    return;
+                }
+                if (activeTxDdl) {
+                    activeTxDdl.edits.push(edit);
+                    return;
+                }
+                this._applyEdit(edit);
+            },
             { section: 'manifest', label: 'Catalog' }
         );
+        if (activeTxDdl) {
+            this._incompleteTxDdls.push(activeTxDdl.meta);
+        }
         this._editsSinceCompaction = replayedCount;
     }
 
@@ -348,9 +385,13 @@ export class Catalog {
                     if (schema.oid !== null && schema.oid !== undefined) {
                         this.oidToObject.delete(schema.oid);
                     }
-                    this.schemas.delete(edit.name);
+                this.schemas.delete(edit.name);
+                const pendingSchemaDrop = this.pendingOps.get(`schema:${edit.name}`);
+                if (pendingSchemaDrop) {
+                    pendingSchemaDrop.droppedLogical = true;
                 }
-                break;
+            }
+            break;
             }
             case 'CREATE_TABLE': {
                 const schemaName = edit.schema ?? 'public';
@@ -506,6 +547,10 @@ export class Catalog {
                     }
                 }
                 this.stats.dropTable(`${schemaName}.${edit.name}`);
+                const pendingTableDrop = this.pendingOps.get(`drop_table:${schemaName}.${edit.name}`);
+                if (pendingTableDrop) {
+                    pendingTableDrop.droppedLogical = true;
+                }
                 break;
             }
             case 'STATS_SNAPSHOT': {
@@ -583,12 +628,31 @@ export class Catalog {
                 this.pendingOps.set(`schema:${edit.name}`, {
                     type: 'DROP_SCHEMA',
                     schemaName: edit.name,
-                    indexNames: edit.indexNames || []
+                    indexNames: edit.indexNames || [],
+                    beforeTs: edit.beforeTs ?? null,
+                    droppedLogical: false
                 });
                 break;
             }
             case 'END_DROP_SCHEMA': {
                 this.pendingOps.delete(`schema:${edit.name}`);
+                break;
+            }
+            case 'BEGIN_DROP_TABLE': {
+                const schemaName = edit.schema ?? 'public';
+                this.pendingOps.set(`drop_table:${schemaName}.${edit.name}`, {
+                    type: 'DROP_TABLE',
+                    schema: schemaName,
+                    name: edit.name,
+                    indexNames: edit.indexNames || [],
+                    beforeTs: edit.beforeTs ?? null,
+                    droppedLogical: false
+                });
+                break;
+            }
+            case 'END_DROP_TABLE': {
+                const schemaName = edit.schema ?? 'public';
+                this.pendingOps.delete(`drop_table:${schemaName}.${edit.name}`);
                 break;
             }
             case 'BEGIN_ALTER_PK': {
@@ -979,7 +1043,20 @@ export class Catalog {
                     name: op.name ?? key
                 });
             } else if (op.type === 'DROP_SCHEMA') {
-                edits.push({ type: 'BEGIN_DROP_SCHEMA', name: op.schemaName, indexNames: op.indexNames });
+                edits.push({
+                    type: 'BEGIN_DROP_SCHEMA',
+                    name: op.schemaName,
+                    indexNames: op.indexNames,
+                    ...(op.beforeTs != null && { beforeTs: op.beforeTs })
+                });
+            } else if (op.type === 'DROP_TABLE') {
+                edits.push({
+                    type: 'BEGIN_DROP_TABLE',
+                    schema: op.schema ?? 'public',
+                    name: op.name,
+                    indexNames: op.indexNames || [],
+                    ...(op.beforeTs != null && { beforeTs: op.beforeTs })
+                });
             } else if (op.type === 'ALTER_PK') {
                 edits.push({
                     type: 'BEGIN_ALTER_PK',
@@ -1849,9 +1926,15 @@ export class Catalog {
      * Mark a schema drop operation as pending (for crash recovery).
      * @param {string} name - Schema name
      * @param {string[]} [indexNames] - Index names belonging to the schema
+     * @param {number|null} [beforeTs=null] - Exclusive upper timestamp bound for row deletion when recreated in same tx
      */
-    async markSchemaDropPending(name, indexNames = []) {
-        const edit = { type: 'BEGIN_DROP_SCHEMA', name, indexNames };
+    async markSchemaDropPending(name, indexNames = [], beforeTs = null) {
+        const edit = {
+            type: 'BEGIN_DROP_SCHEMA',
+            name,
+            indexNames,
+            ...(beforeTs != null && { beforeTs })
+        };
         await this._commitEdit(edit);
     }
 
@@ -1865,6 +1948,120 @@ export class Catalog {
         }
         const edit = { type: 'END_DROP_SCHEMA', name };
         await this._commitEdit(edit);
+    }
+
+    /**
+     * Mark a table drop operation as pending (for crash recovery of index & row storage cleanup).
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string[]} [indexNames] - Index names belonging to the table
+     * @param {number|null} [beforeTs=null] - Exclusive upper timestamp bound for row deletion when recreated in same tx
+     */
+    async markTableDropPending(schema, name, indexNames = [], beforeTs = null) {
+        const schemaName = schema ?? 'public';
+        const edit = {
+            type: 'BEGIN_DROP_TABLE',
+            schema: schemaName,
+            name,
+            indexNames,
+            ...(beforeTs != null && { beforeTs })
+        };
+        await this._commitEdit(edit);
+    }
+
+    /**
+     * Clear a pending table drop marker once index and LSM row cleanup finishes.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     */
+    async clearTableDropPending(schema, name) {
+        const schemaName = schema ?? 'public';
+        if (!this.pendingOps.has(`drop_table:${schemaName}.${name}`)) {
+            return;
+        }
+        const edit = { type: 'END_DROP_TABLE', schema: schemaName, name };
+        await this._commitEdit(edit);
+    }
+
+    /**
+     * Record the start of a multi-step transactional DDL commit in MANIFEST for crash atomicity.
+     * @param {{ txId: number, allocatedTs?: number[], createdIndexes?: Array<{ schema: string, name: string }> }} meta
+     */
+    async beginTxDdl(meta) {
+        const edit = {
+            type: 'BEGIN_TX_DDL',
+            txId: meta.txId,
+            allocatedTs: meta.allocatedTs || [],
+            createdIndexes: meta.createdIndexes || []
+        };
+        await this._appendEdit(edit, { skipReplication: true });
+    }
+
+    /**
+     * Atomically append and fsync a batch of transactional DDL edits terminated by `END_TX_DDL`,
+     * apply them to in-memory catalog state, and emit them to the replication/archive hook.
+     * @param {number} txId - Transaction identifier matching `beginTxDdl`
+     * @param {Array<Object>} edits - Ordered catalog edits to commit atomically
+     */
+    async commitTxDdlEdits(txId, edits) {
+        let preparedEdits = [];
+        await this._manifestMutex.runExclusive(async () => {
+            preparedEdits = edits.map(edit => {
+                if (edit.type === 'CREATE_SCHEMA' && edit.oid === undefined) {
+                    return { ...edit, oid: getWellKnownSchemaOid(edit.name) ?? this._allocateOid() };
+                }
+                if (edit.type === 'CREATE_TABLE' && edit.oid === undefined) {
+                    return { ...edit, oid: this._allocateOid() };
+                }
+                if (edit.type === 'CREATE_VIEW' && edit.oid === undefined) {
+                    const existing = this.resolveView(edit.schema ?? 'public', edit.name);
+                    return { ...edit, oid: existing?.oid ?? this._allocateOid() };
+                }
+                if (edit.type === 'CREATE_INDEX' && edit.index && (edit.index.oid === undefined || edit.index.oid === null)) {
+                    return { ...edit, index: { ...edit.index, oid: this._allocateOid() } };
+                }
+                return edit;
+            });
+
+            const allLines = [
+                ...preparedEdits.map(e => formatManifestLine(e)),
+                formatManifestLine({ type: 'END_TX_DDL', txId })
+            ];
+            const payload = Buffer.concat(allLines);
+            await writeAll(this._manifestHandle, payload, `MANIFEST in ${this.dataDir}`);
+            await this._manifestHandle.sync();
+            this._editsSinceCompaction += allLines.length;
+
+            for (const edit of preparedEdits) {
+                this._applyEdit(edit);
+            }
+        });
+
+        if (this._onManifestEdit) {
+            for (const edit of preparedEdits) {
+                // eslint-disable-next-line no-await-in-loop
+                await this._onManifestEdit(edit);
+            }
+        }
+        await this._maybeCompactManifest();
+    }
+
+    /**
+     * Record an explicit abort marker for an incomplete `BEGIN_TX_DDL` batch in MANIFEST.
+     * @param {number} txId - Incomplete transactional DDL identifier
+     */
+    async abortTxDdl(txId) {
+        this._incompleteTxDdls = this._incompleteTxDdls.filter(m => m.txId !== txId);
+        await this._appendEdit({ type: 'ABORT_TX_DDL', txId }, { skipReplication: true });
+        await this._maybeCompactManifest();
+    }
+
+    /**
+     * Return any incomplete `BEGIN_TX_DDL` blocks encountered during manifest replay.
+     * @returns {Array<{ txId: number, allocatedTs?: number[], createdIndexes?: Array<{ schema: string, name: string }> }>}
+     */
+    getIncompleteTxDdls() {
+        return [...this._incompleteTxDdls];
     }
 
     /**
@@ -1903,7 +2100,7 @@ export class Catalog {
 
     /**
      * Get all pending (incomplete) DDL operations.
-     * @returns {Array<{key: string, name: string, schema: string, type: 'CREATE'|'DROP'|'DROP_SCHEMA'|'ALTER_PK', indexDef?: Object, schemaName?: string, indexNames?: string[], pkColumns?: string[], constraintName?: string|null}>}
+     * @returns {Array<{key: string, name: string, schema: string, type: 'CREATE'|'DROP'|'DROP_SCHEMA'|'DROP_TABLE'|'ALTER_PK', indexDef?: Object, schemaName?: string, indexNames?: string[], pkColumns?: string[], constraintName?: string|null, beforeTs?: number|null}>}
      */
     getPendingOps() {
         return [...this.pendingOps.entries()].map(([key, op]) => ({
@@ -1915,7 +2112,9 @@ export class Catalog {
             schemaName: op.schemaName,
             indexNames: op.indexNames,
             pkColumns: op.pkColumns,
-            constraintName: op.constraintName
+            constraintName: op.constraintName,
+            beforeTs: op.beforeTs ?? null,
+            droppedLogical: Boolean(op.droppedLogical)
         }));
     }
 

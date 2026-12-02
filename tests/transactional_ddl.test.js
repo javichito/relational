@@ -173,7 +173,7 @@ describe('Transactional DDL: isolation, conflicts, and persistence', () => {
         const bPgClassAfter = await queryInSession("SELECT relname FROM pg_catalog.pg_class WHERE relname = 'accounts';", sessB);
         expect(bPgClassAfter.rows).toEqual([['accounts']]);
 
-        // Session A drops table and index uncommitted -> Session B still reads committed data until COMMIT
+        // Session A drops table and index uncommitted -> holds ACCESS EXCLUSIVE lock until COMMIT/ROLLBACK
         await queryInSession('BEGIN;', sessA);
         await queryInSession('DROP INDEX iso_s.idx_iso_code;', sessA);
         await queryInSession('DROP TABLE iso_s.accounts;', sessA);
@@ -182,11 +182,15 @@ describe('Transactional DDL: isolation, conflicts, and persistence', () => {
         await expect(queryInSession('SELECT * FROM iso_s.accounts;', sessA)).rejects.toThrow(/doesn't exist/i);
         await queryInSession('ROLLBACK TO SAVEPOINT sp_drop_chk;', sessA);
 
-        const bStillAlive = await queryInSession('SELECT id FROM iso_s.accounts ORDER BY id;', sessB);
-        expect(bStillAlive.rows).toEqual([[1], [2]]);
+        // Concurrent reader blocks on ACCESS EXCLUSIVE until sessA finishes
+        await queryInSession("SET lock_timeout = '40ms';", sessB);
+        await expect(queryInSession('SELECT id FROM iso_s.accounts ORDER BY id;', sessB)).rejects.toMatchObject({ sqlState: '55P03' });
+        await queryInSession("SET lock_timeout = '0';", sessB);
 
+        const bBlockedSelect = queryInSession('SELECT id FROM iso_s.accounts ORDER BY id;', sessB);
+        await new Promise(resolve => setTimeout(resolve, 25));
         await queryInSession('COMMIT;', sessA);
-        await expect(queryInSession('SELECT * FROM iso_s.accounts;', sessB)).rejects.toThrow(/doesn't exist/i);
+        await expect(bBlockedSelect).rejects.toMatchObject({ sqlState: '42P01' });
         await queryInSession('DROP SCHEMA iso_s CASCADE;', sessB);
     });
 
@@ -210,14 +214,16 @@ describe('Transactional DDL: isolation, conflicts, and persistence', () => {
         const afterRace = await queryInSession('SELECT id FROM race_tbl;', sessA);
         expect(afterRace.rows).toEqual([[1]]);
 
-        // Concurrent DROP TABLE vs UPDATE -> second committer fails cleanly at COMMIT
+        // Concurrent DROP TABLE vs UPDATE -> UPDATE blocks until DROP TABLE commits, then sees 42P01
         await queryInSession('BEGIN;', sessA);
         await queryInSession('BEGIN;', sessB);
         await queryInSession('DROP TABLE race_tbl;', sessA);
-        await queryInSession('UPDATE race_tbl SET id = 2 WHERE id = 1;', sessB);
+        const bUpdateBlocked = queryInSession('UPDATE race_tbl SET id = 2 WHERE id = 1;', sessB);
+        await new Promise(resolve => setTimeout(resolve, 25));
 
         await queryInSession('COMMIT;', sessA);
-        await expect(queryInSession('COMMIT;', sessB)).rejects.toMatchObject({ sqlState: '42P01' });
+        await expect(bUpdateBlocked).rejects.toMatchObject({ sqlState: '42P01' });
+        await queryInSession('ROLLBACK;', sessB);
         expect(sessB.transaction).toBeNull();
         await expect(queryInSession('SELECT * FROM race_tbl;', sessA)).rejects.toThrow(/doesn't exist/i);
     });

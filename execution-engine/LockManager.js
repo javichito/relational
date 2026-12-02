@@ -2,6 +2,39 @@ import ValidationError from './errors/ValidationError.js';
 
 const VALID_LOCK_MODES = new Set(['SHARE', 'EXCLUSIVE']);
 
+export const TABLE_LOCK_MODES = Object.freeze([
+    'ACCESS SHARE',
+    'ROW SHARE',
+    'ROW EXCLUSIVE',
+    'SHARE UPDATE EXCLUSIVE',
+    'SHARE',
+    'SHARE ROW EXCLUSIVE',
+    'EXCLUSIVE',
+    'ACCESS EXCLUSIVE'
+]);
+
+const TABLE_LOCK_CONFLICTS = Object.freeze({
+    'ACCESS SHARE': new Set(['ACCESS EXCLUSIVE']),
+    'ROW SHARE': new Set(['EXCLUSIVE', 'ACCESS EXCLUSIVE']),
+    'ROW EXCLUSIVE': new Set(['SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE']),
+    'SHARE UPDATE EXCLUSIVE': new Set(['SHARE UPDATE EXCLUSIVE', 'SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE']),
+    'SHARE': new Set(['ROW EXCLUSIVE', 'SHARE UPDATE EXCLUSIVE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE']),
+    'SHARE ROW EXCLUSIVE': new Set(['ROW EXCLUSIVE', 'SHARE UPDATE EXCLUSIVE', 'SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE']),
+    'EXCLUSIVE': new Set(['ROW SHARE', 'ROW EXCLUSIVE', 'SHARE UPDATE EXCLUSIVE', 'SHARE', 'SHARE ROW EXCLUSIVE', 'EXCLUSIVE', 'ACCESS EXCLUSIVE']),
+    'ACCESS EXCLUSIVE': new Set(TABLE_LOCK_MODES)
+});
+
+const TABLE_LOCK_PG_NAMES = Object.freeze({
+    'ACCESS SHARE': 'AccessShareLock',
+    'ROW SHARE': 'RowShareLock',
+    'ROW EXCLUSIVE': 'RowExclusiveLock',
+    'SHARE UPDATE EXCLUSIVE': 'ShareUpdateExclusiveLock',
+    'SHARE': 'ShareLock',
+    'SHARE ROW EXCLUSIVE': 'ShareRowExclusiveLock',
+    'EXCLUSIVE': 'ExclusiveLock',
+    'ACCESS EXCLUSIVE': 'AccessExclusiveLock'
+});
+
 const TIMEOUT_UNIT_MULTIPLIERS = Object.freeze({
     ms: 1,
     s: 1000,
@@ -18,6 +51,27 @@ const TIMEOUT_UNIT_MULTIPLIERS = Object.freeze({
  */
 function isCompatible(modeA, modeB) {
     return modeA === 'SHARE' && modeB === 'SHARE';
+}
+
+/**
+ * Checks whether two PostgreSQL table-level lock modes are compatible.
+ * @param {string} modeA - Existing or ahead table lock mode
+ * @param {string} modeB - Requested table lock mode
+ * @returns {boolean}
+ */
+function isTableModeCompatible(modeA, modeB) {
+    const conflicts = TABLE_LOCK_CONFLICTS[modeA];
+    return conflicts ? !conflicts.has(modeB) : false;
+}
+
+/**
+ * Builds the canonical lock table key for a schema-qualified relation.
+ * @param {string} schemaName - Schema name
+ * @param {string} tableName - Table name
+ * @returns {string}
+ */
+function buildTableLockKey(schemaName, tableName) {
+    return `table:${schemaName || 'public'}.${tableName}`;
 }
 
 /**
@@ -61,10 +115,12 @@ export function parseLockTimeoutMs(raw) {
  */
 export class LockManager {
     constructor() {
-        /** @type {Map<string, { holders: Map<number, 'SHARE'|'EXCLUSIVE'>, waitQueue: Array<Object> }>} */
+        /** @type {Map<string, { isTableLock?: boolean, holders: Map<number, any>, waitQueue: Array<Object> }>} */
         this.locks = new Map();
         /** @type {Map<number, Set<string>>} */
         this.txLocks = new Map();
+        /** @type {Map<number, Set<string>>} */
+        this.txTableLocks = new Map();
         /** @type {Map<number, Set<{ key: string, waiter: Object }>>} */
         this.txWaiters = new Map();
     }
@@ -92,7 +148,9 @@ export class LockManager {
         const timeoutMs = options.timeoutMs ?? 0;
         const signal = options.signal ?? null;
         if (signal?.aborted) {
-            throw signal.reason || new ValidationError('canceling statement due to user request', '57014');
+            throw (signal.reason && signal.reason.sqlState)
+                ? signal.reason
+                : new ValidationError('canceling statement due to user request', '57014');
         }
 
         let entry = this.locks.get(key);
@@ -158,6 +216,125 @@ export class LockManager {
     }
 
     /**
+     * Acquire a table-level lock on `schemaName.tableName` for transaction `txId`.
+     *
+     * MUST NOT be awaited while holding `commitMutex`.
+     *
+     * @param {number} txId - Owning transaction (or ephemeral autocommit) identifier
+     * @param {string} schemaName - Schema name
+     * @param {string} tableName - Table name
+     * @param {string} mode - PostgreSQL table lock mode
+     * @param {Object} [options={}] - Lock acquisition options (`option`, `timeoutMs`, `signal`)
+     * @returns {Promise<{ acquired: boolean, skipped: boolean, waited: boolean }>}
+     */
+    async acquireTableLock(txId, schemaName, tableName, mode, options = {}) {
+        const normalizedMode = String(mode || '').toUpperCase().trim();
+        if (!TABLE_LOCK_CONFLICTS[normalizedMode]) {
+            throw new ValidationError(`Invalid table lock mode: ${mode}`, '0A000');
+        }
+
+        const option = options.option ?? null;
+        const timeoutMs = options.timeoutMs ?? 0;
+        const signal = options.signal ?? null;
+        if (signal?.aborted) {
+            throw (signal.reason && signal.reason.sqlState)
+                ? signal.reason
+                : new ValidationError('canceling statement due to user request', '57014');
+        }
+
+        const key = buildTableLockKey(schemaName, tableName);
+        let entry = this.locks.get(key);
+        if (!entry) {
+            entry = { isTableLock: true, holders: new Map(), waitQueue: [] };
+            this.locks.set(key, entry);
+            this._grantTableLock(entry, txId, key, normalizedMode);
+            return { acquired: true, skipped: false, waited: false };
+        }
+
+        const heldModes = entry.holders.get(txId);
+        if (heldModes) {
+            // Re-entrant acquisition: already holding the requested mode or ACCESS EXCLUSIVE
+            if (heldModes.has(normalizedMode) || heldModes.has('ACCESS EXCLUSIVE')) {
+                return { acquired: true, skipped: false, waited: false };
+            }
+
+            // Lock strengthening succeeds immediately if compatible with every other current holder
+            // so a holder upgrading its lock never starves or self-deadlocks behind queued waiters.
+            if (!this._tableConflictsWithOtherHolders(entry, txId, normalizedMode)) {
+                this._grantTableLock(entry, txId, key, normalizedMode);
+                return { acquired: true, skipped: false, waited: false };
+            }
+
+            if (option === 'NOWAIT') {
+                throw new ValidationError(`could not obtain lock on relation "${tableName}"`, '55P03');
+            }
+
+            const insertIdx = this._findUpgradeInsertIndex(entry);
+            const candidateBlockers = this._computeBlockersForPosition(entry, txId, normalizedMode, true, insertIdx);
+            if (this._wouldCauseDeadlock(txId, candidateBlockers)) {
+                throw new ValidationError('deadlock detected', '40P01');
+            }
+
+            return this._enqueueWaiter(
+                entry, key, txId, normalizedMode, true, insertIdx, timeoutMs, signal, 'relation'
+            );
+        }
+
+        if (this._canGrantTableLockImmediately(entry, normalizedMode)) {
+            this._grantTableLock(entry, txId, key, normalizedMode);
+            return { acquired: true, skipped: false, waited: false };
+        }
+
+        if (option === 'NOWAIT') {
+            throw new ValidationError(`could not obtain lock on relation "${tableName}"`, '55P03');
+        }
+
+        const insertIdx = entry.waitQueue.length;
+        const candidateBlockers = this._computeBlockersForPosition(entry, txId, normalizedMode, false, insertIdx);
+        if (this._wouldCauseDeadlock(txId, candidateBlockers)) {
+            throw new ValidationError('deadlock detected', '40P01');
+        }
+
+        return this._enqueueWaiter(
+            entry, key, txId, normalizedMode, false, insertIdx, timeoutMs, signal, 'relation'
+        );
+    }
+
+    /**
+     * Check whether transaction `txId` currently holds a table lock on `schemaName.tableName`
+     * (optionally verifying it holds `mode` or `ACCESS EXCLUSIVE`).
+     * @param {number} txId - Transaction identifier
+     * @param {string} schemaName - Schema name
+     * @param {string} tableName - Table name
+     * @param {string|null} [mode=null] - Optional specific lock mode
+     * @returns {boolean}
+     */
+    hasTableLock(txId, schemaName, tableName, mode = null) {
+        const entry = this.locks.get(buildTableLockKey(schemaName, tableName));
+        if (!entry || !entry.isTableLock) {
+            return false;
+        }
+        const heldModes = entry.holders.get(txId);
+        if (!heldModes || heldModes.size === 0) {
+            return false;
+        }
+        if (!mode) {
+            return true;
+        }
+        const normalizedMode = String(mode).toUpperCase().trim();
+        return heldModes.has(normalizedMode) || heldModes.has('ACCESS EXCLUSIVE');
+    }
+
+    /**
+     * Return the number of distinct table locks currently held by `txId`.
+     * @param {number} txId - Transaction identifier
+     * @returns {number}
+     */
+    getHeldTableLockCount(txId) {
+        return this.txTableLocks.get(txId)?.size ?? 0;
+    }
+
+    /**
      * Check whether transaction `txId` currently holds a lock on `key`
      * (optionally verifying it holds at least `mode`).
      * @param {number} txId - Transaction identifier
@@ -204,7 +381,7 @@ export class LockManager {
     }
 
     /**
-     * Release all row locks held by `txId`, cancel any pending lock waits for `txId`,
+     * Release all row and table locks held by `txId`, cancel any pending lock waits for `txId`,
      * and wake compatible queued waiters in FIFO order. Safe to call multiple times.
      * @param {number} txId - Transaction identifier
      */
@@ -250,6 +427,18 @@ export class LockManager {
             this.txLocks.delete(txId);
         }
 
+        const heldTableKeys = this.txTableLocks.get(txId);
+        if (heldTableKeys) {
+            for (const key of heldTableKeys) {
+                affectedKeys.add(key);
+                const entry = this.locks.get(key);
+                if (entry) {
+                    entry.holders.delete(txId);
+                }
+            }
+            this.txTableLocks.delete(txId);
+        }
+
         for (const key of affectedKeys) {
             this._promoteWaiters(key);
         }
@@ -265,22 +454,31 @@ export class LockManager {
     }
 
     /**
-     * Capture a snapshot of all row locks and modes currently held by `txId`.
+     * Capture a snapshot of all row and table locks and modes currently held by `txId`.
      * Used by `SAVEPOINT` so `ROLLBACK TO SAVEPOINT` can release locks acquired afterwards.
      * @param {number} txId - Transaction identifier
-     * @returns {Map<string, 'SHARE'|'EXCLUSIVE'>}
+     * @returns {Map<string, 'SHARE'|'EXCLUSIVE'|Set<string>>}
      */
     snapshotHeldLocks(txId) {
         const snapshot = new Map();
         const heldKeys = this.txLocks.get(txId);
-        if (!heldKeys) {
-            return snapshot;
+        if (heldKeys) {
+            for (const key of heldKeys) {
+                const entry = this.locks.get(key);
+                const mode = entry?.holders.get(txId);
+                if (mode) {
+                    snapshot.set(key, mode);
+                }
+            }
         }
-        for (const key of heldKeys) {
-            const entry = this.locks.get(key);
-            const mode = entry?.holders.get(txId);
-            if (mode) {
-                snapshot.set(key, mode);
+        const heldTableKeys = this.txTableLocks.get(txId);
+        if (heldTableKeys) {
+            for (const key of heldTableKeys) {
+                const entry = this.locks.get(key);
+                const modes = entry?.holders.get(txId);
+                if (modes && modes.size > 0) {
+                    snapshot.set(key, new Set(modes));
+                }
             }
         }
         return snapshot;
@@ -288,24 +486,53 @@ export class LockManager {
 
     /**
      * Restore `txId`'s held locks to an earlier savepoint snapshot, releasing any locks
-     * acquired after the savepoint and downgrading any post-savepoint SHARE->EXCLUSIVE upgrades.
+     * acquired after the savepoint and downgrading any post-savepoint lock upgrades.
      * @param {number} txId - Transaction identifier
-     * @param {Map<string, 'SHARE'|'EXCLUSIVE'>} savedLocks - Snapshot from `snapshotHeldLocks`
+     * @param {Map<string, 'SHARE'|'EXCLUSIVE'|Set<string>>} savedLocks - Snapshot from `snapshotHeldLocks`
      */
     restoreHeldLocks(txId, savedLocks) {
         const heldKeys = this.txLocks.get(txId);
-        if (!heldKeys || heldKeys.size === 0) {
-            return;
+        if (heldKeys && heldKeys.size > 0) {
+            for (const key of [...heldKeys]) {
+                if (!savedLocks.has(key)) {
+                    this.releaseKey(txId, key);
+                } else {
+                    const savedMode = savedLocks.get(key);
+                    const entry = this.locks.get(key);
+                    if (entry && entry.holders.get(txId) === 'EXCLUSIVE' && savedMode === 'SHARE') {
+                        entry.holders.set(txId, 'SHARE');
+                        this._promoteWaiters(key);
+                    }
+                }
+            }
         }
-        for (const key of [...heldKeys]) {
-            if (!savedLocks.has(key)) {
-                this.releaseKey(txId, key);
-            } else {
-                const savedMode = savedLocks.get(key);
+
+        const heldTableKeys = this.txTableLocks.get(txId);
+        if (heldTableKeys && heldTableKeys.size > 0) {
+            for (const key of [...heldTableKeys]) {
                 const entry = this.locks.get(key);
-                if (entry && entry.holders.get(txId) === 'EXCLUSIVE' && savedMode === 'SHARE') {
-                    entry.holders.set(txId, 'SHARE');
+                if (!savedLocks.has(key)) {
+                    if (entry) {
+                        entry.holders.delete(txId);
+                    }
+                    heldTableKeys.delete(key);
+                    if (heldTableKeys.size === 0) {
+                        this.txTableLocks.delete(txId);
+                    }
                     this._promoteWaiters(key);
+                } else {
+                    const savedModes = savedLocks.get(key);
+                    const currentModes = entry?.holders.get(txId);
+                    if (
+                        entry &&
+                        currentModes instanceof Set &&
+                        savedModes instanceof Set &&
+                        (currentModes.size !== savedModes.size ||
+                            [...currentModes].some(m => !savedModes.has(m)))
+                    ) {
+                        entry.holders.set(txId, new Set(savedModes));
+                        this._promoteWaiters(key);
+                    }
                 }
             }
         }
@@ -331,13 +558,87 @@ export class LockManager {
                         clearTimeout(waiter.timer);
                         waiter.timer = null;
                     }
+                    if (waiter.signal && waiter.onAbort) {
+                        waiter.signal.removeEventListener('abort', waiter.onAbort);
+                        waiter.onAbort = null;
+                    }
                     waiter.reject(new ValidationError('database closed while waiting for lock', '57P01'));
                 }
             }
         }
         this.locks.clear();
         this.txLocks.clear();
+        this.txTableLocks.clear();
         this.txWaiters.clear();
+    }
+
+    /**
+     * Record a granted table lock mode in both `entry.holders` and `this.txTableLocks`.
+     * @param {Object} entry - Lock table entry
+     * @param {number} txId - Transaction identifier
+     * @param {string} key - Logical table lock key
+     * @param {string} mode - Granted table lock mode
+     * @private
+     */
+    _grantTableLock(entry, txId, key, mode) {
+        let modeSet = entry.holders.get(txId);
+        if (!modeSet) {
+            modeSet = new Set();
+            entry.holders.set(txId, modeSet);
+        }
+        modeSet.add(mode);
+        let held = this.txTableLocks.get(txId);
+        if (!held) {
+            held = new Set();
+            this.txTableLocks.set(txId, held);
+        }
+        held.add(key);
+    }
+
+    /**
+     * Check whether `mode` conflicts with any holder on `entry` other than `txId`.
+     * @param {Object} entry - Table lock entry
+     * @param {number} txId - Requesting transaction identifier
+     * @param {string} mode - Requested table lock mode
+     * @returns {boolean}
+     * @private
+     */
+    _tableConflictsWithOtherHolders(entry, txId, mode) {
+        for (const [holderTxId, heldModes] of entry.holders.entries()) {
+            if (holderTxId === txId) {
+                continue;
+            }
+            for (const heldMode of heldModes) {
+                if (!isTableModeCompatible(heldMode, mode)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Determine whether a non-holder table lock request can be granted without waiting.
+     * @param {Object} entry - Table lock entry
+     * @param {string} mode - Requested table lock mode
+     * @returns {boolean}
+     * @private
+     */
+    _canGrantTableLockImmediately(entry, mode) {
+        for (const heldModes of entry.holders.values()) {
+            for (const heldMode of heldModes) {
+                if (!isTableModeCompatible(heldMode, mode)) {
+                    return false;
+                }
+            }
+        }
+        // Prevent lock starvation: do not leapfrog conflicting queued waiters
+        for (const waiter of entry.waitQueue) {
+            if (!isTableModeCompatible(waiter.mode, mode)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -402,14 +703,40 @@ export class LockManager {
      * remains exact under writer-starvation fairness.
      * @param {Object} entry - Lock table entry
      * @param {number} txId - Waiting transaction identifier
-     * @param {'SHARE'|'EXCLUSIVE'} mode - Requested lock mode
-     * @param {boolean} isUpgrade - True if upgrading from SHARE to EXCLUSIVE
+     * @param {string} mode - Requested lock mode
+     * @param {boolean} isUpgrade - True if upgrading an existing held lock
      * @param {number} position - Index in `entry.waitQueue`
      * @returns {Set<number>}
      * @private
      */
     _computeBlockersForPosition(entry, txId, mode, isUpgrade, position) {
         const blockers = new Set();
+
+        if (entry.isTableLock) {
+            for (const [holderTxId, heldModes] of entry.holders.entries()) {
+                if (holderTxId === txId) {
+                    continue;
+                }
+                for (const heldMode of heldModes) {
+                    if (!isTableModeCompatible(heldMode, mode)) {
+                        blockers.add(holderTxId);
+                        break;
+                    }
+                }
+            }
+
+            for (let i = 0; i < position && i < entry.waitQueue.length; i++) {
+                const ahead = entry.waitQueue[i];
+                if (ahead.txId === txId) {
+                    continue;
+                }
+                if (!isTableModeCompatible(ahead.mode, mode)) {
+                    blockers.add(ahead.txId);
+                }
+            }
+
+            return blockers;
+        }
 
         for (const [holderTxId, holderMode] of entry.holders.entries()) {
             if (holderTxId === txId) {
@@ -493,21 +820,24 @@ export class LockManager {
     /**
      * Enqueue a waiter promise on `entry.waitQueue` with optional `lock_timeout` timer.
      * @param {Object} entry - Lock table entry
-     * @param {string} key - Logical row key
+     * @param {string} key - Logical lock key
      * @param {number} txId - Waiting transaction identifier
-     * @param {'SHARE'|'EXCLUSIVE'} mode - Requested lock mode
-     * @param {boolean} isUpgrade - True if upgrading from SHARE to EXCLUSIVE
+     * @param {string} mode - Requested lock mode
+     * @param {boolean} isUpgrade - True if upgrading an existing held lock
      * @param {number} insertIdx - Insertion position in `entry.waitQueue`
      * @param {number} timeoutMs - Timeout in milliseconds (`0` = no timeout)
-     * @returns {Promise<{ acquired: boolean, skipped: boolean }>}
+     * @param {AbortSignal|null} [signal=null] - Cancellation signal
+     * @param {'tuple'|'relation'} [locktype='tuple'] - Lock granularity
+     * @returns {Promise<{ acquired: boolean, skipped: boolean, waited?: boolean }>}
      * @private
      */
-    _enqueueWaiter(entry, key, txId, mode, isUpgrade, insertIdx, timeoutMs, signal = null) {
+    _enqueueWaiter(entry, key, txId, mode, isUpgrade, insertIdx, timeoutMs, signal = null, locktype = 'tuple') {
         return new Promise((resolve, reject) => {
             const waiter = {
                 txId,
                 mode,
                 isUpgrade,
+                locktype,
                 resolve,
                 reject,
                 timer: null,
@@ -575,7 +905,11 @@ export class LockManager {
                     this._removeTxWaiterRef(txId, waiterRef);
                     this._promoteWaiters(key);
 
-                    reject(signal.reason || new ValidationError('canceling statement due to user request', '57014'));
+                    reject(
+                        (signal.reason && signal.reason.sqlState)
+                            ? signal.reason
+                            : new ValidationError('canceling statement due to user request', '57014')
+                    );
                 };
                 signal.addEventListener('abort', waiter.onAbort, { once: true });
             }
@@ -622,14 +956,52 @@ export class LockManager {
     }
 
     /**
+     * Clear pending timer and abort listener for a settling waiter.
+     * @param {Object} waiter - Waiter object
+     * @private
+     */
+    _clearWaiterHandles(waiter) {
+        if (waiter.timer) {
+            clearTimeout(waiter.timer);
+            waiter.timer = null;
+        }
+        if (waiter.signal && waiter.onAbort) {
+            waiter.signal.removeEventListener('abort', waiter.onAbort);
+            waiter.onAbort = null;
+        }
+    }
+
+    /**
      * Promote eligible waiters at the front of `key`'s queue in strict FIFO order
      * (preserving upgrade priority and writer-starvation fairness).
-     * @param {string} key - Logical row key
+     * @param {string} key - Logical lock key
      * @private
      */
     _promoteWaiters(key) {
         const entry = this.locks.get(key);
         if (!entry) {
+            return;
+        }
+
+        if (entry.isTableLock) {
+            while (entry.waitQueue.length > 0) {
+                const front = entry.waitQueue[0];
+                if (this._tableConflictsWithOtherHolders(entry, front.txId, front.mode)) {
+                    break;
+                }
+                entry.waitQueue.shift();
+                this._removeTxWaiterByObject(front.txId, front);
+                this._clearWaiterHandles(front);
+                this._grantTableLock(entry, front.txId, key, front.mode);
+                front.settled = true;
+                front.resolve({ acquired: true, skipped: false, waited: true });
+            }
+
+            if (entry.holders.size === 0 && entry.waitQueue.length === 0) {
+                this.locks.delete(key);
+            } else {
+                this._recomputeBlockers(entry);
+            }
             return;
         }
 
@@ -641,14 +1013,7 @@ export class LockManager {
                 if (entry.holders.size === 1 && entry.holders.has(front.txId)) {
                     entry.waitQueue.shift();
                     this._removeTxWaiterByObject(front.txId, front);
-                    if (front.timer) {
-                        clearTimeout(front.timer);
-                        front.timer = null;
-                    }
-                    if (front.signal && front.onAbort) {
-                        front.signal.removeEventListener('abort', front.onAbort);
-                        front.onAbort = null;
-                    }
+                    this._clearWaiterHandles(front);
                     entry.holders.set(front.txId, 'EXCLUSIVE');
                     front.settled = true;
                     front.resolve({ acquired: true, skipped: false });
@@ -674,14 +1039,7 @@ export class LockManager {
 
             entry.waitQueue.shift();
             this._removeTxWaiterByObject(front.txId, front);
-            if (front.timer) {
-                clearTimeout(front.timer);
-                front.timer = null;
-            }
-            if (front.signal && front.onAbort) {
-                front.signal.removeEventListener('abort', front.onAbort);
-                front.onAbort = null;
-            }
+            this._clearWaiterHandles(front);
             this._grantLock(entry, front.txId, key, front.mode);
             front.settled = true;
             front.resolve({ acquired: true, skipped: false });
@@ -696,6 +1054,23 @@ export class LockManager {
         } else {
             this._recomputeBlockers(entry);
         }
+    }
+
+    /**
+     * Parses a logical table lock key (`table:{schema}.{table}`) into components.
+     * @param {string} key - Logical table lock key
+     * @returns {{ schemaName: string|null, tableName: string|null, encodedPk: null }}
+     * @private
+     */
+    _parseTableLockKey(key) {
+        if (typeof key !== 'string' || !key.startsWith('table:')) {
+            return { schemaName: null, tableName: null, encodedPk: null };
+        }
+        const qualified = key.slice(6);
+        const dotIdx = qualified.indexOf('.');
+        const schemaName = dotIdx === -1 ? 'public' : qualified.slice(0, dotIdx);
+        const tableName = dotIdx === -1 ? qualified : qualified.slice(dotIdx + 1);
+        return { schemaName, tableName, encodedPk: null };
     }
 
     /**
@@ -735,13 +1110,35 @@ export class LockManager {
     }
 
     /**
-     * Returns aggregate counts of currently held and queued lock entries for Prometheus gauges.
+     * Returns the lock granularity (`'tuple'` or `'relation'`) that `txId` is currently waiting on, or null.
+     * @param {number|null|undefined} txId - Transaction identifier
+     * @returns {'tuple'|'relation'|null}
+     */
+    getWaitLockType(txId) {
+        if (txId === null || txId === undefined) {
+            return null;
+        }
+        const waiters = this.txWaiters.get(txId);
+        if (!waiters || waiters.size === 0) {
+            return null;
+        }
+        for (const { waiter } of waiters) {
+            return waiter.locktype === 'relation' ? 'relation' : 'tuple';
+        }
+        return null;
+    }
+
+    /**
+     * Returns aggregate counts of currently held and queued row lock entries for Prometheus gauges.
      * @returns {{ held: number, waiting: number }}
      */
     getCounts() {
         let held = 0;
         let waiting = 0;
         for (const entry of this.locks.values()) {
+            if (entry.isTableLock) {
+                continue;
+            }
             held += entry.holders.size;
             waiting += entry.waitQueue.length;
         }
@@ -749,14 +1146,42 @@ export class LockManager {
     }
 
     /**
-     * Captures a consistent snapshot of all held and waiting row locks for `pg_locks`.
-     * @returns {Array<{ locktype: string, key: string, schemaName: string|null, tableName: string|null, encodedPk: string|null, transactionid: number, mode: 'ExclusiveLock'|'ShareLock', granted: boolean }>}
+     * Captures a consistent snapshot of all held and waiting row and table locks for `pg_locks`.
+     * @returns {Array<{ locktype: string, key: string, schemaName: string|null, tableName: string|null, encodedPk: string|null, transactionid: number, mode: string, granted: boolean }>}
      */
     getLocksSnapshot() {
         const snapshot = [];
-        const formatMode = (mode) => (mode === 'EXCLUSIVE' ? 'ExclusiveLock' : 'ShareLock');
+        const formatRowMode = (mode) => (mode === 'EXCLUSIVE' ? 'ExclusiveLock' : 'ShareLock');
+        const formatTableMode = (mode) => TABLE_LOCK_PG_NAMES[mode] || mode;
 
         for (const [key, entry] of this.locks.entries()) {
+            if (entry.isTableLock) {
+                const parsed = this._parseTableLockKey(key);
+                for (const [txId, modeSet] of entry.holders.entries()) {
+                    for (const mode of modeSet) {
+                        snapshot.push({
+                            locktype: 'relation',
+                            key,
+                            ...parsed,
+                            transactionid: txId,
+                            mode: formatTableMode(mode),
+                            granted: true
+                        });
+                    }
+                }
+                for (const waiter of entry.waitQueue) {
+                    snapshot.push({
+                        locktype: 'relation',
+                        key,
+                        ...parsed,
+                        transactionid: waiter.txId,
+                        mode: formatTableMode(waiter.mode),
+                        granted: false
+                    });
+                }
+                continue;
+            }
+
             const parsed = this._parseRowLockKey(key);
             for (const [txId, mode] of entry.holders.entries()) {
                 snapshot.push({
@@ -764,7 +1189,7 @@ export class LockManager {
                     key,
                     ...parsed,
                     transactionid: txId,
-                    mode: formatMode(mode),
+                    mode: formatRowMode(mode),
                     granted: true
                 });
             }
@@ -774,7 +1199,7 @@ export class LockManager {
                     key,
                     ...parsed,
                     transactionid: waiter.txId,
-                    mode: formatMode(waiter.mode),
+                    mode: formatRowMode(waiter.mode),
                     granted: false
                 });
             }

@@ -1304,7 +1304,9 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     ? catalog.isTxWaitingOnLock(s.txId)
                     : false;
                 const waitEventType = waiting ? 'Lock' : s.waitEventType;
-                const waitEvent = waiting ? 'tuple' : s.waitEvent;
+                const waitEvent = waiting
+                    ? (typeof catalog.getWaitLockType === 'function' ? (catalog.getWaitLockType(s.txId) || 'tuple') : 'tuple')
+                    : s.waitEvent;
                 const canInspectSession = viewerIsSuperuser || Boolean(s.usename && effectiveRoles.has(s.usename));
 
                 yield [
@@ -1451,7 +1453,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     null,
                     null,
                     null,
-                    BigInt(lock.transactionid),
+                    lock.locktype === 'tuple' && lock.transactionid !== null ? BigInt(lock.transactionid) : null,
                     null,
                     null,
                     null,

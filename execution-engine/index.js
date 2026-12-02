@@ -75,6 +75,7 @@ import {
     isMemberOf,
     isObjectOwner,
     hasSchemaPrivilege,
+    hasRelationPrivilege,
     hasAnyRelationPrivilege,
     assertSuperuser,
     assertCanCreateDb,
@@ -623,7 +624,8 @@ async function validateCatalogOpsForCommit({
     viewOverlay,
     writeOverlay,
     lsm,
-    searchPath
+    searchPath,
+    readTs = Infinity
 }) {
     const simOverlay = createEmptyCatalogOverlay();
     const resolvedOpFks = new Map();
@@ -778,7 +780,7 @@ async function validateCatalogOpsForCommit({
                 lsm: effectiveSimLsm,
                 schemaName: op.schemaName,
                 tableName: op.tableName,
-                readTs: Infinity,
+                readTs,
                 overlay: createdInTx ? null : writeOverlay
             });
             validatePrimaryKeyColumnsAndRows({
@@ -863,7 +865,7 @@ async function validateCatalogOpsForCommit({
                     lsm: effectiveSimLsm,
                     schemaName: op.schemaName,
                     tableName: tbl.name,
-                    readTs: Infinity,
+                    readTs,
                     overlay: writeOverlay
                 });
                 for (const item of committedRows) {
@@ -875,7 +877,7 @@ async function validateCatalogOpsForCommit({
                         catalog: tempCatalog,
                         lsm: effectiveSimLsm,
                         indexManager: null,
-                        readTs: Infinity,
+                        readTs,
                         overlay: writeOverlay,
                         constraintFilter: new Set([String(resolvedFk.name || '').toLowerCase()])
                     });
@@ -944,7 +946,7 @@ async function validateCatalogOpsForCommit({
                 lsm: effectiveSimLsm,
                 schemaName: op.schemaName,
                 tableName: op.tableName,
-                readTs: Infinity,
+                readTs,
                 overlay: tableCreatedInTx ? null : writeOverlay
             });
             validateUniqueIndexColumnsAndRows({
@@ -1111,6 +1113,181 @@ export function cleanupSession(session) {
     }
     const gucs = session.gucs instanceof GucRegistry ? session.gucs : null;
     rollbackTransactionState(session, gucs);
+    const pid = session.backendPid ?? session._activity?.pid ?? null;
+    if (pid !== null && pid !== undefined) {
+        getSessionRegistry().unregisterSession(pid);
+    }
+}
+
+const TABLE_LOCK_STRENGTH = Object.freeze({
+    'ACCESS SHARE': 1,
+    'ROW SHARE': 2,
+    'ROW EXCLUSIVE': 3,
+    'SHARE UPDATE EXCLUSIVE': 4,
+    'SHARE': 5,
+    'SHARE ROW EXCLUSIVE': 6,
+    'EXCLUSIVE': 7,
+    'ACCESS EXCLUSIVE': 8
+});
+
+/**
+ * Merge and sort `{ schemaName, tableName, mode }` lock requests deterministically,
+ * keeping the strongest mode when the same table appears multiple times.
+ * @param {Array<{ schemaName: string, tableName: string, mode: string }>} requests
+ * @returns {Array<{ schemaName: string, tableName: string, mode: string }>}
+ */
+function mergeTableLockRequests(requests) {
+    const byKey = new Map();
+    for (const req of requests) {
+        if (!req || !req.tableName) continue;
+        const schemaName = req.schemaName || 'public';
+        if (
+            schemaName === '__func__' ||
+            schemaName === '__derived__' ||
+            schemaName === 'pg_catalog' ||
+            schemaName === 'information_schema' ||
+            schemaName.startsWith('rel_')
+        ) {
+            continue;
+        }
+        const key = `${schemaName}.${req.tableName}`;
+        const prev = byKey.get(key);
+        if (!prev || (TABLE_LOCK_STRENGTH[req.mode] || 0) > (TABLE_LOCK_STRENGTH[prev.mode] || 0)) {
+            byKey.set(key, { schemaName, tableName: req.tableName, mode: req.mode });
+        }
+    }
+    return [...byKey.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : (a > b ? 1 : 0)))
+        .map(([, val]) => val);
+}
+
+/**
+ * Collect all non-virtual base table lock requests referenced by a bound query or DML AST.
+ * @param {Object|null} boundNode - Bound AST root
+ * @param {Array<{ schemaName: string, tableName: string, mode: string }>} [extra=[]] - Additional explicit lock requests
+ * @returns {Array<{ schemaName: string, tableName: string, mode: string }>}
+ */
+function collectBoundTableLocks(boundNode, extra = []) {
+    const requests = [...extra];
+    if (!boundNode || typeof boundNode !== 'object') {
+        return mergeTableLockRequests(requests);
+    }
+
+    const visited = new WeakSet();
+    const walk = (node, selectLockMode) => {
+        if (!node || typeof node !== 'object') return;
+        if (visited.has(node)) return;
+        visited.add(node);
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                walk(item, selectLockMode);
+            }
+            return;
+        }
+
+        if (node.type === 'BoundUpdate' || node.type === 'BoundDelete') {
+            if (node.table && !node.tableDescriptor?.isVirtual) {
+                requests.push({
+                    schemaName: node.schema ?? node.tableDescriptor?.schema ?? 'public',
+                    tableName: node.tableDescriptor?.name ?? node.table,
+                    mode: 'ROW EXCLUSIVE'
+                });
+            }
+        } else if (node.type === 'BoundInsert') {
+            if (node.table && !node.tableDescriptor?.isVirtual) {
+                requests.push({
+                    schemaName: node.schema ?? node.tableDescriptor?.schema ?? 'public',
+                    tableName: node.tableDescriptor?.name ?? node.table,
+                    mode: 'ROW EXCLUSIVE'
+                });
+            }
+        } else if (node.type === 'BoundTable') {
+            const td = node.tableDescriptor;
+            if (node.table && !td?.isVirtual && !td?.isDerived && !td?.isTableFunction) {
+                requests.push({
+                    schemaName: node.schema ?? td?.schema ?? 'public',
+                    tableName: td?.name ?? node.table,
+                    mode: selectLockMode
+                });
+            }
+        }
+
+        const nextSelectMode = node.type === 'BoundSelect'
+            ? (node.forLock ? 'ROW SHARE' : 'ACCESS SHARE')
+            : selectLockMode;
+
+        for (const [k, v] of Object.entries(node)) {
+            if (k === 'tableDescriptor' || typeof v === 'function') continue;
+            if (v && typeof v === 'object') {
+                walk(v, nextSelectMode);
+            }
+        }
+    };
+
+    walk(boundNode, 'ACCESS SHARE');
+    return mergeTableLockRequests(requests);
+}
+
+/**
+ * Acquire table-level locks for a statement before executing (and before `commitMutex` for autocommit DDL/DML),
+ * reusing the transaction's `txId` or an autocommit `ephemeralTxId` released in `finally`.
+ * @param {Object} deps
+ * @param {Array<{ schemaName: string, tableName: string, mode: string }>} lockRequests
+ * @param {(waited: boolean) => Promise<any>} fn
+ * @returns {Promise<any>}
+ */
+async function withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, fn) {
+    const merged = mergeTableLockRequests(lockRequests);
+    if (!lockManager || merged.length === 0) {
+        return await fn(false);
+    }
+
+    const tx = session?.transaction || null;
+    const timeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+    const signal = session?.activeQueryController?.signal ?? null;
+
+    if (tx) {
+        let anyWaited = false;
+        for (const req of merged) {
+            // eslint-disable-next-line no-await-in-loop
+            const res = await lockManager.acquireTableLock(tx.txId, req.schemaName, req.tableName, req.mode, {
+                timeoutMs,
+                signal
+            });
+            if (res.waited) {
+                anyWaited = true;
+            }
+        }
+        return await fn(anyWaited);
+    }
+
+    const hadEphemeral = Boolean(session?._ephemeralTxId);
+    const ephemeralTxId = session?._ephemeralTxId ?? txManager.allocateEphemeralTxId();
+    if (session && !hadEphemeral) {
+        session._ephemeralTxId = ephemeralTxId;
+    }
+    try {
+        let anyWaited = false;
+        for (const req of merged) {
+            // eslint-disable-next-line no-await-in-loop
+            const res = await lockManager.acquireTableLock(ephemeralTxId, req.schemaName, req.tableName, req.mode, {
+                timeoutMs,
+                signal
+            });
+            if (res.waited) {
+                anyWaited = true;
+            }
+        }
+        return await fn(anyWaited);
+    } finally {
+        if (!hadEphemeral) {
+            if (session && session._ephemeralTxId === ephemeralTxId) {
+                session._ephemeralTxId = null;
+            }
+            lockManager.releaseAll(ephemeralTxId);
+        }
+    }
 }
 
 /**
@@ -1269,7 +1446,7 @@ async function insertValidatedRows({
                     lsm,
                     schemaName,
                     tableName,
-                    readTs: Infinity,
+                    readTs,
                     overlay: stagedOverlay
                 });
                 for (const vr of visibleRows) {
@@ -1457,7 +1634,8 @@ async function insertValidatedRows({
         preparedRows.push({ key, encodedPk, row });
     }
 
-    const ephemeralTxId = hasPk ? txManager.allocateEphemeralTxId() : null;
+    const ownsEphemeralLock = hasPk && !session?._ephemeralTxId;
+    const ephemeralTxId = hasPk ? (session?._ephemeralTxId ?? txManager.allocateEphemeralTxId()) : null;
     try {
         if (ephemeralTxId !== null) {
             const sortedKeys = preparedRows.map(p => p.key).sort();
@@ -1571,7 +1749,7 @@ async function insertValidatedRows({
         txManager.publishCommitTs(commitResult.commitTs);
         catalog.updateStats(`${schemaName}.${tableName}`, rows.length);
     } finally {
-        if (ephemeralTxId !== null) {
+        if (ownsEphemeralLock && ephemeralTxId !== null) {
             lockManager.releaseAll(ephemeralTxId);
         }
     }
@@ -2168,7 +2346,7 @@ async function upsertValidatedRows({
                     lsm,
                     schemaName,
                     tableName,
-                    readTs: Infinity,
+                    readTs: isSnapshotIsolation ? readTs : Infinity,
                     overlay: stagedOverlay
                 });
                 for (const vr of visibleRows) {
@@ -2202,7 +2380,8 @@ async function upsertValidatedRows({
         });
     }
 
-    const ephemeralTxId = txManager.allocateEphemeralTxId();
+    const ownsEphemeralLock = !session?._ephemeralTxId;
+    const ephemeralTxId = session?._ephemeralTxId ?? txManager.allocateEphemeralTxId();
     try {
         const sortedLockKeys = await collectPreLockKeys(null, Infinity);
         for (const lockKey of sortedLockKeys) {
@@ -2330,7 +2509,9 @@ async function upsertValidatedRows({
             updatedCount: commitResult.updatedCount
         };
     } finally {
-        lockManager.releaseAll(ephemeralTxId);
+        if (ownsEphemeralLock) {
+            lockManager.releaseAll(ephemeralTxId);
+        }
     }
 }
 
@@ -2476,7 +2657,8 @@ export function describeSql(ast, session = null, paramTypes = []) {
         'BACKUP_STATEMENT',
         'PROMOTE_STATEMENT',
         'TRUNCATE_STATEMENT',
-        'COPY_STATEMENT'
+        'COPY_STATEMENT',
+        'LOCK_TABLE_STATEMENT'
     ].includes(ast.type)) {
         return { inferredParamTypes: [], resultColumns: null };
     }
@@ -2817,10 +2999,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             'RESET_ROLE_STATEMENT',
             'SET_SESSION_AUTHORIZATION_STATEMENT',
             'RESET_SESSION_AUTHORIZATION_STATEMENT',
-            'PROMOTE_STATEMENT'
+            'PROMOTE_STATEMENT',
+            'LOCK_TABLE_STATEMENT'
         ]);
         const blockedByStandby = !READ_ONLY_STANDBY_ALLOWED_TYPES.has(ast.type) ||
             (ast.type === 'COPY_STATEMENT' && ast.direction === 'FROM') ||
+            (ast.type === 'LOCK_TABLE_STATEMENT' && ast.lockMode !== 'ACCESS SHARE' && ast.lockMode !== 'ROW SHARE') ||
             ((ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION') && Boolean(ast.forLock || ast.outerModifiers?.forLock)) ||
             (ast.type === 'EXPLAIN_STATEMENT' && ast.analyze && ast.statement && (
                 !READ_ONLY_STANDBY_ALLOWED_TYPES.has(ast.statement.type) ||
@@ -2912,7 +3096,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             assertObjectOwner(databaseManager, currentUser, dbMeta.owner, 'database', ast.databaseName);
         }
         const currentDbName = session?.currentDatabase || DEFAULT_DATABASE;
-        await databaseManager.dropDatabase(ast.databaseName, ast.ifExists, currentDbName);
+        await databaseManager.dropDatabase(ast.databaseName, ast.ifExists, currentDbName, session);
         return `{"status":"ok"}\0`;
     }
     if (ast.type === 'USE_DATABASE_STATEMENT') {
@@ -2961,190 +3145,284 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         { databaseManager, activeRole: currentUser }
     );
     const boundNode = binder.bind(ast);
+    const rebindAst = (targetAst = ast) => new Binder(
+        effectiveCatalog,
+        searchPath,
+        effectiveParamTypes,
+        session?.transaction?.viewOverlay || null,
+        { databaseManager, activeRole: currentUser }
+    ).bind(targetAst);
 
-    if (ast.type === 'TRUNCATE_STATEMENT') {
-        const targetMap = new Map();
-        const queue = [];
-
+    if (ast.type === 'LOCK_TABLE_STATEMENT') {
+        if (!session || !session.transaction) {
+            throw new ValidationError('LOCK TABLE can only be used in transaction blocks', '25P01');
+        }
+        const seenTargets = new Set();
+        const resolvedTargets = [];
         for (const t of ast.targets) {
             const resolved = resolveRelationWithSchema(effectiveCatalog, t.schemaName, t.tableName, searchPath, currentUser);
             if (!resolved) {
                 throw new ValidationError(
-                    `Table ${t.schemaName ? `${t.schemaName}.` : ''}${t.tableName} doesn't exist`,
+                    `relation "${t.schemaName ? `${t.schemaName}.` : ''}${t.tableName}" does not exist`,
                     '42P01'
                 );
             }
-            if (resolved.kind !== 'TABLE') {
-                throw new ValidationError(`cannot truncate view "${t.tableName}"`, '42809');
+            if (resolved.kind !== 'TABLE' || resolved.descriptor.isVirtual) {
+                throw new ValidationError(`"${t.tableName}" is not a table`, '42809');
             }
-            assertWritableSchema(resolved.schema);
-            assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'TRUNCATE');
+            if (ast.lockMode === 'ACCESS SHARE') {
+                assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'SELECT');
+            } else if (ast.lockMode === 'ROW SHARE') {
+                const allowed = ['SELECT', 'UPDATE', 'DELETE', 'TRUNCATE'].some(p =>
+                    hasRelationPrivilege(databaseManager, resolved.descriptor, currentUser, p)
+                );
+                if (!allowed) {
+                    assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'SELECT');
+                }
+            } else {
+                const allowed = ['UPDATE', 'DELETE', 'TRUNCATE'].some(p =>
+                    hasRelationPrivilege(databaseManager, resolved.descriptor, currentUser, p)
+                );
+                if (!allowed) {
+                    assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'UPDATE');
+                }
+            }
             const qualified = `${resolved.schema}.${resolved.descriptor.name}`;
-            if (!targetMap.has(qualified)) {
-                const entry = { schemaName: resolved.schema, tableName: resolved.descriptor.name, table: resolved.descriptor };
-                targetMap.set(qualified, entry);
-                queue.push(entry);
+            if (!seenTargets.has(qualified)) {
+                seenTargets.add(qualified);
+                resolvedTargets.push({ schemaName: resolved.schema, tableName: resolved.descriptor.name });
             }
         }
-
-        // Verify or CASCADE-expand all referencing foreign key child tables transitively.
-        while (queue.length > 0) {
-            const curr = queue.shift();
-            const dependents = ForeignKeyManager.findReferencingForeignKeys(
-                effectiveCatalog,
-                curr.schemaName,
-                curr.tableName,
-                { excludeSelf: true }
+        const timeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+        const signal = session?.activeQueryController?.signal ?? null;
+        for (const target of resolvedTargets) {
+            // eslint-disable-next-line no-await-in-loop
+            await lockManager.acquireTableLock(
+                session.transaction.txId,
+                target.schemaName,
+                target.tableName,
+                ast.lockMode,
+                {
+                    option: ast.nowait ? 'NOWAIT' : null,
+                    timeoutMs,
+                    signal
+                }
             );
-            for (const dep of dependents) {
-                const depQualified = `${dep.childSchema}.${dep.childTable.name}`;
-                if (!targetMap.has(depQualified)) {
-                    if (!ast.cascade) {
-                        throw new ValidationError(
-                            `cannot truncate a table referenced in a foreign key constraint (${dep.childTable.name})`,
-                            '0A000'
-                        );
-                    }
-                    assertWritableSchema(dep.childSchema);
-                    assertRelationPrivilege(databaseManager, dep.childTable, currentUser, 'TRUNCATE');
-                    const entry = { schemaName: dep.childSchema, tableName: dep.childTable.name, table: dep.childTable };
-                    targetMap.set(depQualified, entry);
+        }
+        return `{"status":"ok","command":"LOCK TABLE"}\0`;
+    } else if (ast.type === 'TRUNCATE_STATEMENT') {
+        const resolveTruncateTargets = () => {
+            const targetMap = new Map();
+            const queue = [];
+
+            for (const t of ast.targets) {
+                const resolved = resolveRelationWithSchema(effectiveCatalog, t.schemaName, t.tableName, searchPath, currentUser);
+                if (!resolved) {
+                    throw new ValidationError(
+                        `Table ${t.schemaName ? `${t.schemaName}.` : ''}${t.tableName} doesn't exist`,
+                        '42P01'
+                    );
+                }
+                if (resolved.kind !== 'TABLE') {
+                    throw new ValidationError(`cannot truncate view "${t.tableName}"`, '42809');
+                }
+                assertWritableSchema(resolved.schema);
+                assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'TRUNCATE');
+                const qualified = `${resolved.schema}.${resolved.descriptor.name}`;
+                if (!targetMap.has(qualified)) {
+                    const entry = { schemaName: resolved.schema, tableName: resolved.descriptor.name, table: resolved.descriptor };
+                    targetMap.set(qualified, entry);
                     queue.push(entry);
                 }
             }
-        }
 
-        const targets = [...targetMap.values()];
-        if (session && session.transaction) {
-            const lockTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
-            const signal = session?.activeQueryController?.signal ?? null;
-            await withStatementSnapshot(txManager, session, async (readTs) => {
-                const tx = session.transaction;
-                const stagedOverlay = new Map(tx.writeOverlay);
-                const toDelete = [];
-
-                for (const { schemaName, tableName } of targets) {
-                    // eslint-disable-next-line no-await-in-loop
-                    const rows = await collectVisibleTableRows({
-                        lsm: effectiveLsm,
-                        schemaName,
-                        tableName,
-                        readTs,
-                        overlay: stagedOverlay
-                    });
-                    for (const item of rows) {
-                        toDelete.push({ ...item, schemaName, tableName });
-                    }
-                }
-
-                toDelete.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
-                for (const item of toDelete) {
-                    // eslint-disable-next-line no-await-in-loop
-                    await lockManager.acquire(tx.txId, item.key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
-                    const prev = stagedOverlay.get(item.key);
-                    if (prev && prev.isNew) {
-                        stagedOverlay.delete(item.key);
-                    } else if (prev) {
-                        stagedOverlay.set(item.key, {
-                            type: 'del',
-                            schemaName: item.schemaName,
-                            tableName: item.tableName,
-                            encodedPk: item.encodedPk,
-                            row: null,
-                            baseRow: prev.baseRow,
-                            baseTxId: prev.baseTxId,
-                            isNew: false
-                        });
-                    } else {
-                        stagedOverlay.set(item.key, {
-                            type: 'del',
-                            schemaName: item.schemaName,
-                            tableName: item.tableName,
-                            encodedPk: item.encodedPk,
-                            row: null,
-                            baseRow: item.row,
-                            baseTxId: item.txId,
-                            isNew: false
-                        });
-                    }
-                }
-
-                tx.writeOverlay = stagedOverlay;
-            });
-        } else {
-            await commitMutex.runExclusive(async () => {
-                const tableDeletes = [];
-                let totalRows = 0;
-
-                for (const { schemaName, tableName, table } of targets) {
-                    // eslint-disable-next-line no-await-in-loop
-                    const rows = await collectVisibleTableRows({
-                        lsm,
-                        schemaName,
-                        tableName,
-                        readTs: Infinity,
-                        overlay: null
-                    });
-                    if (rows.length > 0) {
-                        totalRows += rows.length;
-                        tableDeletes.push({ schemaName, tableName, table, rows });
-                    }
-                }
-
-                if (totalRows > 0) {
-                    const commitTs = await txManager.allocateCommitTs();
-                    const primaryEntries = [];
-                    const allIndexEntries = new Map();
-
-                    for (const { schemaName, tableName, table, rows } of tableDeletes) {
-                        for (const item of rows) {
-                            primaryEntries.push({
-                                type: 'put',
-                                key: encodeVersionedKey(item.key, commitTs),
-                                value: MVCC_TOMBSTONE
-                            });
-                            const idxGrouped = indexManager.buildDeleteEntriesGrouped(
-                                item.row,
-                                item.encodedPk,
-                                table,
-                                tableName,
-                                schemaName,
-                                commitTs
+            // Verify or CASCADE-expand all referencing foreign key child tables transitively.
+            while (queue.length > 0) {
+                const curr = queue.shift();
+                const dependents = ForeignKeyManager.findReferencingForeignKeys(
+                    effectiveCatalog,
+                    curr.schemaName,
+                    curr.tableName,
+                    { excludeSelf: true }
+                );
+                for (const dep of dependents) {
+                    const depQualified = `${dep.childSchema}.${dep.childTable.name}`;
+                    if (!targetMap.has(depQualified)) {
+                        if (!ast.cascade) {
+                            throw new ValidationError(
+                                `cannot truncate a table referenced in a foreign key constraint (${dep.childTable.name})`,
+                                '0A000'
                             );
-                            for (const [idxName, entries] of idxGrouped) {
-                                if (!allIndexEntries.has(idxName)) {
-                                    allIndexEntries.set(idxName, []);
+                        }
+                        assertWritableSchema(dep.childSchema);
+                        assertRelationPrivilege(databaseManager, dep.childTable, currentUser, 'TRUNCATE');
+                        const entry = { schemaName: dep.childSchema, tableName: dep.childTable.name, table: dep.childTable };
+                        targetMap.set(depQualified, entry);
+                        queue.push(entry);
+                    }
+                }
+            }
+
+            return [...targetMap.values()];
+        };
+
+        const initialTargets = resolveTruncateTargets();
+        const initialLockRequests = initialTargets.map(t => ({
+            schemaName: t.schemaName,
+            tableName: t.tableName,
+            mode: 'ACCESS EXCLUSIVE'
+        }));
+
+        const finalTargets = await withTableLocks({ lockManager, txManager, gucs, session }, initialLockRequests, async (waited) => {
+            const targets = waited ? resolveTruncateTargets() : initialTargets;
+            if (waited) {
+                const lockedKeys = new Set(initialTargets.map(t => `${t.schemaName}.${t.tableName}`));
+                const extraRequests = targets
+                    .filter(t => !lockedKeys.has(`${t.schemaName}.${t.tableName}`))
+                    .map(t => ({ schemaName: t.schemaName, tableName: t.tableName, mode: 'ACCESS EXCLUSIVE' }));
+                if (extraRequests.length > 0) {
+                    const extraTxId = session?.transaction?.txId ?? session?._ephemeralTxId;
+                    const timeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+                    const signal = session?.activeQueryController?.signal ?? null;
+                    for (const req of mergeTableLockRequests(extraRequests)) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await lockManager.acquireTableLock(extraTxId, req.schemaName, req.tableName, req.mode, { timeoutMs, signal });
+                    }
+                }
+            }
+
+            if (session && session.transaction) {
+                const lockTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+                const signal = session?.activeQueryController?.signal ?? null;
+                await withStatementSnapshot(txManager, session, async (readTs) => {
+                    const tx = session.transaction;
+                    const stagedOverlay = new Map(tx.writeOverlay);
+                    const toDelete = [];
+
+                    for (const { schemaName, tableName } of targets) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const rows = await collectVisibleTableRows({
+                            lsm: effectiveLsm,
+                            schemaName,
+                            tableName,
+                            readTs,
+                            overlay: stagedOverlay
+                        });
+                        for (const item of rows) {
+                            toDelete.push({ ...item, schemaName, tableName });
+                        }
+                    }
+
+                    toDelete.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+                    for (const item of toDelete) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await lockManager.acquire(tx.txId, item.key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
+                        const prev = stagedOverlay.get(item.key);
+                        if (prev && prev.isNew) {
+                            stagedOverlay.delete(item.key);
+                        } else if (prev) {
+                            stagedOverlay.set(item.key, {
+                                type: 'del',
+                                schemaName: item.schemaName,
+                                tableName: item.tableName,
+                                encodedPk: item.encodedPk,
+                                row: null,
+                                baseRow: prev.baseRow,
+                                baseTxId: prev.baseTxId,
+                                isNew: false
+                            });
+                        } else {
+                            stagedOverlay.set(item.key, {
+                                type: 'del',
+                                schemaName: item.schemaName,
+                                tableName: item.tableName,
+                                encodedPk: item.encodedPk,
+                                row: null,
+                                baseRow: item.row,
+                                baseTxId: item.txId,
+                                isNew: false
+                            });
+                        }
+                    }
+
+                    tx.writeOverlay = stagedOverlay;
+                });
+            } else {
+                await commitMutex.runExclusive(async () => {
+                    const tableDeletes = [];
+                    let totalRows = 0;
+
+                    for (const { schemaName, tableName, table } of targets) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const rows = await collectVisibleTableRows({
+                            lsm,
+                            schemaName,
+                            tableName,
+                            readTs: Infinity,
+                            overlay: null
+                        });
+                        if (rows.length > 0) {
+                            totalRows += rows.length;
+                            tableDeletes.push({ schemaName, tableName, table, rows });
+                        }
+                    }
+
+                    if (totalRows > 0) {
+                        const commitTs = await txManager.allocateCommitTs();
+                        const primaryEntries = [];
+                        const allIndexEntries = new Map();
+
+                        for (const { schemaName, tableName, table, rows } of tableDeletes) {
+                            for (const item of rows) {
+                                primaryEntries.push({
+                                    type: 'put',
+                                    key: encodeVersionedKey(item.key, commitTs),
+                                    value: MVCC_TOMBSTONE
+                                });
+                                const idxGrouped = indexManager.buildDeleteEntriesGrouped(
+                                    item.row,
+                                    item.encodedPk,
+                                    table,
+                                    tableName,
+                                    schemaName,
+                                    commitTs
+                                );
+                                for (const [idxName, entries] of idxGrouped) {
+                                    if (!allIndexEntries.has(idxName)) {
+                                        allIndexEntries.set(idxName, []);
+                                    }
+                                    allIndexEntries.get(idxName).push(...entries);
                                 }
-                                allIndexEntries.get(idxName).push(...entries);
                             }
                         }
-                    }
 
-                    const lsmBatches = new Map();
-                    lsmBatches.set('primary', primaryEntries);
-                    for (const [idxName, entries] of allIndexEntries) {
-                        lsmBatches.set(idxName, entries);
-                    }
-                    txManager.registerPendingCommit(commitTs);
-                    try {
-                        await unifiedWal.multiLSMBatch(lsmBatches, {
-                            syncCommitMode: gucs.getOrNull('synchronous_commit')
-                        });
-                        txManager.publishCommitTs(commitTs);
-                        for (const { schemaName, tableName, rows } of tableDeletes) {
-                            catalog.updateStats(`${schemaName}.${tableName}`, -rows.length);
+                        const lsmBatches = new Map();
+                        lsmBatches.set('primary', primaryEntries);
+                        for (const [idxName, entries] of allIndexEntries) {
+                            lsmBatches.set(idxName, entries);
                         }
-                    } catch (err) {
-                        txManager.abortPendingCommit(commitTs);
-                        await txManager.persistAbortedCommits().catch(() => {});
-                        throw err;
+                        txManager.registerPendingCommit(commitTs);
+                        try {
+                            await unifiedWal.multiLSMBatch(lsmBatches, {
+                                syncCommitMode: gucs.getOrNull('synchronous_commit')
+                            });
+                            txManager.publishCommitTs(commitTs);
+                            for (const { schemaName, tableName, rows } of tableDeletes) {
+                                catalog.updateStats(`${schemaName}.${tableName}`, -rows.length);
+                            }
+                        } catch (err) {
+                            txManager.abortPendingCommit(commitTs);
+                            await txManager.persistAbortedCommits().catch(() => {});
+                            throw err;
+                        }
                     }
-                }
-            });
-        }
+                });
+            }
+            return targets;
+        });
 
         if (ast.restartIdentity) {
-            for (const { schemaName, tableName, table } of targets) {
+            for (const { schemaName, tableName, table } of finalTargets) {
                 for (const col of table.columns) {
                     if (col.isSerial || col.sequenceName) {
                         const seqKey = col.sequenceName || `${schemaName}.${tableName}_${col.name}_seq`;
@@ -3156,7 +3434,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
 
         if (planExecutor?.planCache) {
-            for (const { schemaName, tableName } of targets) {
+            for (const { schemaName, tableName } of finalTargets) {
                 planExecutor.planCache.invalidateTable(`${schemaName}.${tableName}`);
             }
         }
@@ -3177,66 +3455,85 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             let resultRows;
 
             if (ast.targetType === 'QUERY') {
-                const innerBound = binder.bind(ast.query);
-                const selectRes = await withStatementSnapshot(txManager, session, (readTs) =>
-                    planExecutor.executeSelect(innerBound, session, readTs, params, {
-                        ...execOptions,
-                        streamCallbacks: undefined,
-                        returnObject: true
-                    })
-                );
+                const initialBound = binder.bind(ast.query);
+                const lockRequests = collectBoundTableLocks(initialBound);
+                const selectRes = await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, (waited) => {
+                    const innerBound = waited ? binder.bind(ast.query) : initialBound;
+                    return withStatementSnapshot(txManager, session, (readTs) =>
+                        planExecutor.executeSelect(innerBound, session, readTs, params, {
+                            ...execOptions,
+                            streamCallbacks: undefined,
+                            returnObject: true
+                        })
+                    );
+                });
                 columnNames = selectRes.column_names || [];
                 columnTypes = selectRes.column_types || columnNames.map(() => 'TEXT');
                 resultRows = selectRes.rows || [];
             } else {
-                const resolved = resolveRelationWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-                if (!resolved) {
-                    throw new ValidationError(
-                        `Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`,
-                        '42P01'
-                    );
-                }
-                if (resolved.kind !== 'TABLE') {
-                    throw new ValidationError(`cannot copy from view "${ast.tableName}"`, '0A000');
-                }
-                const { schema: schemaName, descriptor: table } = resolved;
-                assertRelationPrivilege(databaseManager, table, currentUser, 'SELECT');
-
-                let colIndices;
-                if (Array.isArray(ast.columns) && ast.columns.length > 0) {
-                    colIndices = [];
-                    const seen = new Set();
-                    for (const colName of ast.columns) {
-                        const idx = table.columns.findIndex(c => c.name === colName);
-                        if (idx === -1) {
-                            throw new ValidationError(
-                                `column "${colName}" of relation "${table.name}" does not exist`,
-                                '42703'
-                            );
-                        }
-                        if (seen.has(idx)) {
-                            throw new ValidationError(`column "${colName}" specified more than once`, '42701');
-                        }
-                        seen.add(idx);
-                        colIndices.push(idx);
+                const resolveCopyOutTable = () => {
+                    const resolved = resolveRelationWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                    if (!resolved) {
+                        throw new ValidationError(
+                            `Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`,
+                            '42P01'
+                        );
                     }
-                } else {
-                    colIndices = table.columns.map((_, i) => i);
-                }
+                    if (resolved.kind !== 'TABLE') {
+                        throw new ValidationError(`cannot copy from view "${ast.tableName}"`, '0A000');
+                    }
+                    assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'SELECT');
+                    return resolved;
+                };
+                const initialResolved = resolveCopyOutTable();
+                const lockRequests = [{ schemaName: initialResolved.schema, tableName: initialResolved.descriptor.name, mode: 'ACCESS SHARE' }];
 
-                columnNames = colIndices.map(i => table.columns[i].name);
-                columnTypes = colIndices.map(i => table.columns[i].dataType || 'TEXT');
+                const outRes = await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+                    const { schema: schemaName, descriptor: table } = waited ? resolveCopyOutTable() : initialResolved;
 
-                const visibleEntries = await withStatementSnapshot(txManager, session, (readTs) =>
-                    collectVisibleTableRows({
-                        lsm: effectiveLsm,
-                        schemaName,
-                        tableName: table.name,
-                        readTs,
-                        overlay: session?.transaction?.writeOverlay || null
-                    })
-                );
-                resultRows = visibleEntries.map(entry => colIndices.map(i => entry.row[i]));
+                    let colIndices;
+                    if (Array.isArray(ast.columns) && ast.columns.length > 0) {
+                        colIndices = [];
+                        const seen = new Set();
+                        for (const colName of ast.columns) {
+                            const idx = table.columns.findIndex(c => c.name === colName);
+                            if (idx === -1) {
+                                throw new ValidationError(
+                                    `column "${colName}" of relation "${table.name}" does not exist`,
+                                    '42703'
+                                );
+                            }
+                            if (seen.has(idx)) {
+                                throw new ValidationError(`column "${colName}" specified more than once`, '42701');
+                            }
+                            seen.add(idx);
+                            colIndices.push(idx);
+                        }
+                    } else {
+                        colIndices = table.columns.map((_, i) => i);
+                    }
+
+                    const cols = colIndices.map(i => table.columns[i].name);
+                    const types = colIndices.map(i => table.columns[i].dataType || 'TEXT');
+
+                    const visibleEntries = await withStatementSnapshot(txManager, session, (readTs) =>
+                        collectVisibleTableRows({
+                            lsm: effectiveLsm,
+                            schemaName,
+                            tableName: table.name,
+                            readTs,
+                            overlay: session?.transaction?.writeOverlay || null
+                        })
+                    );
+                    return {
+                        columnNames: cols,
+                        columnTypes: types,
+                        resultRows: visibleEntries.map(entry => colIndices.map(i => entry.row[i]))
+                    };
+                });
+                columnNames = outRes.columnNames;
+                columnTypes = outRes.columnTypes;
+                resultRows = outRes.resultRows;
             }
 
             const rowCount = resultRows.length;
@@ -3274,206 +3571,214 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
 
         // COPY ... FROM STDIN
-        const resolved = resolveRelationWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-        if (!resolved) {
-            throw new ValidationError(
-                `Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`,
-                '42P01'
-            );
-        }
-        if (resolved.kind !== 'TABLE') {
-            throw new ValidationError(`cannot copy to view "${ast.tableName}"`, '0A000');
-        }
-        const { schema: schemaName, descriptor: table } = resolved;
-        assertWritableSchema(schemaName);
-        assertRelationPrivilege(databaseManager, table, currentUser, 'INSERT');
-
-        let targetColIndices;
-        if (Array.isArray(ast.columns) && ast.columns.length > 0) {
-            targetColIndices = [];
-            const seen = new Set();
-            for (const colName of ast.columns) {
-                const idx = table.columns.findIndex(c => c.name === colName);
-                if (idx === -1) {
-                    throw new ValidationError(
-                        `column "${colName}" of relation "${table.name}" does not exist`,
-                        '42703'
-                    );
-                }
-                if (seen.has(idx)) {
-                    throw new ValidationError(`column "${colName}" specified more than once`, '42701');
-                }
-                seen.add(idx);
-                targetColIndices.push(idx);
-            }
-        } else {
-            targetColIndices = table.columns.map((_, i) => i);
-        }
-
-        const copyCallbacks = execOptions?.copyCallbacks || null;
-        let chunkIterable = null;
-        let finishDrain = null;
-
-        if (copyCallbacks?.beginCopyIn) {
-            const copyIn = copyCallbacks.beginCopyIn(targetColIndices.length);
-            chunkIterable = copyIn.chunks;
-            finishDrain = copyIn.finishDrain;
-        } else if (execOptions?.copyInput !== undefined && execOptions?.copyInput !== null) {
-            const buf = Buffer.isBuffer(execOptions.copyInput)
-                ? execOptions.copyInput
-                : Buffer.from(String(execOptions.copyInput), 'utf8');
-            chunkIterable = [buf];
-        } else {
-            throw new ValidationError('COPY FROM STDIN requires a PgWire COPY stream', '0A000');
-        }
-
-        const COPY_IN_BATCH_SIZE = 500;
-        const COPY_IN_AUTOCOMMIT_SPILL_THRESHOLD = 2000;
-        const streamParser = new CopyStreamParser(copyOptions);
-        const inTransaction = Boolean(session && session.transaction);
-        const preCopyWriteOverlay = inTransaction ? cloneWriteOverlay(session.transaction.writeOverlay) : null;
-        let batchRows = [];
-        let totalRowCount = 0;
-        let spillDir = null;
-        let spillWriter = null;
-        let spillFilePath = null;
-
-        const insertArgs = {
-            table,
-            schemaName,
-            tableName: table.name,
-            catalog: effectiveCatalog,
-            lsm: effectiveLsm,
-            indexManager,
-            unifiedWal,
-            commitMutex,
-            txManager,
-            lockManager,
-            ssiManager,
-            gucs,
-            session
-        };
-
-        const flushBatchIfNeeded = async (force = false) => {
-            if (batchRows.length === 0) return;
-            if (inTransaction) {
-                if (!force && batchRows.length < COPY_IN_BATCH_SIZE) return;
-                const toFlush = batchRows;
-                batchRows = [];
-                await insertValidatedRows({ ...insertArgs, rows: toFlush });
-                return;
-            }
-            // In autocommit, we cannot commit partial batches before CopyDone without violating
-            // statement atomicity, so spill validated rows once the in-memory threshold is exceeded.
-            if (!force && batchRows.length < COPY_IN_AUTOCOMMIT_SPILL_THRESHOLD) {
-                return;
-            }
-            if (force && !spillWriter) {
-                return;
-            }
-            if (!spillWriter) {
-                spillDir = await createSpillDir('copy');
-                spillFilePath = path.join(spillDir, 'rows.ndjson');
-                spillWriter = new SpillFileWriter(spillFilePath);
-            }
-            for (const r of batchRows) {
-                // eslint-disable-next-line no-await-in-loop
-                await spillWriter.writeRecord(toStorageRow(r));
-            }
-            batchRows = [];
-        };
-
-        const processDecodedRow = async (rawFields) => {
-            if (rawFields.length !== targetColIndices.length) {
+        const resolveCopyInTable = () => {
+            const resolved = resolveRelationWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+            if (!resolved) {
                 throw new ValidationError(
-                    `missing or extra data in COPY input (expected ${targetColIndices.length} column(s), got ${rawFields.length})`,
-                    '22P04'
+                    `Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`,
+                    '42P01'
                 );
             }
+            if (resolved.kind !== 'TABLE') {
+                throw new ValidationError(`cannot copy to view "${ast.tableName}"`, '0A000');
+            }
+            assertWritableSchema(resolved.schema);
+            assertRelationPrivilege(databaseManager, resolved.descriptor, currentUser, 'INSERT');
+            return resolved;
+        };
+        const initialResolved = resolveCopyInTable();
+        const lockRequests = [{ schemaName: initialResolved.schema, tableName: initialResolved.descriptor.name, mode: 'ROW EXCLUSIVE' }];
 
-            const fullRow = new Array(table.columns.length).fill(undefined);
-            for (let i = 0; i < targetColIndices.length; i++) {
-                const colIdx = targetColIndices[i];
-                const colDef = table.columns[colIdx];
-                fullRow[colIdx] = coerceCopyFieldValue(rawFields[i], colDef);
+        const rowCount = await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+            const { schema: schemaName, descriptor: table } = waited ? resolveCopyInTable() : initialResolved;
+
+            let targetColIndices;
+            if (Array.isArray(ast.columns) && ast.columns.length > 0) {
+                targetColIndices = [];
+                const seen = new Set();
+                for (const colName of ast.columns) {
+                    const idx = table.columns.findIndex(c => c.name === colName);
+                    if (idx === -1) {
+                        throw new ValidationError(
+                            `column "${colName}" of relation "${table.name}" does not exist`,
+                            '42703'
+                        );
+                    }
+                    if (seen.has(idx)) {
+                        throw new ValidationError(`column "${colName}" specified more than once`, '42701');
+                    }
+                    seen.add(idx);
+                    targetColIndices.push(idx);
+                }
+            } else {
+                targetColIndices = table.columns.map((_, i) => i);
             }
 
-            for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
-                if (fullRow[colIdx] === undefined) {
-                    const colDef = table.columns[colIdx];
+            const copyCallbacks = execOptions?.copyCallbacks || null;
+            let chunkIterable = null;
+            let finishDrain = null;
+
+            if (copyCallbacks?.beginCopyIn) {
+                const copyIn = copyCallbacks.beginCopyIn(targetColIndices.length);
+                chunkIterable = copyIn.chunks;
+                finishDrain = copyIn.finishDrain;
+            } else if (execOptions?.copyInput !== undefined && execOptions?.copyInput !== null) {
+                const buf = Buffer.isBuffer(execOptions.copyInput)
+                    ? execOptions.copyInput
+                    : Buffer.from(String(execOptions.copyInput), 'utf8');
+                chunkIterable = [buf];
+            } else {
+                throw new ValidationError('COPY FROM STDIN requires a PgWire COPY stream', '0A000');
+            }
+
+            const COPY_IN_BATCH_SIZE = 500;
+            const COPY_IN_AUTOCOMMIT_SPILL_THRESHOLD = 2000;
+            const streamParser = new CopyStreamParser(copyOptions);
+            const inTransaction = Boolean(session && session.transaction);
+            const preCopyWriteOverlay = inTransaction ? cloneWriteOverlay(session.transaction.writeOverlay) : null;
+            let batchRows = [];
+            let totalRowCount = 0;
+            let spillDir = null;
+            let spillWriter = null;
+            let spillFilePath = null;
+
+            const insertArgs = {
+                table,
+                schemaName,
+                tableName: table.name,
+                catalog: effectiveCatalog,
+                lsm: effectiveLsm,
+                indexManager,
+                unifiedWal,
+                commitMutex,
+                txManager,
+                lockManager,
+                ssiManager,
+                gucs,
+                session
+            };
+
+            const flushBatchIfNeeded = async (force = false) => {
+                if (batchRows.length === 0) return;
+                if (inTransaction) {
+                    if (!force && batchRows.length < COPY_IN_BATCH_SIZE) return;
+                    const toFlush = batchRows;
+                    batchRows = [];
+                    await insertValidatedRows({ ...insertArgs, rows: toFlush });
+                    return;
+                }
+                // In autocommit, we cannot commit partial batches before CopyDone without violating
+                // statement atomicity, so spill validated rows once the in-memory threshold is exceeded.
+                if (!force && batchRows.length < COPY_IN_AUTOCOMMIT_SPILL_THRESHOLD) {
+                    return;
+                }
+                if (force && !spillWriter) {
+                    return;
+                }
+                if (!spillWriter) {
+                    spillDir = await createSpillDir('copy');
+                    spillFilePath = path.join(spillDir, 'rows.ndjson');
+                    spillWriter = new SpillFileWriter(spillFilePath);
+                }
+                for (const r of batchRows) {
                     // eslint-disable-next-line no-await-in-loop
-                    const defaultVal = await evaluateInsertDefault(table, colDef, schemaName, effectiveCatalog, effectiveTables, searchPath, session);
-                    if (defaultVal === undefined) {
-                        if (colDef.notNull || colDef.primaryKey) {
-                            throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
+                    await spillWriter.writeRecord(toStorageRow(r));
+                }
+                batchRows = [];
+            };
+
+            const processDecodedRow = async (rawFields) => {
+                if (rawFields.length !== targetColIndices.length) {
+                    throw new ValidationError(
+                        `missing or extra data in COPY input (expected ${targetColIndices.length} column(s), got ${rawFields.length})`,
+                        '22P04'
+                    );
+                }
+
+                const fullRow = new Array(table.columns.length).fill(undefined);
+                for (let i = 0; i < targetColIndices.length; i++) {
+                    const colIdx = targetColIndices[i];
+                    const colDef = table.columns[colIdx];
+                    fullRow[colIdx] = coerceCopyFieldValue(rawFields[i], colDef);
+                }
+
+                for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
+                    if (fullRow[colIdx] === undefined) {
+                        const colDef = table.columns[colIdx];
+                        // eslint-disable-next-line no-await-in-loop
+                        const defaultVal = await evaluateInsertDefault(table, colDef, schemaName, effectiveCatalog, effectiveTables, searchPath, session);
+                        if (defaultVal === undefined) {
+                            if (colDef.notNull || colDef.primaryKey) {
+                                throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
+                            }
+                            fullRow[colIdx] = null;
+                        } else {
+                            fullRow[colIdx] = validateAndCastValue(defaultVal, colDef, session);
                         }
-                        fullRow[colIdx] = null;
-                    } else {
-                        fullRow[colIdx] = validateAndCastValue(defaultVal, colDef, session);
                     }
                 }
-            }
 
-            enforceCheckConstraints(table, fullRow, effectiveTables, session, effectiveCatalog);
-            batchRows.push(fullRow);
-            totalRowCount += 1;
-            await flushBatchIfNeeded(false);
-        };
+                enforceCheckConstraints(table, fullRow, effectiveTables, session, effectiveCatalog);
+                batchRows.push(fullRow);
+                totalRowCount += 1;
+                await flushBatchIfNeeded(false);
+            };
 
-        try {
-            for await (const chunk of chunkIterable) {
-                checkCancellation(session);
-                if (streamParser.eofReached) {
-                    // Drain remaining frames cleanly until client sends CopyDone ('c').
-                    continue;
+            try {
+                for await (const chunk of chunkIterable) {
+                    checkCancellation(session);
+                    if (streamParser.eofReached) {
+                        // Drain remaining frames cleanly until client sends CopyDone ('c').
+                        continue;
+                    }
+                    const batch = streamParser.push(chunk);
+                    for (const rawFields of batch) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await processDecodedRow(rawFields);
+                    }
                 }
-                const batch = streamParser.push(chunk);
-                for (const rawFields of batch) {
+
+                const trailingBatch = streamParser.finish();
+                for (const rawFields of trailingBatch) {
                     // eslint-disable-next-line no-await-in-loop
                     await processDecodedRow(rawFields);
                 }
-            }
 
-            const trailingBatch = streamParser.finish();
-            for (const rawFields of trailingBatch) {
-                // eslint-disable-next-line no-await-in-loop
-                await processDecodedRow(rawFields);
-            }
-
-            if (inTransaction) {
-                await flushBatchIfNeeded(true);
-            } else if (spillWriter) {
-                await flushBatchIfNeeded(true);
-                await spillWriter.close();
-                spillWriter = null;
-                const allRows = [];
-                for await (const storedRow of readSpillRecords(spillFilePath)) {
-                    allRows.push(fromStorageRow(storedRow));
+                if (inTransaction) {
+                    await flushBatchIfNeeded(true);
+                } else if (spillWriter) {
+                    await flushBatchIfNeeded(true);
+                    await spillWriter.close();
+                    spillWriter = null;
+                    const allRows = [];
+                    for await (const storedRow of readSpillRecords(spillFilePath)) {
+                        allRows.push(fromStorageRow(storedRow));
+                    }
+                    if (allRows.length > 0) {
+                        await insertValidatedRows({ ...insertArgs, rows: allRows });
+                    }
+                } else if (batchRows.length > 0) {
+                    await insertValidatedRows({ ...insertArgs, rows: batchRows });
                 }
-                if (allRows.length > 0) {
-                    await insertValidatedRows({ ...insertArgs, rows: allRows });
+            } catch (copyErr) {
+                if (inTransaction && preCopyWriteOverlay && session?.transaction) {
+                    session.transaction.writeOverlay = preCopyWriteOverlay;
                 }
-            } else if (batchRows.length > 0) {
-                await insertValidatedRows({ ...insertArgs, rows: batchRows });
+                throw copyErr;
+            } finally {
+                if (typeof finishDrain === 'function') {
+                    finishDrain();
+                }
+                if (spillWriter) {
+                    await spillWriter.close().catch(() => {});
+                }
+                if (spillDir) {
+                    await rm(spillDir, { recursive: true, force: true }).catch(() => {});
+                }
             }
-        } catch (copyErr) {
-            if (inTransaction && preCopyWriteOverlay && session?.transaction) {
-                session.transaction.writeOverlay = preCopyWriteOverlay;
-            }
-            throw copyErr;
-        } finally {
-            if (typeof finishDrain === 'function') {
-                finishDrain();
-            }
-            if (spillWriter) {
-                await spillWriter.close().catch(() => {});
-            }
-            if (spillDir) {
-                await rm(spillDir, { recursive: true, force: true }).catch(() => {});
-            }
-        }
 
-        const rowCount = totalRowCount;
+            return totalRowCount;
+        });
         const command = `COPY ${rowCount}`;
         if (execOptions?.returnObject) {
             return { status: 'ok', copyCompleted: true, command, rowCount };
@@ -3517,16 +3822,17 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                 // Step 1: Validate all uncommitted DDL operations sequentially against the latest
                 // committed catalog BEFORE allocating any commitTs or writing WAL/MANIFEST.
-                const { postDdlCatalog, resolvedOpFks } = hasCatalogOverlayWrites
-                    ? await validateCatalogOpsForCommit({
-                        catalog,
-                        catalogOverlay,
-                        viewOverlay,
-                        writeOverlay: overlay,
-                        lsm,
-                        searchPath
-                    })
-                    : { postDdlCatalog: catalog, resolvedOpFks: new Map() };
+                    const { postDdlCatalog, resolvedOpFks } = hasCatalogOverlayWrites
+                        ? await validateCatalogOpsForCommit({
+                            catalog,
+                            catalogOverlay,
+                            viewOverlay,
+                            writeOverlay: overlay,
+                            lsm,
+                            searchPath,
+                            readTs: txManager.lastCommittedTs
+                        })
+                        : { postDdlCatalog: catalog, resolvedOpFks: new Map() };
                 const preViewCatalog = hasCatalogOverlayWrites
                     ? createTransactionalCatalogView(catalog, catalogOverlay, null)
                     : catalog;
@@ -3700,132 +4006,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     ssiValidatedEdges = ssiManager.validateCommit(tx.txId, ssiWriteSummary, tentativeCommitTs);
                 }
 
-                // Step 3: Apply structural DDL operations (schemas, tables, ALTERs, dropped indexes)
-                // BEFORE writing writeOverlay so newly created tables exist and dropped objects/rows are gone.
-                const migratedPkTables = new Set();
-                if (hasCatalogOverlayWrites) {
-                    for (let opIdx = 0; opIdx < catalogOverlay.ops.length; opIdx++) {
-                        const op = catalogOverlay.ops[opIdx];
-                        if (op.type === 'CREATE_SCHEMA') {
-                            if (!catalog.getSchema(op.schemaName)) {
-                                // eslint-disable-next-line no-await-in-loop
-                                await catalog.createSchema(op.schemaName, { owner: op.owner });
-                            }
-                        } else if (op.type === 'ALTER_SCHEMA_OWNER') {
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.alterSchemaOwner(op.schemaName, op.owner);
-                        } else if (op.type === 'DROP_SCHEMA') {
-                            const liveSchema = catalog.getSchema(op.schemaName);
-                            if (!liveSchema) continue;
-                            const schemaIndexes = [];
-                            for (const tbl of liveSchema.tables.values()) {
-                                for (const idx of tbl.indexes.values()) {
-                                    schemaIndexes.push(idx);
-                                }
-                            }
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.markSchemaDropPending(op.schemaName, schemaIndexes.map(i => i.name));
-                            for (const idx of schemaIndexes) {
-                                unifiedWal.unregister(`idx:${op.schemaName}.${idx.name}`);
-                            }
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.dropSchema(op.schemaName, op.cascade);
-                            for (const idx of schemaIndexes) {
-                                // eslint-disable-next-line no-await-in-loop
-                                await indexManager.dropIndex(idx.name, true, op.schemaName);
-                            }
-                            // '/' (ASCII 47) is the exact successor of '.' (ASCII 46)
-                            // eslint-disable-next-line no-await-in-loop
-                            await deleteLsmKeysByRange(`row:${op.schemaName}.`, `row:${op.schemaName}/`);
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.clearSchemaDropPending(op.schemaName);
-                        } else if (op.type === 'CREATE_TABLE') {
-                            const cols = op.columns.map(c => ColumnDescriptor.fromJSON(c));
-                            const liveFks = resolvedOpFks.get(opIdx) || [];
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.createTable(op.schemaName, op.tableName, cols, {
-                                primaryKeyColumns: op.primaryKeyColumns ?? null,
-                                primaryKeyConstraintName: op.primaryKeyConstraintName ?? null,
-                                foreignKeys: liveFks,
-                                checkConstraints: op.checkConstraints || [],
-                                owner: op.owner
-                            });
-                        } else if (op.type === 'ALTER_TABLE_OWNER') {
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.alterTableOwner(op.schemaName, op.tableName, op.owner);
-                        } else if (op.type === 'ALTER_TABLE_ADD_PK') {
-                            const liveTable = catalog.resolveTable(op.schemaName, op.tableName);
-                            migratedPkTables.add(`${op.schemaName}.${op.tableName}`);
-                            // eslint-disable-next-line no-await-in-loop
-                            await migrateTablePrimaryKey({
-                                catalog,
-                                lsm,
-                                indexManager,
-                                unifiedWal,
-                                txManager,
-                                schemaName: op.schemaName,
-                                table: liveTable,
-                                pkColumns: op.columns,
-                                constraintName: op.constraintName
-                            });
-                        } else if (op.type === 'ALTER_TABLE_ADD_FK') {
-                            const liveTable = catalog.resolveTable(op.schemaName, op.tableName);
-                            const liveFk = resolvedOpFks.get(opIdx);
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.updateTableConstraints(op.schemaName, op.tableName, {
-                                foreignKeys: [...(liveTable.foreignKeys || []), liveFk]
-                            });
-                        } else if (op.type === 'DROP_TABLE') {
-                            const liveTable = catalog.resolveTable(op.schemaName, op.tableName);
-                            if (!liveTable) continue;
-                            if (op.cascade) {
-                                const dependents = ForeignKeyManager.findReferencingForeignKeys(
-                                    catalog, op.schemaName, op.tableName, { excludeSelf: true }
-                                );
-                                const affectedChildren = new Map();
-                                for (const dep of dependents) {
-                                    const cKey = `${dep.childSchema}.${dep.childTable.name}`;
-                                    if (!affectedChildren.has(cKey)) {
-                                        affectedChildren.set(cKey, dep);
-                                    }
-                                }
-                                for (const { childSchema, childTable } of affectedChildren.values()) {
-                                    const remainingFks = childTable.foreignKeys.filter(
-                                        fk => !((fk.refSchema ?? childSchema) === op.schemaName && fk.refTable === op.tableName)
-                                    );
-                                    // eslint-disable-next-line no-await-in-loop
-                                    await catalog.updateTableForeignKeys(childSchema, childTable.name, remainingFks);
-                                }
-                            }
-                            const tableIndexes = catalog.getIndexesForTable(op.tableName, op.schemaName);
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.dropTable(op.tableName, true, op.schemaName);
-                            for (const idx of tableIndexes) {
-                                unifiedWal.unregister(`idx:${op.schemaName}.${idx.name}`);
-                                // eslint-disable-next-line no-await-in-loop
-                                await indexManager.dropIndex(idx.name, true, op.schemaName);
-                            }
-                            const { startKey, endKey } = buildRowScanRange(op.tableName, op.schemaName);
-                            // eslint-disable-next-line no-await-in-loop
-                            await deleteLsmKeysByRange(startKey, endKey);
-                        } else if (op.type === 'DROP_INDEX') {
-                            if (!catalog.resolveIndex(op.schemaName, op.indexName)) continue;
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.markIndexPending(op.indexName, 'DROP', null, op.schemaName);
-                            unifiedWal.unregister(`idx:${op.schemaName}.${op.indexName}`);
-                            // eslint-disable-next-line no-await-in-loop
-                            await indexManager.dropIndex(op.indexName, true, op.schemaName);
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.dropIndex(op.indexName, true, op.schemaName);
-                        }
-                    }
-                }
-
-                // Step 4: Allocate commitTs, write versioned primary & index entries atomically,
-                // then publish commitTs so readers never see partial writes.
-                let publishedCommitTs = null;
-                if (hasOverlayWrites) {
-                    const commitTs = await txManager.allocateCommitTs();
+                const buildLsmBatches = (commitTs, migratedPkTables) => {
                     const primaryDeletes = [];
                     const primaryPuts = [];
                     const indexDeletes = new Map();
@@ -3834,6 +4015,10 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                     const pushGrouped = (groupedMap) => {
                         for (const [indexName, entries] of groupedMap) {
+                            const qualifiedIdx = indexName.startsWith('idx:') ? indexName.slice(4) : indexName;
+                            if (droppedCommittedIndexNames.has(qualifiedIdx) || droppedCommittedIndexNames.has(indexName)) {
+                                continue;
+                            }
                             for (const idxEntry of entries) {
                                 const isDel = idxEntry.type === 'del' || idxEntry.value?._mvccDel === true;
                                 const bucket = isDel ? indexDeletes : indexPuts;
@@ -3845,11 +4030,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                     for (const [key, entry] of overlay.entries()) {
                         const qualifiedTable = `${entry.schemaName}.${entry.tableName}`;
-                        const table = catalog.resolveTable(entry.schemaName, entry.tableName) || resolvedTables.get(qualifiedTable);
+                        const table = postDdlCatalog.resolveTable(entry.schemaName, entry.tableName)
+                            || resolvedTables.get(qualifiedTable)
+                            || catalog.resolveTable(entry.schemaName, entry.tableName);
                         let writeKey = key;
                         let effectiveEncodedPk = entry.encodedPk;
 
-                        // Re-target stale UUID storage keys on committed tables whose PK migrated in Step 3
+                        // Re-target stale UUID storage keys on committed tables whose PK migrated
                         if (migratedPkTables.has(qualifiedTable) && !entry.isNew && entry.baseRow) {
                             const pkCols = table.getPrimaryKeyColumns();
                             const pkDefs = pkCols.map(cName => table.columns.find(c => c.name === cName));
@@ -3930,126 +4117,557 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             lsmBatches.set(indexName, merged);
                         }
                     }
+                    return { lsmBatches, statDeltas };
+                };
 
-                    if (lsmBatches.size > 0 && !hasViewOverlayWrites && !hasCatalogOverlayWrites) {
-                        txManager.registerPendingCommit(commitTs);
-                        let durabilityPromise;
-                        try {
-                            ({ durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                                syncCommitMode: gucs.getOrNull('synchronous_commit')
-                            }));
-                        } catch (err) {
-                            txManager.abortPendingCommit(commitTs);
-                            await txManager.persistAbortedCommits().catch(() => {});
-                            throw err;
+                let publishedCommitTs = null;
+                const useAtomicTxDdl = hasCatalogOverlayWrites || hasViewOverlayWrites;
+
+                if (!useAtomicTxDdl) {
+                    if (hasOverlayWrites) {
+                        const commitTs = await txManager.allocateCommitTs();
+                        const { lsmBatches, statDeltas } = buildLsmBatches(commitTs, new Set());
+                        if (lsmBatches.size > 0) {
+                            txManager.registerPendingCommit(commitTs);
+                            let durabilityPromise;
+                            try {
+                                ({ durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                                    syncCommitMode: gucs.getOrNull('synchronous_commit')
+                                }));
+                            } catch (err) {
+                                txManager.abortPendingCommit(commitTs);
+                                await txManager.persistAbortedCommits().catch(() => {});
+                                throw err;
+                            }
+                            if (trackSsi) {
+                                ssiManager.stageCommit(tx.txId, ssiWriteSummary, commitTs, ssiValidatedEdges);
+                            }
+                            return {
+                                deferred: true,
+                                durabilityPromise,
+                                commitTs,
+                                statDeltas,
+                                trackSsi,
+                                ssiWriteSummary,
+                                ssiValidatedEdges
+                            };
                         }
-                        if (trackSsi) {
-                            ssiManager.stageCommit(tx.txId, ssiWriteSummary, commitTs, ssiValidatedEdges);
+                        txManager.publishCommitTs(commitTs);
+                        publishedCommitTs = commitTs;
+                        for (const [qualifiedName, delta] of statDeltas) {
+                            if (delta !== 0) {
+                                catalog.updateStats(qualifiedName, delta);
+                            }
                         }
-                        return {
-                            deferred: true,
-                            durabilityPromise,
-                            commitTs,
-                            statDeltas,
-                            trackSsi,
-                            ssiWriteSummary,
-                            ssiValidatedEdges
-                        };
+                    }
+                } else {
+                    const droppedCommittedSchemas = new Set();
+                    const droppedCommittedTables = new Set();
+                    const recreatedSchemas = new Set();
+                    const recreatedTables = new Set();
+                    const createdInTxTables = new Set();
+                    const alterPkCommitTsByOp = new Map();
+
+                    if (hasCatalogOverlayWrites) {
+                        for (let opIdx = 0; opIdx < catalogOverlay.ops.length; opIdx++) {
+                            const op = catalogOverlay.ops[opIdx];
+                            if (op.type === 'CREATE_SCHEMA') {
+                                if (droppedCommittedSchemas.has(op.schemaName)) {
+                                    recreatedSchemas.add(op.schemaName);
+                                }
+                            } else if (op.type === 'DROP_SCHEMA') {
+                                if (catalog.getSchema(op.schemaName)) {
+                                    droppedCommittedSchemas.add(op.schemaName);
+                                    const committedSchema = catalog.getSchema(op.schemaName);
+                                    for (const tbl of committedSchema.tables.values()) {
+                                        droppedCommittedTables.add(`${op.schemaName}.${tbl.name}`);
+                                    }
+                                }
+                                for (const tKey of [...createdInTxTables]) {
+                                    if (tKey.startsWith(`${op.schemaName}.`)) {
+                                        createdInTxTables.delete(tKey);
+                                    }
+                                }
+                            } else if (op.type === 'CREATE_TABLE') {
+                                const qKey = `${op.schemaName}.${op.tableName}`;
+                                createdInTxTables.add(qKey);
+                                if (droppedCommittedTables.has(qKey)) {
+                                    recreatedTables.add(qKey);
+                                }
+                            } else if (op.type === 'DROP_TABLE') {
+                                const qKey = `${op.schemaName}.${op.tableName}`;
+                                createdInTxTables.delete(qKey);
+                                if (catalog.resolveTable(op.schemaName, op.tableName)) {
+                                    droppedCommittedTables.add(qKey);
+                                }
+                            } else if (op.type === 'ALTER_TABLE_ADD_PK') {
+                                const qKey = `${op.schemaName}.${op.tableName}`;
+                                if (!createdInTxTables.has(qKey) && catalog.resolveTable(op.schemaName, op.tableName)) {
+                                    // eslint-disable-next-line no-await-in-loop
+                                    alterPkCommitTsByOp.set(opIdx, await txManager.allocateCommitTs());
+                                }
+                            }
+                        }
                     }
 
-                    if (lsmBatches.size > 0) {
-                        txManager.registerPendingCommit(commitTs);
-                        try {
-                            await unifiedWal.multiLSMBatch(lsmBatches, {
-                                syncCommitMode: gucs.getOrNull('synchronous_commit')
+                    const dmlCommitTs = hasOverlayWrites ? await txManager.allocateCommitTs() : null;
+                    const nonCollidingIndexes = [];
+                    const collidingIndexes = [];
+                    if (hasCatalogOverlayWrites && catalogOverlay.indexes.size > 0) {
+                        for (const entry of catalogOverlay.indexes.values()) {
+                            if (entry.op !== 'create' || !entry.descriptor) continue;
+                            const indexDef = {
+                                ...(typeof entry.descriptor.toJSON === 'function' ? entry.descriptor.toJSON() : entry.descriptor),
+                                isUncommitted: false
+                            };
+                            const idxSchema = indexDef.schema ?? 'public';
+                            if (catalog.resolveIndex(idxSchema, indexDef.name)) {
+                                collidingIndexes.push({ indexDef });
+                            } else {
+                                // eslint-disable-next-line no-await-in-loop
+                                const idxCommitTs = await txManager.allocateCommitTs();
+                                nonCollidingIndexes.push({ indexDef, commitTs: idxCommitTs });
+                            }
+                        }
+                    }
+
+                    const allocatedTsList = [];
+                    for (const pkTs of alterPkCommitTsByOp.values()) {
+                        allocatedTsList.push(pkTs);
+                    }
+                    if (dmlCommitTs !== null) {
+                        allocatedTsList.push(dmlCommitTs);
+                    }
+                    for (const { commitTs: idxTs } of nonCollidingIndexes) {
+                        allocatedTsList.push(idxTs);
+                    }
+                    for (const ts of allocatedTsList) {
+                        txManager.registerPendingCommit(ts);
+                    }
+
+                    await catalog.beginTxDdl({
+                        txId: tx.txId,
+                        allocatedTs: allocatedTsList,
+                        createdIndexes: nonCollidingIndexes.map(({ indexDef }) => ({
+                            schema: indexDef.schema ?? 'public',
+                            name: indexDef.name
+                        }))
+                    });
+
+                    const migratedPkTables = new Set();
+                    const stagedCreatedIndexes = [];
+                    let txDdlCommitted = false;
+
+                    try {
+                        // Stage 1: Migrate committed primary key storage keys before DML writes & END_TX_DDL.
+                        if (hasCatalogOverlayWrites) {
+                            for (const [opIdx, pkCommitTs] of alterPkCommitTsByOp.entries()) {
+                                const op = catalogOverlay.ops[opIdx];
+                                const liveTable = catalog.resolveTable(op.schemaName, op.tableName);
+                                migratedPkTables.add(`${op.schemaName}.${op.tableName}`);
+                                // eslint-disable-next-line no-await-in-loop
+                                await migrateTablePrimaryKey({
+                                    catalog,
+                                    lsm: effectiveCommitLsm,
+                                    indexManager,
+                                    unifiedWal,
+                                    txManager,
+                                    schemaName: op.schemaName,
+                                    table: liveTable,
+                                    pkColumns: op.columns,
+                                    constraintName: op.constraintName,
+                                    deferCatalogCommit: true,
+                                    allocatedCommitTs: pkCommitTs
+                                });
+                            }
+                        }
+
+                        // Stage 2: Write versioned DML overlay entries at dmlCommitTs (still unpublished).
+                        let statDeltas = new Map();
+                        if (hasOverlayWrites) {
+                            const built = buildLsmBatches(dmlCommitTs, migratedPkTables);
+                            statDeltas = built.statDeltas;
+                            if (built.lsmBatches.size > 0) {
+                                await unifiedWal.multiLSMBatch(built.lsmBatches, {
+                                    syncCommitMode: gucs.getOrNull('synchronous_commit')
+                                });
+                            }
+                        }
+
+                        // Stage 3: Backfill non-colliding CREATE INDEX directories at their own commitTs.
+                        const baseReadTs = txManager.lastCommittedTs;
+                        for (const { indexDef, commitTs: idxCommitTs } of nonCollidingIndexes) {
+                            const idxSchema = indexDef.schema ?? 'public';
+                            const qTbl = `${idxSchema}.${indexDef.tableName}`;
+                            const liveTable = postDdlCatalog.resolveTable(idxSchema, indexDef.tableName);
+                            if (!liveTable) continue;
+                            const skipDiskScan = createdInTxTables.has(qTbl) || droppedCommittedTables.has(qTbl);
+                            const usePkForDiskRows = migratedPkTables.has(qTbl);
+                            // eslint-disable-next-line no-await-in-loop
+                            const index = await indexManager.createIndex(indexDef, liveTable, lsm, {
+                                readTs: baseReadTs,
+                                commitTs: idxCommitTs,
+                                writeOverlay: hasOverlayWrites ? overlay : null,
+                                skipDiskScan,
+                                usePkForDiskRows
                             });
-                        } catch (err) {
-                            txManager.abortPendingCommit(commitTs);
-                            await txManager.persistAbortedCommits().catch(() => {});
-                            throw err;
+                            stagedCreatedIndexes.push({ indexDef, index, commitTs: idxCommitTs });
                         }
-                    }
-                    txManager.publishCommitTs(commitTs);
-                    publishedCommitTs = commitTs;
 
-                    for (const [qualifiedName, delta] of statDeltas) {
-                        if (delta !== 0) {
-                            catalog.updateStats(qualifiedName, delta);
-                        }
-                    }
-                }
+                        // Stage 4: Build ordered catalog MANIFEST batch and atomically fsync END_TX_DDL.
+                        const catalogEdits = [];
+                        const pendingSchemaCleanup = [];
+                        const pendingTableCleanup = [];
+                        const pendingIndexCleanup = [];
+                        const activeSchemaDropState = new Set();
+                        const activeTableDropState = new Set();
+                        const activeIndexDropState = new Set();
+                        const runningFksByTable = new Map();
 
-                // Step 5: Materialize and backfill surviving uncommitted indexes (both explicit CREATE INDEX
-                // and UNIQUE constraints from CREATE TABLE) after Step 4 rows are published.
-                if (hasCatalogOverlayWrites && catalogOverlay.indexes.size > 0) {
-                    for (const entry of catalogOverlay.indexes.values()) {
-                        if (entry.op !== 'create' || !entry.descriptor) continue;
-                        const indexDef = {
-                            ...(typeof entry.descriptor.toJSON === 'function' ? entry.descriptor.toJSON() : entry.descriptor),
-                            isUncommitted: false
+                        const getRunningTableFks = (schemaName, tableName) => {
+                            const qKey = `${schemaName}.${tableName}`;
+                            if (runningFksByTable.has(qKey)) {
+                                return runningFksByTable.get(qKey);
+                            }
+                            const committed = catalog.resolveTable(schemaName, tableName);
+                            const fks = committed?.foreignKeys ? [...committed.foreignKeys] : [];
+                            runningFksByTable.set(qKey, fks);
+                            return fks;
                         };
-                        const liveTable = catalog.resolveTable(indexDef.schema, indexDef.tableName);
-                        if (!liveTable) continue;
-                        // eslint-disable-next-line no-await-in-loop
-                        await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef, indexDef.schema);
-                        try {
-                            const readTs = txManager.lastCommittedTs;
-                            // eslint-disable-next-line no-await-in-loop
-                            const idxCommitTs = await txManager.allocateCommitTs();
-                            // eslint-disable-next-line no-await-in-loop
-                            const index = await indexManager.createIndex(indexDef, liveTable, lsm, { readTs, commitTs: idxCommitTs });
-                            unifiedWal.register(`idx:${indexDef.schema}.${indexDef.name}`, index.lsm);
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.createIndex(indexDef, { commitTs: idxCommitTs });
-                            const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, idxCommitTs);
+
+                        if (hasCatalogOverlayWrites) {
+                            for (let opIdx = 0; opIdx < catalogOverlay.ops.length; opIdx++) {
+                                const op = catalogOverlay.ops[opIdx];
+                                if (op.type === 'CREATE_SCHEMA') {
+                                    if (!catalog.getSchema(op.schemaName) || activeSchemaDropState.has(op.schemaName)) {
+                                        activeSchemaDropState.delete(op.schemaName);
+                                        catalogEdits.push({
+                                            type: 'CREATE_SCHEMA',
+                                            name: op.schemaName,
+                                            owner: op.owner || 'postgres'
+                                        });
+                                    }
+                                } else if (op.type === 'ALTER_SCHEMA_OWNER') {
+                                    catalogEdits.push({
+                                        type: 'ALTER_SCHEMA_OWNER',
+                                        name: op.schemaName,
+                                        owner: op.owner
+                                    });
+                                } else if (op.type === 'DROP_SCHEMA') {
+                                    const committedSchema = catalog.getSchema(op.schemaName);
+                                    if (committedSchema && !activeSchemaDropState.has(op.schemaName)) {
+                                        const schemaIdxNames = [];
+                                        for (const tbl of committedSchema.tables.values()) {
+                                            const qKey = `${op.schemaName}.${tbl.name}`;
+                                            activeTableDropState.add(qKey);
+                                            for (const idx of tbl.indexes.values()) {
+                                                schemaIdxNames.push(idx.name);
+                                                activeIndexDropState.add(`${op.schemaName}.${idx.name}`);
+                                            }
+                                        }
+                                        const beforeTs = recreatedSchemas.has(op.schemaName) ? dmlCommitTs : null;
+                                        catalogEdits.push({
+                                            type: 'BEGIN_DROP_SCHEMA',
+                                            name: op.schemaName,
+                                            indexNames: schemaIdxNames,
+                                            beforeTs
+                                        });
+                                        catalogEdits.push({
+                                            type: 'DROP_SCHEMA',
+                                            name: op.schemaName
+                                        });
+                                        pendingSchemaCleanup.push({
+                                            schemaName: op.schemaName,
+                                            indexNames: schemaIdxNames,
+                                            beforeTs
+                                        });
+                                        activeSchemaDropState.add(op.schemaName);
+                                    }
+                                } else if (op.type === 'CREATE_TABLE') {
+                                    const qKey = `${op.schemaName}.${op.tableName}`;
+                                    activeTableDropState.delete(qKey);
+                                    const liveFks = resolvedOpFks.get(opIdx) || [];
+                                    runningFksByTable.set(qKey, [...liveFks]);
+                                    const pkCols = op.primaryKeyColumns ?? null;
+                                    catalogEdits.push({
+                                        type: 'CREATE_TABLE',
+                                        schema: op.schemaName,
+                                        name: op.tableName,
+                                        columns: op.columns,
+                                        primaryKey: pkCols && pkCols.length === 1 ? pkCols[0] : null,
+                                        primaryKeyColumns: pkCols,
+                                        primaryKeyConstraintName: op.primaryKeyConstraintName ?? null,
+                                        foreignKeys: liveFks,
+                                        checkConstraints: op.checkConstraints || [],
+                                        owner: op.owner || 'postgres'
+                                    });
+                                } else if (op.type === 'ALTER_TABLE_OWNER') {
+                                    catalogEdits.push({
+                                        type: 'ALTER_TABLE_OWNER',
+                                        schema: op.schemaName,
+                                        name: op.tableName,
+                                        owner: op.owner
+                                    });
+                                } else if (op.type === 'ALTER_TABLE_ADD_PK') {
+                                    const pkCols = [...op.columns];
+                                    catalogEdits.push({
+                                        type: 'UPDATE_TABLE_CONSTRAINTS',
+                                        schema: op.schemaName,
+                                        name: op.tableName,
+                                        primaryKey: pkCols.length === 1 ? pkCols[0] : null,
+                                        primaryKeyColumns: pkCols,
+                                        primaryKeyConstraintName: op.constraintName || `${op.tableName}_pkey`
+                                    });
+                                } else if (op.type === 'ALTER_TABLE_ADD_FK') {
+                                    const qKey = `${op.schemaName}.${op.tableName}`;
+                                    const nextFks = [...getRunningTableFks(op.schemaName, op.tableName), resolvedOpFks.get(opIdx)];
+                                    runningFksByTable.set(qKey, nextFks);
+                                    catalogEdits.push({
+                                        type: 'UPDATE_TABLE_CONSTRAINTS',
+                                        schema: op.schemaName,
+                                        name: op.tableName,
+                                        foreignKeys: nextFks
+                                    });
+                                } else if (op.type === 'DROP_TABLE') {
+                                    const qKey = `${op.schemaName}.${op.tableName}`;
+                                    if (op.cascade) {
+                                        const dependents = ForeignKeyManager.findReferencingForeignKeys(
+                                            catalog, op.schemaName, op.tableName, { excludeSelf: true }
+                                        );
+                                        const affectedChildren = new Set();
+                                        for (const dep of dependents) {
+                                            affectedChildren.add(`${dep.childSchema}.${dep.childTable.name}`);
+                                        }
+                                        for (const childKey of affectedChildren) {
+                                            if (activeTableDropState.has(childKey)) continue;
+                                            const dot = childKey.indexOf('.');
+                                            const childSchema = childKey.slice(0, dot);
+                                            const childName = childKey.slice(dot + 1);
+                                            const remaining = getRunningTableFks(childSchema, childName).filter(
+                                                fk => !((fk.refSchema ?? childSchema) === op.schemaName && fk.refTable === op.tableName)
+                                            );
+                                            runningFksByTable.set(childKey, remaining);
+                                            catalogEdits.push({
+                                                type: 'UPDATE_TABLE_CONSTRAINTS',
+                                                schema: childSchema,
+                                                name: childName,
+                                                foreignKeys: remaining
+                                            });
+                                        }
+                                    }
+                                    const committedTable = catalog.resolveTable(op.schemaName, op.tableName);
+                                    if (committedTable && !activeTableDropState.has(qKey)) {
+                                        const tblIdxNames = catalog.getIndexesForTable(op.tableName, op.schemaName).map(i => i.name);
+                                        for (const iName of tblIdxNames) {
+                                            activeIndexDropState.add(`${op.schemaName}.${iName}`);
+                                        }
+                                        const beforeTs = recreatedTables.has(qKey) ? dmlCommitTs : null;
+                                        catalogEdits.push({
+                                            type: 'BEGIN_DROP_TABLE',
+                                            schema: op.schemaName,
+                                            name: op.tableName,
+                                            indexNames: tblIdxNames,
+                                            beforeTs
+                                        });
+                                        catalogEdits.push({
+                                            type: 'DROP_TABLE',
+                                            schema: op.schemaName,
+                                            name: op.tableName
+                                        });
+                                        pendingTableCleanup.push({
+                                            schemaName: op.schemaName,
+                                            tableName: op.tableName,
+                                            indexNames: tblIdxNames,
+                                            beforeTs
+                                        });
+                                        activeTableDropState.add(qKey);
+                                    }
+                                } else if (op.type === 'DROP_INDEX') {
+                                    const iKey = `${op.schemaName}.${op.indexName}`;
+                                    if (catalog.resolveIndex(op.schemaName, op.indexName) && !activeIndexDropState.has(iKey)) {
+                                        catalogEdits.push({
+                                            type: 'DROP_INDEX',
+                                            schema: op.schemaName,
+                                            name: op.indexName
+                                        });
+                                        const recreatedSameName = collidingIndexes.some(
+                                            c => (c.indexDef.schema ?? 'public') === op.schemaName && c.indexDef.name === op.indexName
+                                        );
+                                        if (!recreatedSameName) {
+                                            catalogEdits.push({
+                                                type: 'BEGIN_DROP_INDEX',
+                                                schema: op.schemaName,
+                                                name: op.indexName
+                                            });
+                                            pendingIndexCleanup.push({ schemaName: op.schemaName, indexName: op.indexName });
+                                        }
+                                        activeIndexDropState.add(iKey);
+                                    }
+                                }
+                            }
+
+                            for (const { indexDef, commitTs: idxCommitTs } of stagedCreatedIndexes) {
+                                const idxSchema = indexDef.schema ?? 'public';
+                                catalogEdits.push({
+                                    type: 'CREATE_INDEX',
+                                    schema: idxSchema,
+                                    index: indexDef,
+                                    ...(Number.isSafeInteger(idxCommitTs) && idxCommitTs > 0 ? { commitTs: idxCommitTs } : {})
+                                });
+                            }
+                            for (const { indexDef } of collidingIndexes) {
+                                const idxSchema = indexDef.schema ?? 'public';
+                                catalogEdits.push({
+                                    type: 'BEGIN_CREATE_INDEX',
+                                    schema: idxSchema,
+                                    name: indexDef.name,
+                                    indexDef
+                                });
+                            }
+
+                            for (const [seqKey, seqState] of catalogOverlay.sequences.entries()) {
+                                const dotIdx = seqKey.indexOf('.');
+                                const seqSchema = dotIdx !== -1 ? seqKey.slice(0, dotIdx) : 'public';
+                                if (postDdlCatalog.resolveSequenceKey(seqKey, [seqSchema])) {
+                                    catalogEdits.push({
+                                        type: 'SET_SEQUENCE',
+                                        name: seqKey,
+                                        value: seqState.value.toString(),
+                                        isCalled: Boolean(seqState.isCalled)
+                                    });
+                                }
+                            }
+                        }
+
+                        if (hasViewOverlayWrites) {
+                            for (const entry of viewOverlay.values()) {
+                                if (entry.op === 'create') {
+                                    catalogEdits.push({
+                                        type: 'CREATE_VIEW',
+                                        schema: entry.schemaName,
+                                        name: entry.viewName,
+                                        querySql: entry.view.querySql,
+                                        columns: (entry.view.columns || []).map(c => (typeof c.toJSON === 'function' ? c.toJSON() : c)),
+                                        columnAliases: entry.view.columnAliases ?? null,
+                                        owner: entry.view.owner || 'postgres'
+                                    });
+                                } else if (entry.op === 'drop') {
+                                    catalogEdits.push({
+                                        type: 'DROP_VIEW',
+                                        schema: entry.schemaName,
+                                        name: entry.viewName
+                                    });
+                                }
+                            }
+                        }
+
+                        await catalog.commitTxDdlEdits(tx.txId, catalogEdits);
+                        txDdlCommitted = true;
+
+                        // Stage 5: Post-END_TX_DDL publication & idempotent physical cleanup.
+                        for (const { indexDef, index } of stagedCreatedIndexes) {
+                            unifiedWal.register(`idx:${indexDef.schema ?? 'public'}.${indexDef.name}`, index.lsm);
+                        }
+
+                        const allPublished = [...allocatedTsList].sort((a, b) => a - b);
+                        for (const ts of allPublished) {
+                            const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, ts);
                             if (replRec?.flushPromise) {
                                 // eslint-disable-next-line no-await-in-loop
                                 await replRec.flushPromise;
                                 // eslint-disable-next-line no-await-in-loop
                                 await databaseManager.replicationManager.waitForSyncReplication(replRec.lsn, gucs.getOrNull('synchronous_commit'));
                             }
-                            txManager.publishCommitTs(idxCommitTs);
-                        } catch (idxErr) {
-                            unifiedWal.unregister(`idx:${indexDef.schema}.${indexDef.name}`);
-                            // eslint-disable-next-line no-await-in-loop
-                            await indexManager.cleanupOrphanedIndex(indexDef.name, indexDef.schema);
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.dropIndex(indexDef.name, true, indexDef.schema);
-                            throw idxErr;
+                            txManager.publishCommitTs(ts);
+                            publishedCommitTs = ts;
                         }
-                    }
-                }
 
-                // Step 6: Persist uncommitted sequence positions and views.
-                if (hasCatalogOverlayWrites && catalogOverlay.sequences.size > 0) {
-                    for (const [seqKey, seqState] of catalogOverlay.sequences.entries()) {
-                        const dotIdx = seqKey.indexOf('.');
-                        const seqSchema = dotIdx !== -1 ? seqKey.slice(0, dotIdx) : 'public';
-                        if (catalog.resolveSequenceKey(seqKey, [seqSchema])) {
-                            // eslint-disable-next-line no-await-in-loop
-                            await catalog.setval(seqKey, seqState.value, seqState.isCalled, [seqSchema]);
+                        for (const [qualifiedName, delta] of statDeltas) {
+                            if (delta !== 0) {
+                                const dotIdx = qualifiedName.indexOf('.');
+                                const sName = dotIdx !== -1 ? qualifiedName.slice(0, dotIdx) : 'public';
+                                const tName = dotIdx !== -1 ? qualifiedName.slice(dotIdx + 1) : qualifiedName;
+                                if (catalog.resolveTable(sName, tName)) {
+                                    catalog.updateStats(qualifiedName, delta);
+                                }
+                            }
                         }
-                    }
-                }
 
-                if (hasViewOverlayWrites) {
-                    for (const entry of viewOverlay.values()) {
-                        if (entry.op === 'create') {
-                            // eslint-disable-next-line no-await-in-loop -- sequential MANIFEST appends under commitMutex
-                            await catalog.createView(
-                                entry.schemaName,
-                                entry.viewName,
-                                entry.view.querySql,
-                                entry.view.columns,
-                                entry.view.columnAliases,
-                                Boolean(entry.orReplace || entry.replacesDrop),
-                                Boolean(entry.ifNotExists),
-                                { owner: entry.view.owner }
-                            );
-                        } else if (entry.op === 'drop') {
-                            // eslint-disable-next-line no-await-in-loop -- sequential MANIFEST appends under commitMutex
-                            await catalog.dropView(entry.viewName, Boolean(entry.ifExists), entry.schemaName);
+                        for (const { schemaName, indexName } of pendingIndexCleanup) {
+                            unifiedWal.unregister(`idx:${schemaName}.${indexName}`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await indexManager.dropIndex(indexName, true, schemaName);
+                            // eslint-disable-next-line no-await-in-loop
+                            await catalog.dropIndex(indexName, true, schemaName);
                         }
+
+                        for (const { schemaName, tableName, indexNames, beforeTs } of pendingTableCleanup) {
+                            for (const idxName of indexNames) {
+                                unifiedWal.unregister(`idx:${schemaName}.${idxName}`);
+                                // eslint-disable-next-line no-await-in-loop
+                                await indexManager.dropIndex(idxName, true, schemaName);
+                            }
+                            const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
+                            // eslint-disable-next-line no-await-in-loop
+                            await deleteLsmKeysByRange(startKey, endKey, beforeTs);
+                            // eslint-disable-next-line no-await-in-loop
+                            await catalog.clearTableDropPending(schemaName, tableName);
+                        }
+
+                        for (const { schemaName, indexNames, beforeTs } of pendingSchemaCleanup) {
+                            for (const idxName of indexNames) {
+                                unifiedWal.unregister(`idx:${schemaName}.${idxName}`);
+                                // eslint-disable-next-line no-await-in-loop
+                                await indexManager.dropIndex(idxName, true, schemaName);
+                            }
+                            // eslint-disable-next-line no-await-in-loop
+                            await deleteLsmKeysByRange(`row:${schemaName}.`, `row:${schemaName}/`, beforeTs);
+                            // eslint-disable-next-line no-await-in-loop
+                            await catalog.clearSchemaDropPending(schemaName);
+                        }
+
+                        for (const { indexDef } of collidingIndexes) {
+                            const idxSchema = indexDef.schema ?? 'public';
+                            unifiedWal.unregister(`idx:${idxSchema}.${indexDef.name}`);
+                            // eslint-disable-next-line no-await-in-loop
+                            await indexManager.dropIndex(indexDef.name, true, idxSchema);
+                            const liveTable = catalog.resolveTable(idxSchema, indexDef.tableName);
+                            if (!liveTable) continue;
+                            // eslint-disable-next-line no-await-in-loop
+                            const cIdxTs = await txManager.allocateCommitTs();
+                            // eslint-disable-next-line no-await-in-loop
+                            const idxInstance = await indexManager.createIndex(indexDef, liveTable, lsm, {
+                                readTs: txManager.lastCommittedTs,
+                                commitTs: cIdxTs
+                            });
+                            unifiedWal.register(`idx:${idxSchema}.${indexDef.name}`, idxInstance.lsm);
+                            // eslint-disable-next-line no-await-in-loop
+                            await catalog.createIndex(indexDef, { commitTs: cIdxTs });
+                            const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, cIdxTs);
+                            if (replRec?.flushPromise) {
+                                // eslint-disable-next-line no-await-in-loop
+                                await replRec.flushPromise;
+                                // eslint-disable-next-line no-await-in-loop
+                                await databaseManager.replicationManager.waitForSyncReplication(replRec.lsn, gucs.getOrNull('synchronous_commit'));
+                            }
+                            txManager.publishCommitTs(cIdxTs);
+                            publishedCommitTs = cIdxTs;
+                        }
+                    } catch (txDdlErr) {
+                        if (!txDdlCommitted) {
+                            for (const ts of allocatedTsList) {
+                                txManager.abortPendingCommit(ts);
+                            }
+                            await txManager.persistAbortedCommits().catch(() => {});
+                            for (const { indexDef, index } of stagedCreatedIndexes) {
+                                // eslint-disable-next-line no-await-in-loop
+                                await index.close().catch(() => {});
+                                // eslint-disable-next-line no-await-in-loop
+                                await indexManager.cleanupOrphanedIndex(indexDef.name, indexDef.schema ?? 'public').catch(() => {});
+                            }
+                            await catalog.abortTxDdl(tx.txId).catch(() => {});
+                        }
+                        throw txDdlErr;
                     }
                 }
 
@@ -4266,99 +4884,119 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
         if (session && session.transaction) {
             const tx = session.transaction;
-            const schema = effectiveCatalog.getSchema(ast.schemaName);
-            if (!schema) {
+            const initialSchema = effectiveCatalog.getSchema(ast.schemaName);
+            if (!initialSchema) {
                 if (ast.ifExists) {
                     return `{"status":"ok"}\0`;
                 }
                 throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
             }
-            assertObjectOwner(databaseManager, currentUser, schema.owner, 'schema', ast.schemaName);
-            if ((schema.tables.size > 0 || schema.views.size > 0) && !ast.cascade) {
-                throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`, '2BP01');
-            }
-            const ov = ensureCatalogOverlay(tx);
-            for (const tbl of schema.tables.values()) {
-                purgeWriteOverlayForTable(tx.writeOverlay, ast.schemaName, tbl.name);
-                const qKey = `${ast.schemaName}.${tbl.name}`;
-                if (catalog.resolveTable(ast.schemaName, tbl.name)) {
-                    ov.droppedCommittedTables.add(qKey);
-                }
-                ov.tables.set(qKey, {
-                    op: 'drop',
-                    schemaName: ast.schemaName,
-                    tableName: tbl.name,
-                    descriptor: null,
-                    createdInTx: false
-                });
-                for (const idx of effectiveCatalog.getIndexesForTable(tbl.name, ast.schemaName)) {
-                    const iKey = `${ast.schemaName}.${idx.name}`;
-                    if (catalog.resolveIndex(ast.schemaName, idx.name)) {
-                        ov.indexes.set(iKey, { op: 'drop', schemaName: ast.schemaName, indexName: idx.name, descriptor: null });
-                    } else {
-                        ov.indexes.delete(iKey);
-                    }
-                }
-            }
-            if (tx.viewOverlay && tx.viewOverlay.size > 0) {
-                for (const [vKey, vEntry] of tx.viewOverlay.entries()) {
-                    if (vEntry.schemaName === ast.schemaName) {
-                        tx.viewOverlay.delete(vKey);
-                    }
-                }
-            }
-            for (const seqKey of ov.sequences.keys()) {
-                if (seqKey.startsWith(`${ast.schemaName}.`)) {
-                    ov.sequences.delete(seqKey);
-                }
-            }
-            ov.schemas.set(ast.schemaName, { op: 'drop', schemaName: ast.schemaName, descriptor: null });
-            ov.ops.push({
-                type: 'DROP_SCHEMA',
+            const lockRequests = [...initialSchema.tables.values()].map(t => ({
                 schemaName: ast.schemaName,
-                cascade: Boolean(ast.cascade),
-                ifExists: Boolean(ast.ifExists)
+                tableName: t.name,
+                mode: 'ACCESS EXCLUSIVE'
+            }));
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, () => {
+                const schema = effectiveCatalog.getSchema(ast.schemaName);
+                if (!schema) {
+                    if (ast.ifExists) {
+                        return `{"status":"ok"}\0`;
+                    }
+                    throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
+                }
+                assertObjectOwner(databaseManager, currentUser, schema.owner, 'schema', ast.schemaName);
+                if ((schema.tables.size > 0 || schema.views.size > 0) && !ast.cascade) {
+                    throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`, '2BP01');
+                }
+                const ov = ensureCatalogOverlay(tx);
+                for (const tbl of schema.tables.values()) {
+                    purgeWriteOverlayForTable(tx.writeOverlay, ast.schemaName, tbl.name);
+                    const qKey = `${ast.schemaName}.${tbl.name}`;
+                    if (catalog.resolveTable(ast.schemaName, tbl.name)) {
+                        ov.droppedCommittedTables.add(qKey);
+                    }
+                    ov.tables.set(qKey, {
+                        op: 'drop',
+                        schemaName: ast.schemaName,
+                        tableName: tbl.name,
+                        descriptor: null,
+                        createdInTx: false
+                    });
+                    for (const idx of effectiveCatalog.getIndexesForTable(tbl.name, ast.schemaName)) {
+                        const iKey = `${ast.schemaName}.${idx.name}`;
+                        if (catalog.resolveIndex(ast.schemaName, idx.name)) {
+                            ov.indexes.set(iKey, { op: 'drop', schemaName: ast.schemaName, indexName: idx.name, descriptor: null });
+                        } else {
+                            ov.indexes.delete(iKey);
+                        }
+                    }
+                }
+                if (tx.viewOverlay && tx.viewOverlay.size > 0) {
+                    for (const [vKey, vEntry] of tx.viewOverlay.entries()) {
+                        if (vEntry.schemaName === ast.schemaName) {
+                            tx.viewOverlay.delete(vKey);
+                        }
+                    }
+                }
+                for (const seqKey of ov.sequences.keys()) {
+                    if (seqKey.startsWith(`${ast.schemaName}.`)) {
+                        ov.sequences.delete(seqKey);
+                    }
+                }
+                ov.schemas.set(ast.schemaName, { op: 'drop', schemaName: ast.schemaName, descriptor: null });
+                ov.ops.push({
+                    type: 'DROP_SCHEMA',
+                    schemaName: ast.schemaName,
+                    cascade: Boolean(ast.cascade),
+                    ifExists: Boolean(ast.ifExists)
+                });
+                return `{"status":"ok"}\0`;
             });
-            return `{"status":"ok"}\0`;
         }
-        return await commitMutex.runExclusive(async () => {
-            const schema = catalog.getSchema(ast.schemaName);
-            if (!schema) {
-                if (ast.ifExists) {
-                    return `{"status":"ok"}\0`;
+        const preSchema = catalog.getSchema(ast.schemaName);
+        const lockRequests = preSchema
+            ? [...preSchema.tables.values()].map(t => ({ schemaName: ast.schemaName, tableName: t.name, mode: 'ACCESS EXCLUSIVE' }))
+            : [];
+        return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async () => {
+            return await commitMutex.runExclusive(async () => {
+                const schema = catalog.getSchema(ast.schemaName);
+                if (!schema) {
+                    if (ast.ifExists) {
+                        return `{"status":"ok"}\0`;
+                    }
+                    throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
                 }
-                throw new ValidationError(`Schema ${ast.schemaName} doesn't exist`, '3F000');
-            }
-            assertObjectOwner(databaseManager, currentUser, schema.owner, 'schema', ast.schemaName);
-            if ((schema.tables.size > 0 || schema.views.size > 0) && !ast.cascade) {
-                throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`, '2BP01');
-            }
-
-            const schemaIndexes = [];
-            for (const table of schema.tables.values()) {
-                for (const idx of table.indexes.values()) {
-                    schemaIndexes.push(idx);
+                assertObjectOwner(databaseManager, currentUser, schema.owner, 'schema', ast.schemaName);
+                if ((schema.tables.size > 0 || schema.views.size > 0) && !ast.cascade) {
+                    throw new ValidationError(`Schema ${ast.schemaName} is not empty and cascade is false`, '2BP01');
                 }
-            }
 
-            // Record pending drop in MANIFEST before mutating catalog/storage for crash safety
-            await catalog.markSchemaDropPending(ast.schemaName, schemaIndexes.map(i => i.name));
+                const schemaIndexes = [];
+                for (const table of schema.tables.values()) {
+                    for (const idx of table.indexes.values()) {
+                        schemaIndexes.push(idx);
+                    }
+                }
 
-            for (const idx of schemaIndexes) {
-                unifiedWal.unregister(`idx:${ast.schemaName}.${idx.name}`);
-            }
+                // Record pending drop in MANIFEST before mutating catalog/storage for crash safety
+                await catalog.markSchemaDropPending(ast.schemaName, schemaIndexes.map(i => i.name));
 
-            await catalog.dropSchema(ast.schemaName, ast.cascade);
+                for (const idx of schemaIndexes) {
+                    unifiedWal.unregister(`idx:${ast.schemaName}.${idx.name}`);
+                }
 
-            for (const idx of schemaIndexes) {
-                // eslint-disable-next-line no-await-in-loop
-                await indexManager.dropIndex(idx.name, true, ast.schemaName);
-            }
+                await catalog.dropSchema(ast.schemaName, ast.cascade);
 
-            // '/' (ASCII 47) is the exact successor of '.' (ASCII 46)
-            await deleteLsmKeysByRange(`row:${ast.schemaName}.`, `row:${ast.schemaName}/`);
-            await catalog.clearSchemaDropPending(ast.schemaName);
-            return `{"status":"ok"}\0`;
+                for (const idx of schemaIndexes) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await indexManager.dropIndex(idx.name, true, ast.schemaName);
+                }
+
+                // '/' (ASCII 47) is the exact successor of '.' (ASCII 46)
+                await deleteLsmKeysByRange(`row:${ast.schemaName}.`, `row:${ast.schemaName}/`);
+                await catalog.clearSchemaDropPending(ast.schemaName);
+                return `{"status":"ok"}\0`;
+            });
         });
     } else if (ast.type === 'CREATE_TABLE_EXPRESSION') {
         const prepareCreateTable = (targetCatalog, targetTables) => {
@@ -4729,9 +5367,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             return `{"status":"ok"}\0`;
         });
     } else if (ast.type === 'ALTER_TABLE_STATEMENT') {
-        if (session && session.transaction) {
-            const tx = session.transaction;
-            const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+        const buildAlterLockRequests = (targetCatalog) => {
+            const resolved = resolveTableWithSchema(targetCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
             if (!resolved) {
                 const displayName = ast.schemaName ? `${ast.schemaName}.${ast.tableName}` : ast.tableName;
                 throw new ValidationError(`Table ${displayName} doesn't exist`, '42P01');
@@ -4739,827 +5376,933 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             const { schema: schemaName, table } = resolved;
             assertWritableSchema(schemaName);
             assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
-            const ov = ensureCatalogOverlay(tx);
-            const qKey = `${schemaName}.${table.name}`;
-            const prevEntry = ov.tables.get(qKey);
-            const createdInTx = Boolean(prevEntry?.createdInTx);
-
-            if (ast.action === 'OWNER_TO') {
-                if (!databaseManager.getRole(ast.owner)) {
-                    throw new ValidationError(`Role "${ast.owner}" does not exist`, '42704');
-                }
-                if (!isSuperuser(databaseManager, currentUser)) {
-                    if (!isMemberOf(databaseManager, currentUser, ast.owner)) {
-                        throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
-                    }
-                    const schemaDesc = effectiveCatalog.getSchema(schemaName);
-                    assertSchemaPrivilege(databaseManager, schemaDesc, currentUser, 'CREATE');
-                }
-                const cloned = cloneTableDescriptor(table);
-                cloned.owner = ast.owner;
-                ov.tables.set(qKey, {
-                    op: prevEntry?.op === 'create' ? 'create' : 'alter',
-                    schemaName,
-                    tableName: table.name,
-                    descriptor: cloned,
-                    createdInTx
-                });
-                ov.ops.push({ type: 'ALTER_TABLE_OWNER', schemaName, tableName: table.name, owner: ast.owner });
-                return `{"status":"ok"}\0`;
-            }
-
-            if (ast.action === 'ADD_PRIMARY_KEY') {
-                const visibleRows = await collectVisibleTableRows({
-                    lsm: effectiveLsm,
-                    schemaName,
-                    tableName: table.name,
-                    readTs: Infinity,
-                    overlay: tx.writeOverlay
-                });
-                const { pkColIndices, pkColDefs } = validatePrimaryKeyColumnsAndRows({
-                    table,
-                    pkColumns: ast.columns,
-                    constraintName: ast.constraintName,
-                    rows: visibleRows
-                });
-                const pkColSet = new Set(ast.columns);
-                const updatedCols = table.columns.map(c => new ColumnDescriptor({
-                    ...c.toJSON(),
-                    primaryKey: pkColSet.has(c.name) ? true : c.primaryKey,
-                    notNull: pkColSet.has(c.name) ? true : c.notNull
-                }));
-                const newTable = new TableDescriptor(
-                    table.name,
-                    updatedCols,
-                    ast.columns.length === 1 ? ast.columns[0] : null,
-                    schemaName,
-                    table.oid,
-                    false,
-                    {
-                        primaryKeyColumns: [...ast.columns],
-                        primaryKeyConstraintName: ast.constraintName || `${table.name}_pkey`,
-                        foreignKeys: table.foreignKeys || [],
-                        checkConstraints: table.checkConstraints || [],
-                        owner: table.owner,
-                        acl: table.acl,
-                        grantOptions: table.grantOptions
-                    }
-                );
-                for (const idxDesc of (table.indexes || new Map()).values()) {
-                    newTable.addIndex(new IndexDescriptor({
-                        ...(typeof idxDesc.toJSON === 'function' ? idxDesc.toJSON() : idxDesc),
-                        isUncommitted: Boolean(idxDesc.isUncommitted)
-                    }));
-                }
-                newTable.hasUncommittedPk = !createdInTx;
-                rekeyWriteOverlayForPrimaryKey(tx.writeOverlay, schemaName, table.name, pkColIndices, pkColDefs, createdInTx);
-                ov.tables.set(qKey, {
-                    op: prevEntry?.op === 'create' ? 'create' : 'alter',
-                    schemaName,
-                    tableName: table.name,
-                    descriptor: newTable,
-                    createdInTx
-                });
-                ov.ops.push({
-                    type: 'ALTER_TABLE_ADD_PK',
-                    schemaName,
-                    tableName: table.name,
-                    columns: [...ast.columns],
-                    constraintName: ast.constraintName || null
-                });
-                return `{"status":"ok"}\0`;
-            }
-
             if (ast.action === 'ADD_FOREIGN_KEY') {
-                const fkName = ast.constraint.name;
-                const duplicateName =
-                    (table.foreignKeys || []).some(fk => fk.name === fkName) ||
-                    table.primaryKeyConstraintName === fkName ||
-                    (table.checkConstraints || []).some(cc => cc.name === fkName);
-                if (duplicateName) {
-                    throw new ValidationError(
-                        `constraint "${fkName}" for relation "${table.name}" already exists`,
-                        '42710'
-                    );
-                }
-
                 const [resolvedFk] = validateAndResolveForeignKeys({
-                    catalog: effectiveCatalog,
+                    catalog: targetCatalog,
                     targetSchema: schemaName,
                     tableName: table.name,
                     columns: table.columns,
                     primaryKeyColumns: table.getPrimaryKeyColumns(),
-                    uniqueConstraints: effectiveCatalog.getIndexesForTable(table.name, schemaName)
+                    uniqueConstraints: targetCatalog.getIndexesForTable(table.name, schemaName)
                         .filter(i => i.unique)
                         .map(i => ({ columns: i.columns })),
                     foreignKeys: [ast.constraint],
                     searchPath
                 });
-                const refSchemaDesc = effectiveCatalog.getSchema(resolvedFk.refSchema);
-                if (refSchemaDesc) {
-                    assertSchemaPrivilege(databaseManager, refSchemaDesc, currentUser, 'USAGE');
-                }
-                const refTableDesc = effectiveCatalog.resolveTable(resolvedFk.refSchema, resolvedFk.refTable);
-                if (refTableDesc) {
-                    assertRelationPrivilege(databaseManager, refTableDesc, currentUser, 'REFERENCES');
-                }
-
-                const visibleChildRows = await collectVisibleTableRows({
-                    lsm: effectiveLsm,
-                    schemaName,
-                    tableName: table.name,
-                    readTs: Infinity,
-                    overlay: tx.writeOverlay
-                });
-                const tempTable = cloneTableDescriptor(table);
-                tempTable.foreignKeys = [...(tempTable.foreignKeys || []), resolvedFk];
-                for (const item of visibleChildRows) {
-                    // eslint-disable-next-line no-await-in-loop
-                    await ForeignKeyManager.validateChildRow({
-                        childTable: tempTable,
-                        childSchema: schemaName,
-                        childRow: item.row,
-                        catalog: effectiveCatalog,
-                        lsm: effectiveLsm,
-                        indexManager: null,
-                        readTs: Infinity,
-                        overlay: tx.writeOverlay,
-                        constraintFilter: new Set([String(resolvedFk.name || '').toLowerCase()])
-                    });
-                }
-
-                ov.tables.set(qKey, {
-                    op: prevEntry?.op === 'create' ? 'create' : 'alter',
-                    schemaName,
-                    tableName: table.name,
-                    descriptor: tempTable,
-                    createdInTx
-                });
-                ov.ops.push({
-                    type: 'ALTER_TABLE_ADD_FK',
-                    schemaName,
-                    tableName: table.name,
-                    constraint: ast.constraint,
-                    searchPath: [...searchPath]
-                });
-                return `{"status":"ok"}\0`;
+                return [
+                    { schemaName, tableName: table.name, mode: 'SHARE' },
+                    { schemaName: resolvedFk.refSchema, tableName: resolvedFk.refTable, mode: 'SHARE' }
+                ];
             }
+            return [{ schemaName, tableName: table.name, mode: 'ACCESS EXCLUSIVE' }];
+        };
 
-            throw new ValidationError(`Unsupported ALTER TABLE action: ${ast.action}`, '0A000');
-        }
-
-        return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-            if (!resolved) {
-                const displayName = ast.schemaName ? `${ast.schemaName}.${ast.tableName}` : ast.tableName;
-                throw new ValidationError(`Table ${displayName} doesn't exist`, '42P01');
-            }
-            const { schema: schemaName, table } = resolved;
-            assertWritableSchema(schemaName);
-            assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
-
-            if (ast.action === 'OWNER_TO') {
-                if (!databaseManager.getRole(ast.owner)) {
-                    throw new ValidationError(`Role "${ast.owner}" does not exist`, '42704');
+        if (session && session.transaction) {
+            const tx = session.transaction;
+            const lockRequests = buildAlterLockRequests(effectiveCatalog);
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async () => {
+                const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                if (!resolved) {
+                    const displayName = ast.schemaName ? `${ast.schemaName}.${ast.tableName}` : ast.tableName;
+                    throw new ValidationError(`Table ${displayName} doesn't exist`, '42P01');
                 }
-                if (!isSuperuser(databaseManager, currentUser)) {
-                    if (!isMemberOf(databaseManager, currentUser, ast.owner)) {
-                        throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
+                const { schema: schemaName, table } = resolved;
+                assertWritableSchema(schemaName);
+                assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
+                const ov = ensureCatalogOverlay(tx);
+                const qKey = `${schemaName}.${table.name}`;
+                const prevEntry = ov.tables.get(qKey);
+                const createdInTx = Boolean(prevEntry?.createdInTx);
+
+                if (ast.action === 'OWNER_TO') {
+                    if (!databaseManager.getRole(ast.owner)) {
+                        throw new ValidationError(`Role "${ast.owner}" does not exist`, '42704');
                     }
-                    const schemaDesc = catalog.getSchema(schemaName);
-                    assertSchemaPrivilege(databaseManager, schemaDesc, currentUser, 'CREATE');
+                    if (!isSuperuser(databaseManager, currentUser)) {
+                        if (!isMemberOf(databaseManager, currentUser, ast.owner)) {
+                            throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
+                        }
+                        const schemaDesc = effectiveCatalog.getSchema(schemaName);
+                        assertSchemaPrivilege(databaseManager, schemaDesc, currentUser, 'CREATE');
+                    }
+                    const cloned = cloneTableDescriptor(table);
+                    cloned.owner = ast.owner;
+                    ov.tables.set(qKey, {
+                        op: prevEntry?.op === 'create' ? 'create' : 'alter',
+                        schemaName,
+                        tableName: table.name,
+                        descriptor: cloned,
+                        createdInTx
+                    });
+                    ov.ops.push({ type: 'ALTER_TABLE_OWNER', schemaName, tableName: table.name, owner: ast.owner });
+                    return `{"status":"ok"}\0`;
                 }
-                await catalog.alterTableOwner(schemaName, table.name, ast.owner);
-                return `{"status":"ok"}\0`;
-            }
 
-            if (ast.action === 'ADD_PRIMARY_KEY') {
-                if (ast.constraintName) {
-                    const conflict =
-                        (table.foreignKeys || []).some(fk => fk.name === ast.constraintName) ||
-                        (table.checkConstraints || []).some(cc => cc.name === ast.constraintName);
-                    if (conflict) {
+                if (ast.action === 'ADD_PRIMARY_KEY') {
+                    const visibleRows = await withStatementSnapshot(txManager, session, (readTs) =>
+                        collectVisibleTableRows({
+                            lsm: effectiveLsm,
+                            schemaName,
+                            tableName: table.name,
+                            readTs,
+                            overlay: tx.writeOverlay
+                        })
+                    );
+                    const { pkColIndices, pkColDefs } = validatePrimaryKeyColumnsAndRows({
+                        table,
+                        pkColumns: ast.columns,
+                        constraintName: ast.constraintName,
+                        rows: visibleRows
+                    });
+                    const pkColSet = new Set(ast.columns);
+                    const updatedCols = table.columns.map(c => new ColumnDescriptor({
+                        ...c.toJSON(),
+                        primaryKey: pkColSet.has(c.name) ? true : c.primaryKey,
+                        notNull: pkColSet.has(c.name) ? true : c.notNull
+                    }));
+                    const newTable = new TableDescriptor(
+                        table.name,
+                        updatedCols,
+                        ast.columns.length === 1 ? ast.columns[0] : null,
+                        schemaName,
+                        table.oid,
+                        false,
+                        {
+                            primaryKeyColumns: [...ast.columns],
+                            primaryKeyConstraintName: ast.constraintName || `${table.name}_pkey`,
+                            foreignKeys: table.foreignKeys || [],
+                            checkConstraints: table.checkConstraints || [],
+                            owner: table.owner,
+                            acl: table.acl,
+                            grantOptions: table.grantOptions
+                        }
+                    );
+                    for (const idxDesc of (table.indexes || new Map()).values()) {
+                        newTable.addIndex(new IndexDescriptor({
+                            ...(typeof idxDesc.toJSON === 'function' ? idxDesc.toJSON() : idxDesc),
+                            isUncommitted: Boolean(idxDesc.isUncommitted)
+                        }));
+                    }
+                    newTable.hasUncommittedPk = !createdInTx;
+                    rekeyWriteOverlayForPrimaryKey(tx.writeOverlay, schemaName, table.name, pkColIndices, pkColDefs, createdInTx);
+                    ov.tables.set(qKey, {
+                        op: prevEntry?.op === 'create' ? 'create' : 'alter',
+                        schemaName,
+                        tableName: table.name,
+                        descriptor: newTable,
+                        createdInTx
+                    });
+                    ov.ops.push({
+                        type: 'ALTER_TABLE_ADD_PK',
+                        schemaName,
+                        tableName: table.name,
+                        columns: [...ast.columns],
+                        constraintName: ast.constraintName || null
+                    });
+                    return `{"status":"ok"}\0`;
+                }
+
+                if (ast.action === 'ADD_FOREIGN_KEY') {
+                    const fkName = ast.constraint.name;
+                    const duplicateName =
+                        (table.foreignKeys || []).some(fk => fk.name === fkName) ||
+                        table.primaryKeyConstraintName === fkName ||
+                        (table.checkConstraints || []).some(cc => cc.name === fkName);
+                    if (duplicateName) {
                         throw new ValidationError(
-                            `constraint "${ast.constraintName}" for relation "${table.name}" already exists`,
+                            `constraint "${fkName}" for relation "${table.name}" already exists`,
                             '42710'
                         );
                     }
+
+                    const [resolvedFk] = validateAndResolveForeignKeys({
+                        catalog: effectiveCatalog,
+                        targetSchema: schemaName,
+                        tableName: table.name,
+                        columns: table.columns,
+                        primaryKeyColumns: table.getPrimaryKeyColumns(),
+                        uniqueConstraints: effectiveCatalog.getIndexesForTable(table.name, schemaName)
+                            .filter(i => i.unique)
+                            .map(i => ({ columns: i.columns })),
+                        foreignKeys: [ast.constraint],
+                        searchPath
+                    });
+                    const refSchemaDesc = effectiveCatalog.getSchema(resolvedFk.refSchema);
+                    if (refSchemaDesc) {
+                        assertSchemaPrivilege(databaseManager, refSchemaDesc, currentUser, 'USAGE');
+                    }
+                    const refTableDesc = effectiveCatalog.resolveTable(resolvedFk.refSchema, resolvedFk.refTable);
+                    if (refTableDesc) {
+                        assertRelationPrivilege(databaseManager, refTableDesc, currentUser, 'REFERENCES');
+                    }
+
+                    const tempTable = cloneTableDescriptor(table);
+                    tempTable.foreignKeys = [...(tempTable.foreignKeys || []), resolvedFk];
+                    await withStatementSnapshot(txManager, session, async (readTs) => {
+                        const visibleChildRows = await collectVisibleTableRows({
+                            lsm: effectiveLsm,
+                            schemaName,
+                            tableName: table.name,
+                            readTs,
+                            overlay: tx.writeOverlay
+                        });
+                        for (const item of visibleChildRows) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await ForeignKeyManager.validateChildRow({
+                                childTable: tempTable,
+                                childSchema: schemaName,
+                                childRow: item.row,
+                                catalog: effectiveCatalog,
+                                lsm: effectiveLsm,
+                                indexManager: null,
+                                readTs,
+                                overlay: tx.writeOverlay,
+                                constraintFilter: new Set([String(resolvedFk.name || '').toLowerCase()])
+                            });
+                        }
+                    });
+
+                    ov.tables.set(qKey, {
+                        op: prevEntry?.op === 'create' ? 'create' : 'alter',
+                        schemaName,
+                        tableName: table.name,
+                        descriptor: tempTable,
+                        createdInTx
+                    });
+                    ov.ops.push({
+                        type: 'ALTER_TABLE_ADD_FK',
+                        schemaName,
+                        tableName: table.name,
+                        constraint: ast.constraint,
+                        searchPath: [...searchPath]
+                    });
+                    return `{"status":"ok"}\0`;
                 }
-                await migrateTablePrimaryKey({
-                    catalog,
-                    lsm,
-                    indexManager,
-                    unifiedWal,
-                    txManager,
-                    schemaName,
-                    table,
-                    pkColumns: ast.columns,
-                    constraintName: ast.constraintName
-                });
-                return `{"status":"ok"}\0`;
-            }
 
-            if (ast.action === 'ADD_FOREIGN_KEY') {
-                const fkName = ast.constraint.name;
-                const duplicateName =
-                    (table.foreignKeys || []).some(fk => fk.name === fkName) ||
-                    table.primaryKeyConstraintName === fkName ||
-                    (table.checkConstraints || []).some(cc => cc.name === fkName);
-                if (duplicateName) {
-                    throw new ValidationError(
-                        `constraint "${fkName}" for relation "${table.name}" already exists`,
-                        '42710'
-                    );
+                throw new ValidationError(`Unsupported ALTER TABLE action: ${ast.action}`, '0A000');
+            });
+        }
+
+        const lockRequests = buildAlterLockRequests(catalog);
+        return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async () => {
+            return await commitMutex.runExclusive(async () => {
+                const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                if (!resolved) {
+                    const displayName = ast.schemaName ? `${ast.schemaName}.${ast.tableName}` : ast.tableName;
+                    throw new ValidationError(`Table ${displayName} doesn't exist`, '42P01');
+                }
+                const { schema: schemaName, table } = resolved;
+                assertWritableSchema(schemaName);
+                assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
+
+                if (ast.action === 'OWNER_TO') {
+                    if (!databaseManager.getRole(ast.owner)) {
+                        throw new ValidationError(`Role "${ast.owner}" does not exist`, '42704');
+                    }
+                    if (!isSuperuser(databaseManager, currentUser)) {
+                        if (!isMemberOf(databaseManager, currentUser, ast.owner)) {
+                            throw new ValidationError(`must be member of role "${ast.owner}"`, '42501');
+                        }
+                        const schemaDesc = catalog.getSchema(schemaName);
+                        assertSchemaPrivilege(databaseManager, schemaDesc, currentUser, 'CREATE');
+                    }
+                    await catalog.alterTableOwner(schemaName, table.name, ast.owner);
+                    return `{"status":"ok"}\0`;
                 }
 
-                const [resolvedFk] = validateAndResolveForeignKeys({
-                    catalog,
-                    targetSchema: schemaName,
-                    tableName: table.name,
-                    columns: table.columns,
-                    primaryKeyColumns: table.getPrimaryKeyColumns(),
-                    uniqueConstraints: [...table.indexes.values()].filter(i => i.unique).map(i => ({ columns: i.columns })),
-                    foreignKeys: [ast.constraint],
-                    searchPath
-                });
-                const refSchemaDesc = catalog.getSchema(resolvedFk.refSchema);
-                if (refSchemaDesc) {
-                    assertSchemaPrivilege(databaseManager, refSchemaDesc, currentUser, 'USAGE');
+                if (ast.action === 'ADD_PRIMARY_KEY') {
+                    if (ast.constraintName) {
+                        const conflict =
+                            (table.foreignKeys || []).some(fk => fk.name === ast.constraintName) ||
+                            (table.checkConstraints || []).some(cc => cc.name === ast.constraintName);
+                        if (conflict) {
+                            throw new ValidationError(
+                                `constraint "${ast.constraintName}" for relation "${table.name}" already exists`,
+                                '42710'
+                            );
+                        }
+                    }
+                    await migrateTablePrimaryKey({
+                        catalog,
+                        lsm,
+                        indexManager,
+                        unifiedWal,
+                        txManager,
+                        schemaName,
+                        table,
+                        pkColumns: ast.columns,
+                        constraintName: ast.constraintName
+                    });
+                    return `{"status":"ok"}\0`;
                 }
-                const refTableDesc = catalog.resolveTable(resolvedFk.refSchema, resolvedFk.refTable);
-                if (refTableDesc) {
-                    assertRelationPrivilege(databaseManager, refTableDesc, currentUser, 'REFERENCES');
+
+                if (ast.action === 'ADD_FOREIGN_KEY') {
+                    const fkName = ast.constraint.name;
+                    const duplicateName =
+                        (table.foreignKeys || []).some(fk => fk.name === fkName) ||
+                        table.primaryKeyConstraintName === fkName ||
+                        (table.checkConstraints || []).some(cc => cc.name === fkName);
+                    if (duplicateName) {
+                        throw new ValidationError(
+                            `constraint "${fkName}" for relation "${table.name}" already exists`,
+                            '42710'
+                        );
+                    }
+
+                    const [resolvedFk] = validateAndResolveForeignKeys({
+                        catalog,
+                        targetSchema: schemaName,
+                        tableName: table.name,
+                        columns: table.columns,
+                        primaryKeyColumns: table.getPrimaryKeyColumns(),
+                        uniqueConstraints: [...table.indexes.values()].filter(i => i.unique).map(i => ({ columns: i.columns })),
+                        foreignKeys: [ast.constraint],
+                        searchPath
+                    });
+                    const refSchemaDesc = catalog.getSchema(resolvedFk.refSchema);
+                    if (refSchemaDesc) {
+                        assertSchemaPrivilege(databaseManager, refSchemaDesc, currentUser, 'USAGE');
+                    }
+                    const refTableDesc = catalog.resolveTable(resolvedFk.refSchema, resolvedFk.refTable);
+                    if (refTableDesc) {
+                        assertRelationPrivilege(databaseManager, refTableDesc, currentUser, 'REFERENCES');
+                    }
+
+                    await validateExistingForeignKeyRows({
+                        catalog,
+                        lsm,
+                        indexManager,
+                        childSchema: schemaName,
+                        childTable: table,
+                        fk: resolvedFk,
+                        readTs: txManager.lastCommittedTs
+                    });
+
+                    await catalog.updateTableConstraints(schemaName, table.name, {
+                        foreignKeys: [...(table.foreignKeys || []), resolvedFk]
+                    });
+                    return `{"status":"ok"}\0`;
                 }
 
-                await validateExistingForeignKeyRows({
-                    catalog,
-                    lsm,
-                    indexManager,
-                    childSchema: schemaName,
-                    childTable: table,
-                    fk: resolvedFk,
-                    readTs: txManager.lastCommittedTs
-                });
-
-                await catalog.updateTableConstraints(schemaName, table.name, {
-                    foreignKeys: [...(table.foreignKeys || []), resolvedFk]
-                });
-                return `{"status":"ok"}\0`;
-            }
-
-            throw new ValidationError(`Unsupported ALTER TABLE action: ${ast.action}`, '0A000');
+                throw new ValidationError(`Unsupported ALTER TABLE action: ${ast.action}`, '0A000');
+            });
         });
     } else if (ast.type === 'DROP_TABLE_EXPRESSION') {
         const ifExists = ast.expressions.some(e => e.type === 'IF_DEFINITION');
+        const buildDropTableLockRequests = (targetCatalog) => {
+            const resolved = resolveTableWithSchema(targetCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+            if (!resolved) {
+                return [];
+            }
+            const reqs = [{ schemaName: resolved.schema, tableName: resolved.table.name, mode: 'ACCESS EXCLUSIVE' }];
+            if (ast.cascade) {
+                const dependents = ForeignKeyManager.findReferencingForeignKeys(
+                    targetCatalog,
+                    resolved.schema,
+                    resolved.table.name,
+                    { excludeSelf: true }
+                );
+                for (const dep of dependents) {
+                    reqs.push({ schemaName: dep.childSchema, tableName: dep.childTable.name, mode: 'ACCESS EXCLUSIVE' });
+                }
+            }
+            return reqs;
+        };
+
         if (session && session.transaction) {
             const tx = session.transaction;
-            const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-            if (resolved) {
-                const { schema: schemaName, table } = resolved;
-                assertWritableSchema(schemaName);
-                const schemaDesc = effectiveCatalog.getSchema(schemaName);
-                if (
-                    !isObjectOwner(databaseManager, currentUser, table.owner) &&
-                    !isObjectOwner(databaseManager, currentUser, schemaDesc?.owner)
-                ) {
-                    throw new ValidationError(`must be owner of table ${ast.tableName}`, '42501');
-                }
-                const dependents = ForeignKeyManager.findReferencingForeignKeys(
-                    effectiveCatalog,
-                    schemaName,
-                    ast.tableName,
-                    { excludeSelf: true }
-                );
-                if (dependents.length > 0 && !ast.cascade) {
-                    const depNames = [...new Set(dependents.map(d => d.childTable.name))].join(', ');
-                    throw new ValidationError(
-                        `cannot drop table ${ast.tableName} because other objects depend on it (foreign key constraint on ${depNames})`,
-                        '2BP01'
+            const lockRequests = buildDropTableLockRequests(effectiveCatalog);
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, () => {
+                const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                if (resolved) {
+                    const { schema: schemaName, table } = resolved;
+                    assertWritableSchema(schemaName);
+                    const schemaDesc = effectiveCatalog.getSchema(schemaName);
+                    if (
+                        !isObjectOwner(databaseManager, currentUser, table.owner) &&
+                        !isObjectOwner(databaseManager, currentUser, schemaDesc?.owner)
+                    ) {
+                        throw new ValidationError(`must be owner of table ${ast.tableName}`, '42501');
+                    }
+                    const dependents = ForeignKeyManager.findReferencingForeignKeys(
+                        effectiveCatalog,
+                        schemaName,
+                        ast.tableName,
+                        { excludeSelf: true }
                     );
-                }
-
-                const ov = ensureCatalogOverlay(tx);
-                if (dependents.length > 0 && ast.cascade) {
-                    const affectedChildren = new Map();
-                    for (const dep of dependents) {
-                        const childKey = `${dep.childSchema}.${dep.childTable.name}`;
-                        if (!affectedChildren.has(childKey)) {
-                            affectedChildren.set(childKey, dep);
-                        }
-                    }
-                    for (const { childSchema, childTable } of affectedChildren.values()) {
-                        const cKey = `${childSchema}.${childTable.name}`;
-                        const cPrev = ov.tables.get(cKey);
-                        const cCloned = cloneTableDescriptor(childTable);
-                        cCloned.foreignKeys = (cCloned.foreignKeys || []).filter(
-                            fk => !((fk.refSchema ?? childSchema) === schemaName && fk.refTable === ast.tableName)
-                        );
-                        ov.tables.set(cKey, {
-                            op: cPrev?.op === 'create' ? 'create' : 'alter',
-                            schemaName: childSchema,
-                            tableName: childTable.name,
-                            descriptor: cCloned,
-                            createdInTx: Boolean(cPrev?.createdInTx)
-                        });
-                    }
-                }
-
-                for (const idx of effectiveCatalog.getIndexesForTable(ast.tableName, schemaName)) {
-                    const iKey = `${schemaName}.${idx.name}`;
-                    if (catalog.resolveIndex(schemaName, idx.name)) {
-                        ov.indexes.set(iKey, { op: 'drop', schemaName, indexName: idx.name, descriptor: null });
-                    } else {
-                        ov.indexes.delete(iKey);
-                    }
-                }
-                for (const col of table.columns) {
-                    if (col.isSerial) {
-                        ov.sequences.delete(col.sequenceName || `${schemaName}.${ast.tableName}_${col.name}_seq`);
-                    }
-                }
-                purgeWriteOverlayForTable(tx.writeOverlay, schemaName, ast.tableName);
-                const qKey = `${schemaName}.${ast.tableName}`;
-                if (catalog.resolveTable(schemaName, ast.tableName)) {
-                    ov.droppedCommittedTables.add(qKey);
-                }
-                ov.tables.set(qKey, {
-                    op: 'drop',
-                    schemaName,
-                    tableName: ast.tableName,
-                    descriptor: null,
-                    createdInTx: false
-                });
-                ov.ops.push({
-                    type: 'DROP_TABLE',
-                    schemaName,
-                    tableName: ast.tableName,
-                    cascade: Boolean(ast.cascade),
-                    ifExists
-                });
-            } else if (!ifExists) {
-                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
-            }
-            return `{"status":"ok"}\0`;
-        }
-        return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-            if (resolved) {
-                const { schema: schemaName, table } = resolved;
-                assertWritableSchema(schemaName);
-                const schemaDesc = catalog.getSchema(schemaName);
-                if (
-                    !isObjectOwner(databaseManager, currentUser, table.owner) &&
-                    !isObjectOwner(databaseManager, currentUser, schemaDesc?.owner)
-                ) {
-                    throw new ValidationError(`must be owner of table ${ast.tableName}`, '42501');
-                }
-
-                // Check for referencing foreign key constraints on other live tables
-                const dependents = ForeignKeyManager.findReferencingForeignKeys(
-                    catalog,
-                    schemaName,
-                    ast.tableName,
-                    { excludeSelf: true }
-                );
-                if (dependents.length > 0) {
-                    if (!ast.cascade) {
+                    if (dependents.length > 0 && !ast.cascade) {
                         const depNames = [...new Set(dependents.map(d => d.childTable.name))].join(', ');
                         throw new ValidationError(
                             `cannot drop table ${ast.tableName} because other objects depend on it (foreign key constraint on ${depNames})`,
                             '2BP01'
                         );
                     }
-                    // DROP TABLE ... CASCADE removes referencing foreign keys from dependent child tables
-                    const affectedChildren = new Map();
-                    for (const dep of dependents) {
-                        const childKey = `${dep.childSchema}.${dep.childTable.name}`;
-                        if (!affectedChildren.has(childKey)) {
-                            affectedChildren.set(childKey, {
-                                childSchema: dep.childSchema,
-                                childTable: dep.childTable
+
+                    const ov = ensureCatalogOverlay(tx);
+                    if (dependents.length > 0 && ast.cascade) {
+                        const affectedChildren = new Map();
+                        for (const dep of dependents) {
+                            const childKey = `${dep.childSchema}.${dep.childTable.name}`;
+                            if (!affectedChildren.has(childKey)) {
+                                affectedChildren.set(childKey, dep);
+                            }
+                        }
+                        for (const { childSchema, childTable } of affectedChildren.values()) {
+                            const cKey = `${childSchema}.${childTable.name}`;
+                            const cPrev = ov.tables.get(cKey);
+                            const cCloned = cloneTableDescriptor(childTable);
+                            cCloned.foreignKeys = (cCloned.foreignKeys || []).filter(
+                                fk => !((fk.refSchema ?? childSchema) === schemaName && fk.refTable === ast.tableName)
+                            );
+                            ov.tables.set(cKey, {
+                                op: cPrev?.op === 'create' ? 'create' : 'alter',
+                                schemaName: childSchema,
+                                tableName: childTable.name,
+                                descriptor: cCloned,
+                                createdInTx: Boolean(cPrev?.createdInTx)
                             });
                         }
                     }
-                    for (const { childSchema, childTable } of affectedChildren.values()) {
-                        const remainingFks = childTable.foreignKeys.filter(
-                            fk => !((fk.refSchema ?? childSchema) === schemaName && fk.refTable === ast.tableName)
-                        );
-                        // eslint-disable-next-line no-await-in-loop
-                        await catalog.updateTableForeignKeys(childSchema, childTable.name, remainingFks);
+
+                    for (const idx of effectiveCatalog.getIndexesForTable(ast.tableName, schemaName)) {
+                        const iKey = `${schemaName}.${idx.name}`;
+                        if (catalog.resolveIndex(schemaName, idx.name)) {
+                            ov.indexes.set(iKey, { op: 'drop', schemaName, indexName: idx.name, descriptor: null });
+                        } else {
+                            ov.indexes.delete(iKey);
+                        }
                     }
+                    for (const col of table.columns) {
+                        if (col.isSerial) {
+                            ov.sequences.delete(col.sequenceName || `${schemaName}.${ast.tableName}_${col.name}_seq`);
+                        }
+                    }
+                    purgeWriteOverlayForTable(tx.writeOverlay, schemaName, ast.tableName);
+                    const qKey = `${schemaName}.${ast.tableName}`;
+                    if (catalog.resolveTable(schemaName, ast.tableName)) {
+                        ov.droppedCommittedTables.add(qKey);
+                    }
+                    ov.tables.set(qKey, {
+                        op: 'drop',
+                        schemaName,
+                        tableName: ast.tableName,
+                        descriptor: null,
+                        createdInTx: false
+                    });
+                    ov.ops.push({
+                        type: 'DROP_TABLE',
+                        schemaName,
+                        tableName: ast.tableName,
+                        cascade: Boolean(ast.cascade),
+                        ifExists
+                    });
+                } else if (!ifExists) {
+                    throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
                 }
+                return `{"status":"ok"}\0`;
+            });
+        }
+        const lockRequests = buildDropTableLockRequests(catalog);
+        return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async () => {
+            return await commitMutex.runExclusive(async () => {
+                const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                if (resolved) {
+                    const { schema: schemaName, table } = resolved;
+                    assertWritableSchema(schemaName);
+                    const schemaDesc = catalog.getSchema(schemaName);
+                    if (
+                        !isObjectOwner(databaseManager, currentUser, table.owner) &&
+                        !isObjectOwner(databaseManager, currentUser, schemaDesc?.owner)
+                    ) {
+                        throw new ValidationError(`must be owner of table ${ast.tableName}`, '42501');
+                    }
 
-                const tableIndexes = catalog.getIndexesForTable(ast.tableName, schemaName);
+                    // Check for referencing foreign key constraints on other live tables
+                    const dependents = ForeignKeyManager.findReferencingForeignKeys(
+                        catalog,
+                        schemaName,
+                        ast.tableName,
+                        { excludeSelf: true }
+                    );
+                    if (dependents.length > 0) {
+                        if (!ast.cascade) {
+                            const depNames = [...new Set(dependents.map(d => d.childTable.name))].join(', ');
+                            throw new ValidationError(
+                                `cannot drop table ${ast.tableName} because other objects depend on it (foreign key constraint on ${depNames})`,
+                                '2BP01'
+                            );
+                        }
+                        // DROP TABLE ... CASCADE removes referencing foreign keys from dependent child tables
+                        const affectedChildren = new Map();
+                        for (const dep of dependents) {
+                            const childKey = `${dep.childSchema}.${dep.childTable.name}`;
+                            if (!affectedChildren.has(childKey)) {
+                                affectedChildren.set(childKey, {
+                                    childSchema: dep.childSchema,
+                                    childTable: dep.childTable
+                                });
+                            }
+                        }
+                        for (const { childSchema, childTable } of affectedChildren.values()) {
+                            const remainingFks = childTable.foreignKeys.filter(
+                                fk => !((fk.refSchema ?? childSchema) === schemaName && fk.refTable === ast.tableName)
+                            );
+                            // eslint-disable-next-line no-await-in-loop
+                            await catalog.updateTableForeignKeys(childSchema, childTable.name, remainingFks);
+                        }
+                    }
 
-                // Drop from catalog first for crash safety: orphaned LSM data is
-                // preferable to ghost tables (table exists but data is missing)
-                await catalog.dropTable(ast.tableName, ifExists, schemaName);
+                    const tableIndexes = catalog.getIndexesForTable(ast.tableName, schemaName);
 
-                for (const idx of tableIndexes) {
-                    unifiedWal.unregister(`idx:${schemaName}.${idx.name}`);
-                    // eslint-disable-next-line no-await-in-loop
-                    await indexManager.dropIndex(idx.name, true, schemaName);
+                    await catalog.markTableDropPending(schemaName, ast.tableName, tableIndexes.map(i => i.name));
+
+                    // Drop from catalog first for crash safety: orphaned LSM data is
+                    // preferable to ghost tables (table exists but data is missing)
+                    await catalog.dropTable(ast.tableName, ifExists, schemaName);
+
+                    for (const idx of tableIndexes) {
+                        unifiedWal.unregister(`idx:${schemaName}.${idx.name}`);
+                        // eslint-disable-next-line no-await-in-loop
+                        await indexManager.dropIndex(idx.name, true, schemaName);
+                    }
+
+                    // Then clean up row data from LSM
+                    const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
+                    await deleteLsmKeysByRange(startKey, endKey);
+                    await catalog.clearTableDropPending(schemaName, ast.tableName);
+                } else if (!ifExists) {
+                    throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
                 }
-
-                // Then clean up row data from LSM
-                const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
-                await deleteLsmKeysByRange(startKey, endKey);
-            } else if (!ifExists) {
-                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
-            }
-            return `{"status":"ok"}\0`;
+                return `{"status":"ok"}\0`;
+            });
         });
     } else if (ast.type === 'INSERT_INTO_EXPRESSION' || (boundNode && boundNode.type === 'BoundInsert')) {
-        const target = (boundNode && boundNode.type === 'BoundInsert') ? boundNode : ast;
-        const tableName = target.table || target.tableName;
-        let schemaName;
-        if (boundNode && boundNode.type === 'BoundInsert') {
-            schemaName = boundNode.schema;
-        } else {
-            const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, tableName, searchPath);
-            schemaName = resolved ? resolved.schema : (ast.schemaName ?? 'public');
-        }
-        assertWritableSchema(schemaName);
-        const table = effectiveCatalog.resolveTable(schemaName, tableName);
+        const initialLockRequests = (boundNode && boundNode.type === 'BoundInsert')
+            ? collectBoundTableLocks(boundNode, [{ schemaName: boundNode.schema, tableName: boundNode.table, mode: 'ROW EXCLUSIVE' }])
+            : (() => {
+                const tableName = ast.table || ast.tableName;
+                const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, tableName, searchPath);
+                return [{ schemaName: resolved ? resolved.schema : (ast.schemaName ?? 'public'), tableName, mode: 'ROW EXCLUSIVE' }];
+            })();
 
-        if (!table) {
-            throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
-        }
+        return await withTableLocks({ lockManager, txManager, gucs, session }, initialLockRequests, async (waited) => {
+            const curBound = (waited && boundNode && boundNode.type === 'BoundInsert') ? rebindAst() : boundNode;
+            const target = (curBound && curBound.type === 'BoundInsert') ? curBound : ast;
+            const tableName = target.table || target.tableName;
+            let schemaName;
+            if (curBound && curBound.type === 'BoundInsert') {
+                schemaName = curBound.schema;
+            } else {
+                const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, tableName, searchPath);
+                schemaName = resolved ? resolved.schema : (ast.schemaName ?? 'public');
+            }
+            assertWritableSchema(schemaName);
+            const table = effectiveCatalog.resolveTable(schemaName, tableName);
 
-        let rows;
-        if (boundNode && boundNode.type === 'BoundInsert' && boundNode.query) {
-            // Materialize the full SELECT under one MVCC snapshot before inserting so
-            // self-referential INSERT ... SELECT statements never suffer from the Halloween problem.
-            const sourceRows = await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.collectQueryRows(boundNode.query, session, readTs, params)
-            );
-            const targetIndexToSrcPos = new Map();
-            (boundNode.targetColumnIndices || []).forEach((colIdx, srcPos) => {
-                targetIndexToSrcPos.set(colIdx, srcPos);
+            if (!table) {
+                throw new ValidationError(`Table ${tableName} doesn't exist`, '42P01');
+            }
+
+            let rows;
+            if (curBound && curBound.type === 'BoundInsert' && curBound.query) {
+                // Materialize the full SELECT under one MVCC snapshot before inserting so
+                // self-referential INSERT ... SELECT statements never suffer from the Halloween problem.
+                const sourceRows = await withStatementSnapshot(txManager, session, (readTs) =>
+                    planExecutor.collectQueryRows(curBound.query, session, readTs, params)
+                );
+                const targetIndexToSrcPos = new Map();
+                (curBound.targetColumnIndices || []).forEach((colIdx, srcPos) => {
+                    targetIndexToSrcPos.set(colIdx, srcPos);
+                });
+
+                rows = [];
+                for (const srcRow of sourceRows) {
+                    const evaluatedRow = [];
+                    for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
+                        if (targetIndexToSrcPos.has(colIdx)) {
+                            evaluatedRow.push(srcRow[targetIndexToSrcPos.get(colIdx)]);
+                        } else {
+                            // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves deterministic serial/default ordering
+                            evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
+                        }
+                    }
+                    rows.push(evaluatedRow);
+                }
+            } else if (curBound && curBound.type === 'BoundInsert') {
+                rows = [];
+                for (const rowExprs of curBound.values) {
+                    const evaluatedRow = [];
+                    for (let colIdx = 0; colIdx < rowExprs.length; colIdx++) {
+                        const expr = rowExprs[colIdx];
+                        if (expr.type === 'BoundDefault' || expr.type === 'DEFAULT') {
+                            // eslint-disable-next-line no-await-in-loop -- sequential allocation preserves deterministic serial order
+                            evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
+                        } else {
+                            // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order (e.g. nextval)
+                            evaluatedRow.push(await evaluateExpressionAsync(effectiveTables, expr, [], [], [], null, null, false, session, params));
+                        }
+                    }
+                    rows.push(evaluatedRow);
+                }
+            } else {
+                rows = [];
+                const rowDefs = ast.expressions.filter(exp => exp.type === 'ROW_DEFINITION');
+                for (const exp of rowDefs) {
+                    const evaluatedRow = [];
+                    for (let colIdx = 0; colIdx < exp.expressions.length; colIdx++) {
+                        const columnExpression = exp.expressions[colIdx];
+                        if (columnExpression.type === 'DEFAULT') {
+                            // eslint-disable-next-line no-await-in-loop
+                            evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
+                        } else {
+                            // eslint-disable-next-line no-await-in-loop
+                            evaluatedRow.push(await evaluateExpressionAsync(effectiveTables, columnExpression, [], [], [], null, null, false, session, params));
+                        }
+                    }
+                    rows.push(evaluatedRow);
+                }
+            }
+
+            rows.forEach(row => {
+                if (row.length > table.columns.length) {
+                    throw new ValidationError(`Number of values is bigger than the number of columns in the table ${ast.tableName}`, '42601');
+                }
+
+                for (let i = 0; i < row.length; i++) {
+                    const colDef = table.columns[i];
+
+                    try {
+                        row[i] = validateAndCastValue(row[i], colDef, session);
+                    } catch (err) {
+                        throw new ValidationError(err.message, err.sqlState);
+                    }
+                }
+
+                // Validate that all NOT NULL / PRIMARY KEY columns have values (PostgreSQL behavior)
+                for (let i = row.length; i < table.columns.length; i++) {
+                    const colDef = table.columns[i];
+                    if (colDef.notNull || colDef.primaryKey) {
+                        throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
+                    }
+                }
+
+                enforceCheckConstraints(table, row, effectiveTables, session, effectiveCatalog);
             });
 
-            rows = [];
-            for (const srcRow of sourceRows) {
-                const evaluatedRow = [];
-                for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
-                    if (targetIndexToSrcPos.has(colIdx)) {
-                        evaluatedRow.push(srcRow[targetIndexToSrcPos.get(colIdx)]);
-                    } else {
-                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves deterministic serial/default ordering
-                        evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
+            let affectedRows = rows;
+            if (rows.length > 0) {
+                if (curBound && curBound.type === 'BoundInsert' && curBound.onConflict) {
+                    const upsertResult = await upsertValidatedRows({
+                        rows,
+                        table,
+                        schemaName,
+                        tableName,
+                        targetAlias: curBound.alias || tableName,
+                        onConflict: curBound.onConflict,
+                        catalog: effectiveCatalog,
+                        tables: effectiveTables,
+                        searchPath,
+                        lsm: effectiveLsm,
+                        indexManager,
+                        unifiedWal,
+                        commitMutex,
+                        txManager,
+                        lockManager,
+                        ssiManager,
+                        gucs,
+                        session,
+                        params,
+                        planExecutor
+                    });
+                    affectedRows = upsertResult.affectedRows;
+                } else {
+                    await insertValidatedRows({
+                        rows,
+                        table,
+                        schemaName,
+                        tableName,
+                        catalog: effectiveCatalog,
+                        lsm: effectiveLsm,
+                        indexManager,
+                        unifiedWal,
+                        commitMutex,
+                        txManager,
+                        lockManager,
+                        ssiManager,
+                        gucs,
+                        session
+                    });
+                }
+            }
+            const rowCount = affectedRows.length;
+            if (curBound && curBound.type === 'BoundInsert' && curBound.returning) {
+                const retAlias = curBound.alias || tableName;
+                const retCols = table.columns.map(c => ({
+                    ...c, schemaName, tableName, tableAlias: retAlias
+                }));
+                const fromClause = { type: 'BoundTable', schema: schemaName, table: tableName, alias: retAlias };
+                const projectedRows = [];
+                for (const row of affectedRows) {
+                    const projected = [];
+                    for (const se of curBound.returning) {
+                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order
+                        const val = await evaluateExpressionAsync(
+                            effectiveTables, se.boundExpression || se.expression, row, retCols, curBound.returning, fromClause, null, false, session, params
+                        );
+                        projected.push(val);
                     }
+                    projectedRows.push({ _projected: projected, _sourceRow: row });
                 }
-                rows.push(evaluatedRow);
+                return planExecutor.formatResult(
+                    projectedRows, curBound.returning, retCols, fromClause, session,
+                    `INSERT 0 ${rowCount}`, rowCount, params, Boolean(execOptions?.returnObject)
+                );
             }
-        } else if (boundNode && boundNode.type === 'BoundInsert') {
-            rows = [];
-            for (const rowExprs of boundNode.values) {
-                const evaluatedRow = [];
-                for (let colIdx = 0; colIdx < rowExprs.length; colIdx++) {
-                    const expr = rowExprs[colIdx];
-                    if (expr.type === 'BoundDefault' || expr.type === 'DEFAULT') {
-                        // eslint-disable-next-line no-await-in-loop -- sequential allocation preserves deterministic serial order
-                        evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
-                    } else {
-                        // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order (e.g. nextval)
-                        evaluatedRow.push(await evaluateExpressionAsync(effectiveTables, expr, [], [], [], null, null, false, session, params));
-                    }
-                }
-                rows.push(evaluatedRow);
-            }
-        } else {
-            rows = [];
-            const rowDefs = ast.expressions.filter(exp => exp.type === 'ROW_DEFINITION');
-            for (const exp of rowDefs) {
-                const evaluatedRow = [];
-                for (let colIdx = 0; colIdx < exp.expressions.length; colIdx++) {
-                    const columnExpression = exp.expressions[colIdx];
-                    if (columnExpression.type === 'DEFAULT') {
-                        // eslint-disable-next-line no-await-in-loop
-                        evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
-                    } else {
-                        // eslint-disable-next-line no-await-in-loop
-                        evaluatedRow.push(await evaluateExpressionAsync(effectiveTables, columnExpression, [], [], [], null, null, false, session, params));
-                    }
-                }
-                rows.push(evaluatedRow);
-            }
-        }
-
-        rows.forEach(row => {
-            if (row.length > table.columns.length) {
-                throw new ValidationError(`Number of values is bigger than the number of columns in the table ${ast.tableName}`, '42601');
-            }
-
-            for (let i = 0; i < row.length; i++) {
-                const colDef = table.columns[i];
-
-                try {
-                    row[i] = validateAndCastValue(row[i], colDef, session);
-                } catch (err) {
-                    throw new ValidationError(err.message, err.sqlState);
-                }
-            }
-
-            // Validate that all NOT NULL / PRIMARY KEY columns have values (PostgreSQL behavior)
-            for (let i = row.length; i < table.columns.length; i++) {
-                const colDef = table.columns[i];
-                if (colDef.notNull || colDef.primaryKey) {
-                    throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
-                }
-            }
-
-            enforceCheckConstraints(table, row, effectiveTables, session, effectiveCatalog);
+            return `{"status":"ok","command":"INSERT 0 ${rowCount}","rowCount":${rowCount}}\0`;
         });
-
-        let affectedRows = rows;
-        if (rows.length > 0) {
-            if (boundNode && boundNode.type === 'BoundInsert' && boundNode.onConflict) {
-                const upsertResult = await upsertValidatedRows({
-                    rows,
-                    table,
-                    schemaName,
-                    tableName,
-                    targetAlias: boundNode.alias || tableName,
-                    onConflict: boundNode.onConflict,
-                    catalog: effectiveCatalog,
-                    tables: effectiveTables,
-                    searchPath,
-                    lsm: effectiveLsm,
-                    indexManager,
-                    unifiedWal,
-                    commitMutex,
-                    txManager,
-                    lockManager,
-                    ssiManager,
-                    gucs,
-                    session,
-                    params,
-                    planExecutor
-                });
-                affectedRows = upsertResult.affectedRows;
-            } else {
-                await insertValidatedRows({
-                    rows,
-                    table,
-                    schemaName,
-                    tableName,
-                    catalog: effectiveCatalog,
-                    lsm: effectiveLsm,
-                    indexManager,
-                    unifiedWal,
-                    commitMutex,
-                    txManager,
-                    lockManager,
-                    ssiManager,
-                    gucs,
-                    session
-                });
-            }
-        }
-        const rowCount = affectedRows.length;
-        if (boundNode && boundNode.type === 'BoundInsert' && boundNode.returning) {
-            const retAlias = boundNode.alias || tableName;
-            const retCols = table.columns.map(c => ({
-                ...c, schemaName, tableName, tableAlias: retAlias
-            }));
-            const fromClause = { type: 'BoundTable', schema: schemaName, table: tableName, alias: retAlias };
-            const projectedRows = [];
-            for (const row of affectedRows) {
-                const projected = [];
-                for (const se of boundNode.returning) {
-                    // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order
-                    const val = await evaluateExpressionAsync(
-                        effectiveTables, se.boundExpression || se.expression, row, retCols, boundNode.returning, fromClause, null, false, session, params
-                    );
-                    projected.push(val);
-                }
-                projectedRows.push({ _projected: projected, _sourceRow: row });
-            }
-            return planExecutor.formatResult(
-                projectedRows, boundNode.returning, retCols, fromClause, session,
-                `INSERT 0 ${rowCount}`, rowCount, params, Boolean(execOptions?.returnObject)
-            );
-        }
-        return `{"status":"ok","command":"INSERT 0 ${rowCount}","rowCount":${rowCount}}\0`;
     } else if (ast.type === 'UPDATE_STATEMENT' || (boundNode && boundNode.type === 'BoundUpdate')) {
         const isBoundUpdate = boundNode && boundNode.type === 'BoundUpdate';
         if (isBoundUpdate) {
             assertWritableSchema(boundNode.schema);
-            return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeUpdate(boundNode, session, readTs, params, execOptions)
-            );
+            const lockRequests = collectBoundTableLocks(boundNode);
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+                const curBound = waited ? rebindAst() : boundNode;
+                assertWritableSchema(curBound.schema);
+                return await withStatementSnapshot(txManager, session, (readTs) =>
+                    planExecutor.executeUpdate(curBound, session, readTs, params, execOptions)
+                );
+            });
         }
         throw new ValidationError('UPDATE statement was not bound');
     } else if (ast.type === 'DELETE_STATEMENT' || (boundNode && boundNode.type === 'BoundDelete')) {
         const isBoundDelete = boundNode && boundNode.type === 'BoundDelete';
         if (isBoundDelete) {
             assertWritableSchema(boundNode.schema);
-            return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeDelete(boundNode, session, readTs, params, execOptions)
-            );
+            const lockRequests = collectBoundTableLocks(boundNode);
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+                const curBound = waited ? rebindAst() : boundNode;
+                assertWritableSchema(curBound.schema);
+                return await withStatementSnapshot(txManager, session, (readTs) =>
+                    planExecutor.executeDelete(curBound, session, readTs, params, execOptions)
+                );
+            });
         }
         throw new ValidationError('DELETE statement was not bound');
     } else if (ast.type === 'CREATE_INDEX_STATEMENT') {
         if (session && session.transaction) {
             const tx = session.transaction;
-            const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-            if (!resolved) {
+            const initialResolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+            if (!initialResolved) {
                 throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
             }
-            const { schema: schemaName, table } = resolved;
-            assertWritableSchema(schemaName);
-            assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
+            const lockRequests = [{ schemaName: initialResolved.schema, tableName: initialResolved.table.name, mode: 'SHARE' }];
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async () => {
+                const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                if (!resolved) {
+                    throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+                }
+                const { schema: schemaName, table } = resolved;
+                assertWritableSchema(schemaName);
+                assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
 
-            if (effectiveCatalog.hasIndex(ast.indexName, schemaName)) {
-                throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
-            }
+                if (effectiveCatalog.hasIndex(ast.indexName, schemaName)) {
+                    throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
+                }
 
-            const indexDef = {
-                name: ast.indexName,
-                tableName: table.name,
-                schema: schemaName,
-                columns: ast.columns,
-                includeColumns: ast.includeColumns || [],
-                unique: Boolean(ast.unique)
-            };
+                const indexDef = {
+                    name: ast.indexName,
+                    tableName: table.name,
+                    schema: schemaName,
+                    columns: ast.columns,
+                    includeColumns: ast.includeColumns || [],
+                    unique: Boolean(ast.unique)
+                };
 
-            const visibleRows = await collectVisibleTableRows({
-                lsm: effectiveLsm,
-                schemaName,
-                tableName: table.name,
-                readTs: Infinity,
-                overlay: tx.writeOverlay
+                const visibleRows = await withStatementSnapshot(txManager, session, (readTs) =>
+                    collectVisibleTableRows({
+                        lsm: effectiveLsm,
+                        schemaName,
+                        tableName: table.name,
+                        readTs,
+                        overlay: tx.writeOverlay
+                    })
+                );
+                validateUniqueIndexColumnsAndRows({ indexDef, table, rows: visibleRows });
+
+                const ov = ensureCatalogOverlay(tx);
+                const idxDesc = new IndexDescriptor({ ...indexDef, isUncommitted: true });
+                ov.indexes.set(`${schemaName}.${ast.indexName}`, {
+                    op: 'create',
+                    schemaName,
+                    indexName: ast.indexName,
+                    descriptor: idxDesc
+                });
+                ov.ops.push({
+                    type: 'CREATE_INDEX',
+                    schemaName,
+                    tableName: table.name,
+                    indexName: ast.indexName,
+                    indexDef
+                });
+                return `{"status":"ok"}\0`;
             });
-            validateUniqueIndexColumnsAndRows({ indexDef, table, rows: visibleRows });
-
-            const ov = ensureCatalogOverlay(tx);
-            const idxDesc = new IndexDescriptor({ ...indexDef, isUncommitted: true });
-            ov.indexes.set(`${schemaName}.${ast.indexName}`, {
-                op: 'create',
-                schemaName,
-                indexName: ast.indexName,
-                descriptor: idxDesc
-            });
-            ov.ops.push({
-                type: 'CREATE_INDEX',
-                schemaName,
-                tableName: table.name,
-                indexName: ast.indexName,
-                indexDef
-            });
-            return `{"status":"ok"}\0`;
         }
-        return await commitMutex.runExclusive(async () => {
-            const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-            if (!resolved) {
-                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
-            }
-            const { schema: schemaName, table } = resolved;
-            assertWritableSchema(schemaName);
-            assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
-
-            if (catalog.hasIndex(ast.indexName, schemaName)) {
-                throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
-            }
-
-            // Build index definition from AST
-            const indexDef = {
-                name: ast.indexName,
-                tableName: ast.tableName,
-                schema: schemaName,
-                columns: ast.columns,
-                includeColumns: ast.includeColumns || [],
-                unique: ast.unique || false
-            };
-
-            // Mark pending FIRST for crash recovery
-            await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef, schemaName);
-
-            try {
-                // Backfill live rows at current committed timestamp and write index entries at a new commitTs
-                const readTs = txManager.lastCommittedTs;
-                const commitTs = await txManager.allocateCommitTs();
-                const index = await indexManager.createIndex(indexDef, table, lsm, { readTs, commitTs });
-
-                // Register with UnifiedWal for atomic writes
-                unifiedWal.register(`idx:${schemaName}.${indexDef.name}`, index.lsm);
-
-                // Persist to catalog (clears pending) and publish the new commitTs
-                await catalog.createIndex(indexDef, { commitTs });
-                const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, commitTs);
-                if (replRec?.flushPromise) {
-                    await replRec.flushPromise;
-                    await databaseManager.replicationManager.waitForSyncReplication(replRec.lsn, gucs.getOrNull('synchronous_commit'));
+        const preResolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+        if (!preResolved) {
+            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
+        }
+        const lockRequests = [{ schemaName: preResolved.schema, tableName: preResolved.table.name, mode: 'SHARE' }];
+        return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async () => {
+            return await commitMutex.runExclusive(async () => {
+                const resolved = resolveTableWithSchema(catalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+                if (!resolved) {
+                    throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
                 }
-                txManager.publishCommitTs(commitTs);
-            } catch (err) {
-                // Cleanup orphaned index files, WAL registration, and catalog pending marker
-                unifiedWal.unregister(`idx:${schemaName}.${indexDef.name}`);
-                await indexManager.cleanupOrphanedIndex(indexDef.name, schemaName);
-                await catalog.dropIndex(indexDef.name, true, schemaName);
-                if (!err.sqlState && err.message) {
-                    if (/duplicate values/i.test(err.message)) {
-                        err.sqlState = '23505';
-                    } else if (/Column .+ does not exist/i.test(err.message)) {
-                        err.sqlState = '42703';
+                const { schema: schemaName, table } = resolved;
+                assertWritableSchema(schemaName);
+                assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
+
+                if (catalog.hasIndex(ast.indexName, schemaName)) {
+                    throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
+                }
+
+                // Build index definition from AST
+                const indexDef = {
+                    name: ast.indexName,
+                    tableName: ast.tableName,
+                    schema: schemaName,
+                    columns: ast.columns,
+                    includeColumns: ast.includeColumns || [],
+                    unique: ast.unique || false
+                };
+
+                // Mark pending FIRST for crash recovery
+                await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef, schemaName);
+
+                try {
+                    // Backfill live rows at current committed timestamp and write index entries at a new commitTs
+                    const readTs = txManager.lastCommittedTs;
+                    const commitTs = await txManager.allocateCommitTs();
+                    const index = await indexManager.createIndex(indexDef, table, lsm, { readTs, commitTs });
+
+                    // Register with UnifiedWal for atomic writes
+                    unifiedWal.register(`idx:${schemaName}.${indexDef.name}`, index.lsm);
+
+                    // Persist to catalog (clears pending) and publish the new commitTs
+                    await catalog.createIndex(indexDef, { commitTs });
+                    const replRec = databaseManager.replicationManager?.recordCommitTs(currentDbName, commitTs);
+                    if (replRec?.flushPromise) {
+                        await replRec.flushPromise;
+                        await databaseManager.replicationManager.waitForSyncReplication(replRec.lsn, gucs.getOrNull('synchronous_commit'));
                     }
+                    txManager.publishCommitTs(commitTs);
+                } catch (err) {
+                    // Cleanup orphaned index files, WAL registration, and catalog pending marker
+                    unifiedWal.unregister(`idx:${schemaName}.${indexDef.name}`);
+                    await indexManager.cleanupOrphanedIndex(indexDef.name, schemaName);
+                    await catalog.dropIndex(indexDef.name, true, schemaName);
+                    if (!err.sqlState && err.message) {
+                        if (/duplicate values/i.test(err.message)) {
+                            err.sqlState = '23505';
+                        } else if (/Column .+ does not exist/i.test(err.message)) {
+                            err.sqlState = '42703';
+                        }
+                    }
+                    throw err;
                 }
-                throw err;
-            }
 
-            return `{"status":"ok"}\0`;
+                return `{"status":"ok"}\0`;
+            });
         });
     } else if (ast.type === 'DROP_INDEX_STATEMENT') {
         const ifExists = ast.ifExists || false;
         const indexName = ast.indexName;
         const explicitSchema = ast.schemaName || null;
 
+        const resolveIndexTarget = (targetCatalog) => {
+            if (explicitSchema) {
+                const idx = targetCatalog.resolveIndex(explicitSchema, indexName);
+                return idx ? { schemaName: explicitSchema, existingIndex: idx } : null;
+            }
+            const resolved = targetCatalog.resolveIndexBySearchPath(indexName, searchPath);
+            return resolved ? { schemaName: resolved.schema, existingIndex: resolved.index } : null;
+        };
+
         if (session && session.transaction) {
             const tx = session.transaction;
             if (explicitSchema) {
                 assertWritableSchema(explicitSchema);
             }
-            let schemaName;
-            let existingIndex;
-            if (explicitSchema) {
-                schemaName = explicitSchema;
-                existingIndex = effectiveCatalog.resolveIndex(schemaName, indexName);
-            } else {
-                const resolved = effectiveCatalog.resolveIndexBySearchPath(indexName, searchPath);
-                if (resolved) {
-                    schemaName = resolved.schema;
-                    existingIndex = resolved.index;
+            const preResolved = resolveIndexTarget(effectiveCatalog);
+            const lockRequests = preResolved
+                ? [{ schemaName: preResolved.schemaName, tableName: preResolved.existingIndex.tableName, mode: 'ACCESS EXCLUSIVE' }]
+                : [];
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, () => {
+                const resolved = resolveIndexTarget(effectiveCatalog);
+                if (!resolved) {
+                    if (!ifExists) {
+                        const displayName = explicitSchema ? `${explicitSchema}.${indexName}` : indexName;
+                        throw new ValidationError(`Index ${displayName} doesn't exist`, '42704');
+                    }
+                    return `{"status":"ok"}\0`;
                 }
-            }
-            if (!existingIndex) {
-                if (!ifExists) {
-                    const displayName = explicitSchema ? `${explicitSchema}.${indexName}` : indexName;
-                    throw new ValidationError(`Index ${displayName} doesn't exist`, '42704');
-                }
-                return `{"status":"ok"}\0`;
-            }
-            assertWritableSchema(schemaName);
-            const owningTable = effectiveCatalog.resolveTable(schemaName, existingIndex.tableName);
-            const ownerName = owningTable?.owner || effectiveCatalog.getSchema(schemaName)?.owner || 'postgres';
-            assertObjectOwner(databaseManager, currentUser, ownerName, 'index', indexName);
+                const { schemaName, existingIndex } = resolved;
+                assertWritableSchema(schemaName);
+                const owningTable = effectiveCatalog.resolveTable(schemaName, existingIndex.tableName);
+                const ownerName = owningTable?.owner || effectiveCatalog.getSchema(schemaName)?.owner || 'postgres';
+                assertObjectOwner(databaseManager, currentUser, ownerName, 'index', indexName);
 
-            const ov = ensureCatalogOverlay(tx);
-            const idxKey = `${schemaName}.${indexName}`;
-            const prev = ov.indexes.get(idxKey);
-            if (prev?.op === 'create' && !catalog.resolveIndex(schemaName, indexName)) {
-                ov.indexes.delete(idxKey);
-            } else {
-                ov.indexes.set(idxKey, { op: 'drop', schemaName, indexName, descriptor: null });
-            }
-            ov.ops.push({ type: 'DROP_INDEX', schemaName, indexName, ifExists });
-            return `{"status":"ok"}\0`;
+                const ov = ensureCatalogOverlay(tx);
+                const idxKey = `${schemaName}.${indexName}`;
+                const prev = ov.indexes.get(idxKey);
+                if (prev?.op === 'create' && !catalog.resolveIndex(schemaName, indexName)) {
+                    ov.indexes.delete(idxKey);
+                } else {
+                    ov.indexes.set(idxKey, { op: 'drop', schemaName, indexName, descriptor: null });
+                }
+                ov.ops.push({ type: 'DROP_INDEX', schemaName, indexName, ifExists });
+                return `{"status":"ok"}\0`;
+            });
         }
 
-        return await commitMutex.runExclusive(async () => {
-            if (explicitSchema) {
-                assertWritableSchema(explicitSchema);
-            }
-
-            let schemaName;
-            let existingIndex;
-            if (explicitSchema) {
-                schemaName = explicitSchema;
-                existingIndex = catalog.resolveIndex(schemaName, indexName);
-            } else {
-                const resolved = catalog.resolveIndexBySearchPath(indexName, searchPath);
-                if (resolved) {
-                    schemaName = resolved.schema;
-                    existingIndex = resolved.index;
+        if (explicitSchema) {
+            assertWritableSchema(explicitSchema);
+        }
+        const preResolved = resolveIndexTarget(catalog);
+        const lockRequests = preResolved
+            ? [{ schemaName: preResolved.schemaName, tableName: preResolved.existingIndex.tableName, mode: 'ACCESS EXCLUSIVE' }]
+            : [];
+        return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async () => {
+            return await commitMutex.runExclusive(async () => {
+                const resolved = resolveIndexTarget(catalog);
+                if (!resolved) {
+                    if (!ifExists) {
+                        const displayName = explicitSchema ? `${explicitSchema}.${indexName}` : indexName;
+                        throw new ValidationError(`Index ${displayName} doesn't exist`, '42704');
+                    }
+                    return `{"status":"ok"}\0`;
                 }
-            }
+                const { schemaName, existingIndex } = resolved;
 
-            if (!existingIndex) {
-                if (!ifExists) {
-                    const displayName = explicitSchema ? `${explicitSchema}.${indexName}` : indexName;
-                    throw new ValidationError(`Index ${displayName} doesn't exist`, '42704');
-                }
+                assertWritableSchema(schemaName);
+                const owningTable = catalog.resolveTable(schemaName, existingIndex.tableName);
+                const ownerName = owningTable?.owner || catalog.getSchema(schemaName)?.owner || 'postgres';
+                assertObjectOwner(databaseManager, currentUser, ownerName, 'index', indexName);
+
+                // Mark pending for crash recovery - ensures drop completes on restart
+                await catalog.markIndexPending(indexName, 'DROP', null, schemaName);
+
+                // Unregister from UnifiedWal first (prevent new writes)
+                unifiedWal.unregister(`idx:${schemaName}.${indexName}`);
+
+                // Drop from IndexManager (closes LSM, cleans up files)
+                await indexManager.dropIndex(indexName, ifExists, schemaName);
+
+                // Drop from catalog (clears pending)
+                await catalog.dropIndex(indexName, ifExists, schemaName);
+
                 return `{"status":"ok"}\0`;
-            }
-
-            assertWritableSchema(schemaName);
-            const owningTable = catalog.resolveTable(schemaName, existingIndex.tableName);
-            const ownerName = owningTable?.owner || catalog.getSchema(schemaName)?.owner || 'postgres';
-            assertObjectOwner(databaseManager, currentUser, ownerName, 'index', indexName);
-
-            // Mark pending for crash recovery - ensures drop completes on restart
-            await catalog.markIndexPending(indexName, 'DROP', null, schemaName);
-
-            // Unregister from UnifiedWal first (prevent new writes)
-            unifiedWal.unregister(`idx:${schemaName}.${indexName}`);
-
-            // Drop from IndexManager (closes LSM, cleans up files)
-            await indexManager.dropIndex(indexName, ifExists, schemaName);
-
-            // Drop from catalog (clears pending)
-            await catalog.dropIndex(indexName, ifExists, schemaName);
-
-            return `{"status":"ok"}\0`;
+            });
         });
     } else if (ast.type === 'SET_CONSTRAINTS_STATEMENT') {
         const tx = session?.transaction || null;
@@ -6046,95 +6789,108 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
 
     } else if (ast.type === 'ANALYZE_STATEMENT') {
-        const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-        if (!resolved) {
+        const preResolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
+        if (!preResolved) {
             throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
         }
-
-        const { schema: schemaName, table } = resolved;
-        if (table.isVirtual) {
-            throw new ValidationError(`Cannot analyze virtual system table ${schemaName}.${ast.tableName}`, '42501');
+        if (preResolved.table.isVirtual) {
+            throw new ValidationError(`Cannot analyze virtual system table ${preResolved.schema}.${ast.tableName}`, '42501');
         }
-        assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
-        const statsKey = `${schemaName}.${ast.tableName}`;
-        const indexes = effectiveCatalog.getIndexesForTable(ast.tableName, schemaName);
+        assertObjectOwner(databaseManager, currentUser, preResolved.table.owner, 'table', preResolved.table.name);
+        const lockRequests = [{ schemaName: preResolved.schema, tableName: preResolved.table.name, mode: 'SHARE UPDATE EXCLUSIVE' }];
 
-        // Collect the set of columns that have indexes
-        const indexedColNames = new Set();
-        for (const idx of indexes) {
-            for (const col of idx.columns) {
-                indexedColNames.add(col);
+        return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+            const resolved = waited
+                ? resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser)
+                : preResolved;
+            if (!resolved) {
+                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
             }
-        }
-
-        // Reservoir sampling over MVCC-visible live rows: collect at most MAX_SAMPLE_SIZE rows
-        const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
-        const { sample, totalCount } = await withStatementSnapshot(txManager, session, async (readTs) => {
-            if (session && session.transaction) {
-                const visible = await collectVisibleTableRows({
-                    lsm: effectiveLsm,
-                    schemaName,
-                    tableName: ast.tableName,
-                    readTs,
-                    overlay: session.transaction.writeOverlay
-                });
-                const mapped = visible.map(item => ({ value: item.row }));
-                return await reservoirSample((async function* () { yield* mapped; })(), MAX_SAMPLE_SIZE);
+            const { schema: schemaName, table } = resolved;
+            if (table.isVirtual) {
+                throw new ValidationError(`Cannot analyze virtual system table ${schemaName}.${ast.tableName}`, '42501');
             }
-            const scanStream = effectiveLsm.scanVersioned(startKey, endKey, readTs);
-            return await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
-        });
+            assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
+            const statsKey = `${schemaName}.${ast.tableName}`;
+            const indexes = effectiveCatalog.getIndexesForTable(ast.tableName, schemaName);
 
-        // Reset the in-memory row count to the true count
-        const currentCount = catalog.getRowCount(statsKey);
-        catalog.updateStats(statsKey, totalCount - currentCount);
-
-        // Wipe previous column stats so dropped-index columns don't linger
-        catalog.stats.clearColumnStats(statsKey);
-
-        // Build per-column statistics for each indexed column
-        for (const colName of indexedColNames) {
-            const colIndex = table.columns.findIndex(c => c.name === colName);
-            if (colIndex === -1) continue;
-
-            let nullCount = 0;
-            const values = [];
-
-            for (const entry of sample) {
-                const row = entry.value;
-                const val = row[colIndex];
-                if (val === null || val === undefined) {
-                    nullCount++;
-                } else {
-                    values.push(val);
+            // Collect the set of columns that have indexes
+            const indexedColNames = new Set();
+            for (const idx of indexes) {
+                for (const col of idx.columns) {
+                    indexedColNames.add(col);
                 }
             }
 
-            const sampleSize = sample.length;
-            const nullFrac = sampleSize > 0 ? parseFloat((nullCount / sampleSize).toFixed(4)) : 0;
+            // Reservoir sampling over MVCC-visible live rows: collect at most MAX_SAMPLE_SIZE rows
+            const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
+            const { sample, totalCount } = await withStatementSnapshot(txManager, session, async (readTs) => {
+                if (session && session.transaction) {
+                    const visible = await collectVisibleTableRows({
+                        lsm: effectiveLsm,
+                        schemaName,
+                        tableName: ast.tableName,
+                        readTs,
+                        overlay: session.transaction.writeOverlay
+                    });
+                    const mapped = visible.map(item => ({ value: item.row }));
+                    return await reservoirSample((async function* () { yield* mapped; })(), MAX_SAMPLE_SIZE);
+                }
+                const scanStream = effectiveLsm.scanVersioned(startKey, endKey, readTs);
+                return await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
+            });
 
-            const distinctSet = new Set(values);
-            let nDistinct = distinctSet.size;
-            // Scale up distinct count estimate when sampling was used
-            if (totalCount > MAX_SAMPLE_SIZE && nDistinct > 0) {
-                nDistinct = Math.round(nDistinct * (totalCount / sampleSize));
+            // Reset the in-memory row count to the true count
+            const currentCount = catalog.getRowCount(statsKey);
+            catalog.updateStats(statsKey, totalCount - currentCount);
+
+            // Wipe previous column stats so dropped-index columns don't linger
+            catalog.stats.clearColumnStats(statsKey);
+
+            // Build per-column statistics for each indexed column
+            for (const colName of indexedColNames) {
+                const colIndex = table.columns.findIndex(c => c.name === colName);
+                if (colIndex === -1) continue;
+
+                let nullCount = 0;
+                const values = [];
+
+                for (const entry of sample) {
+                    const row = entry.value;
+                    const val = row[colIndex];
+                    if (val === null || val === undefined) {
+                        nullCount++;
+                    } else {
+                        values.push(val);
+                    }
+                }
+
+                const sampleSize = sample.length;
+                const nullFrac = sampleSize > 0 ? parseFloat((nullCount / sampleSize).toFixed(4)) : 0;
+
+                const distinctSet = new Set(values);
+                let nDistinct = distinctSet.size;
+                // Scale up distinct count estimate when sampling was used
+                if (totalCount > MAX_SAMPLE_SIZE && nDistinct > 0) {
+                    nDistinct = Math.round(nDistinct * (totalCount / sampleSize));
+                }
+
+                values.sort(compareValues);
+
+                const rawBoundaries = buildEquiDepthHistogram(values, DEFAULT_NUM_BUCKETS);
+                const histogram = rawBoundaries.map(truncateBoundary);
+
+                catalog.stats.setColumnStats(statsKey, colName, {
+                    nullFrac,
+                    nDistinct,
+                    histogram
+                });
             }
 
-            values.sort(compareValues);
+            planExecutor?.planCache?.invalidateTable(statsKey);
 
-            const rawBoundaries = buildEquiDepthHistogram(values, DEFAULT_NUM_BUCKETS);
-            const histogram = rawBoundaries.map(truncateBoundary);
-
-            catalog.stats.setColumnStats(statsKey, colName, {
-                nullFrac,
-                nDistinct,
-                histogram
-            });
-        }
-
-        planExecutor?.planCache?.invalidateTable(statsKey);
-
-        return `{"status":"ok"}\0`;
+            return `{"status":"ok"}\0`;
+        });
 
     } else if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
         const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
@@ -6184,18 +6940,26 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
 
         if (target.analyze) {
-            return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.explainAnalyzeStatement(innerBound, session, readTs, params)
-            );
+            const lockRequests = collectBoundTableLocks(innerBound);
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+                const curTarget = waited ? rebindAst() : target;
+                return await withStatementSnapshot(txManager, session, (readTs) =>
+                    planExecutor.explainAnalyzeStatement(curTarget.statement, session, readTs, params)
+                );
+            });
         }
         return planExecutor.explainStatement(innerBound, params, session);
 
     } else if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION' || (boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation'))) {
         const isBound = boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation');
         if (isBound) {
-            return await withStatementSnapshot(txManager, session, (readTs) =>
-                planExecutor.executeSelect(boundNode, session, readTs, params, execOptions)
-            );
+            const lockRequests = collectBoundTableLocks(boundNode);
+            return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+                const curBound = waited ? rebindAst() : boundNode;
+                return await withStatementSnapshot(txManager, session, (readTs) =>
+                    planExecutor.executeSelect(curBound, session, readTs, params, execOptions)
+                );
+            });
         }
         // Fallback for unbound SELECT (shouldn't happen since Binder handles SELECT_STATEMENT)
         throw new ValidationError('SELECT statement was not bound');

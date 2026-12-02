@@ -482,6 +482,7 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
         getWalReceiverStats: baseCatalog.getWalReceiverStats,
         getReplicationSlots: baseCatalog.getReplicationSlots,
         getReplicationManager: baseCatalog.getReplicationManager,
+        getWaitLockType: baseCatalog.getWaitLockType,
         getSchema,
         listSchemas,
         getSchemasList,

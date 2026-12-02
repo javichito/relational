@@ -48,7 +48,7 @@ const SQLSTATE_PATTERNS = [
     { pattern: /current transaction is aborted/i, code: '25P02' },
     { pattern: /inside a transaction|Transaction already in progress/i, code: '25001' },
     { pattern: /permission denied|must be (?:superuser|owner|member)|cannot modify (?:system|virtual system) (?:schema|table)/i, code: '42501' },
-    { pattern: /current user cannot be dropped/i, code: '55006' },
+    { pattern: /current user cannot be dropped|being accessed by other users/i, code: '55006' },
     { pattern: /^(?:Parse(?:r)?|Lexer) error:|Unterminated string literal|Unterminated block comment|Unknown keyword:/i, code: '42601' }
 ];
 
@@ -332,6 +332,7 @@ export class QueryProxy {
                     'ALTER_TABLE_STATEMENT': 'ALTER TABLE',
                     'DROP_TABLE_EXPRESSION': 'DROP TABLE',
                     'TRUNCATE_STATEMENT': 'TRUNCATE TABLE',
+                    'LOCK_TABLE_STATEMENT': 'LOCK TABLE',
                     'COPY_STATEMENT': 'COPY',
                     'CREATE_VIEW_STATEMENT': 'CREATE VIEW',
                     'ALTER_VIEW_STATEMENT': 'ALTER VIEW',

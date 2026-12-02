@@ -44,6 +44,8 @@ const SUPPORTED_PK_TYPES = new Set([
  * @param {string[]} params.pkColumns
  * @param {string|null} [params.constraintName=null]
  * @param {boolean} [params.skipValidation=false]
+ * @param {boolean} [params.deferCatalogCommit=false] - When true, stage migrated rows at `allocatedCommitTs` without mutating Catalog or publishing commitTs
+ * @param {number|null} [params.allocatedCommitTs=null] - Pre-allocated commitTs when `deferCatalogCommit=true`
  */
 export async function migrateTablePrimaryKey({
     catalog,
@@ -55,7 +57,9 @@ export async function migrateTablePrimaryKey({
     table,
     pkColumns,
     constraintName = null,
-    skipValidation = false
+    skipValidation = false,
+    deferCatalogCommit = false,
+    allocatedCommitTs = null
 }) {
     if (!Array.isArray(pkColumns) || pkColumns.length === 0) {
         throw new ValidationError('Primary key must specify at least one column', '42601');
@@ -119,12 +123,14 @@ export async function migrateTablePrimaryKey({
             seenEncodedPks.add(encodedPk);
         }
 
-        await catalog.markAlterPkPending(schemaName, table.name, pkColumns, constraintName);
+        if (!deferCatalogCommit) {
+            await catalog.markAlterPkPending(schemaName, table.name, pkColumns, constraintName);
+        }
     }
 
     // Allocate commitTs strictly above readTs so newly migrated keys written in chunk K
     // remain invisible to subsequent cursor scans at readTs during chunk K+1.
-    const commitTs = await txManager.allocateCommitTs();
+    const commitTs = allocatedCommitTs ?? await txManager.allocateCommitTs();
     let cursorKey = startKey;
     let wroteAnyBatch = false;
 
@@ -214,15 +220,31 @@ export async function migrateTablePrimaryKey({
         cursorKey = `${lastVisitedKey}${MVCC_RANGE_END_SUFFIX}`;
     }
 
-    await catalog.updateTableConstraints(schemaName, table.name, {
+    const constraintUpdate = {
         primaryKey: pkColumns.length === 1 ? pkColumns[0] : null,
         primaryKeyColumns: [...pkColumns],
         primaryKeyConstraintName: constraintName || `${table.name}_pkey`
-    });
+    };
+
+    if (deferCatalogCommit) {
+        return {
+            commitTs,
+            wroteAnyBatch,
+            constraintEdit: {
+                type: 'UPDATE_TABLE_CONSTRAINTS',
+                schema: schemaName,
+                name: table.name,
+                ...constraintUpdate
+            }
+        };
+    }
+
+    await catalog.updateTableConstraints(schemaName, table.name, constraintUpdate);
 
     if (wroteAnyBatch) {
         txManager.publishCommitTs(commitTs);
     }
+    return { commitTs, wroteAnyBatch, constraintEdit: null };
 }
 
 /**

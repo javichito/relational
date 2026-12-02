@@ -101,9 +101,10 @@ export class PhysicalDelete extends PhysicalNode {
 
         const tx = ctx.session?.transaction || null;
         const isAutocommit = !tx;
+        const ownsEphemeralLock = isAutocommit && !ctx.session?._ephemeralTxId;
         const lockTxId = tx
             ? tx.txId
-            : (ctx.lockManager && ctx.txManager ? ctx.txManager.allocateEphemeralTxId() : null);
+            : (ctx.session?._ephemeralTxId ?? (ctx.lockManager && ctx.txManager ? ctx.txManager.allocateEphemeralTxId() : null));
         const isolationLevel = tx ? (tx.isolationLevel || 'read committed') : 'read committed';
         const isSnapshotIsolation = isolationLevel === 'repeatable read' || isolationLevel === 'serializable';
         const timeoutMs = parseLockTimeoutMs(ctx.gucs?.getOrNull('lock_timeout'));
@@ -410,7 +411,7 @@ export class PhysicalDelete extends PhysicalNode {
             }
         } finally {
             // Release ephemeral autocommit locks strictly AFTER commitMutex has published commitTs
-            if (isAutocommit && lockTxId !== null && ctx.lockManager) {
+            if (ownsEphemeralLock && lockTxId !== null && ctx.lockManager) {
                 ctx.lockManager.releaseAll(lockTxId);
             }
         }
