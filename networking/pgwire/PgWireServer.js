@@ -55,31 +55,62 @@ export class PgWireServer {
         this.logger = getLogger().child({ component: 'pgwire' });
         this.metricsRegistry = getMetricsRegistry();
         this.sessionRegistry = getSessionRegistry();
+        this._startPromise = null;
 
         const authMethod = authConfig.method || ((authConfig.user && authConfig.password) ? 'md5' : 'auto');
         this.authenticator = authMethod === 'trust'
             ? null
             : new Authenticator(authConfig.user || null, authConfig.password || null, { method: authMethod });
 
-        if (tlsConfig) {
-            const minVersion = tlsConfig.minVersion || 'TLSv1.2';
-            // Validate PEM buffers upfront and share one SecureContext across all TLS upgrades
-            const secureContext = tls.createSecureContext({
-                key: tlsConfig.key,
-                cert: tlsConfig.cert,
-                ca: tlsConfig.ca,
-                minVersion
-            });
-            this.tlsConfig = { ...tlsConfig, minVersion, secureContext };
-        } else {
-            this.tlsConfig = null;
-        }
+        this.tlsConfig = null;
+        this.reloadTlsConfig(tlsConfig);
     }
 
     /**
-     * Starts the pgwire server.
+     * Atomically validates and replaces the server TLS configuration and shared SecureContext
+     * for subsequent client SSLRequest handshakes. Preserves the previous config if validation fails.
+     * @param {object|null} tlsConfig - Parsed TLS configuration from `parseTlsConfig()`, or null to disable
+     */
+    reloadTlsConfig(tlsConfig) {
+        if (!tlsConfig) {
+            this.tlsConfig = null;
+            return;
+        }
+        const minVersion = tlsConfig.minVersion || 'TLSv1.2';
+        // Validate PEM buffers upfront and share one SecureContext across all TLS upgrades
+        const secureContext = tls.createSecureContext({
+            key: tlsConfig.key,
+            cert: tlsConfig.cert,
+            ca: tlsConfig.ca,
+            minVersion
+        });
+        this.tlsConfig = { ...tlsConfig, minVersion, secureContext };
+    }
+
+    /**
+     * Dynamically updates the global connection limit (`PG_MAX_CONNECTIONS`).
+     * @param {number|string|undefined|null} maxConnections - New connection limit (0 = unlimited)
+     */
+    setMaxConnections(maxConnections) {
+        this.maxConnections = parseMaxConnections(maxConnections);
+    }
+
+    /**
+     * Starts the pgwire server and resolves once the listening socket is bound,
+     * or rejects if binding fails (e.g. `EADDRINUSE` / `EACCES`).
+     * @returns {Promise<{ port: number, host: string }>}
      */
     start() {
+        if (this.server) {
+            const addr = this.server.address();
+            if (addr) {
+                return Promise.resolve({ port: addr.port, host: addr.address });
+            }
+            if (this._startPromise) {
+                return this._startPromise;
+            }
+        }
+
         this.server = net.createServer((socket) => {
             if (this.maxConnections > 0 && this.activeConnections.size >= this.maxConnections) {
                 this.metricsRegistry.recordConnectionRejected('max_connections');
@@ -208,25 +239,54 @@ export class PgWireServer {
 
         const mode = this.authenticator ? this.authenticator.method.toUpperCase() : 'trust';
         const tlsMode = this.tlsConfig ? (this.tlsConfig.mode || 'prefer') : 'off';
-        this.server.listen(this.port, this.host, () => {
-            this.logger.info('PgWire server listening', {
-                host: this.host,
-                port: this.port,
-                auth: mode,
-                tls: tlsMode
-            });
-        });
 
-        this.server.on('error', (error) => {
-            if (error.code === 'EADDRINUSE') {
-                this.logger.error('PgWire port already in use', { port: this.port });
-            } else {
-                this.logger.error('PgWire server error', { error: error.message });
-            }
+        this._startPromise = new Promise((resolve, reject) => {
+            let settled = false;
+            const srv = this.server;
+            const onStartupError = (error) => {
+                srv.off('listening', onListening);
+                if (error.code === 'EADDRINUSE') {
+                    this.logger.error('PgWire port already in use', { port: this.port, code: error.code });
+                } else {
+                    this.logger.error('PgWire server error', { error: error.message, code: error.code });
+                }
+                if (!settled) {
+                    settled = true;
+                    this._startPromise = null;
+                    reject(error);
+                }
+            };
+            const onListening = () => {
+                srv.off('error', onStartupError);
+                srv.on('error', (error) => {
+                    this.logger.error('PgWire server error', { error: error.message, code: error.code });
+                });
+                const addr = srv.address();
+                const boundPort = addr?.port ?? this.port;
+                const boundHost = addr?.address ?? this.host;
+                this.logger.info('PgWire server listening', {
+                    host: boundHost,
+                    port: boundPort,
+                    auth: mode,
+                    tls: tlsMode
+                });
+                if (!settled) {
+                    settled = true;
+                    resolve({ port: boundPort, host: boundHost });
+                }
+            };
+            srv.once('error', onStartupError);
+            srv.once('listening', onListening);
+            srv.listen(this.port, this.host);
         });
+        return this._startPromise;
     }
 
+    /**
+     * Closes the PgWire listener immediately without draining active connections.
+     */
     close() {
+        this._startPromise = null;
         if (this.server) {
             this.server.close();
             this.logger.info('PgWire server closed');
@@ -271,6 +331,7 @@ export class PgWireServer {
      * @returns {Promise<{ forced: number }>} Number of connections forcefully destroyed after timeout
      */
     async drainAndClose(graceMs = 10_000) {
+        this._startPromise = null;
         if (!this.server) {
             return { forced: 0 };
         }
@@ -303,7 +364,15 @@ export class PgWireServer {
                     entry.handler.terminateForShutdown(true);
                 } else if (entry.socket && !entry.socket.destroyed) {
                     count++;
+                    const controller = entry.session?.activeQueryController;
+                    if (controller && !controller.signal.aborted) {
+                        const err = new Error('terminating connection due to administrator command');
+                        err.sqlState = '57P01';
+                        controller.abort(err);
+                    }
                     entry.socket.destroy();
+                } else {
+                    entry.handler?.terminateForShutdown(true);
                 }
             }
             return count;

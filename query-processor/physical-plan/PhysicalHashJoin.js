@@ -1,5 +1,4 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { serializeKeyValue } from '../../execution-engine/ValueUtils.js';
@@ -8,6 +7,7 @@ import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import {
+    createSpillDir,
     estimateValueBytes,
     hashPartitionIndex,
     serializeSpillValue as serializeSpillRow,
@@ -232,7 +232,7 @@ export class PhysicalHashJoin extends PhysicalNode {
 
         const transitionToSpill = async () => {
             spilled = true;
-            spillDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'relational-hashjoin-'));
+            spillDir = await createSpillDir('hashjoin');
             buildWriters = Array.from(
                 { length: GRACE_HASH_PARTITIONS },
                 (_, idx) => new SpillFileWriter(path.join(spillDir, `build-${idx}.ndjson`))

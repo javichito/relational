@@ -59,3 +59,24 @@ SELECT COUNT(*) FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid =
 
 statement ok
 DROP TABLE obs_slt_tbl
+
+# 4. pg_reload_conf() superuser-only configuration reload
+query B
+SELECT pg_reload_conf()
+----
+true
+
+statement ok
+CREATE ROLE obs_unpriv_reload LOGIN
+
+statement ok
+SET ROLE obs_unpriv_reload
+
+statement error
+SELECT pg_reload_conf()
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP ROLE obs_unpriv_reload

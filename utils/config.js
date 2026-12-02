@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { configureLogger } from './Logger.js';
 import { normalizeCompressionConfig } from '../storage/lsm/BlockCompression.js';
 import {
     DEFAULT_MAX_MEMTABLE_COUNT,
@@ -660,4 +661,35 @@ export function parseReplicationConfig(env = process.env) {
         walKeepSizeBytes,
         maxReplLogBytes
     };
+}
+
+let activeConfigReloader = null;
+
+/**
+ * Registers the server-wide configuration reloader invoked by `SIGHUP` and `pg_reload_conf()`.
+ * Pass `null` to clear a previously registered reloader (e.g., on server shutdown).
+ * @param {((env?: NodeJS.ProcessEnv) => boolean)|null} reloaderFn - Server reload callback
+ */
+export function registerConfigReloader(reloaderFn) {
+    activeConfigReloader = typeof reloaderFn === 'function' ? reloaderFn : null;
+}
+
+/**
+ * Reloads dynamic server configuration (`LOG_LEVEL`, `LOG_FORMAT`, `LOG_MIN_DURATION_STATEMENT`,
+ * and, when a server reloader is registered, `PG_MAX_CONNECTIONS` and PgWire TLS certificates).
+ * Validates all parsed values before mutating active runtime state.
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment variables to read
+ * @returns {boolean} True when configuration reload succeeded
+ */
+export function reloadConfig(env = process.env) {
+    if (activeConfigReloader) {
+        return Boolean(activeConfigReloader(env));
+    }
+    const logCfg = parseLogConfig(env);
+    configureLogger({
+        level: logCfg.level,
+        format: logCfg.format,
+        minDurationStatementMs: logCfg.minDurationStatementMs
+    });
+    return true;
 }

@@ -11,6 +11,9 @@ import { RELATIONAL_VERSION } from '../../utils/version.js';
 import { IntrospectionHandler } from './IntrospectionHandler.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 import { getMetricsRegistry } from '../../utils/MetricsRegistry.js';
+import { getLogger } from '../../utils/Logger.js';
+
+const logger = getLogger().child({ component: 'pgwire' });
 
 const SQLSTATE_PATTERNS = [
     { pattern: /canceling statement due to (?:statement timeout|user request)/i, code: '57014' },
@@ -367,7 +370,10 @@ export class QueryProxy {
                 getMetricsRegistry().recordErrorSqlState(e.code);
             }
             if (isPgWireDebugEnabled() || e.code === 'XX000') {
-                console.error('Error executing query via pgwire:', e);
+                logger.error('Error executing query via pgwire', {
+                    error: e.message,
+                    sqlstate: e.code
+                });
             }
             // Parse/introspection errors before executeSql must still abort an active transaction
             if (session && session.transaction) {

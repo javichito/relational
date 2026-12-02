@@ -1,5 +1,4 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { collectAggregateExpressions } from '../../execution-engine/AggregateUtils.js';
@@ -19,6 +18,7 @@ import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import { PhysicalFilter } from './PhysicalFilter.js';
 import {
+    createSpillDir,
     estimateValueBytes,
     hashPartitionIndex,
     serializeSpillValue,
@@ -392,7 +392,7 @@ export class PhysicalAggregate extends PhysicalNode {
         const flushGroupsToSpill = async () => {
             if (groups.size === 0) return;
             if (!spillDir) {
-                spillDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'relational-agg-'));
+                spillDir = await createSpillDir('agg');
                 writers = Array.from(
                     { length: AGG_SPILL_PARTITIONS },
                     (_, idx) => new SpillFileWriter(path.join(spillDir, `part-${idx}.ndjson`))

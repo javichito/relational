@@ -15,8 +15,16 @@ import {
     syncSessionRoleState
 } from '../../execution-engine/AccessControl.js';
 import { getMetricsRegistry } from '../../utils/MetricsRegistry.js';
+import { getLogger } from '../../utils/Logger.js';
 
 export { isPgWireDebugEnabled };
+
+export const COPY_IN_HIGH_WATER_FRAMES = 256;
+export const COPY_IN_HIGH_WATER_BYTES = 4 * 1024 * 1024;
+export const COPY_IN_LOW_WATER_FRAMES = 64;
+export const COPY_IN_LOW_WATER_BYTES = 1 * 1024 * 1024;
+
+const pgwireLogger = getLogger().child({ component: 'pgwire' });
 
 /**
  * Writes a buffer to a Net/TLS socket while respecting Node.js stream backpressure.
@@ -38,7 +46,7 @@ export function writeWithBackpressure(socket, buf, signal = null) {
     }
 
     const ok = socket.write(buf);
-    if (ok) {
+    if (ok !== false) {
         return Promise.resolve();
     }
 
@@ -221,7 +229,7 @@ function resolveFormatCode(formatCodes, index) {
  */
 function debugLog(message) {
     if (isPgWireDebugEnabled()) {
-        console.log(message);
+        pgwireLogger.info(message);
     }
 }
 
@@ -279,6 +287,14 @@ export class ProtocolHandler {
         this.pendingExecute = false;
         this._activeCopyIn = null;
         this.isShuttingDown = false;
+        this._terminatedForShutdown = false;
+        this._shutdownController = new AbortController();
+        this._socketPaused = false;
+        this._copyInHighWaterFrames = options.copyInHighWaterFrames ?? COPY_IN_HIGH_WATER_FRAMES;
+        this._copyInHighWaterBytes = options.copyInHighWaterBytes ?? COPY_IN_HIGH_WATER_BYTES;
+        this._copyInLowWaterFrames = options.copyInLowWaterFrames ?? Math.max(1, Math.floor(this._copyInHighWaterFrames / 4));
+        this._copyInLowWaterBytes = options.copyInLowWaterBytes ?? Math.max(1024, Math.floor(this._copyInHighWaterBytes / 4));
+        this.logger = pgwireLogger;
         this._idleWaiters = [];
         // Prevents recursive re-entry when a query callback fires synchronously inside handleData
         this._draining = false;
@@ -288,7 +304,10 @@ export class ProtocolHandler {
         if (this.handshakeTimeoutMs > 0) {
             this._handshakeTimer = setTimeout(() => {
                 if (this.state !== STATE_READY && this.socket && !this.socket.destroyed) {
-                    console.error(`PGWire: Handshake timed out after ${this.handshakeTimeoutMs} ms (${this.remoteAddress})`);
+                    this.logger.error('PgWire handshake timed out', {
+                        timeout_ms: this.handshakeTimeoutMs,
+                        remote: this.remoteAddress
+                    });
                     try {
                         this.socket.write(MessageBuilder.errorResponse('FATAL', '08006', 'authentication handshake timeout'));
                     } catch {
@@ -305,6 +324,7 @@ export class ProtocolHandler {
 
         this.socket.on('data', this._onSocketData);
         this.socket.on('close', () => {
+            this._socketPaused = false;
             this.replicationHandler?.stop();
             this._abortActiveCopyIn(new Error('Client socket closed during COPY IN'));
             this._clearHandshakeTimer();
@@ -312,13 +332,75 @@ export class ProtocolHandler {
             this._resolveIdleWaiters();
         });
         this.socket.on('error', (err) => {
+            this._socketPaused = false;
             this.replicationHandler?.stop();
             this._abortActiveCopyIn(err);
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             this._resolveIdleWaiters();
-            console.error(`Socket error from pgwire handler: ${err.message}`);
+            this.logger.error('Socket error from pgwire handler', { error: err.message });
         });
+    }
+
+    /**
+     * Pauses socket reads to apply TCP backpressure while a query is executing
+     * or while inbound COPY IN buffers exceed high-water marks.
+     * @private
+     */
+    _pauseSocketForFlowControl() {
+        if (!this._socketPaused && this.socket && !this.socket.destroyed && typeof this.socket.pause === 'function') {
+            this._socketPaused = true;
+            this.socket.pause();
+        }
+    }
+
+    /**
+     * Resumes socket reads when backpressure clears.
+     * @private
+     */
+    _resumeSocketIfNeeded() {
+        if (this._socketPaused && this.socket && !this.socket.destroyed && typeof this.socket.resume === 'function') {
+            this._socketPaused = false;
+            this.socket.resume();
+        }
+    }
+
+    /**
+     * Returns whether the active COPY IN queue has reached its high-water threshold.
+     * @param {{ queue: Buffer[], queuedBytes: number }} copyState
+     * @returns {boolean}
+     * @private
+     */
+    _isCopyInOverHighWater(copyState) {
+        return copyState.queue.length >= this._copyInHighWaterFrames ||
+            copyState.queuedBytes >= this._copyInHighWaterBytes;
+    }
+
+    /**
+     * Returns whether the active COPY IN queue has drained to or below its low-water threshold.
+     * @param {{ queue: Buffer[], queuedBytes: number }} copyState
+     * @returns {boolean}
+     * @private
+     */
+    _isCopyInAtOrBelowLowWater(copyState) {
+        return copyState.queue.length <= this._copyInLowWaterFrames &&
+            copyState.queuedBytes <= this._copyInLowWaterBytes;
+    }
+
+    /**
+     * Returns an AbortSignal combining per-query cancellation and server shutdown abort.
+     * @returns {AbortSignal}
+     * @private
+     */
+    _getWriteSignal() {
+        const querySignal = this.session?.activeQueryController?.signal;
+        if (!querySignal) {
+            return this._shutdownController.signal;
+        }
+        if (typeof AbortSignal.any === 'function') {
+            return AbortSignal.any([querySignal, this._shutdownController.signal]);
+        }
+        return querySignal;
     }
 
     /**
@@ -430,19 +512,35 @@ export class ProtocolHandler {
      */
     terminateForShutdown(forceDestroy = false) {
         this.beginShutdown();
+        this._terminatedForShutdown = true;
         this._clearIdleInTxTimer();
+        this.replicationHandler?.stop();
+        const shutdownErr = new Error('terminating connection due to administrator command');
+        shutdownErr.sqlState = '57P01';
+        this._abortActiveCopyIn(shutdownErr);
         if (this.socket && !this.socket.destroyed) {
             try {
-                this.socket.write(
-                    MessageBuilder.errorResponse('FATAL', '57P01', 'terminating connection due to administrator command')
-                );
+                if (!this.socket.writableEnded) {
+                    this.socket.write(
+                        MessageBuilder.errorResponse('FATAL', '57P01', 'terminating connection due to administrator command')
+                    );
+                }
                 if (forceDestroy) {
                     this.socket.destroy();
-                } else {
+                } else if (!this.socket.writableEnded) {
                     this.socket.end();
                 }
             } catch {
                 this.socket.destroy();
+            }
+        }
+        if (!this._shutdownController.signal.aborted) {
+            this._shutdownController.abort(shutdownErr);
+        }
+        if (forceDestroy) {
+            const controller = this.session?.activeQueryController;
+            if (controller && !controller.signal.aborted) {
+                controller.abort(shutdownErr);
             }
         }
         cleanupSession(this.session);
@@ -497,11 +595,17 @@ export class ProtocolHandler {
     }
 
     handleData(data) {
+        if (this._terminatedForShutdown) {
+            return;
+        }
         if (data && data.length > 0) {
             if (this.maxRecvBufferBytes > 0 && (this.buffer.length + data.length) > this.maxRecvBufferBytes) {
                 this.buffer = Buffer.alloc(0);
                 this._clearHandshakeTimer();
-                console.error(`PGWire: Receive buffer exceeded ${this.maxRecvBufferBytes} bytes (${this.remoteAddress})`);
+                this.logger.error('PgWire receive buffer exceeded maximum size', {
+                    max_recv_buffer_bytes: this.maxRecvBufferBytes,
+                    remote: this.remoteAddress
+                });
                 try {
                     this.socket.write(
                         MessageBuilder.errorResponse('FATAL', '08P01', 'client protocol buffer exceeded maximum allowed size')
@@ -528,12 +632,12 @@ export class ProtocolHandler {
                         const length = this.buffer.readUInt32BE(0);
                         // Deny bounds attacks: Length cannot be smaller than 8 (4 for length + 4 for protocol version)
                         if (length < 8) {
-                            console.error('PGWire: Client specified an invalid startup length.');
+                            this.logger.error('PgWire client specified invalid startup length', { length });
                             this.socket.end();
                             return;
                         }
                         if (length > 16 * 1024 * 1024) { // Max 16MB frame
-                            console.error('PGWire: Payload exceeds max bounds.');
+                            this.logger.error('PgWire startup payload exceeds max bounds', { length });
                             this.socket.end();
                             return;
                         }
@@ -651,7 +755,7 @@ export class ProtocolHandler {
                             this.authRateLimiter?.recordFailure(this.remoteAddress, username);
                             getMetricsRegistry().recordConnectionRejected('auth_failed');
                             this._clearHandshakeTimer();
-                            console.error('PGWire: MD5 authentication failed.');
+                            this.logger.error('PgWire MD5 authentication failed', { user: username });
                             this.socket.write(MessageBuilder.errorResponse('FATAL', '28P01', 'password authentication failed for user "' + username + '"'));
                             this.socket.end();
                             return;
@@ -697,7 +801,7 @@ export class ProtocolHandler {
                             this.authRateLimiter?.recordFailure(this.remoteAddress, username);
                             getMetricsRegistry().recordConnectionRejected('auth_failed');
                             this._clearHandshakeTimer();
-                            console.error('PGWire: SCRAM-SHA-256 authentication failed.');
+                            this.logger.error('PgWire SCRAM-SHA-256 authentication failed', { user: username });
                             this.socket.write(
                                 MessageBuilder.errorResponse('FATAL', '28P01', `password authentication failed for user "${username}"`)
                             );
@@ -707,7 +811,14 @@ export class ProtocolHandler {
                     } else {
                         // Serialize in-flight Simple Query ('Q') and Execute ('E') operations strictly in wire order,
                         // while allowing COPY IN frames ('d', 'c', 'f') or streaming replication feedback ('d', 'c') to flow.
-                        if (this.pendingExecute && !this._activeCopyIn && !this.replicationHandler?.streaming) return;
+                        if (this.pendingExecute && !this._activeCopyIn && !this.replicationHandler?.streaming) {
+                            this._pauseSocketForFlowControl();
+                            return;
+                        }
+                        if (this._activeCopyIn && this._isCopyInOverHighWater(this._activeCopyIn)) {
+                            this._pauseSocketForFlowControl();
+                            return;
+                        }
 
                         // In Ready state, we read standard messages (Type: 1 byte, Length: 4 bytes)
                         if (this.buffer.length < 5) return;
@@ -715,7 +826,7 @@ export class ProtocolHandler {
                         const type = String.fromCharCode(this.buffer[0]);
                         const length = this.buffer.readUInt32BE(1);
                         if (length < 4 || length > 32 * 1024 * 1024) {
-                            console.error('PGWire: Client specified invalid message length.');
+                            this.logger.error('PgWire client specified invalid message length', { length });
                             this.socket.end();
                             return;
                         }
@@ -744,7 +855,7 @@ export class ProtocolHandler {
                         this.handleMessage(type, payload);
                     }
                 } catch (err) {
-                    console.error(`PGWire: Frame evaluation fault: ${err.message}`);
+                    this.logger.error('PgWire frame evaluation fault', { error: err.message });
                     this.socket.end();
                     return;
                 }
@@ -768,14 +879,14 @@ export class ProtocolHandler {
         const length = this.buffer.readUInt32BE(1);
 
         if (type !== 'p') {
-            console.error(`PGWire: Expected ${expectedLabel} ('p'), got '${type}' during auth.`);
+            this.logger.error(`PgWire expected ${expectedLabel} ('p') during auth`, { got: type });
             this.socket.write(MessageBuilder.errorResponse('FATAL', '08P01', 'Expected password response'));
             this.socket.end();
             return 'ABORT';
         }
 
         if (length < 4 || length > 16 * 1024 * 1024) {
-            console.error(`PGWire: Invalid ${expectedLabel} length.`);
+            this.logger.error(`PgWire invalid ${expectedLabel} length`, { length });
             this.socket.end();
             return 'ABORT';
         }
@@ -800,7 +911,7 @@ export class ProtocolHandler {
 
         if (requestedDb !== undefined && requestedDb !== '') {
             if (!dbManager.hasDatabase(requestedDb)) {
-                console.error(`PGWire: Requested database "${requestedDb}" does not exist.`);
+                this.logger.error('PgWire requested database does not exist', { database: requestedDb });
                 this.socket.write(
                     MessageBuilder.errorResponse('FATAL', '3D000', `database "${requestedDb}" does not exist`)
                 );
@@ -874,6 +985,7 @@ export class ProtocolHandler {
                 }
             }
             this.socket = tlsSocket;
+            this._socketPaused = false;
             this.isTlsUpgraded = true;
             if (this.session) {
                 this.session.tls = true;
@@ -889,17 +1001,19 @@ export class ProtocolHandler {
         });
 
         tlsSocket.on('error', (err) => {
+            this._socketPaused = false;
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             cleanupSession(this.session);
             this._resolveIdleWaiters();
-            console.error(`PGWire TLS error: ${err.message}`);
+            this.logger.error('PgWire TLS error', { error: err.message });
             if (!tlsSocket.destroyed) {
                 tlsSocket.destroy();
             }
         });
 
         tlsSocket.on('close', () => {
+            this._socketPaused = false;
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             cleanupSession(this.session);
@@ -1095,13 +1209,14 @@ export class ProtocolHandler {
                     this.pendingExecute = true;
                     runWithDatabaseManager(this.databaseManager, () => this.replicationHandler.handleQuery(query))
                         .catch((err) => {
-                            if (this.socket && !this.socket.destroyed) {
+                            if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
                                 this.socket.write(MessageBuilder.errorResponse('ERROR', err.code || err.sqlState || 'XX000', err.message));
                                 this.socket.write(MessageBuilder.readyForQuery('I'));
                             }
                         })
                         .finally(() => {
                             this.pendingExecute = false;
+                            this._resumeSocketIfNeeded();
                             this._resolveIdleWaiters();
                             this.handleData(Buffer.alloc(0));
                         });
@@ -1110,6 +1225,7 @@ export class ProtocolHandler {
 
                 // Pause draining buffered messages so pipelined Simple Queries execute strictly in FIFO order
                 this.pendingExecute = true;
+                this._pauseSocketForFlowControl();
                 const statements = splitSimpleQueryStatements(query);
                 if (statements.length > 1) {
                     this.executeMultiStatementSimpleQuery(statements);
@@ -1122,20 +1238,29 @@ export class ProtocolHandler {
                             copyCallbacks: this._createCopyCallbacks()
                         }
                         : undefined;
-                    const cb = (error, result) => {
-                        this.pendingExecute = false;
-                        if (this.socket && !this.socket.destroyed) {
-                            if (error) {
-                                const errCode = error.code || classifySqlState(error);
-                                this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
-                                this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                            } else {
-                                this.sendResult(result);
+                    const cb = async (error, result) => {
+                        try {
+                            if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                                const signal = this._getWriteSignal();
+                                if (error) {
+                                    const errCode = error.code || classifySqlState(error);
+                                    await writeWithBackpressure(this.socket, MessageBuilder.errorResponse('ERROR', errCode, error.message), signal);
+                                    await writeWithBackpressure(this.socket, MessageBuilder.readyForQuery(this.getTransactionStatus()), signal);
+                                } else {
+                                    await this.sendResult(result);
+                                }
                             }
-                            this._armIdleInTxTimer();
+                        } catch {
+                            // Socket closed or aborted during result delivery; close/error handler cleans up
+                        } finally {
+                            this.pendingExecute = false;
+                            if (!this._terminatedForShutdown && this.socket && !this.socket.destroyed) {
+                                this._armIdleInTxTimer();
+                            }
+                            this._resumeSocketIfNeeded();
+                            this._resolveIdleWaiters();
+                            this.handleData(Buffer.alloc(0));
                         }
-                        this._resolveIdleWaiters();
-                        this.handleData(Buffer.alloc(0));
                     };
                     if (execOptions) {
                         this.onQueryHandler(query, cb, execOptions);
@@ -1144,9 +1269,10 @@ export class ProtocolHandler {
                     }
                 } catch (e) {
                     this.pendingExecute = false;
-                    console.error('Unhandled query error:', e);
+                    this._resumeSocketIfNeeded();
+                    this.logger.error('Unhandled query error', { error: e.message });
                     this.markTransactionFailed();
-                    if (this.socket && !this.socket.destroyed) {
+                    if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
                         this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
                         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                         this._armIdleInTxTimer();
@@ -1197,7 +1323,7 @@ export class ProtocolHandler {
                 break;
             }
             default:
-                console.warn(`PGWire: Unhandled message type ${type}`);
+                this.logger.warn('PgWire unhandled message type', { type });
                 this.socket.write(MessageBuilder.errorResponse('ERROR', '0A000', `Unsupported protocol message type: ${type}`));
                 this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                 this._armIdleInTxTimer();
@@ -1266,7 +1392,7 @@ export class ProtocolHandler {
         } catch (err) {
             const errCode = err.code || classifySqlState(err);
             if (isPgWireDebugEnabled() || errCode === 'XX000') {
-                console.error('PGWire Parse error:', err.message);
+                this.logger.error('PgWire Parse error', { error: err.message, sqlstate: errCode });
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
@@ -1459,7 +1585,7 @@ export class ProtocolHandler {
         } catch (err) {
             const errCode = err.code || classifySqlState(err);
             if (isPgWireDebugEnabled() || errCode === 'XX000') {
-                console.error('PGWire Bind error:', err.message);
+                this.logger.error('PgWire Bind error', { error: err.message, sqlstate: errCode });
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
@@ -1530,7 +1656,7 @@ export class ProtocolHandler {
         } catch (err) {
             const errCode = err.code || classifySqlState(err);
             if (isPgWireDebugEnabled() || errCode === 'XX000') {
-                console.error('PGWire Describe error:', err.message);
+                this.logger.error('PgWire Describe error', { error: err.message, sqlstate: errCode });
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
@@ -1568,7 +1694,22 @@ export class ProtocolHandler {
             }
 
             if (portal.pendingRows !== null) {
-                this._emitPortalBatch(portal, maxRows);
+                this.pendingExecute = true;
+                this._pauseSocketForFlowControl();
+                this._emitPortalBatch(portal, maxRows)
+                    .catch((err) => {
+                        if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                            const errCode = err.code || classifySqlState(err);
+                            this.discardUntilSync = true;
+                            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
+                        }
+                    })
+                    .finally(() => {
+                        this.pendingExecute = false;
+                        this._resumeSocketIfNeeded();
+                        this._resolveIdleWaiters();
+                        this.handleData(Buffer.alloc(0));
+                    });
                 return;
             }
 
@@ -1581,24 +1722,32 @@ export class ProtocolHandler {
                 ...(maxRows === 0 ? { streamCallbacks: this._createExtendedQueryStreamCallbacks(portal) } : {})
             };
 
-            const onComplete = (error, result) => {
-                this.pendingExecute = false;
-                if (this.socket && !this.socket.destroyed) {
-                    if (error) {
-                        const errCode = error.code || classifySqlState(error);
-                        this.discardUntilSync = true;
-                        this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
-                    } else {
-                        this.sendExecuteResult(result, portal, maxRows);
+            const onComplete = async (error, result) => {
+                try {
+                    if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                        const signal = this._getWriteSignal();
+                        if (error) {
+                            const errCode = error.code || classifySqlState(error);
+                            this.discardUntilSync = true;
+                            await writeWithBackpressure(this.socket, MessageBuilder.errorResponse('ERROR', errCode, error.message), signal);
+                        } else {
+                            await this.sendExecuteResult(result, portal, maxRows);
+                        }
                     }
+                } catch {
+                    // Socket closed or aborted during result delivery; close/error handler cleans up
+                } finally {
+                    this.pendingExecute = false;
+                    this._resumeSocketIfNeeded();
+                    this._resolveIdleWaiters();
+                    // Resume processing buffered messages (e.g. the pending Sync)
+                    this.handleData(Buffer.alloc(0));
                 }
-                this._resolveIdleWaiters();
-                // Resume processing buffered messages (e.g. the pending Sync)
-                this.handleData(Buffer.alloc(0));
             };
 
             // Pause the message loop so Sync doesn't fire before results are sent
             this.pendingExecute = true;
+            this._pauseSocketForFlowControl();
             if (portal.params.length > 0 && this.onQueryHandler.length < 3) {
                 // Legacy 2-argument handlers ignore the options parameter; route directly so native params are preserved
                 QueryProxy.execute(portal.sql, this.session, onComplete, execOptions);
@@ -1607,40 +1756,46 @@ export class ProtocolHandler {
             }
         } catch (e) {
             this.pendingExecute = false;
+            this._resumeSocketIfNeeded();
             const errCode = e.code || classifySqlState(e);
             if (isPgWireDebugEnabled() || errCode === 'XX000') {
-                console.error('PGWire Execute error:', e.message);
+                this.logger.error('PgWire Execute error', { error: e.message, sqlstate: errCode });
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, e.message || 'Internal server error'));
+            if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, e.message || 'Internal server error'));
+            }
             this._resolveIdleWaiters();
         }
     }
 
     /**
-     * Emits the next batch of rows from a suspended portal and completes or re-suspends it.
+     * Emits the next batch of rows from a suspended portal under socket backpressure
+     * and completes or re-suspends it.
      * @param {Object} portal
      * @param {number} maxRows - 0 for unlimited remaining rows
      */
-    _emitPortalBatch(portal, maxRows) {
+    async _emitPortalBatch(portal, maxRows) {
+        const signal = this._getWriteSignal();
         const batch = (maxRows > 0)
             ? portal.pendingRows.splice(0, maxRows)
             : portal.pendingRows.splice(0);
 
         for (const row of batch) {
-            this.socket.write(MessageBuilder.dataRow(row, portal.pendingFields));
+            // eslint-disable-next-line no-await-in-loop
+            await writeWithBackpressure(this.socket, MessageBuilder.dataRow(row, portal.pendingFields), signal);
         }
 
         if (portal.pendingRows.length > 0) {
-            this.socket.write(MessageBuilder.portalSuspended());
+            await writeWithBackpressure(this.socket, MessageBuilder.portalSuspended(), signal);
         } else {
             const tag = portal.pendingTag;
             portal.pendingRows = null;
             portal.pendingTag = null;
             portal.pendingFields = null;
             portal.completed = true;
-            this.socket.write(MessageBuilder.commandComplete(tag));
+            await writeWithBackpressure(this.socket, MessageBuilder.commandComplete(tag), signal);
         }
     }
 
@@ -1678,7 +1833,7 @@ export class ProtocolHandler {
         } catch (err) {
             const errCode = err.code || classifySqlState(err);
             if (isPgWireDebugEnabled() || errCode === 'XX000') {
-                console.error('PGWire Close error:', err.message);
+                this.logger.error('PgWire Close error', { error: err.message, sqlstate: errCode });
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
@@ -1740,18 +1895,23 @@ export class ProtocolHandler {
         }
     }
 
-    sendExecuteResult(result, portal = null, maxRows = 0) {
+    async sendExecuteResult(result, portal = null, maxRows = 0) {
+        const signal = this._getWriteSignal();
         if (result?.streamed || result?.copyCompleted) {
             if (portal) portal.completed = true;
             this._writeResultNotice(result);
             if (this.socket && !this.socket.destroyed) {
-                this.socket.write(MessageBuilder.commandComplete(result.command || 'SELECT 0'));
+                await writeWithBackpressure(
+                    this.socket,
+                    MessageBuilder.commandComplete(result.command || 'SELECT 0'),
+                    signal
+                );
             }
             return;
         }
         if (Array.isArray(result) && result.length === 0) {
             if (portal) portal.completed = true;
-            this.socket.write(MessageBuilder.emptyQueryResponse());
+            await writeWithBackpressure(this.socket, MessageBuilder.emptyQueryResponse(), signal);
             return;
         }
 
@@ -1773,17 +1933,19 @@ export class ProtocolHandler {
             if (portal && maxRows > 0 && result.rows.length > maxRows) {
                 const firstBatch = result.rows.slice(0, maxRows);
                 for (const row of firstBatch) {
-                    this.socket.write(MessageBuilder.dataRow(row, fields));
+                    // eslint-disable-next-line no-await-in-loop
+                    await writeWithBackpressure(this.socket, MessageBuilder.dataRow(row, fields), signal);
                 }
                 portal.pendingRows = result.rows.slice(maxRows);
                 portal.pendingTag = tag;
                 portal.pendingFields = fields;
-                this.socket.write(MessageBuilder.portalSuspended());
+                await writeWithBackpressure(this.socket, MessageBuilder.portalSuspended(), signal);
                 return;
             }
 
             for (const row of result.rows) {
-                this.socket.write(MessageBuilder.dataRow(row, fields));
+                // eslint-disable-next-line no-await-in-loop
+                await writeWithBackpressure(this.socket, MessageBuilder.dataRow(row, fields), signal);
             }
         } else if (result && result.status === 'ok') {
             tag = result.command || 'SUCCESS';
@@ -1791,7 +1953,7 @@ export class ProtocolHandler {
 
         if (portal) portal.completed = true;
         this._writeResultNotice(result);
-        this.socket.write(MessageBuilder.commandComplete(tag));
+        await writeWithBackpressure(this.socket, MessageBuilder.commandComplete(tag), signal);
     }
 
     /**
@@ -1805,11 +1967,27 @@ export class ProtocolHandler {
 
         const runNext = () => {
             if (index >= statements.length) {
-                this.pendingExecute = false;
-                this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                this._armIdleInTxTimer();
-                this._resolveIdleWaiters();
-                this.handleData(Buffer.alloc(0));
+                const signal = this._getWriteSignal();
+                Promise.resolve()
+                    .then(async () => {
+                        if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                            await writeWithBackpressure(
+                                this.socket,
+                                MessageBuilder.readyForQuery(this.getTransactionStatus()),
+                                signal
+                            );
+                        }
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                        this.pendingExecute = false;
+                        if (!this._terminatedForShutdown && this.socket && !this.socket.destroyed) {
+                            this._armIdleInTxTimer();
+                        }
+                        this._resumeSocketIfNeeded();
+                        this._resolveIdleWaiters();
+                        this.handleData(Buffer.alloc(0));
+                    });
                 return;
             }
 
@@ -1821,20 +1999,36 @@ export class ProtocolHandler {
                         copyCallbacks: this._createCopyCallbacks()
                     }
                     : undefined;
-                const cb = (error, result) => {
+                const cb = async (error, result) => {
                     if (error) {
-                        this.pendingExecute = false;
-                        if (this.socket && !this.socket.destroyed) {
-                            const errCode = error.code || classifySqlState(error);
-                            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, error.message));
-                            this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                            this._armIdleInTxTimer();
+                        try {
+                            if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                                const signal = this._getWriteSignal();
+                                const errCode = error.code || classifySqlState(error);
+                                await writeWithBackpressure(this.socket, MessageBuilder.errorResponse('ERROR', errCode, error.message), signal);
+                                await writeWithBackpressure(this.socket, MessageBuilder.readyForQuery(this.getTransactionStatus()), signal);
+                            }
+                        } catch {
+                            // Socket closed or aborted during error delivery
+                        } finally {
+                            this.pendingExecute = false;
+                            if (!this._terminatedForShutdown && this.socket && !this.socket.destroyed) {
+                                this._armIdleInTxTimer();
+                            }
+                            this._resumeSocketIfNeeded();
+                            this._resolveIdleWaiters();
+                            this.handleData(Buffer.alloc(0));
                         }
-                        this._resolveIdleWaiters();
-                        this.handleData(Buffer.alloc(0));
                         return;
                     }
-                    this.sendSingleStatementResult(result);
+                    try {
+                        await this.sendSingleStatementResult(result);
+                    } catch {
+                        this.pendingExecute = false;
+                        this._resumeSocketIfNeeded();
+                        this._resolveIdleWaiters();
+                        return;
+                    }
                     runNext();
                 };
                 if (execOptions) {
@@ -1844,9 +2038,10 @@ export class ProtocolHandler {
                 }
             } catch (e) {
                 this.pendingExecute = false;
-                console.error('Unhandled query error:', e);
+                this._resumeSocketIfNeeded();
+                this.logger.error('Unhandled query error', { error: e.message });
                 this.markTransactionFailed();
-                if (this.socket && !this.socket.destroyed) {
+                if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
                     this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
                     this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                     this._armIdleInTxTimer();
@@ -1869,12 +2064,10 @@ export class ProtocolHandler {
         return {
             onMeta: (meta) => {
                 const fields = this.buildFields(meta);
-                const signal = this.session?.activeQueryController?.signal ?? null;
-                return writeWithBackpressure(this.socket, MessageBuilder.rowDescription(fields), signal);
+                return writeWithBackpressure(this.socket, MessageBuilder.rowDescription(fields), this._getWriteSignal());
             },
             onRow: (values) => {
-                const signal = this.session?.activeQueryController?.signal ?? null;
-                return writeWithBackpressure(this.socket, MessageBuilder.dataRow(values), signal);
+                return writeWithBackpressure(this.socket, MessageBuilder.dataRow(values), this._getWriteSignal());
             }
         };
     }
@@ -1901,8 +2094,7 @@ export class ProtocolHandler {
                 }));
             },
             onRow: (values) => {
-                const signal = this.session?.activeQueryController?.signal ?? null;
-                return writeWithBackpressure(this.socket, MessageBuilder.dataRow(values, fields), signal);
+                return writeWithBackpressure(this.socket, MessageBuilder.dataRow(values, fields), this._getWriteSignal());
             }
         };
     }
@@ -1918,7 +2110,12 @@ export class ProtocolHandler {
         if (!copyState) return;
 
         if (type === 'd') {
-            copyState.queue.push(Buffer.from(payload));
+            const copyBuf = Buffer.from(payload);
+            copyState.queue.push(copyBuf);
+            copyState.queuedBytes += copyBuf.length;
+            if (this._isCopyInOverHighWater(copyState)) {
+                this._pauseSocketForFlowControl();
+            }
         } else if (type === 'c') {
             copyState.done = true;
         } else if (type === 'f') {
@@ -1952,6 +2149,7 @@ export class ProtocolHandler {
         copyState.failError = err || new Error('COPY FROM STDIN aborted');
         copyState.done = true;
         this._activeCopyIn = null;
+        this._resumeSocketIfNeeded();
         if (copyState.waiter) {
             const { reject } = copyState.waiter;
             copyState.waiter = null;
@@ -1965,21 +2163,25 @@ export class ProtocolHandler {
      * @private
      */
     _createCopyCallbacks() {
+        const handler = this;
         return {
             beginCopyIn: (columnCount) => {
                 const copyState = {
                     queue: [],
+                    queuedBytes: 0,
                     done: false,
                     failError: null,
                     waiter: null
                 };
-                this._activeCopyIn = copyState;
-                this.socket.write(MessageBuilder.copyInResponse(columnCount, 0));
+                handler._activeCopyIn = copyState;
+                // Resume socket reads so incoming CopyData frames can flow up to the high-water mark
+                handler._resumeSocketIfNeeded();
+                handler.socket.write(MessageBuilder.copyInResponse(columnCount, 0));
 
                 // Drain any CopyData/CopyDone frames already buffered in `this.buffer` on the next tick.
                 setImmediate(() => {
-                    if (this._activeCopyIn === copyState && !this.socket?.destroyed) {
-                        this.handleData(Buffer.alloc(0));
+                    if (handler._activeCopyIn === copyState && !handler.socket?.destroyed) {
+                        handler.handleData(Buffer.alloc(0));
                     }
                 });
 
@@ -1989,11 +2191,28 @@ export class ProtocolHandler {
                             throw copyState.failError;
                         }
                         if (copyState.queue.length > 0) {
-                            yield copyState.queue.shift();
+                            const item = copyState.queue.shift();
+                            copyState.queuedBytes -= item.length;
+                            if (handler._isCopyInAtOrBelowLowWater(copyState)) {
+                                handler._resumeSocketIfNeeded();
+                                if (handler.buffer.length > 0 && !handler._draining && !handler.socket?.destroyed) {
+                                    setImmediate(() => {
+                                        if (handler._activeCopyIn === copyState && !handler.socket?.destroyed) {
+                                            handler.handleData(Buffer.alloc(0));
+                                        }
+                                    });
+                                }
+                            }
+                            yield item;
                             continue;
                         }
                         if (copyState.done) {
                             break;
+                        }
+                        handler._resumeSocketIfNeeded();
+                        if (handler.buffer.length > 0 && !handler._draining && !handler.socket?.destroyed) {
+                            handler.handleData(Buffer.alloc(0));
+                            continue;
                         }
                         // eslint-disable-next-line no-await-in-loop
                         await new Promise((resolve, reject) => {
@@ -2005,22 +2224,25 @@ export class ProtocolHandler {
                 return {
                     chunks,
                     finishDrain: () => {
-                        if (this._activeCopyIn === copyState) {
-                            this._activeCopyIn = null;
+                        if (handler._activeCopyIn === copyState) {
+                            handler._activeCopyIn = null;
+                        }
+                        if (!handler.pendingExecute) {
+                            handler._resumeSocketIfNeeded();
                         }
                     }
                 };
             },
             onCopyOutStart: (columnCount) => {
-                const signal = this.session?.activeQueryController?.signal ?? null;
+                const signal = this._getWriteSignal();
                 return writeWithBackpressure(this.socket, MessageBuilder.copyOutResponse(columnCount, 0), signal);
             },
             onCopyOutData: (chunk) => {
-                const signal = this.session?.activeQueryController?.signal ?? null;
+                const signal = this._getWriteSignal();
                 return writeWithBackpressure(this.socket, MessageBuilder.copyData(chunk), signal);
             },
             onCopyOutEnd: () => {
-                const signal = this.session?.activeQueryController?.signal ?? null;
+                const signal = this._getWriteSignal();
                 return writeWithBackpressure(this.socket, MessageBuilder.copyDone(), signal);
             }
         };
@@ -2028,14 +2250,19 @@ export class ProtocolHandler {
 
     /**
      * Sends RowDescription/DataRow/CommandComplete for a single Simple Query result
-     * without emitting ReadyForQuery.
+     * under socket backpressure without emitting ReadyForQuery.
      * @param {*} result
      */
-    sendSingleStatementResult(result) {
+    async sendSingleStatementResult(result) {
+        const signal = this._getWriteSignal();
         if (result?.streamed || result?.copyCompleted) {
             this._writeResultNotice(result);
             if (this.socket && !this.socket.destroyed) {
-                this.socket.write(MessageBuilder.commandComplete(result.command || 'SELECT 0'));
+                await writeWithBackpressure(
+                    this.socket,
+                    MessageBuilder.commandComplete(result.command || 'SELECT 0'),
+                    signal
+                );
             }
             return;
         }
@@ -2043,10 +2270,11 @@ export class ProtocolHandler {
         if (result && Array.isArray(result.rows) && result.column_names) {
             const fields = this.buildFields(result);
             const fieldsBuf = MessageBuilder.rowDescription(fields);
-            this.socket.write(fieldsBuf);
+            await writeWithBackpressure(this.socket, fieldsBuf, signal);
 
             for (const row of result.rows) {
-                this.socket.write(MessageBuilder.dataRow(row));
+                // eslint-disable-next-line no-await-in-loop
+                await writeWithBackpressure(this.socket, MessageBuilder.dataRow(row), signal);
             }
 
             tag = (result.command && !['SELECT_STATEMENT', 'SET_OPERATION'].includes(result.command))
@@ -2057,15 +2285,16 @@ export class ProtocolHandler {
         }
 
         this._writeResultNotice(result);
-        this.socket.write(MessageBuilder.commandComplete(tag));
+        await writeWithBackpressure(this.socket, MessageBuilder.commandComplete(tag), signal);
     }
 
     /**
-     * Sends result for a Simple Query command followed by ReadyForQuery.
+     * Sends result for a Simple Query command followed by ReadyForQuery under socket backpressure.
      * @param {*} result
      */
-    sendResult(result) {
-        this.sendSingleStatementResult(result);
-        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+    async sendResult(result) {
+        await this.sendSingleStatementResult(result);
+        const signal = this._getWriteSignal();
+        await writeWithBackpressure(this.socket, MessageBuilder.readyForQuery(this.getTransactionStatus()), signal);
     }
 }

@@ -10,6 +10,8 @@ import {
 } from './AccessControl.js';
 import { checkCancellation, createUserCancelError } from './QueryCancellation.js';
 import { formatLsn, diffLsn, ZERO_LSN } from '../storage/replication/lsn.js';
+import { reloadConfig } from '../utils/config.js';
+import { getLogger } from '../utils/Logger.js';
 import {
     Decimal, isDecimal, isNumeric, compareValues,
     TimestampValue, TimestampTZValue, IntervalValue,
@@ -1478,6 +1480,26 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
                 return { handled: true, value: null };
             }
             return { handled: true, value: diffLsn(valueToString(args[0]), valueToString(args[1])) };
+        }
+        case 'PG_RELOAD_CONF': {
+            if (args.length !== 0) {
+                throw new ValidationError(`pg_reload_conf takes 0 arguments, got ${args.length}`, '42883');
+            }
+            const user = getCurrentUser(session);
+            if (typeof catalog?.getRole === 'function') {
+                const role = catalog.getRole(user);
+                if (!role?.isSuperuser) {
+                    throw new ValidationError('permission denied for function pg_reload_conf', '42501');
+                }
+            }
+            try {
+                return { handled: true, value: Boolean(reloadConfig()) };
+            } catch (err) {
+                getLogger().child({ component: 'config' }).error('pg_reload_conf failed', {
+                    error: err.message
+                });
+                return { handled: true, value: false };
+            }
         }
 
         default:
