@@ -99,6 +99,8 @@ export function formatDefaultExpr(expr) {
             const target = expr.targetType?.dataType ? expr.targetType.dataType.toLowerCase() : 'text';
             return `${formatDefaultExpr(expr.expression)}::${target}`;
         }
+        case 'AT_TIME_ZONE_EXPRESSION':
+            return `(${formatDefaultExpr(expr.expression)} AT TIME ZONE ${formatDefaultExpr(expr.timezone)})`;
         case 'COALESCE_EXPRESSION':
             return `COALESCE(${(expr.arguments || []).map(formatDefaultExpr).join(', ')})`;
         case 'NULLIF_EXPRESSION':
@@ -121,6 +123,8 @@ export class ColumnDescriptor {
      * @param {boolean} [def.notNull=false] - NOT NULL constraint
      * @param {boolean} [def.primaryKey=false] - Is primary key column
      * @param {number} [def.maxLength] - Max length for VARCHAR/CHAR
+     * @param {number} [def.precision] - Precision for NUMERIC/DECIMAL
+     * @param {number} [def.scale] - Scale for NUMERIC/DECIMAL
      * @param {Object|null} [def.defaultExpr=null] - Structured AST node for column DEFAULT expression
      * @param {boolean} [def.hasDefault] - Whether the column defines an explicit DEFAULT expression
      * @param {*} [def.default] - Optional legacy literal default value
@@ -130,7 +134,20 @@ export class ColumnDescriptor {
         this.dataType = def.dataType;
         this.notNull = def.notNull ?? false;
         this.primaryKey = def.primaryKey ?? false;
-        this.maxLength = def.maxLength ?? null;
+
+        const baseType = String(def.dataType || '').replace(/\[\]$/, '').toUpperCase();
+        if (baseType === 'NUMERIC' || baseType === 'DECIMAL') {
+            // Backward compatibility: older manifests stored NUMERIC precision in `maxLength`.
+            const rawPrecision = def.precision ?? def.maxLength ?? null;
+            this.precision = rawPrecision !== null && rawPrecision !== undefined ? rawPrecision : null;
+            this.scale = this.precision !== null ? (def.scale ?? 0) : (def.scale ?? null);
+            this.maxLength = null;
+        } else {
+            this.maxLength = def.maxLength ?? null;
+            this.precision = null;
+            this.scale = null;
+        }
+
         this.isSerial = def.isSerial ?? false;
         this.sequenceName = def.sequenceName ?? null;
 
@@ -169,6 +186,8 @@ export class ColumnDescriptor {
             notNull: this.notNull,
             primaryKey: this.primaryKey,
             ...(this.maxLength !== null && { maxLength: this.maxLength }),
+            ...(this.precision !== null && { precision: this.precision }),
+            ...(this.scale !== null && { scale: this.scale }),
             ...(this.isSerial && { isSerial: true }),
             ...(this.sequenceName !== null && { sequenceName: this.sequenceName }),
             ...(this.hasDefault && {
@@ -186,4 +205,57 @@ export class ColumnDescriptor {
     static fromJSON(json) {
         return new ColumnDescriptor(json);
     }
+}
+
+/**
+ * Computes the PostgreSQL `pg_attribute.atttypmod` value for a column descriptor.
+ * Returns `maxLength + 4` for CHAR/VARCHAR, `((precision << 16) | scale) + 4`
+ * for NUMERIC/DECIMAL, and `-1` otherwise.
+ * @param {ColumnDescriptor|Object} col - Column descriptor
+ * @returns {number}
+ */
+export function computeAttTypmod(col) {
+    if (!col) return -1;
+    const baseType = String(col.dataType || '').replace(/\[\]$/, '').toUpperCase();
+    if (
+        baseType === 'CHAR' || baseType === 'CHARACTER' || baseType === 'BPCHAR' ||
+        baseType === 'VARCHAR' || baseType === 'CHARACTER VARYING'
+    ) {
+        return col.maxLength ? col.maxLength + 4 : -1;
+    }
+    if (baseType === 'NUMERIC' || baseType === 'DECIMAL') {
+        const precision = col.precision ?? col.maxLength ?? null;
+        if (precision !== null && precision !== undefined) {
+            const scale = col.scale ?? 0;
+            return ((precision << 16) | scale) + 4;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+/**
+ * Formats a column's SQL type with length or precision/scale modifiers for
+ * `SHOW COLUMNS` and `DESCRIBE`.
+ * @param {ColumnDescriptor|Object} col - Column descriptor
+ * @returns {string}
+ */
+export function formatColumnTypeDisplay(col) {
+    const dt = col.dataType || '';
+    const isArr = dt.endsWith('[]');
+    const base = isArr ? dt.slice(0, -2) : dt;
+    const suffix = isArr ? '[]' : '';
+    const upperBase = base.toUpperCase();
+    if (upperBase === 'NUMERIC' || upperBase === 'DECIMAL') {
+        const precision = col.precision ?? col.maxLength ?? null;
+        if (precision !== null && precision !== undefined) {
+            const scale = col.scale ?? 0;
+            return `${base}(${precision}, ${scale})${suffix}`;
+        }
+        return dt;
+    }
+    if (col.maxLength) {
+        return `${base}(${col.maxLength})${suffix}`;
+    }
+    return dt;
 }

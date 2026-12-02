@@ -10,6 +10,8 @@
 
 import {
     Decimal,
+    IntervalValue,
+    formatIsoInterval,
     parseDate,
     parseTime,
     parseTimestamp,
@@ -121,6 +123,9 @@ function readNumeric(buf) {
         err.code = '22P03';
         throw err;
     }
+    if (sign === 0xC000) {
+        return new Decimal(NaN);
+    }
     if (sign !== 0x0000 && sign !== 0x4000) {
         const err = new Error(`Unsupported NUMERIC binary sign flag: 0x${sign.toString(16)}`);
         err.code = '22P03';
@@ -171,6 +176,38 @@ function readNumeric(buf) {
     const prefix = sign === 0x4000 ? '-' : '';
     const str = fracPart.length > 0 ? `${prefix}${intPart}.${fracPart}` : `${prefix}${intPart}`;
     return new Decimal(str);
+}
+
+/**
+ * Decodes a 16-byte PostgreSQL binary INTERVAL parameter into an IntervalValue.
+ * Layout: int64 microseconds, int32 days, int32 months.
+ * @param {Buffer} buf - 16-byte binary buffer
+ * @returns {IntervalValue}
+ */
+function readInterval(buf) {
+    const totalMicros = buf.readBigInt64BE(0);
+    const days = buf.readInt32BE(8);
+    const totalMonths = buf.readInt32BE(12);
+
+    const years = Math.trunc(totalMonths / 12);
+    const months = totalMonths % 12;
+
+    const neg = totalMicros < 0n;
+    const absMicros = neg ? -totalMicros : totalMicros;
+    const absHours = Number(absMicros / 3_600_000_000n);
+    const remAfterHours = absMicros % 3_600_000_000n;
+    const absMinutes = Number(remAfterHours / 60_000_000n);
+    const remMicros = remAfterHours % 60_000_000n;
+    const absSeconds = Number(remMicros) / 1_000_000;
+
+    return new IntervalValue(formatIsoInterval({
+        years,
+        months,
+        days,
+        hours: neg ? -absHours : absHours,
+        minutes: neg ? -absMinutes : absMinutes,
+        seconds: neg ? -absSeconds : absSeconds
+    }));
 }
 
 /**
@@ -238,6 +275,10 @@ const BINARY_DECODERS = new Map([
     [1184, (buf) => {
         assertLen(buf, 8, 'TIMESTAMPTZ');
         return parseTimestampTZ(readTimestampIso(buf) + 'Z');
+    }],
+    [1186, (buf) => {
+        assertLen(buf, 16, 'INTERVAL');
+        return readInterval(buf);
     }],
     [17,   (buf) => new ByteaValue(Buffer.from(buf))],
     [114,  (buf) => parseJson(buf.toString('utf8'))],

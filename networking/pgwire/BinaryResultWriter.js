@@ -8,12 +8,15 @@
 
 import {
     Decimal,
+    decomposeInterval,
     isArrayValue,
     isBytea,
+    isInterval,
     isJsonOrJsonb,
     isUuid,
     parseArrayLiteral,
     parseBytea,
+    parseInterval,
     parseJson,
     parseJsonb,
     parseUuid
@@ -101,6 +104,28 @@ function writeTimestampTz(val) {
     const micros = (BigInt(ms - PG_EPOCH_MS) * 1000n) + subMsMicros;
     const buf = Buffer.alloc(8);
     buf.writeBigInt64BE(micros, 0);
+    return buf;
+}
+
+/**
+ * Encodes an INTERVAL value into PostgreSQL's 16-byte big-endian binary format:
+ *   int64 microseconds, int32 days, int32 months.
+ * @param {*} val - IntervalValue or interval string
+ * @returns {Buffer}
+ */
+function writeInterval(val) {
+    const iv = isInterval(val) ? val : parseInterval(String(val));
+    const { years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0 } = decomposeInterval(iv);
+    const totalMonths = Math.trunc(years) * 12 + Math.trunc(months);
+    const totalMicros =
+        BigInt(Math.trunc(hours)) * 3_600_000_000n +
+        BigInt(Math.trunc(minutes)) * 60_000_000n +
+        BigInt(Math.round(seconds * 1_000_000));
+
+    const buf = Buffer.alloc(16);
+    buf.writeBigInt64BE(totalMicros, 0);
+    buf.writeInt32BE(Math.trunc(days), 8);
+    buf.writeInt32BE(totalMonths, 12);
     return buf;
 }
 
@@ -224,6 +249,8 @@ export function writeBinaryValue(val, typeOid) {
             return writeTimestamp(val);
         case 1184:
             return writeTimestampTz(val);
+        case 1186:
+            return writeInterval(val);
         case 1700:
             return writeNumeric(val);
         case 17: // BYTEA

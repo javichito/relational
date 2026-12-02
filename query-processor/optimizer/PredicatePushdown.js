@@ -93,6 +93,8 @@ export function containsVolatileFunction(expr) {
         }
         case 'BoundCastExpression':
             return containsVolatileFunction(expr.expression);
+        case 'BoundAtTimeZoneExpression':
+            return containsVolatileFunction(expr.expression) || containsVolatileFunction(expr.timezone);
         case 'BoundCoalesceExpression':
             return (expr.arguments || []).some(arg => containsVolatileFunction(arg));
         case 'BoundNullIfExpression':
@@ -177,6 +179,9 @@ function arePredicatesEquivalent(a, b) {
                 a.targetType?.precision === b.targetType?.precision &&
                 a.targetType?.scale === b.targetType?.scale &&
                 arePredicatesEquivalent(a.expression, b.expression);
+        case 'BoundAtTimeZoneExpression':
+            return arePredicatesEquivalent(a.expression, b.expression) &&
+                arePredicatesEquivalent(a.timezone, b.timezone);
         case 'BoundCoalesceExpression': {
             const aArgs = a.arguments || [];
             const bArgs = b.arguments || [];
@@ -435,6 +440,11 @@ function collectTablesFromExpr(expr, tableRefMap, subqueryDepth = 0, flags = nul
 
         case 'BoundCastExpression':
             collectTablesFromExpr(expr.expression, tableRefMap, subqueryDepth, flags);
+            return;
+
+        case 'BoundAtTimeZoneExpression':
+            collectTablesFromExpr(expr.expression, tableRefMap, subqueryDepth, flags);
+            collectTablesFromExpr(expr.timezone, tableRefMap, subqueryDepth, flags);
             return;
 
         case 'BoundCoalesceExpression':

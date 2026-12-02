@@ -153,7 +153,9 @@ export class BindingContext {
                     schema,
                     column: col.name,
                     dataType: col.dataType,
-                    maxLength: col.maxLength ?? null
+                    maxLength: col.maxLength ?? null,
+                    precision: col.precision ?? null,
+                    scale: col.scale ?? null
                 });
             });
             return results;
@@ -167,7 +169,9 @@ export class BindingContext {
                     schema,
                     column: col.name,
                     dataType: col.dataType,
-                    maxLength: col.maxLength ?? null
+                    maxLength: col.maxLength ?? null,
+                    precision: col.precision ?? null,
+                    scale: col.scale ?? null
                 });
             });
         }

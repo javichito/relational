@@ -59,6 +59,9 @@ function canonicalizeExprNode(node) {
         case 'NULLIF_EXPRESSION':
         case 'BoundNullIfExpression':
             return `nullif(${canonicalizeExprNode(node.left)},${canonicalizeExprNode(node.right)})`;
+        case 'AT_TIME_ZONE_EXPRESSION':
+        case 'BoundAtTimeZoneExpression':
+            return `atz(${canonicalizeExprNode(node.expression)},${canonicalizeExprNode(node.timezone)})`;
         case 'BETWEEN_EXPRESSION':
         case 'BoundBetweenExpression':
             return `between(${Boolean(node.negated)},${canonicalizeExprNode(node.left)},${canonicalizeExprNode(node.lowerBound)},${canonicalizeExprNode(node.upperBound)})`;

@@ -272,7 +272,7 @@ export class PhysicalUpdate extends PhysicalNode {
                     }
 
                     try {
-                        newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex]);
+                        newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex], ctx.session);
                     } catch (err) {
                         handleUpdateTransactionError(ctx.session);
                         throw new ValidationError(err.message, err.sqlState);

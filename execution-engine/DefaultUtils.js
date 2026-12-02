@@ -59,6 +59,10 @@ function assertStaticDefaultAst(expr) {
             assertStaticDefaultAst(expr.left);
             assertStaticDefaultAst(expr.right);
             return;
+        case 'AT_TIME_ZONE_EXPRESSION':
+            assertStaticDefaultAst(expr.expression);
+            assertStaticDefaultAst(expr.timezone);
+            return;
         case 'BETWEEN_EXPRESSION':
             assertStaticDefaultAst(expr.left);
             assertStaticDefaultAst(expr.lowerBound);

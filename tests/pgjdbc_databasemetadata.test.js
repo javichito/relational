@@ -339,7 +339,7 @@ describe('PgJDBC DatabaseMetaData & current_schema() PgWire Introspection (#203)
         expect(rowsOf(simpleMsgs)).toEqual([
             ['public', 'items', 'id', '23', 't', '-1', '4', '-1', '1', null, null, null, null, '0', 'b'],
             ['public', 'items', 'code', '1043', 't', '36', '-1', '-1', '2', null, null, "'init'", null, '0', 'b'],
-            ['public', 'items', 'price', '1700', 'f', '-1', '-1', '-1', '3', null, null, null, null, '0', 'b']
+            ['public', 'items', 'price', '1700', 'f', String(((10 << 16) | 2) + 4), '-1', '-1', '3', null, null, null, null, '0', 'b']
         ]);
 
         // Extended Query with $1/$2/$3 parameters

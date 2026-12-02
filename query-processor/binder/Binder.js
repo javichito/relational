@@ -340,7 +340,15 @@ export class Binder {
             const rawType = item.boundExpression?.dataType || item.dataType || 'TEXT';
             const dataType = (rawType === 'UNKNOWN' || rawType === 'NULL' || rawType === 'ANY') ? 'TEXT' : rawType;
             const maxLength = item.boundExpression?.maxLength ?? item.maxLength ?? null;
-            return new ColumnDescriptor({ name, dataType, ...(maxLength != null ? { maxLength } : {}) });
+            const precision = item.boundExpression?.precision ?? item.precision ?? null;
+            const scale = item.boundExpression?.scale ?? item.scale ?? null;
+            return new ColumnDescriptor({
+                name,
+                dataType,
+                ...(maxLength != null ? { maxLength } : {}),
+                ...(precision != null ? { precision } : {}),
+                ...(scale != null ? { scale } : {})
+            });
         });
     }
 
@@ -472,7 +480,9 @@ export class Binder {
                             table: c.table,
                             schema: c.schema,
                             dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                            ...(c.precision != null ? { precision: c.precision } : {}),
+                            ...(c.scale != null ? { scale: c.scale } : {})
                         },
                         alias: null
                     });
@@ -489,7 +499,9 @@ export class Binder {
                             table: c.table,
                             schema: c.schema,
                             dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                            ...(c.precision != null ? { precision: c.precision } : {}),
+                            ...(c.scale != null ? { scale: c.scale } : {})
                         },
                         alias: null
                     });
@@ -599,7 +611,9 @@ export class Binder {
                             table: c.table,
                             schema: c.schema,
                             dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                            ...(c.precision != null ? { precision: c.precision } : {}),
+                            ...(c.scale != null ? { scale: c.scale } : {})
                         },
                         alias: null
                     });
@@ -616,7 +630,9 @@ export class Binder {
                             table: c.table,
                             schema: c.schema,
                             dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {})
+                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                            ...(c.precision != null ? { precision: c.precision } : {}),
+                            ...(c.scale != null ? { scale: c.scale } : {})
                         },
                         alias: null
                     });
@@ -858,7 +874,10 @@ export class Binder {
                                 column: c.column,
                                 table: c.table,
                                 schema: c.schema,
-                                dataType: c.dataType
+                                dataType: c.dataType,
+                                ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                                ...(c.precision != null ? { precision: c.precision } : {}),
+                                ...(c.scale != null ? { scale: c.scale } : {})
                             },
                             alias: null
                         });
@@ -874,7 +893,10 @@ export class Binder {
                                 column: c.column,
                                 table: c.table,
                                 schema: c.schema,
-                                dataType: c.dataType
+                                dataType: c.dataType,
+                                ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                                ...(c.precision != null ? { precision: c.precision } : {}),
+                                ...(c.scale != null ? { scale: c.scale } : {})
                             },
                             alias: null
                         });
@@ -1397,6 +1419,10 @@ export class Binder {
         }
         if (expr.type === 'BoundCastExpression') {
             return this.isValidGroupByExpression(expr.expression, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundAtTimeZoneExpression') {
+            return this.isValidGroupByExpression(expr.expression, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.timezone, groupExpressions, outerDepth);
         }
         if (expr.type === 'BoundCoalesceExpression') {
             return expr.arguments.every(arg => this.isValidGroupByExpression(arg, groupExpressions, outerDepth));

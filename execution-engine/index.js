@@ -1925,7 +1925,7 @@ async function upsertValidatedRows({
 
                 let castValue;
                 try {
-                    castValue = validateAndCastValue(rawValue, table.columns[upd.columnIndex]);
+                    castValue = validateAndCastValue(rawValue, table.columns[upd.columnIndex], session);
                 } catch (err) {
                     throw new ValidationError(err.message, err.sqlState);
                 }
@@ -3354,7 +3354,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         }
                         fullRow[colIdx] = null;
                     } else {
-                        fullRow[colIdx] = validateAndCastValue(defaultVal, colDef);
+                        fullRow[colIdx] = validateAndCastValue(defaultVal, colDef, session);
                     }
                 }
             }
@@ -5188,7 +5188,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 const colDef = table.columns[i];
 
                 try {
-                    row[i] = validateAndCastValue(row[i], colDef);
+                    row[i] = validateAndCastValue(row[i], colDef, session);
                 } catch (err) {
                     throw new ValidationError(err.message, err.sqlState);
                 }
