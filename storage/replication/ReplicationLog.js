@@ -10,6 +10,20 @@ import { ZERO_LSN } from './lsn.js';
 export const REPLICATION_DIRNAME = 'replication';
 export const REPLICATION_LOG_FILENAME = 'repl.log';
 export const REPLICATION_STATE_FILENAME = 'REPL_STATE.json';
+export const DEFAULT_REPL_SEGMENT_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_WAL_KEEP_SIZE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_SPARSE_INDEX_STRIDE = 64;
+
+const REPL_SEGMENT_RE = /^repl\.(\d{8})\.log$/;
+
+/**
+ * Formats a monotonic sealed replication segment sequence number into its filename.
+ * @param {number} seq - Positive segment sequence number
+ * @returns {string}
+ */
+export function formatReplSegmentFilename(seq) {
+    return `repl.${String(seq).padStart(8, '0')}.log`;
+}
 
 export const REPL_FRAME_KIND = Object.freeze({
     WAL_BATCH: 1,
@@ -287,6 +301,11 @@ export class ReplicationLog {
      * @param {Object} [options={}]
      * @param {number} [options.groupCommitDelayMs=0] - Coalescing wait window in ms
      * @param {number} [options.groupCommitMaxBatchSize=64] - Max frames per fsync batch
+     * @param {number} [options.segmentMaxBytes=16777216] - Max bytes for active `repl.log` before rotating to a numbered segment (0 disables)
+     * @param {number} [options.walKeepSizeBytes=67108864] - Minimum bytes of replication log retained when pruning unpinned segments
+     * @param {number} [options.maxReplLogBytes=0] - Optional soft ceiling in bytes for unpinned replication log retention (0 disables)
+     * @param {number} [options.sparseIndexStride=64] - Frame interval for sealed-segment sparse LSN index entries
+     * @param {(() => bigint|null)|null} [options.getMinSlotRestartLsn=null] - Provider returning lowest active/persistent slot restart LSN
      */
     constructor(rootDataDir, options = {}) {
         this.rootDataDir = rootDataDir;
@@ -297,6 +316,13 @@ export class ReplicationLog {
         this.groupCommitDelayMs = options.groupCommitDelayMs ?? 0;
         this.groupCommitMaxBatchSize = options.groupCommitMaxBatchSize ?? 64;
         this.groupCommitMaxBatchBytes = options.groupCommitMaxBatchBytes ?? (4 * 1024 * 1024);
+        this.segmentMaxBytes = options.segmentMaxBytes ?? DEFAULT_REPL_SEGMENT_BYTES;
+        this.walKeepSizeBytes = options.walKeepSizeBytes ?? DEFAULT_WAL_KEEP_SIZE_BYTES;
+        this.maxReplLogBytes = options.maxReplLogBytes ?? 0;
+        this.sparseIndexStride = Math.max(1, options.sparseIndexStride ?? DEFAULT_SPARSE_INDEX_STRIDE);
+        this.getMinSlotRestartLsn = typeof options.getMinSlotRestartLsn === 'function'
+            ? options.getMinSlotRestartLsn
+            : null;
 
         this.fd = null;
         this.bytesWritten = 0;
@@ -307,12 +333,16 @@ export class ReplicationLog {
         this.currentLsn = ZERO_LSN;
         this.flushedLsn = ZERO_LSN;
         this.earliestLsn = ZERO_LSN;
+        this.prunedUpToLsn = ZERO_LSN;
         this.replayedLsn = ZERO_LSN;
         this.role = 'primary';
         this.primaryConnInfo = null;
 
-        /** @type {Map<bigint, { offset: number, length: number }>} */
+        /** @type {Array<{ seq: number, filename: string, filePath: string, sizeBytes: number, minLsn: bigint|null, maxLsn: bigint|null, sparseOffsets: Array<{ lsn: bigint, offset: number }>, readers: number }>} */
+        this._segments = [];
+        /** @type {Map<bigint, { offset: number, length: number }>} Bounded to the active head segment (`repl.log`) */
         this._lsnOffsets = new Map();
+        this._activeGeneration = 0;
         /** @type {Set<(frame: Object) => void>} */
         this._listeners = new Set();
 
@@ -326,12 +356,21 @@ export class ReplicationLog {
     }
 
     /**
-     * Opens the replication directory, loads persisted state, and scans existing
-     * `repl.log` frames to rebuild the LSN index and clean up any torn tail record.
+     * Opens the replication directory, loads persisted state, scans sealed segments and
+     * active `repl.log` frames to rebuild bounded LSN indexes, and cleans up any torn tail record.
      */
     async open() {
         await fs.mkdir(this.replDir, { recursive: true });
         await fs.unlink(`${this.statePath}.tmp`).catch(() => {});
+
+        // Remove interrupted BASE_BACKUP staging directories left behind by a prior crash.
+        const entries = await fs.readdir(this.replDir, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+            if (entry.isDirectory() && entry.name.startsWith('.base_backup_')) {
+                // eslint-disable-next-line no-await-in-loop
+                await fs.rm(path.join(this.replDir, entry.name), { recursive: true, force: true }).catch(() => {});
+            }
+        }
 
         await this._loadStateFile();
         let logExisted = false;
@@ -392,6 +431,9 @@ export class ReplicationLog {
             }
             if (parsed.earliestLsn !== undefined) {
                 this.earliestLsn = BigInt(parsed.earliestLsn);
+            }
+            if (parsed.prunedUpToLsn !== undefined) {
+                this.prunedUpToLsn = BigInt(parsed.prunedUpToLsn);
             }
             if (parsed.replayedLsn !== undefined) {
                 this.replayedLsn = BigInt(parsed.replayedLsn);
@@ -462,100 +504,204 @@ export class ReplicationLog {
     }
 
     /**
-     * Scans `repl.log` sequentially from offset 0, indexing valid frames, truncating
-     * torn EOF tails with fsync, and throwing `CorruptionError` on mid-log corruption.
+     * Scans a sealed immutable segment file sequentially, verifying frame lengths and CRC32
+     * checksums and building a sparse LSN-to-offset index.
+     * @param {string} filePath - Path to sealed segment file
+     * @param {number} seq - Numeric segment sequence ID
+     * @returns {Promise<{ seq: number, filename: string, filePath: string, sizeBytes: number, minLsn: bigint|null, maxLsn: bigint|null, sparseOffsets: Array<{ lsn: bigint, offset: number }>, readers: number }>}
+     * @private
+     */
+    async _scanSealedSegment(filePath, seq) {
+        const fh = await fs.open(filePath, 'r');
+        try {
+            const st = await fh.stat();
+            const sizeBytes = st.size;
+            const sparseOffsets = [];
+            let offset = 0;
+            let frameCount = 0;
+            let minLsn = null;
+            let maxLsn = null;
+            let lastEntry = null;
+
+            while (offset < sizeBytes) {
+                if (offset + 4 > sizeBytes) {
+                    throw new CorruptionError(filePath, offset, null, null, 'replication segment', 'Truncated frame length in sealed segment');
+                }
+                const lenBuf = Buffer.allocUnsafe(4);
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead: lenRead } = await fh.read(lenBuf, 0, 4, offset);
+                if (lenRead < 4) {
+                    throw new CorruptionError(filePath, offset, null, null, 'replication segment', 'Short read on frame length in sealed segment');
+                }
+                const totalLen = lenBuf.readUInt32BE(0);
+                const frameLen = 4 + totalLen;
+                if (frameLen < FRAME_OVERHEAD_BYTES || frameLen > MAX_REPL_FRAME_BYTES || offset + frameLen > sizeBytes) {
+                    throw new CorruptionError(filePath, offset, null, null, 'replication segment', `Invalid frame length ${frameLen} in sealed segment`);
+                }
+                const frameBuf = Buffer.allocUnsafe(frameLen);
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead } = await fh.read(frameBuf, 0, frameLen, offset);
+                if (bytesRead < frameLen) {
+                    throw new CorruptionError(filePath, offset, null, null, 'replication segment', 'Truncated frame payload in sealed segment');
+                }
+                const expectedCrc = frameBuf.readUInt32BE(frameLen - 4);
+                const actualCrc = crc32(frameBuf.subarray(0, frameLen - 4));
+                if (expectedCrc !== actualCrc) {
+                    throw new CorruptionError(filePath, offset, expectedCrc, actualCrc, 'replication segment', 'Replication frame CRC32 mismatch in sealed segment');
+                }
+                const lsn = frameBuf.readBigUInt64BE(4);
+                if (minLsn === null) {
+                    minLsn = lsn;
+                }
+                if (maxLsn === null || lsn > maxLsn) {
+                    maxLsn = lsn;
+                }
+                if ((frameCount % this.sparseIndexStride) === 0) {
+                    sparseOffsets.push({ lsn, offset });
+                }
+                lastEntry = { lsn, offset };
+                frameCount += 1;
+                offset += frameLen;
+            }
+
+            if (lastEntry && (sparseOffsets.length === 0 || sparseOffsets[sparseOffsets.length - 1].lsn !== lastEntry.lsn)) {
+                sparseOffsets.push(lastEntry);
+            }
+
+            return {
+                seq,
+                filename: path.basename(filePath),
+                filePath,
+                sizeBytes,
+                minLsn,
+                maxLsn,
+                sparseOffsets,
+                readers: 0
+            };
+        } finally {
+            await fh.close();
+        }
+    }
+
+    /**
+     * Scans sealed segments and active `repl.log` sequentially, indexing active frames,
+     * truncating torn EOF tails with fsync, and throwing `CorruptionError` on mid-log corruption.
      * @private
      */
     async _scanExistingLog() {
+        this._segments = [];
         this._lsnOffsets.clear();
-        if (this.bytesWritten === 0) {
-            return;
-        }
 
-        let offset = 0;
+        const entries = await fs.readdir(this.replDir, { withFileTypes: true });
+        const segFiles = [];
+        for (const entry of entries) {
+            if (!entry.isFile()) continue;
+            const match = REPL_SEGMENT_RE.exec(entry.name);
+            if (match) {
+                segFiles.push({ seq: Number(match[1]), filePath: path.join(this.replDir, entry.name) });
+            }
+        }
+        segFiles.sort((a, b) => a.seq - b.seq);
+
         let maxLsnFound = ZERO_LSN;
         let minLsnFound = null;
 
-        while (offset + 4 <= this.bytesWritten) {
-            const lenBuf = Buffer.allocUnsafe(4);
+        for (const sf of segFiles) {
             // eslint-disable-next-line no-await-in-loop
-            const { bytesRead: lenRead } = await this.fd.read(lenBuf, 0, 4, offset);
-            if (lenRead < 4) break;
-
-            const totalLen = lenBuf.readUInt32BE(0);
-            const frameLen = 4 + totalLen;
-            if (frameLen < FRAME_OVERHEAD_BYTES || frameLen > MAX_REPL_FRAME_BYTES || offset + frameLen > this.bytesWritten) {
-                // eslint-disable-next-line no-await-in-loop
-                if (this.bytesWritten - offset > MAX_REPL_FRAME_BYTES || await this._hasValidFrameAfter(offset + 1)) {
-                    throw new CorruptionError(
-                        this.logPath,
-                        offset,
-                        null,
-                        null,
-                        'replication log',
-                        `Invalid frame length ${frameLen} in mid-log`
-                    );
-                }
-                // Truncate incomplete tail written before an unclean crash
-                // eslint-disable-next-line no-await-in-loop
-                await this.fd.truncate(offset);
-                // eslint-disable-next-line no-await-in-loop
-                await this.fd.sync();
-                this.bytesWritten = offset;
-                break;
+            const segMeta = await this._scanSealedSegment(sf.filePath, sf.seq);
+            this._segments.push(segMeta);
+            if (segMeta.minLsn !== null && (minLsnFound === null || segMeta.minLsn < minLsnFound)) {
+                minLsnFound = segMeta.minLsn;
             }
-
-            const frameBuf = Buffer.allocUnsafe(frameLen);
-            // eslint-disable-next-line no-await-in-loop
-            const { bytesRead } = await this.fd.read(frameBuf, 0, frameLen, offset);
-            if (bytesRead < frameLen) {
-                // eslint-disable-next-line no-await-in-loop
-                await this.fd.truncate(offset);
-                // eslint-disable-next-line no-await-in-loop
-                await this.fd.sync();
-                this.bytesWritten = offset;
-                break;
+            if (segMeta.maxLsn !== null && segMeta.maxLsn > maxLsnFound) {
+                maxLsnFound = segMeta.maxLsn;
             }
-
-            const expectedCrc = frameBuf.readUInt32BE(frameLen - 4);
-            const actualCrc = crc32(frameBuf.subarray(0, frameLen - 4));
-            if (expectedCrc !== actualCrc) {
-                if (offset + frameLen < this.bytesWritten) {
-                    throw new CorruptionError(
-                        this.logPath,
-                        offset,
-                        expectedCrc,
-                        actualCrc,
-                        'replication log',
-                        'Replication frame CRC32 mismatch'
-                    );
-                }
-                // eslint-disable-next-line no-await-in-loop
-                await this.fd.truncate(offset);
-                // eslint-disable-next-line no-await-in-loop
-                await this.fd.sync();
-                this.bytesWritten = offset;
-                break;
-            }
-
-            const lsn = frameBuf.readBigUInt64BE(4);
-            this._lsnOffsets.set(lsn, { offset, length: frameLen });
-            if (minLsnFound === null) {
-                minLsnFound = lsn;
-            }
-            if (lsn > maxLsnFound) {
-                maxLsnFound = lsn;
-            }
-            offset += frameLen;
         }
 
-        if (offset < this.bytesWritten) {
-            await this.fd.truncate(offset);
-            await this.fd.sync();
-            this.bytesWritten = offset;
+        if (this.bytesWritten > 0) {
+            let offset = 0;
+
+            while (offset + 4 <= this.bytesWritten) {
+                const lenBuf = Buffer.allocUnsafe(4);
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead: lenRead } = await this.fd.read(lenBuf, 0, 4, offset);
+                if (lenRead < 4) break;
+
+                const totalLen = lenBuf.readUInt32BE(0);
+                const frameLen = 4 + totalLen;
+                if (frameLen < FRAME_OVERHEAD_BYTES || frameLen > MAX_REPL_FRAME_BYTES || offset + frameLen > this.bytesWritten) {
+                    // eslint-disable-next-line no-await-in-loop
+                    if (this.bytesWritten - offset > MAX_REPL_FRAME_BYTES || await this._hasValidFrameAfter(offset + 1)) {
+                        throw new CorruptionError(
+                            this.logPath,
+                            offset,
+                            null,
+                            null,
+                            'replication log',
+                            `Invalid frame length ${frameLen} in mid-log`
+                        );
+                    }
+                    // Truncate incomplete tail written before an unclean crash
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.fd.truncate(offset);
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.fd.sync();
+                    this.bytesWritten = offset;
+                    break;
+                }
+
+                const frameBuf = Buffer.allocUnsafe(frameLen);
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead } = await this.fd.read(frameBuf, 0, frameLen, offset);
+                if (bytesRead < frameLen) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.fd.truncate(offset);
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.fd.sync();
+                    this.bytesWritten = offset;
+                    break;
+                }
+
+                const expectedCrc = frameBuf.readUInt32BE(frameLen - 4);
+                const actualCrc = crc32(frameBuf.subarray(0, frameLen - 4));
+                if (expectedCrc !== actualCrc) {
+                    if (offset + frameLen < this.bytesWritten) {
+                        throw new CorruptionError(
+                            this.logPath,
+                            offset,
+                            expectedCrc,
+                            actualCrc,
+                            'replication log',
+                            'Replication frame CRC32 mismatch'
+                        );
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.fd.truncate(offset);
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.fd.sync();
+                    this.bytesWritten = offset;
+                    break;
+                }
+
+                const lsn = frameBuf.readBigUInt64BE(4);
+                this._lsnOffsets.set(lsn, { offset, length: frameLen });
+                if (minLsnFound === null || lsn < minLsnFound) {
+                    minLsnFound = lsn;
+                }
+                if (lsn > maxLsnFound) {
+                    maxLsnFound = lsn;
+                }
+                offset += frameLen;
+            }
+
+            if (offset < this.bytesWritten) {
+                await this.fd.truncate(offset);
+                await this.fd.sync();
+                this.bytesWritten = offset;
+            }
         }
 
-        if (minLsnFound !== null && (this.earliestLsn === ZERO_LSN || minLsnFound < this.earliestLsn)) {
+        if (minLsnFound !== null) {
             this.earliestLsn = minLsnFound;
         }
         if (maxLsnFound > this.flushedLsn) {
@@ -564,6 +710,35 @@ export class ReplicationLog {
         if (maxLsnFound > this.currentLsn) {
             this.currentLsn = maxLsnFound;
         }
+    }
+
+    /**
+     * Returns the lowest LSN watermark boundary from which streaming catch-up can still read all
+     * subsequent frames (`startLsn >= getEarliestAvailableLsn()`).
+     * @returns {bigint}
+     */
+    getEarliestAvailableLsn() {
+        return this.prunedUpToLsn;
+    }
+
+    /**
+     * Returns the total byte size of all sealed segments plus the active `repl.log`.
+     * @returns {number}
+     */
+    getTotalLogBytes() {
+        let total = this.bytesWritten;
+        for (const seg of this._segments) {
+            total += seg.sizeBytes;
+        }
+        return total;
+    }
+
+    /**
+     * Returns the number of sealed segments plus the active `repl.log` (if non-empty or open).
+     * @returns {number}
+     */
+    getSegmentCount() {
+        return this._segments.length + (this.bytesWritten > 0 || this._segments.length === 0 ? 1 : 0);
     }
 
     /**
@@ -577,6 +752,7 @@ export class ReplicationLog {
             currentLsn: this.currentLsn.toString(),
             flushedLsn: this.flushedLsn.toString(),
             earliestLsn: this.earliestLsn.toString(),
+            prunedUpToLsn: this.prunedUpToLsn.toString(),
             replayedLsn: this.replayedLsn.toString(),
             role: this.role,
             primaryConnInfo: this.primaryConnInfo
@@ -597,7 +773,8 @@ export class ReplicationLog {
     }
 
     /**
-     * Resets the local replication log watermark state (e.g. after restoring from `BASE_BACKUP`).
+     * Resets the local replication log watermark state (e.g. after restoring from `BASE_BACKUP`),
+     * removing all prior sealed segments and truncating `repl.log`.
      * @param {Object} state
      * @param {string} [state.systemId]
      * @param {number} [state.timeline]
@@ -607,12 +784,20 @@ export class ReplicationLog {
     async resetToBaseLsn({ systemId, timeline, baseLsn, role }) {
         await this.flushPending();
         await this._ioMutex.runExclusive(async () => {
+            for (const seg of this._segments) {
+                // eslint-disable-next-line no-await-in-loop
+                await fs.unlink(seg.filePath).catch((err) => {
+                    if (err.code !== 'ENOENT') throw err;
+                });
+            }
+            this._segments = [];
             if (this.fd) {
                 await this.fd.truncate(0);
                 await this.fd.sync();
             }
             this.bytesWritten = 0;
             this._lsnOffsets.clear();
+            this._activeGeneration += 1;
             if (systemId) this.systemId = String(systemId);
             if (Number.isSafeInteger(timeline) && timeline >= 1) this.timeline = timeline;
             if (role === 'primary' || role === 'standby') this.role = role;
@@ -620,7 +805,9 @@ export class ReplicationLog {
             this.currentLsn = target;
             this.flushedLsn = target;
             this.earliestLsn = target;
+            this.prunedUpToLsn = target;
             this.replayedLsn = target;
+            await fsyncDirectory(this.replDir);
             await this.saveState();
         });
     }
@@ -789,6 +976,13 @@ export class ReplicationLog {
                         }
                         this.bytesWritten += combined.length;
 
+                        if (this.segmentMaxBytes > 0 && this.bytesWritten >= this.segmentMaxBytes) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await this._rotateActiveSegmentUnlocked();
+                            // eslint-disable-next-line no-await-in-loop
+                            await this._pruneSegmentsUnlocked(this.getMinSlotRestartLsn ? this.getMinSlotRestartLsn() : null);
+                        }
+
                         for (const item of batch) {
                             item.resolve();
                         }
@@ -824,6 +1018,136 @@ export class ReplicationLog {
     }
 
     /**
+     * Rotates the active `repl.log` into an immutable numbered segment file, compacts its
+     * dense offset map into a sparse index, and opens a fresh `repl.log` head.
+     * Caller must hold `this._ioMutex`.
+     * @private
+     */
+    async _rotateActiveSegmentUnlocked() {
+        if (this.bytesWritten === 0 || !this.fd) {
+            return;
+        }
+        const sortedEntries = [...this._lsnOffsets.entries()]
+            .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+        const sparseOffsets = [];
+        let minLsn = null;
+        let maxLsn = null;
+        for (let i = 0; i < sortedEntries.length; i++) {
+            const [lsn, loc] = sortedEntries[i];
+            if (minLsn === null) minLsn = lsn;
+            maxLsn = lsn;
+            if ((i % this.sparseIndexStride) === 0 || i === sortedEntries.length - 1) {
+                sparseOffsets.push({ lsn, offset: loc.offset });
+            }
+        }
+
+        const nextSeq = (this._segments.length > 0 ? this._segments[this._segments.length - 1].seq : 0) + 1;
+        const filename = formatReplSegmentFilename(nextSeq);
+        const segPath = path.join(this.replDir, filename);
+        const segSize = this.bytesWritten;
+
+        this._activeGeneration += 1;
+        const oldFd = this.fd;
+        this.fd = null;
+        await oldFd.close();
+        await fs.rename(this.logPath, segPath);
+        await fsyncDirectory(this.replDir);
+
+        this._segments.push({
+            seq: nextSeq,
+            filename,
+            filePath: segPath,
+            sizeBytes: segSize,
+            minLsn,
+            maxLsn,
+            sparseOffsets,
+            readers: 0
+        });
+
+        this._lsnOffsets.clear();
+        this.bytesWritten = 0;
+
+        this.fd = await fs.open(this.logPath, 'a+');
+        await fsyncDirectory(this.replDir);
+    }
+
+    /**
+     * Prunes sealed segments older than `minSlotRestartLsn` while respecting
+     * `walKeepSizeBytes` and `maxReplLogBytes`. Caller must hold `this._ioMutex`.
+     * @param {bigint|null} [minSlotRestartLsn=null] - Lowest restart LSN across all replication slots
+     * @returns {Promise<number>} Number of segments pruned
+     * @private
+     */
+    async _pruneSegmentsUnlocked(minSlotRestartLsn = null) {
+        let totalBytes = this.getTotalLogBytes();
+        let pruned = 0;
+
+        while (this._segments.length > 0) {
+            const oldest = this._segments[0];
+            if (oldest.readers > 0) {
+                break;
+            }
+            if (
+                minSlotRestartLsn !== null &&
+                minSlotRestartLsn !== undefined &&
+                oldest.maxLsn !== null &&
+                oldest.maxLsn > minSlotRestartLsn
+            ) {
+                break;
+            }
+
+            const overMax = this.maxReplLogBytes > 0 && totalBytes > this.maxReplLogBytes;
+            const aboveKeep = (totalBytes - oldest.sizeBytes) >= this.walKeepSizeBytes;
+            if (!overMax && !aboveKeep) {
+                break;
+            }
+
+            this._segments.shift();
+            totalBytes -= oldest.sizeBytes;
+            if (oldest.maxLsn !== null && oldest.maxLsn > this.prunedUpToLsn) {
+                this.prunedUpToLsn = oldest.maxLsn;
+            }
+            // eslint-disable-next-line no-await-in-loop
+            await fs.unlink(oldest.filePath).catch((err) => {
+                if (err.code !== 'ENOENT') throw err;
+            });
+            pruned += 1;
+        }
+
+        if (pruned > 0) {
+            let nextEarliest = null;
+            if (this._segments.length > 0 && this._segments[0].minLsn !== null) {
+                nextEarliest = this._segments[0].minLsn;
+            } else if (this._lsnOffsets.size > 0) {
+                for (const lsn of this._lsnOffsets.keys()) {
+                    if (nextEarliest === null || lsn < nextEarliest) {
+                        nextEarliest = lsn;
+                    }
+                }
+            }
+            this.earliestLsn = nextEarliest ?? this.prunedUpToLsn;
+            await fsyncDirectory(this.replDir);
+            await this.saveState();
+        }
+        return pruned;
+    }
+
+    /**
+     * Prunes eligible sealed replication segments safely under the I/O mutex.
+     * @param {bigint|null} [minSlotRestartLsn=null] - Lowest restart LSN across replication slots
+     * @returns {Promise<number>} Number of segments pruned
+     */
+    async pruneSegments(minSlotRestartLsn = null) {
+        if (this.closed) {
+            return 0;
+        }
+        const effectiveMin = minSlotRestartLsn !== null && minSlotRestartLsn !== undefined
+            ? BigInt(minSlotRestartLsn)
+            : (this.getMinSlotRestartLsn ? this.getMinSlotRestartLsn() : null);
+        return this._ioMutex.runExclusive(() => this._pruneSegmentsUnlocked(effectiveMin));
+    }
+
+    /**
      * Immediately flushes all queued replication frames to disk.
      * @returns {Promise<void>}
      */
@@ -839,26 +1163,139 @@ export class ReplicationLog {
     }
 
     /**
-     * Streams all durable frames with `lsn > startLsnExclusive` in strict LSN order.
+     * Reads frames with `lsn > startLsnExclusive` from a single sealed segment using its sparse index.
+     * @param {Object} seg - Sealed segment metadata descriptor
+     * @param {bigint} startLsnExclusive - Exclusive lower LSN bound
+     * @returns {AsyncGenerator<Object>}
+     * @private
+     */
+    async *_readSegmentFrom(seg, startLsnExclusive) {
+        let startOffset = 0;
+        for (const entry of seg.sparseOffsets) {
+            if (entry.lsn <= startLsnExclusive) {
+                startOffset = entry.offset;
+            } else {
+                break;
+            }
+        }
+
+        const fh = await fs.open(seg.filePath, 'r');
+        try {
+            let offset = startOffset;
+            while (offset + 4 <= seg.sizeBytes) {
+                const lenBuf = Buffer.allocUnsafe(4);
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead: lenRead } = await fh.read(lenBuf, 0, 4, offset);
+                if (lenRead < 4) break;
+                const totalLen = lenBuf.readUInt32BE(0);
+                const frameLen = 4 + totalLen;
+                if (frameLen < FRAME_OVERHEAD_BYTES || frameLen > MAX_REPL_FRAME_BYTES || offset + frameLen > seg.sizeBytes) {
+                    throw new Error(`ReplicationLog: invalid frame length ${frameLen} in ${seg.filename} at ${offset}`);
+                }
+                const buf = Buffer.allocUnsafe(frameLen);
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead } = await fh.read(buf, 0, frameLen, offset);
+                if (bytesRead !== frameLen) {
+                    throw new Error(`ReplicationLog: short read at offset ${offset} in ${seg.filename}`);
+                }
+                offset += frameLen;
+                const decoded = decodeReplicationFrame(buf);
+                if (decoded.lsn > startLsnExclusive) {
+                    yield decoded;
+                }
+            }
+        } finally {
+            await fh.close();
+        }
+    }
+
+    /**
+     * Streams all durable frames with `lsn > startLsnExclusive` in strict LSN order across
+     * sealed segments and the active `repl.log` head.
      * @param {bigint} [startLsnExclusive=0n] - Last LSN already held by the caller
      * @returns {AsyncGenerator<Object>}
      */
     async *readFrom(startLsnExclusive = ZERO_LSN) {
-        const after = BigInt(startLsnExclusive);
-        const targetLsns = [...this._lsnOffsets.keys()]
-            .filter((lsn) => lsn > after)
-            .sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+        let cursorLsn = BigInt(startLsnExclusive);
 
-        for (const lsn of targetLsns) {
-            const loc = this._lsnOffsets.get(lsn);
-            if (!loc || !this.fd) continue;
-            const buf = Buffer.allocUnsafe(loc.length);
-            // eslint-disable-next-line no-await-in-loop
-            const { bytesRead } = await this.fd.read(buf, 0, loc.length, loc.offset);
-            if (bytesRead !== loc.length) {
-                throw new Error(`ReplicationLog: short read at offset ${loc.offset} for LSN ${lsn}`);
+        while (!this.closed) {
+            const nextSeg = this._segments.find((s) => s.maxLsn !== null && s.maxLsn > cursorLsn);
+            if (nextSeg) {
+                nextSeg.readers += 1;
+                try {
+                    // eslint-disable-next-line no-await-in-loop
+                    for await (const frame of this._readSegmentFrom(nextSeg, cursorLsn)) {
+                        if (frame.lsn > cursorLsn) {
+                            cursorLsn = frame.lsn;
+                            yield frame;
+                        }
+                    }
+                } finally {
+                    nextSeg.readers = Math.max(0, nextSeg.readers - 1);
+                }
+                continue;
             }
-            yield decodeReplicationFrame(buf);
+
+            const gen = this._activeGeneration;
+            const targetLsns = [...this._lsnOffsets.keys()]
+                .filter((lsn) => lsn > cursorLsn)
+                .sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+            if (targetLsns.length === 0) {
+                if (this._activeGeneration !== gen) {
+                    continue;
+                }
+                break;
+            }
+
+            let rotatedMidRead = false;
+            for (const lsn of targetLsns) {
+                if (this._activeGeneration !== gen) {
+                    rotatedMidRead = true;
+                    break;
+                }
+                const loc = this._lsnOffsets.get(lsn);
+                if (!loc || !this.fd) {
+                    rotatedMidRead = this._activeGeneration !== gen;
+                    break;
+                }
+                const buf = Buffer.allocUnsafe(loc.length);
+                let bytesRead;
+                try {
+                    const activeFd = this.fd;
+                    if (!activeFd || this._activeGeneration !== gen) {
+                        rotatedMidRead = true;
+                        break;
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    ({ bytesRead } = await activeFd.read(buf, 0, loc.length, loc.offset));
+                } catch (err) {
+                    if (this._activeGeneration !== gen || !this.fd) {
+                        rotatedMidRead = true;
+                        break;
+                    }
+                    throw err;
+                }
+                if (this._activeGeneration !== gen) {
+                    rotatedMidRead = true;
+                    break;
+                }
+                if (bytesRead !== loc.length) {
+                    throw new Error(`ReplicationLog: short read at offset ${loc.offset} for LSN ${lsn}`);
+                }
+                const decoded = decodeReplicationFrame(buf);
+                if (decoded.lsn > cursorLsn) {
+                    cursorLsn = decoded.lsn;
+                    yield decoded;
+                }
+            }
+
+            if (rotatedMidRead) {
+                continue;
+            }
+            const moreActive = [...this._lsnOffsets.keys()].some((lsn) => lsn > cursorLsn);
+            if (!moreActive && this._activeGeneration === gen) {
+                break;
+            }
         }
     }
 

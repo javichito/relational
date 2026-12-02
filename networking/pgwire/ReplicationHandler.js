@@ -1,14 +1,35 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { createBackup, BACKUP_META_FILENAME } from '../../storage/lsm/BackupManager.js';
+import {
+    buildLsmSnapshotManifestBuffer,
+    captureDatabaseSnapshot,
+    readOptionalFileBuffer,
+    releaseDatabasePins
+} from '../../storage/lsm/BackupManager.js';
+import { formatBlobFilename } from '../../storage/lsm/BlobFile.js';
+import { UNIFIED_WAL_FILENAME } from '../../storage/lsm/UnifiedWal.js';
+import { formatSstFilename } from '../../storage/lsm/VersionSet.js';
+import { computeFileSha256 } from '../../storage/lsm/WalArchive.js';
+import { TX_EPOCH_FILENAME } from '../../execution-engine/TransactionManager.js';
 import { formatLsn, parseLsn, ZERO_LSN } from '../../storage/replication/lsn.js';
 import { MessageBuilder } from './MessageBuilder.js';
 
 const PG_EPOCH_OFFSET_US = 946684800000000n;
 const BACKUP_CHUNK_BYTES = 256 * 1024;
 const KEEPALIVE_INTERVAL_MS = 5000;
+
+/**
+ * Strips optional surrounding double quotes from a PostgreSQL replication identifier.
+ * @param {string} rawIdent
+ * @returns {string}
+ */
+function unquoteIdent(rawIdent) {
+    const trimmed = String(rawIdent || '').trim();
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+        return trimmed.slice(1, -1).replace(/""/g, '"');
+    }
+    return trimmed;
+}
 
 /**
  * Returns the current wall-clock time encoded as microseconds since PostgreSQL's 2000-01-01 epoch.
@@ -51,6 +72,8 @@ export class ReplicationHandler {
         this.clientAddr = clientAddr;
 
         this.standbyId = crypto.randomUUID();
+        this.slotName = null;
+        this.clientPort = socket?.remotePort ?? null;
         this.streaming = false;
         this.stopped = false;
         this._unsubscribe = null;
@@ -65,25 +88,52 @@ export class ReplicationHandler {
      */
     async handleQuery(rawSql) {
         const sql = String(rawSql || '').trim().replace(/;+\s*$/, '');
-        if (/^IDENTIFY_SYSTEM\b/i.test(sql)) {
-            await this._handleIdentifySystem();
-            return;
-        }
-        if (/^BASE_BACKUP\b/i.test(sql)) {
-            await this._handleBaseBackup();
-            return;
-        }
-        const startMatch = /^START_REPLICATION(?:\s+SLOT\s+\S+)?\s+PHYSICAL\s+(\S+)(?:\s+TIMELINE\s+(\d+))?/i.exec(sql);
-        if (startMatch) {
-            const requestedLsn = parseLsn(startMatch[1]);
-            await this._handleStartReplication(requestedLsn);
-            return;
-        }
+        try {
+            if (/^IDENTIFY_SYSTEM\b/i.test(sql)) {
+                await this._handleIdentifySystem();
+                return;
+            }
+            if (/^BASE_BACKUP\b/i.test(sql)) {
+                await this._handleBaseBackup();
+                return;
+            }
+            const createSlotMatch = /^CREATE_REPLICATION_SLOT\s+("?[a-zA-Z0-9_]+"?)\s+PHYSICAL(?:\s+\(?\s*(RESERVE_WAL)\s*\)?)?$/i.exec(sql);
+            if (createSlotMatch) {
+                await this._handleCreateReplicationSlot(unquoteIdent(createSlotMatch[1]), Boolean(createSlotMatch[2]));
+                return;
+            }
+            const dropSlotMatch = /^DROP_REPLICATION_SLOT\s+("?[a-zA-Z0-9_]+"?)(?:\s+WAIT)?$/i.exec(sql);
+            if (dropSlotMatch) {
+                await this._handleDropReplicationSlot(unquoteIdent(dropSlotMatch[1]));
+                return;
+            }
+            const startMatch = /^START_REPLICATION(?:\s+SLOT\s+("?[a-zA-Z0-9_]+"?))?\s+PHYSICAL\s+(\S+)(?:\s+TIMELINE\s+(\S+))?$/i.exec(sql);
+            if (startMatch) {
+                const slotName = startMatch[1] ? unquoteIdent(startMatch[1]) : null;
+                const requestedLsn = parseLsn(startMatch[2]);
+                let requestedTimeline = null;
+                if (startMatch[3] !== undefined) {
+                    if (!/^\d+$/.test(startMatch[3]) || Number(startMatch[3]) < 1 || !Number.isSafeInteger(Number(startMatch[3]))) {
+                        await this._sendError('42601', `invalid TIMELINE "${startMatch[3]}" in START_REPLICATION`);
+                        return;
+                    }
+                    requestedTimeline = Number(startMatch[3]);
+                }
+                await this._handleStartReplication(requestedLsn, slotName, requestedTimeline);
+                return;
+            }
 
+            await this._sendError('42601', `unsupported replication command: "${sql}"`);
+        } catch (err) {
+            await this._sendError(err.sqlState || err.code || 'XX000', err.message);
+        }
+    }
+
+    async _sendError(sqlState, message) {
         if (this.socket && !this.socket.destroyed) {
             await this.writeWithBackpressure(
                 this.socket,
-                MessageBuilder.errorResponse('ERROR', '42601', `unsupported replication command: "${sql}"`)
+                MessageBuilder.errorResponse('ERROR', sqlState, message)
             );
             await this.writeWithBackpressure(this.socket, MessageBuilder.readyForQuery('I'));
         }
@@ -115,8 +165,17 @@ export class ReplicationHandler {
                 replayLsn,
                 state: 'streaming'
             });
+            let slotPromise = null;
+            if (this.slotName) {
+                slotPromise = replMgr.advanceReplicationSlot(this.slotName, flushLsn, replyRequested);
+            }
             if (replyRequested) {
-                this._enqueueSend(() => this._writeKeepalive(false));
+                this._enqueueSend(async () => {
+                    if (slotPromise) {
+                        await slotPromise;
+                    }
+                    await this._writeKeepalive(false);
+                });
             }
             return;
         }
@@ -134,7 +193,8 @@ export class ReplicationHandler {
     }
 
     /**
-     * Stops active WAL streaming, detaches `ReplicationLog` listeners, and unregisters standby telemetry.
+     * Stops active WAL streaming, detaches `ReplicationLog` listeners, releases any acquired
+     * replication slot, and unregisters standby telemetry.
      */
     stop() {
         this.stopped = true;
@@ -146,6 +206,10 @@ export class ReplicationHandler {
         if (this._unsubscribe) {
             this._unsubscribe();
             this._unsubscribe = null;
+        }
+        if (this.slotName) {
+            this.databaseManager?.replicationManager?.releaseReplicationSlot(this.slotName);
+            this.slotName = null;
         }
         this.databaseManager?.replicationManager?.unregisterStandby(this.standbyId);
     }
@@ -172,23 +236,138 @@ export class ReplicationHandler {
         ]));
     }
 
+    async _handleCreateReplicationSlot(slotName, reserveWal) {
+        const replMgr = this.databaseManager.replicationManager;
+        const result = await replMgr.createReplicationSlot(slotName, { reserveWal });
+        const fields = [
+            { name: 'slot_name', typeOid: 25, typeLen: -1, typeMod: -1 },
+            { name: 'consistent_point', typeOid: 25, typeLen: -1, typeMod: -1 },
+            { name: 'snapshot_name', typeOid: 25, typeLen: -1, typeMod: -1 },
+            { name: 'output_plugin', typeOid: 25, typeLen: -1, typeMod: -1 }
+        ];
+        const row = [result.slotName, result.consistentPoint, null, null];
+        await this.writeWithBackpressure(this.socket, Buffer.concat([
+            MessageBuilder.rowDescription(fields),
+            MessageBuilder.dataRow(row),
+            MessageBuilder.commandComplete('SELECT'),
+            MessageBuilder.readyForQuery('I')
+        ]));
+    }
+
+    async _handleDropReplicationSlot(slotName) {
+        const replMgr = this.databaseManager.replicationManager;
+        await replMgr.dropReplicationSlot(slotName);
+        await this.writeWithBackpressure(this.socket, Buffer.concat([
+            MessageBuilder.commandComplete('DROP_REPLICATION_SLOT'),
+            MessageBuilder.readyForQuery('I')
+        ]));
+    }
+
+    async _streamBackupHeader(relPath, sizeBytes, sha256) {
+        const pathBuf = Buffer.from(relPath, 'utf8');
+        const hdr = Buffer.allocUnsafe(1 + 2 + pathBuf.length + 8 + 64);
+        hdr.writeUInt8(1, 0);
+        hdr.writeUInt16BE(pathBuf.length, 1);
+        pathBuf.copy(hdr, 3);
+        hdr.writeBigUInt64BE(BigInt(sizeBytes), 3 + pathBuf.length);
+        Buffer.from(sha256, 'utf8').copy(hdr, 11 + pathBuf.length);
+        await this.writeWithBackpressure(this.socket, MessageBuilder.copyData(hdr));
+    }
+
+    async _streamBackupBuffer(relPath, buf) {
+        const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        await this._streamBackupHeader(relPath, buf.length, sha256);
+        for (let off = 0; off < buf.length; off += BACKUP_CHUNK_BYTES) {
+            const end = Math.min(buf.length, off + BACKUP_CHUNK_BYTES);
+            const chunkLen = end - off;
+            const chunkFrame = Buffer.allocUnsafe(1 + chunkLen);
+            chunkFrame.writeUInt8(2, 0);
+            buf.copy(chunkFrame, 1, off, end);
+            // eslint-disable-next-line no-await-in-loop
+            await this.writeWithBackpressure(this.socket, MessageBuilder.copyData(chunkFrame));
+        }
+    }
+
+    async _streamBackupFile(relPath, filePath) {
+        const { sha256, sizeBytes } = await computeFileSha256(filePath);
+        await this._streamBackupHeader(relPath, sizeBytes, sha256);
+        const fh = await fs.open(filePath, 'r');
+        try {
+            const readBuf = Buffer.allocUnsafe(BACKUP_CHUNK_BYTES);
+            let pos = 0;
+            while (true) {
+                // eslint-disable-next-line no-await-in-loop
+                const { bytesRead } = await fh.read(readBuf, 0, BACKUP_CHUNK_BYTES, pos);
+                if (bytesRead <= 0) break;
+                pos += bytesRead;
+                const chunkFrame = Buffer.allocUnsafe(1 + bytesRead);
+                chunkFrame.writeUInt8(2, 0);
+                readBuf.copy(chunkFrame, 1, 0, bytesRead);
+                // eslint-disable-next-line no-await-in-loop
+                await this.writeWithBackpressure(this.socket, MessageBuilder.copyData(chunkFrame));
+            }
+        } finally {
+            await fh.close();
+        }
+    }
+
+    async _streamPinnedLsm(relPrefix, pin) {
+        await this._streamBackupBuffer(`${relPrefix}LSM_MANIFEST`, buildLsmSnapshotManifestBuffer(pin));
+        for (const sst of pin.sstables) {
+            // eslint-disable-next-line no-await-in-loop
+            await this._streamBackupFile(`${relPrefix}${formatSstFilename(sst.id)}`, sst.filePath);
+        }
+        for (const blob of pin.blobSnapshot.values()) {
+            // eslint-disable-next-line no-await-in-loop
+            await this._streamBackupFile(`${relPrefix}${formatBlobFilename(blob.id)}`, blob.filePath);
+        }
+    }
+
     async _handleBaseBackup() {
         const replMgr = this.databaseManager.replicationManager;
-        const tmpDir = path.join(
-            os.tmpdir(),
-            `rel_repl_backup_${Date.now()}_${crypto.randomUUID()}`
-        );
+        const dbSnapshots = [];
 
         try {
-            // Capture start LSN before snapshotting databases so any concurrent commit landing
-            // during hot backup is guaranteed to be included when START_REPLICATION resumes here.
-            await replMgr.replicationLog.flushPending();
-            const startLsn = replMgr.getFlushedLsn();
-            const timeline = replMgr.getTimeline();
+            // Phase 1: Flush catalog stats and checkpoint WALs outside commit locks before pinning.
+            const initialDbNames = this.databaseManager.listDatabases();
+            for (const dbName of initialDbNames) {
+                const ctx = this.databaseManager.getDatabase(dbName);
+                if (!ctx) continue;
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.catalog.flushStats();
+                // eslint-disable-next-line no-await-in-loop
+                await ctx.unifiedWal.checkpointAll();
+            }
 
-            await createBackup(this.databaseManager, tmpDir, { scope: 'cluster', overwrite: true });
-            const metaRaw = await fs.readFile(path.join(tmpDir, BACKUP_META_FILENAME), 'utf8');
-            const backupMeta = JSON.parse(metaRaw);
+            // Phase 2: Capture consistent start LSN, database list, cluster manifest, and ref-counted LSM pins
+            // without copying files into a temporary directory on disk.
+            let startLsn = ZERO_LSN;
+            let timeline = 1;
+            let dbNames = [];
+            let clusterManifestBytes = null;
+            await this.databaseManager._ddlMutex.runExclusive(async () => {
+                await replMgr.replicationLog.flushPending();
+                startLsn = replMgr.getFlushedLsn();
+                timeline = replMgr.getTimeline();
+                dbNames = this.databaseManager.listDatabases();
+                clusterManifestBytes = await this.databaseManager._manifestMutex.runExclusive(async () => {
+                    return await readOptionalFileBuffer(this.databaseManager.manifestPath);
+                });
+
+                for (const dbName of dbNames) {
+                    const ctx = this.databaseManager.getDatabase(dbName);
+                    if (!ctx) continue;
+                    if (!initialDbNames.includes(dbName)) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await ctx.catalog.flushStats();
+                        // eslint-disable-next-line no-await-in-loop
+                        await ctx.unifiedWal.checkpointAll();
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    const snapshot = await captureDatabaseSnapshot(ctx);
+                    dbSnapshots.push({ dbName, snapshot });
+                }
+            });
 
             const fields = [
                 { name: 'lsn', typeOid: 25, typeLen: -1, typeMod: -1 },
@@ -200,38 +379,28 @@ export class ReplicationHandler {
                 MessageBuilder.copyOutResponse(1, 1)
             ]));
 
-            for (const fileEntry of backupMeta.files || []) {
-                const pathBuf = Buffer.from(fileEntry.path, 'utf8');
-                const hdr = Buffer.allocUnsafe(1 + 2 + pathBuf.length + 8 + 64);
-                hdr.writeUInt8(1, 0);
-                hdr.writeUInt16BE(pathBuf.length, 1);
-                pathBuf.copy(hdr, 3);
-                hdr.writeBigUInt64BE(BigInt(fileEntry.sizeBytes), 3 + pathBuf.length);
-                Buffer.from(fileEntry.sha256, 'utf8').copy(hdr, 11 + pathBuf.length);
-                // eslint-disable-next-line no-await-in-loop
-                await this.writeWithBackpressure(this.socket, MessageBuilder.copyData(hdr));
-
-                const fullPath = path.join(tmpDir, ...fileEntry.path.split('/'));
-                // eslint-disable-next-line no-await-in-loop
-                const fh = await fs.open(fullPath, 'r');
-                try {
-                    const readBuf = Buffer.allocUnsafe(BACKUP_CHUNK_BYTES);
-                    let pos = 0;
-                    while (true) {
-                        // eslint-disable-next-line no-await-in-loop
-                        const { bytesRead } = await fh.read(readBuf, 0, BACKUP_CHUNK_BYTES, pos);
-                        if (bytesRead <= 0) break;
-                        pos += bytesRead;
-                        const chunkFrame = Buffer.allocUnsafe(1 + bytesRead);
-                        chunkFrame.writeUInt8(2, 0);
-                        readBuf.copy(chunkFrame, 1, 0, bytesRead);
-                        // eslint-disable-next-line no-await-in-loop
-                        await this.writeWithBackpressure(this.socket, MessageBuilder.copyData(chunkFrame));
-                    }
-                } finally {
+            for (const { dbName, snapshot } of dbSnapshots) {
+                const relPrefix = dbName === 'relational' ? '' : `databases/${dbName}/`;
+                if (snapshot.catalogManifestBytes !== null) {
                     // eslint-disable-next-line no-await-in-loop
-                    await fh.close();
+                    await this._streamBackupBuffer(`${relPrefix}MANIFEST`, snapshot.catalogManifestBytes);
                 }
+                // eslint-disable-next-line no-await-in-loop
+                await this._streamBackupBuffer(`${relPrefix}${TX_EPOCH_FILENAME}`, snapshot.epochBytes);
+                if (snapshot.walDeltaBytes && snapshot.walDeltaBytes.length > 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._streamBackupBuffer(`${relPrefix}${UNIFIED_WAL_FILENAME}`, snapshot.walDeltaBytes);
+                }
+                // eslint-disable-next-line no-await-in-loop
+                await this._streamPinnedLsm(relPrefix, snapshot.primaryPin);
+                for (const idxEntry of snapshot.indexPins) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._streamPinnedLsm(`${relPrefix}indexes/${idxEntry.dirBasename}/`, idxEntry.pin);
+                }
+            }
+
+            if (clusterManifestBytes !== null) {
+                await this._streamBackupBuffer('DATABASES_MANIFEST', clusterManifestBytes);
             }
 
             await this.writeWithBackpressure(this.socket, Buffer.concat([
@@ -240,13 +409,47 @@ export class ReplicationHandler {
                 MessageBuilder.readyForQuery('I')
             ]));
         } finally {
-            await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+            for (const item of dbSnapshots) {
+                releaseDatabasePins(item.snapshot);
+            }
         }
     }
 
-    async _handleStartReplication(startLsn) {
+    async _handleStartReplication(startLsn, slotName = null, requestedTimeline = null) {
         const replMgr = this.databaseManager.replicationManager;
         const replLog = replMgr.replicationLog;
+
+        const currentTimeline = replMgr.getTimeline();
+        if (requestedTimeline !== null && requestedTimeline !== currentTimeline) {
+            await this._sendError(
+                '55000',
+                `requested timeline ${requestedTimeline} does not match current timeline ${currentTimeline}`
+            );
+            return;
+        }
+
+        const earliestAvailable = replLog.getEarliestAvailableLsn();
+        if (startLsn < earliestAvailable) {
+            await this._sendError(
+                '58P01',
+                `requested WAL segment starting at ${formatLsn(startLsn)} has already been removed (earliest available: ${formatLsn(earliestAvailable)})`
+            );
+            return;
+        }
+
+        const flushedLsn = replMgr.getFlushedLsn();
+        if (startLsn > flushedLsn) {
+            await this._sendError(
+                '58P01',
+                `requested starting point ${formatLsn(startLsn)} is ahead of flushed LSN ${formatLsn(flushedLsn)}`
+            );
+            return;
+        }
+
+        if (slotName) {
+            await replMgr.acquireReplicationSlot(slotName, this.backendPid, startLsn);
+            this.slotName = slotName;
+        }
 
         await this.writeWithBackpressure(this.socket, MessageBuilder.copyBothResponse(0, 0));
 
@@ -258,6 +461,7 @@ export class ReplicationHandler {
             usename: this.usename,
             applicationName: this.applicationName,
             clientAddr: this.clientAddr,
+            clientPort: this.clientPort,
             sentLsn: startLsn
         });
 
@@ -278,12 +482,14 @@ export class ReplicationHandler {
                 if (this.stopped || !this.streaming) return;
                 await this._enqueueSend(() => this._sendXLogFrame(histFrame));
             }
-            catchingUp = false;
+            // Enqueue all buffered live frames synchronously before clearing `catchingUp`
+            // so newly arriving listener frames always follow buffered frames in strict LSN order.
             for (const queuedFrame of bufferedLive) {
                 if (this.stopped || !this.streaming) return;
-                // eslint-disable-next-line no-await-in-loop
-                await this._enqueueSend(() => this._sendXLogFrame(queuedFrame));
+                this._enqueueSend(() => this._sendXLogFrame(queuedFrame));
             }
+            catchingUp = false;
+            await this._sendQueue;
         } catch (err) {
             if (!this.stopped) {
                 console.error('ReplicationHandler catch-up error:', err.message);

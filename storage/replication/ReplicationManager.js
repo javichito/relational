@@ -1,16 +1,23 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
-import { formatLsn, ZERO_LSN } from './lsn.js';
+import Mutex from '../../utils/Mutex.js';
+import { fsyncDirectory } from '../lsm/VersionSet.js';
+import { formatLsn, parseLsn, ZERO_LSN } from './lsn.js';
 import { ReplicationLog, REPL_FRAME_KIND } from './ReplicationLog.js';
 import { ReplicaApplier } from './ReplicaApplier.js';
 import { WalReceiver } from './WalReceiver.js';
 
 export const VALID_SYNC_COMMIT_MODES = new Set(['off', 'local', 'remote_write', 'on', 'remote_apply']);
+export const REPLICATION_SLOTS_FILENAME = 'REPL_SLOTS.json';
+const VALID_SLOT_NAME_RE = /^[a-zA-Z0-9_]{1,63}$/;
 
 /**
  * Coordinates physical WAL replication state across primary and standby roles:
  * assigns monotonic replication LSNs for UnifiedWal, Catalog, and Cluster edits on primary,
- * manages synchronous commit waiters, exposes `pg_stat_replication` / `pg_stat_wal_receiver`,
+ * manages synchronous commit waiters, persistent physical replication slots,
+ * exposes `pg_stat_replication` / `pg_stat_wal_receiver` / `pg_replication_slots`,
  * and orchestrates standby streaming receive (`WalReceiver` + `ReplicaApplier`) and promotion.
  */
 export class ReplicationManager extends EventEmitter {
@@ -18,7 +25,7 @@ export class ReplicationManager extends EventEmitter {
      * @param {Object} params
      * @param {import('../../execution-engine/DatabaseManager.js').DatabaseManager} params.databaseManager
      * @param {string} params.rootDataDir - Cluster root data directory
-     * @param {Object} [params.config={}] - Replication configuration (`role`, `primaryConnInfo`, `synchronousCommit`, `synchronousStandbyNames`, `syncTimeoutMs`, `walGroupCommit`)
+     * @param {Object} [params.config={}] - Replication configuration (`role`, `primaryConnInfo`, `synchronousCommit`, `synchronousStandbyNames`, `syncTimeoutMs`, `walGroupCommit`, `segmentMaxBytes`, `walKeepSizeBytes`, `maxReplLogBytes`)
      */
     constructor({ databaseManager, rootDataDir, config = {} }) {
         super();
@@ -28,8 +35,18 @@ export class ReplicationManager extends EventEmitter {
 
         this.replicationLog = new ReplicationLog(rootDataDir, {
             groupCommitDelayMs: config.walGroupCommit?.delayMs ?? 0,
-            groupCommitMaxBatchSize: config.walGroupCommit?.maxBatchSize ?? 64
+            groupCommitMaxBatchSize: config.walGroupCommit?.maxBatchSize ?? 64,
+            segmentMaxBytes: config.segmentMaxBytes,
+            walKeepSizeBytes: config.walKeepSizeBytes,
+            maxReplLogBytes: config.maxReplLogBytes,
+            getMinSlotRestartLsn: () => this.getMinSlotRestartLsn()
         });
+        this.slotsPath = path.join(this.replicationLog.replDir, REPLICATION_SLOTS_FILENAME);
+        /** @type {Map<string, { slotName: string, slotType: 'physical', restartLsn: bigint|null, active: boolean, activePid: number|null, createdAtMs: number }>} */
+        this.slots = new Map();
+        this._slotMutex = new Mutex();
+        this._slotSaveDirty = false;
+        this._slotSavePromise = null;
 
         this.role = config.role === 'standby' ? 'standby' : 'primary';
         this.primaryConnInfo = config.primaryConnInfo || null;
@@ -65,14 +82,16 @@ export class ReplicationManager extends EventEmitter {
     }
 
     /**
-     * Opens the underlying `ReplicationLog`, reconciles persisted role/config state,
-     * and initiates `WalReceiver` if configured as a standby with `primaryConnInfo`.
+     * Opens the underlying `ReplicationLog`, loads persistent replication slots,
+     * reconciles persisted role/config state, replays any locally flushed standby frames
+     * not yet reflected in `replayedLsn`, and initiates `WalReceiver` if configured as standby.
      */
     async open() {
         if (this.opened) {
             return;
         }
         await this.replicationLog.open();
+        await this._loadSlots();
 
         // Explicit configuration takes precedence; otherwise honor persisted REPL_STATE role across restarts.
         if (this.config.role === 'standby' || this.config.role === 'primary') {
@@ -85,6 +104,17 @@ export class ReplicationManager extends EventEmitter {
         } else if (this.replicationLog.primaryConnInfo && this.role === 'standby') {
             this.primaryConnInfo = this.replicationLog.primaryConnInfo;
         }
+
+        if (this.role === 'standby') {
+            const replayed = await this.applier.replayPendingLocalFrames();
+            if (replayed > 0) {
+                for (const ctx of this.databaseManager.databases.values()) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.txManager.finalizeRecovery();
+                }
+            }
+        }
+
         await this.replicationLog.saveState();
 
         this.opened = true;
@@ -310,17 +340,326 @@ export class ReplicationManager extends EventEmitter {
     }
 
     /**
+     * Loads persisted physical replication slots from `REPL_SLOTS.json` if present.
+     * @private
+     */
+    async _loadSlots() {
+        this.slots.clear();
+        await fs.unlink(`${this.slotsPath}.tmp`).catch(() => {});
+        try {
+            const raw = await fs.readFile(this.slotsPath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed.slots)) {
+                for (const entry of parsed.slots) {
+                    if (!entry || typeof entry.slotName !== 'string' || !VALID_SLOT_NAME_RE.test(entry.slotName)) {
+                        continue;
+                    }
+                    const restartLsn = entry.restartLsn !== null && entry.restartLsn !== undefined
+                        ? parseLsn(entry.restartLsn)
+                        : null;
+                    this.slots.set(entry.slotName, {
+                        slotName: entry.slotName,
+                        slotType: 'physical',
+                        restartLsn,
+                        active: false,
+                        activePid: null,
+                        createdAtMs: Number.isSafeInteger(entry.createdAtMs) ? entry.createdAtMs : Date.now()
+                    });
+                }
+            }
+        } catch (err) {
+            if (err.code !== 'ENOENT') {
+                console.error('ReplicationManager: ignoring unreadable REPL_SLOTS.json:', err.message);
+            }
+        }
+    }
+
+    /**
+     * Atomically writes `REPL_SLOTS.json` using temp file + fsync + rename + dir fsync.
+     * Caller should run inside `this._slotMutex`.
+     * @private
+     */
+    async _saveSlotsUnlocked() {
+        const tmpPath = `${this.slotsPath}.tmp`;
+        const payload = JSON.stringify({
+            slots: [...this.slots.values()].map((slot) => ({
+                slotName: slot.slotName,
+                slotType: slot.slotType,
+                restartLsn: slot.restartLsn !== null ? formatLsn(slot.restartLsn) : null,
+                createdAtMs: slot.createdAtMs
+            }))
+        }, null, 2) + '\n';
+
+        let handle = null;
+        try {
+            handle = await fs.open(tmpPath, 'w');
+            await handle.writeFile(payload, 'utf8');
+            await handle.sync();
+        } finally {
+            if (handle) {
+                await handle.close();
+            }
+        }
+        await fs.rename(tmpPath, this.slotsPath);
+        await fsyncDirectory(this.replicationLog.replDir);
+    }
+
+    /**
+     * Persists slot state atomically under `_slotMutex`.
+     * @returns {Promise<void>}
+     */
+    async saveSlots() {
+        return this._slotMutex.runExclusive(() => this._saveSlotsUnlocked());
+    }
+
+    /**
+     * Coalesces background slot persistence and segment pruning after standby feedback.
+     * @private
+     */
+    _scheduleSlotSaveAndPrune() {
+        this._slotSaveDirty = true;
+        if (this._slotSavePromise) {
+            return this._slotSavePromise;
+        }
+        this._slotSavePromise = (async () => {
+            try {
+                while (this._slotSaveDirty && this.opened) {
+                    this._slotSaveDirty = false;
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.saveSlots();
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.replicationLog.pruneSegments(this.getMinSlotRestartLsn());
+                }
+            } finally {
+                this._slotSavePromise = null;
+            }
+        })();
+        return this._slotSavePromise;
+    }
+
+    /**
+     * Waits for any coalesced background slot persistence to complete.
+     * @returns {Promise<void>}
+     */
+    async flushSlotState() {
+        if (this._slotSavePromise) {
+            await this._slotSavePromise.catch(() => {});
+        }
+    }
+
+    /**
+     * Returns the minimum non-null `restartLsn` across all registered physical replication slots,
+     * or `null` when no slot is pinning WAL segments.
+     * @returns {bigint|null}
+     */
+    getMinSlotRestartLsn() {
+        let minLsn = null;
+        for (const slot of this.slots.values()) {
+            if (slot.restartLsn === null || slot.restartLsn === undefined) {
+                continue;
+            }
+            if (minLsn === null || slot.restartLsn < minLsn) {
+                minLsn = slot.restartLsn;
+            }
+        }
+        return minLsn;
+    }
+
+    /**
+     * Creates a persistent physical replication slot (`CREATE_REPLICATION_SLOT <name> PHYSICAL`).
+     * @param {string} slotName - Slot identifier
+     * @param {Object} [options={}]
+     * @param {boolean} [options.reserveWal=false] - Whether to reserve WAL at the current flushed LSN immediately
+     * @param {boolean} [options.ifNotExists=false] - Return existing slot descriptor instead of throwing if present
+     * @returns {Promise<{ slotName: string, consistentPoint: string, snapshotName: null, outputPlugin: null }>}
+     */
+    async createReplicationSlot(slotName, options = {}) {
+        const clean = String(slotName || '').trim();
+        if (!VALID_SLOT_NAME_RE.test(clean)) {
+            throw new ValidationError(
+                `replication slot name "${slotName}" contains invalid characters`,
+                '42602'
+            );
+        }
+
+        return this._slotMutex.runExclusive(async () => {
+            const existing = this.slots.get(clean);
+            if (existing) {
+                if (options.ifNotExists) {
+                    return {
+                        slotName: existing.slotName,
+                        consistentPoint: formatLsn(existing.restartLsn ?? this.getFlushedLsn()),
+                        snapshotName: null,
+                        outputPlugin: null
+                    };
+                }
+                throw new ValidationError(`replication slot "${clean}" already exists`, '42710');
+            }
+
+            const flushed = this.getFlushedLsn();
+            const restartLsn = options.reserveWal ? flushed : null;
+            this.slots.set(clean, {
+                slotName: clean,
+                slotType: 'physical',
+                restartLsn,
+                active: false,
+                activePid: null,
+                createdAtMs: Date.now()
+            });
+            await this._saveSlotsUnlocked();
+            return {
+                slotName: clean,
+                consistentPoint: formatLsn(flushed),
+                snapshotName: null,
+                outputPlugin: null
+            };
+        });
+    }
+
+    /**
+     * Drops a persistent physical replication slot (`DROP_REPLICATION_SLOT <name>`) and prunes
+     * any sealed segments no longer pinned by remaining slots.
+     * @param {string} slotName - Slot identifier
+     * @returns {Promise<void>}
+     */
+    async dropReplicationSlot(slotName) {
+        const clean = String(slotName || '').trim();
+        if (!VALID_SLOT_NAME_RE.test(clean)) {
+            throw new ValidationError(
+                `replication slot name "${slotName}" contains invalid characters`,
+                '42602'
+            );
+        }
+
+        await this._slotMutex.runExclusive(async () => {
+            const slot = this.slots.get(clean);
+            if (!slot) {
+                throw new ValidationError(`replication slot "${clean}" does not exist`, '42704');
+            }
+            if (slot.active) {
+                throw new ValidationError(
+                    `replication slot "${clean}" is active for PID ${slot.activePid}`,
+                    '55006'
+                );
+            }
+            this.slots.delete(clean);
+            await this._saveSlotsUnlocked();
+        });
+        await this.replicationLog.pruneSegments(this.getMinSlotRestartLsn());
+    }
+
+    /**
+     * Marks a persistent physical replication slot active for a streaming `START_REPLICATION` session.
+     * @param {string} slotName - Slot identifier
+     * @param {number|null} activePid - Owning walsender backend PID
+     * @param {bigint|null} [startLsn=null] - Initial streaming start LSN
+     * @returns {Promise<Object>}
+     */
+    async acquireReplicationSlot(slotName, activePid, startLsn = null) {
+        const clean = String(slotName || '').trim();
+        return this._slotMutex.runExclusive(async () => {
+            const slot = this.slots.get(clean);
+            if (!slot) {
+                throw new ValidationError(`replication slot "${clean}" does not exist`, '42704');
+            }
+            if (slot.active) {
+                throw new ValidationError(
+                    `replication slot "${clean}" is active for PID ${slot.activePid}`,
+                    '55006'
+                );
+            }
+            slot.active = true;
+            slot.activePid = activePid ?? process.pid;
+            if (startLsn !== null && startLsn !== undefined) {
+                const startBig = BigInt(startLsn);
+                if (slot.restartLsn === null || startBig < slot.restartLsn) {
+                    slot.restartLsn = startBig;
+                    await this._saveSlotsUnlocked();
+                }
+            }
+            return slot;
+        });
+    }
+
+    /**
+     * Releases an active physical replication slot when the walsender session disconnects.
+     * @param {string} slotName - Slot identifier
+     */
+    releaseReplicationSlot(slotName) {
+        if (!slotName) return;
+        const slot = this.slots.get(slotName);
+        if (slot) {
+            slot.active = false;
+            slot.activePid = null;
+        }
+    }
+
+    /**
+     * Advances a slot's `restartLsn` monotonically from standby `'r'` status feedback,
+     * persisting `REPL_SLOTS.json` and pruning obsolete WAL segments.
+     * @param {string} slotName - Slot identifier
+     * @param {bigint|number|string} flushLsn - Standby durable flush LSN
+     * @param {boolean} [waitPersist=false] - Await durable save + prune completion before returning
+     * @returns {Promise<void>}
+     */
+    async advanceReplicationSlot(slotName, flushLsn, waitPersist = false) {
+        if (!slotName) return;
+        const slot = this.slots.get(slotName);
+        if (!slot) return;
+        const target = BigInt(flushLsn);
+        const primaryFlushed = this.getFlushedLsn();
+        const bounded = target > primaryFlushed ? primaryFlushed : target;
+        if (slot.restartLsn === null || bounded > slot.restartLsn) {
+            slot.restartLsn = bounded;
+            const p = this._scheduleSlotSaveAndPrune();
+            if (waitPersist) {
+                await p;
+            }
+        }
+    }
+
+    /**
+     * Returns formatted rows for `pg_catalog.pg_replication_slots`.
+     * @returns {Array<Object>}
+     */
+    getReplicationSlots() {
+        const earliestAvailable = this.replicationLog.getEarliestAvailableLsn();
+        return [...this.slots.values()].map((slot) => {
+            let walStatus = 'unreserved';
+            if (slot.restartLsn !== null) {
+                walStatus = slot.restartLsn >= earliestAvailable ? 'reserved' : 'lost';
+            }
+            return {
+                slot_name: slot.slotName,
+                plugin: null,
+                slot_type: slot.slotType,
+                datoid: null,
+                database: null,
+                temporary: false,
+                active: Boolean(slot.active),
+                active_pid: slot.activePid,
+                xmin: null,
+                catalog_xmin: null,
+                restart_lsn: slot.restartLsn !== null ? formatLsn(slot.restartLsn) : null,
+                confirmed_flush_lsn: null,
+                wal_status: walStatus
+            };
+        });
+    }
+
+    /**
      * Registers a newly connected streaming standby (`START_REPLICATION`).
      * @param {Object} info
      * @returns {Object} Mutable standby record
      */
-    registerStandby({ standbyId, pid, usename, applicationName, clientAddr, sentLsn = ZERO_LSN }) {
+    registerStandby({ standbyId, pid, usename, applicationName, clientAddr, clientPort = null, sentLsn = ZERO_LSN }) {
         const record = {
             standbyId,
             pid: pid ?? process.pid,
             usename: usename || 'postgres',
             applicationName: applicationName || '',
             clientAddr: clientAddr || null,
+            clientPort: clientPort ?? null,
             state: 'streaming',
             sentLsn: BigInt(sentLsn),
             writeLsn: ZERO_LSN,
@@ -407,6 +746,8 @@ export class ReplicationManager extends EventEmitter {
 
     /**
      * Promotes a read-only standby replica into a writable primary on a new timeline.
+     * Replays any locally flushed frames in `(replayedLsn, flushedLsn]` before finalizing
+     * recovery so buffered unpersisted frames are never dropped during promotion.
      * Returns `{ promoted: false }` if already a primary, matching PostgreSQL `pg_promote()`.
      * @returns {Promise<{ promoted: boolean, timeline: number, promotedLsn: string }>}
      */
@@ -421,6 +762,7 @@ export class ReplicationManager extends EventEmitter {
 
         await this.stopStandbyReceiver();
         await this.applier.waitIdle();
+        await this.applier.replayPendingLocalFrames();
 
         for (const ctx of this.databaseManager.databases.values()) {
             // eslint-disable-next-line no-await-in-loop
@@ -458,7 +800,7 @@ export class ReplicationManager extends EventEmitter {
             application_name: sb.applicationName,
             client_addr: sb.clientAddr,
             client_hostname: null,
-            client_port: null,
+            client_port: sb.clientPort ?? null,
             backend_start: new Date(sb.backendStartMs).toISOString(),
             backend_xmin: null,
             state: sb.state,
@@ -485,10 +827,11 @@ export class ReplicationManager extends EventEmitter {
     }
 
     /**
-     * Closes standby receivers, fails any pending sync waiters, and closes `ReplicationLog`.
+     * Closes standby receivers, flushes slot state, fails any pending sync waiters, and closes `ReplicationLog`.
      */
     async close() {
         await this.stopStandbyReceiver();
+        await this.flushSlotState();
         while (this._syncWaiters.length > 0) {
             const w = this._syncWaiters.shift();
             if (w.timer) clearTimeout(w.timer);

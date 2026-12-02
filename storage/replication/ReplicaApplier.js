@@ -67,6 +67,35 @@ export class ReplicaApplier {
     }
 
     /**
+     * Replays any locally flushed frames in `(replayedLsn, flushedLsn]` from `ReplicationLog`
+     * so unpersisted `replayedLsn` checkpoints never drop frames across crash recovery or `promote()`.
+     * @returns {Promise<number>} Number of locally recovered frames replayed
+     */
+    async replayPendingLocalFrames() {
+        return this._applyMutex.runExclusive(async () => {
+            await this.replicationLog.flushPending();
+            if (this.replicationLog.flushedLsn <= this.replicationLog.replayedLsn) {
+                return 0;
+            }
+            let replayed = 0;
+            for await (const frame of this.replicationLog.readFrom(this.replicationLog.replayedLsn)) {
+                if (frame.lsn <= this.replicationLog.replayedLsn) {
+                    continue;
+                }
+                await this._applyDecodedFrame(frame);
+                this.replicationLog.replayedLsn = frame.lsn;
+                this.appliedCount += 1;
+                this.lastAppliedAtMs = Date.now();
+                replayed += 1;
+            }
+            if (replayed > 0) {
+                await this.replicationLog.saveState();
+            }
+            return replayed;
+        });
+    }
+
+    /**
      * Dispatches a decoded frame to cluster manifest, database catalog, LSM, or MVCC state.
      * @param {Object} frame - Decoded replication frame
      * @private
@@ -76,11 +105,11 @@ export class ReplicaApplier {
 
         switch (kind) {
             case REPL_FRAME_KIND.CLUSTER_EDIT: {
-                await this.databaseManager.applyClusterEditFromReplication(payload.edit);
+                await this.databaseManager.applyClusterEditFromReplication(payload.edit, frame.lsn);
                 break;
             }
             case REPL_FRAME_KIND.CATALOG_EDIT: {
-                await this._applyCatalogEdit(payload.dbName, payload.edit);
+                await this._applyCatalogEdit(payload.dbName, payload.edit, frame);
                 break;
             }
             case REPL_FRAME_KIND.WAL_BATCH: {
@@ -104,9 +133,10 @@ export class ReplicaApplier {
      * Applies a replicated database-local `MANIFEST` edit and synchronizes secondary index LSMs.
      * @param {string} dbName - Target database name
      * @param {Object} edit - Catalog manifest edit object
+     * @param {Object} [frame=null] - Enclosing replication frame metadata
      * @private
      */
-    async _applyCatalogEdit(dbName, edit) {
+    async _applyCatalogEdit(dbName, edit, frame = null) {
         const ctx = this.databaseManager.getDatabase(dbName);
         if (!ctx) {
             throw new Error(`ReplicaApplier: database "${dbName}" not found for catalog edit ${edit?.type}`);
@@ -118,13 +148,23 @@ export class ReplicaApplier {
             if (!ctx.indexManager.getIndex(edit.index.name, schemaName)) {
                 const table = ctx.catalog.resolveTable(schemaName, edit.index.tableName);
                 if (table) {
+                    const readTs = ctx.txManager.lastCommittedTs;
+                    const commitTs = Number.isSafeInteger(edit.commitTs) && edit.commitTs > 0
+                        ? edit.commitTs
+                        : (Number.isSafeInteger(frame?.commitTs) && frame.commitTs > 0
+                            ? frame.commitTs
+                            : await ctx.txManager.allocateCommitTs());
                     const createdIndex = await ctx.indexManager.createIndex(
                         { ...edit.index, schema: schemaName },
                         table,
                         ctx.lsm,
-                        { readTs: Infinity }
+                        { readTs, commitTs }
                     );
                     ctx.unifiedWal.register(`idx:${qualifiedName}`, createdIndex.lsm);
+                    if (commitTs > 0) {
+                        ctx.txManager.observeReplayedTs(commitTs);
+                        ctx.txManager.publishCommitTs(commitTs);
+                    }
                 }
             }
         } else if (edit.type === 'DROP_INDEX') {
@@ -154,7 +194,7 @@ export class ReplicaApplier {
             }
         }
 
-        await ctx.catalog.applyReplicatedEdit(edit);
+        await ctx.catalog.applyReplicatedEdit(edit, frame?.lsn ?? null);
     }
 
     /**

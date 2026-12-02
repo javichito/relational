@@ -56,6 +56,7 @@ class ScramClientAuth {
         this.gs2Header = 'n,,';
         this.clientFirstBare = `n=,r=${this.clientNonce}`;
         this.serverSignature = null;
+        this.serverVerified = false;
     }
 
     /** @returns {Buffer} PgWire `SASLInitialResponse` body */
@@ -82,7 +83,7 @@ class ScramClientAuth {
         const combinedNonce = attrs.r;
         const salt = Buffer.from(attrs.s || '', 'base64');
         const iterations = Number(attrs.i || '4096');
-        if (!combinedNonce || !combinedNonce.startsWith(this.clientNonce) || salt.length === 0) {
+        if (!combinedNonce || !combinedNonce.startsWith(this.clientNonce) || salt.length === 0 || !Number.isSafeInteger(iterations) || iterations < 1) {
             throw new Error('WalReceiver: invalid SCRAM server-first-message');
         }
 
@@ -102,6 +103,33 @@ class ScramClientAuth {
         this.serverSignature = crypto.createHmac('sha256', serverKey).update(authMessage).digest();
 
         return Buffer.from(`${clientFinalWithoutProof},p=${proof.toString('base64')}`, 'utf8');
+    }
+
+    /**
+     * Verifies `AuthenticationSASLFinal` (`v=<ServerSignature>`) in constant time.
+     * Fails closed if the signature is missing, malformed, or does not match `this.serverSignature`.
+     * @param {string} serverFinal - `v=...` payload
+     */
+    verifyServerFinal(serverFinal) {
+        if (!this.serverSignature) {
+            throw new Error('WalReceiver: SCRAM server-final-message received before server signature was derived');
+        }
+        const attrs = Object.create(null);
+        for (const part of String(serverFinal || '').split(',')) {
+            const idx = part.indexOf('=');
+            if (idx > 0) attrs[part.slice(0, idx)] = part.slice(idx + 1);
+        }
+        if (attrs.e) {
+            throw new Error(`WalReceiver: SCRAM server rejected authentication: ${attrs.e}`);
+        }
+        if (!attrs.v) {
+            throw new Error('WalReceiver: missing server signature (v=) in SCRAM AuthenticationSASLFinal');
+        }
+        const providedSig = Buffer.from(attrs.v, 'base64');
+        if (providedSig.length !== this.serverSignature.length || !crypto.timingSafeEqual(providedSig, this.serverSignature)) {
+            throw new Error('WalReceiver: SCRAM server signature verification failed');
+        }
+        this.serverVerified = true;
     }
 }
 
@@ -237,7 +265,7 @@ export class WalReceiver {
             last_msg_receipt_time: this.lastMsgReceiptTimeMs ? new Date(this.lastMsgReceiptTimeMs).toISOString() : null,
             latest_end_lsn: formatLsn(this.receivedLsn),
             latest_end_time: this.lastMsgReceiptTimeMs ? new Date(this.lastMsgReceiptTimeMs).toISOString() : null,
-            slot_name: null,
+            slot_name: this.connInfo.slotName || null,
             sender_host: this.connInfo.host,
             sender_port: this.connInfo.port,
             conninfo: `host=${this.connInfo.host} port=${this.connInfo.port} user=${this.connInfo.user || 'postgres'}`
@@ -292,20 +320,30 @@ export class WalReceiver {
             const sysInfo = await this._runIdentifySystem();
             const localReplayed = this.replicationManager.getReplayedLsn();
             const primaryXlog = parseLsn(sysInfo.xlogpos);
+            const primaryTimeline = Number(sysInfo.timeline) || 1;
 
             // Bootstrap empty/behind-baseline standby from primary using BASE_BACKUP when local
             // cluster has never replayed any WAL frame (`localReplayed === 0n`) and primary has data.
             if (localReplayed === ZERO_LSN && primaryXlog > ZERO_LSN) {
                 this.status = 'catchingup';
                 await this._performBaseBackup(sysInfo.systemid);
-            } else if (
-                localReplayed > ZERO_LSN &&
-                sysInfo.systemid !== this.replicationManager.getSystemId()
-            ) {
-                throw new Error(
-                    `Replication system identifier mismatch: primary=${sysInfo.systemid}, ` +
-                    `standby=${this.replicationManager.getSystemId()}`
-                );
+            } else if (localReplayed > ZERO_LSN) {
+                if (sysInfo.systemid !== this.replicationManager.getSystemId()) {
+                    throw new Error(
+                        `Replication system identifier mismatch: primary=${sysInfo.systemid}, ` +
+                        `standby=${this.replicationManager.getSystemId()}`
+                    );
+                }
+                if (primaryTimeline !== this.replicationManager.getTimeline()) {
+                    throw new Error(
+                        `Replication timeline mismatch: primary=${primaryTimeline}, ` +
+                        `standby=${this.replicationManager.getTimeline()}`
+                    );
+                }
+            }
+
+            if (this.connInfo.slotName && this.connInfo.createSlot) {
+                await this._ensureReplicationSlot(this.connInfo.slotName);
             }
 
             const startLsn = this.replicationManager.getReplayedLsn();
@@ -314,7 +352,7 @@ export class WalReceiver {
             this.flushedLsn = this.replicationManager.getFlushedLsn();
             this.replayedLsn = startLsn;
 
-            await this._runStreamingLoop(startLsn, Number(sysInfo.timeline) || 1);
+            await this._runStreamingLoop(startLsn, this.replicationManager.getTimeline(), this.connInfo.slotName || null);
         } finally {
             if (this.socket && !this.socket.destroyed) {
                 this.socket.destroy();
@@ -324,15 +362,12 @@ export class WalReceiver {
         }
     }
 
-    _openSocket() {
+    async _openSocket() {
         const port = Number(this.connInfo.port);
         const host = this.connInfo.host || '127.0.0.1';
 
-        return new Promise((resolve, reject) => {
-            const sock = this.connInfo.tls
-                ? tls.connect({ host, port, ...this.connInfo.tls }, onConnect)
-                : net.connect({ host, port }, onConnect);
-
+        const rawSock = await new Promise((resolve, reject) => {
+            const sock = net.connect({ host, port }, onConnect);
             function onConnect() {
                 sock.off('error', onErr);
                 sock.setNoDelay(true);
@@ -340,10 +375,98 @@ export class WalReceiver {
             }
             function onErr(err) {
                 sock.off('connect', onConnect);
-                sock.off('secureConnect', onConnect);
                 reject(err);
             }
             sock.once('error', onErr);
+        });
+
+        const tlsCfg = this.connInfo.tls;
+        if (!tlsCfg || tlsCfg.mode === 'disable') {
+            return rawSock;
+        }
+
+        const requireTls = tlsCfg.requireTls !== undefined
+            ? Boolean(tlsCfg.requireTls)
+            : (tlsCfg.mode ? ['require', 'verify-ca', 'verify-full'].includes(tlsCfg.mode) : true);
+
+        // PostgreSQL PgWire starts as plaintext TCP and negotiates TLS via SSLRequest (80877103).
+        const sslReply = await new Promise((resolve, reject) => {
+            const cleanup = () => {
+                rawSock.off('data', onByte);
+                rawSock.off('error', onErr);
+                rawSock.off('close', onClose);
+            };
+            const onByte = (chunk) => {
+                if (!chunk || chunk.length === 0) return;
+                cleanup();
+                resolve(chunk);
+            };
+            const onErr = (err) => {
+                cleanup();
+                reject(err);
+            };
+            const onClose = () => {
+                cleanup();
+                reject(new Error('Primary closed socket during SSLRequest negotiation'));
+            };
+            rawSock.on('data', onByte);
+            rawSock.once('error', onErr);
+            rawSock.once('close', onClose);
+
+            const sslReq = Buffer.allocUnsafe(8);
+            sslReq.writeUInt32BE(8, 0);
+            sslReq.writeUInt32BE(80877103, 4);
+            rawSock.write(sslReq);
+        }).catch((err) => {
+            rawSock.destroy();
+            throw err;
+        });
+
+        const replyChar = String.fromCharCode(sslReply[0]);
+        if (replyChar === 'N') {
+            if (requireTls) {
+                rawSock.destroy();
+                throw new Error('Primary server denied SSLRequest while replication TLS is required');
+            }
+            return rawSock;
+        }
+        if (replyChar !== 'S') {
+            rawSock.destroy();
+            throw new Error(`Unexpected response '${replyChar}' to PostgreSQL SSLRequest`);
+        }
+
+        return new Promise((resolve, reject) => {
+            const connectOpts = {
+                socket: rawSock,
+                host,
+                minVersion: tlsCfg.minVersion || 'TLSv1.2',
+                rejectUnauthorized: tlsCfg.rejectUnauthorized ?? true
+            };
+            if (tlsCfg.ca !== undefined) connectOpts.ca = tlsCfg.ca;
+            if (tlsCfg.cert !== undefined) connectOpts.cert = tlsCfg.cert;
+            if (tlsCfg.key !== undefined) connectOpts.key = tlsCfg.key;
+            if (tlsCfg.servername) {
+                connectOpts.servername = tlsCfg.servername;
+            } else if (!net.isIP(host)) {
+                connectOpts.servername = host;
+            }
+            if (tlsCfg.mode === 'verify-ca' && !tlsCfg.checkServerIdentity) {
+                connectOpts.checkServerIdentity = () => undefined;
+            } else if (typeof tlsCfg.checkServerIdentity === 'function') {
+                connectOpts.checkServerIdentity = tlsCfg.checkServerIdentity;
+            }
+
+            const tlsSock = tls.connect(connectOpts, () => {
+                tlsSock.off('error', onTlsErr);
+                tlsSock.setNoDelay(true);
+                resolve(tlsSock);
+            });
+            function onTlsErr(err) {
+                tlsSock.destroy();
+                rawSock.destroy();
+                reject(err);
+            }
+            tlsSock.once('error', onTlsErr);
         });
     }
 
@@ -444,6 +567,9 @@ export class WalReceiver {
             if (msg.type === 'R') {
                 const authType = msg.payload.readInt32BE(0);
                 if (authType === 0) {
+                    if (scram && !scram.serverVerified) {
+                        throw new Error('WalReceiver: server sent AuthenticationOk without completing SCRAM mutual authentication');
+                    }
                     continue;
                 }
                 if (authType === 5) {
@@ -458,21 +584,33 @@ export class WalReceiver {
                     continue;
                 }
                 if (authType === 10) {
+                    const mechList = msg.payload.subarray(4).toString('utf8').split('\0').filter(Boolean);
+                    if (!mechList.includes('SCRAM-SHA-256')) {
+                        throw new Error(`Unsupported SASL mechanisms advertised by primary: ${mechList.join(', ')}`);
+                    }
                     scram = new ScramClientAuth(this.connInfo.password || '');
                     this._sendFramed('p', scram.buildInitialResponse());
                     continue;
                 }
                 if (authType === 11 && scram) {
-                    const serverFirst = msg.payload.toString('utf8');
+                    const serverFirst = msg.payload.subarray(4).toString('utf8');
                     this._sendFramed('p', scram.buildFinalResponse(serverFirst));
                     continue;
                 }
                 if (authType === 12) {
+                    if (!scram) {
+                        throw new Error('WalReceiver: unexpected AuthenticationSASLFinal without active SCRAM session');
+                    }
+                    const serverFinal = msg.payload.subarray(4).toString('utf8');
+                    scram.verifyServerFinal(serverFinal);
                     continue;
                 }
                 throw new Error(`Unsupported authentication method ${authType} for replication`);
             }
             if (msg.type === 'Z') {
+                if (scram && !scram.serverVerified) {
+                    throw new Error('WalReceiver: server sent ReadyForQuery without completing SCRAM mutual authentication');
+                }
                 return;
             }
         }
@@ -636,8 +774,19 @@ export class WalReceiver {
         }
     }
 
-    async _runStreamingLoop(startLsn, timeline) {
-        this._sendSimpleQuery(`START_REPLICATION PHYSICAL ${formatLsn(startLsn)} TIMELINE ${timeline}`);
+    async _ensureReplicationSlot(slotName) {
+        try {
+            await this._runSimpleCommandExpectRows(`CREATE_REPLICATION_SLOT ${slotName} PHYSICAL`);
+        } catch (err) {
+            if (!/already exists/i.test(err.message)) {
+                throw err;
+            }
+        }
+    }
+
+    async _runStreamingLoop(startLsn, timeline, slotName = null) {
+        const slotClause = slotName ? `SLOT ${slotName} ` : '';
+        this._sendSimpleQuery(`START_REPLICATION ${slotClause}PHYSICAL ${formatLsn(startLsn)} TIMELINE ${timeline}`);
 
         while (!this.stopping && this.replicationManager.isStandby()) {
             // eslint-disable-next-line no-await-in-loop

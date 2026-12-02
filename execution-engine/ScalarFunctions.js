@@ -1502,6 +1502,9 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
             if (args.length !== 1) {
                 throw new ValidationError(`nextval takes 1 argument, got ${args.length}`, '42883');
             }
+            if (catalog?.getReplicationManager?.()?.isStandby?.() || session?.databaseManager?.isStandby?.()) {
+                throw new ValidationError('cannot execute nextval() in a read-only transaction', '25006');
+            }
             if (args[0] === null || args[0] === undefined) return null;
             if (!catalog) {
                 throw new ValidationError('Catalog unavailable for nextval');
@@ -1524,6 +1527,9 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
         case 'SETVAL': {
             if (args.length < 2 || args.length > 3) {
                 throw new ValidationError(`setval takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (catalog?.getReplicationManager?.()?.isStandby?.() || session?.databaseManager?.isStandby?.()) {
+                throw new ValidationError('cannot execute setval() in a read-only transaction', '25006');
             }
             if (args.some(a => a === null || a === undefined)) return null;
             if (!catalog) {
