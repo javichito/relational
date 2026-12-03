@@ -1460,19 +1460,54 @@ export class Binder {
         }
 
         if (node.type === 'TABLE_FUNCTION') {
+            const fnName = String(node.functionName || '').toUpperCase();
             const boundArgs = (node.arguments || []).map(a => this.expressionBinder.bindExpression(a, context));
-            const alias = node.alias || node.functionName.toLowerCase();
-            const colName = node.columnAliases?.[0] || 'unnest';
-            const argType = boundArgs[0]?.dataType;
-            const elemType = TypeSystem.isArrayType(argType) ? TypeSystem.getArrayElementType(argType) : 'TEXT';
-            const dataType = (elemType === 'ANY' || elemType === 'UNKNOWN' || elemType === 'NULL') ? 'TEXT' : elemType;
+            const alias = node.alias || fnName.toLowerCase();
+            const colName = node.columnAliases?.[0] || alias;
+            let dataType = 'TEXT';
+
+            if (fnName === 'UNNEST') {
+                if (boundArgs.length !== 1) {
+                    throw new ValidationError(`unnest takes 1 argument, got ${boundArgs.length}`, '42883');
+                }
+                const argType = boundArgs[0]?.dataType;
+                const elemType = TypeSystem.isArrayType(argType) ? TypeSystem.getArrayElementType(argType) : 'TEXT';
+                dataType = (elemType === 'ANY' || elemType === 'UNKNOWN' || elemType === 'NULL') ? 'TEXT' : elemType;
+            } else if (fnName === 'GENERATE_SERIES') {
+                if (boundArgs.length < 2 || boundArgs.length > 3) {
+                    throw new ValidationError(`generate_series takes 2 or 3 arguments, got ${boundArgs.length}`, '42883');
+                }
+                const t0 = (boundArgs[0]?.dataType || '').toUpperCase();
+                const t1 = (boundArgs[1]?.dataType || '').toUpperCase();
+                const t2 = (boundArgs[2]?.dataType || '').toUpperCase();
+                if (t0 === 'TIMESTAMPTZ' || t1 === 'TIMESTAMPTZ') {
+                    if (boundArgs.length < 3) {
+                        throw new ValidationError('generate_series(timestamptz, timestamptz, interval) requires a step argument', '42883');
+                    }
+                    dataType = 'TIMESTAMPTZ';
+                } else if (t0 === 'TIMESTAMP' || t1 === 'TIMESTAMP' || t0 === 'DATE' || t1 === 'DATE') {
+                    if (boundArgs.length < 3) {
+                        throw new ValidationError('generate_series(timestamp, timestamp, interval) requires a step argument', '42883');
+                    }
+                    dataType = 'TIMESTAMP';
+                } else if (t0 === 'NUMERIC' || t1 === 'NUMERIC' || t2 === 'NUMERIC' || t0 === 'DECIMAL' || t1 === 'DECIMAL' || t2 === 'DECIMAL') {
+                    dataType = 'NUMERIC';
+                } else if (t0 === 'BIGINT' || t1 === 'BIGINT' || t2 === 'BIGINT') {
+                    dataType = 'BIGINT';
+                } else {
+                    dataType = 'INTEGER';
+                }
+            } else {
+                throw new ValidationError(`Unsupported table function: ${fnName}`, '42883');
+            }
+
             const colDescriptors = [new ColumnDescriptor({ name: colName, dataType })];
             const funcTableDesc = new TableDescriptor(alias, colDescriptors, null, '__func__', null, true);
             funcTableDesc.isTableFunction = true;
             context.registerTable(alias, funcTableDesc, '__func__');
             return {
                 type: 'BoundTableFunction',
-                functionName: node.functionName,
+                functionName: fnName,
                 args: boundArgs,
                 alias,
                 columnAliases: node.columnAliases || null,

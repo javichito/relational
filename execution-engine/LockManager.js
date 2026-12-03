@@ -74,6 +74,65 @@ function buildTableLockKey(schemaName, tableName) {
     return `table:${schemaName || 'public'}.${tableName}`;
 }
 
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
+const INT64_MIN = -9223372036854775808n;
+const INT64_MAX = 9223372036854775807n;
+
+/**
+ * Normalizes single-BIGINT or two-INT4 advisory lock arguments into a canonical
+ * lock key and PostgreSQL `pg_locks` `(classid, objid, objsubid)` triple.
+ * Single-key (`objsubid = 1`) and two-key (`objsubid = 2`) namespaces are disjoint,
+ * matching PostgreSQL advisory lock semantics.
+ * @param {bigint|number} key1 - 64-bit key (1-arg form) or first 32-bit key (2-arg form)
+ * @param {number} [key2] - Optional second 32-bit key
+ * @returns {{ key: string, classid: number, objid: number, objsubid: 1|2 }}
+ */
+export function buildAdvisoryLockKey(key1, key2 = undefined) {
+    if (key2 === undefined) {
+        const bigKey = typeof key1 === 'bigint' ? key1 : BigInt(Math.trunc(Number(key1)));
+        if (bigKey < INT64_MIN || bigKey > INT64_MAX) {
+            throw new ValidationError(`bigint out of range: ${bigKey}`, '22003');
+        }
+        const classid = Number(BigInt.asIntN(32, bigKey >> 32n));
+        const objid = Number(BigInt.asIntN(32, bigKey & 0xffffffffn));
+        return {
+            key: `adv:1:${bigKey.toString()}`,
+            classid,
+            objid,
+            objsubid: 1
+        };
+    }
+    const k1 = typeof key1 === 'bigint' ? Number(key1) : Math.trunc(Number(key1));
+    const k2 = typeof key2 === 'bigint' ? Number(key2) : Math.trunc(Number(key2));
+    if (!Number.isInteger(k1) || k1 < INT32_MIN || k1 > INT32_MAX) {
+        throw new ValidationError(`integer out of range: ${key1}`, '22003');
+    }
+    if (!Number.isInteger(k2) || k2 < INT32_MIN || k2 > INT32_MAX) {
+        throw new ValidationError(`integer out of range: ${key2}`, '22003');
+    }
+    return {
+        key: `adv:2:${k1}:${k2}`,
+        classid: k1,
+        objid: k2,
+        objsubid: 2
+    };
+}
+
+/**
+ * Checks whether a per-session advisory holder record has no remaining session or xact lock counts.
+ * @param {Object} holder - Advisory lock holder state
+ * @returns {boolean}
+ */
+function isAdvisoryHolderEmpty(holder) {
+    return (
+        holder.sessionShared === 0 &&
+        holder.sessionExclusive === 0 &&
+        holder.xactShared.size === 0 &&
+        holder.xactExclusive.size === 0
+    );
+}
+
 /**
  * Parses a session `lock_timeout` GUC setting into non-negative integer milliseconds.
  * Accepts numeric values, plain integer strings (ms), or unit-suffixed strings (`ms`, `s`, `min`, `h`, `d`).
@@ -123,6 +182,14 @@ export class LockManager {
         this.txTableLocks = new Map();
         /** @type {Map<number, Set<{ key: string, waiter: Object }>>} */
         this.txWaiters = new Map();
+        /** @type {Map<string, { classid: number, objid: number, objsubid: 1|2, holders: Map<string, Object>, waitQueue: Array<Object> }>} */
+        this.advisoryLocks = new Map();
+        /** @type {Map<string, Set<string>>} */
+        this.sessionAdvisoryKeys = new Map();
+        /** @type {Map<number, { sessionId: string, keys: Set<string> }>} */
+        this.txAdvisoryKeys = new Map();
+        /** @type {Map<string, Set<{ key: string, waiter: Object }>>} */
+        this.advisoryWaiters = new Map();
     }
 
     /**
@@ -442,6 +509,8 @@ export class LockManager {
         for (const key of affectedKeys) {
             this._promoteWaiters(key);
         }
+
+        this.releaseTransactionAdvisoryLocks(txId);
     }
 
     /**
@@ -566,10 +635,23 @@ export class LockManager {
                 }
             }
         }
+        for (const entry of this.advisoryLocks.values()) {
+            for (const waiter of entry.waitQueue) {
+                if (!waiter.settled) {
+                    waiter.settled = true;
+                    this._clearWaiterHandles(waiter);
+                    waiter.reject(new ValidationError('database closed while waiting for lock', '57P01'));
+                }
+            }
+        }
         this.locks.clear();
         this.txLocks.clear();
         this.txTableLocks.clear();
         this.txWaiters.clear();
+        this.advisoryLocks.clear();
+        this.sessionAdvisoryKeys.clear();
+        this.txAdvisoryKeys.clear();
+        this.advisoryWaiters.clear();
     }
 
     /**
@@ -1146,8 +1228,524 @@ export class LockManager {
     }
 
     /**
-     * Captures a consistent snapshot of all held and waiting row and table locks for `pg_locks`.
-     * @returns {Array<{ locktype: string, key: string, schemaName: string|null, tableName: string|null, encodedPk: string|null, transactionid: number, mode: string, granted: boolean }>}
+     * Acquires a session-level or transaction-level advisory lock, blocking until granted
+     * or canceled by `lock_timeout` (`55P03`), `AbortSignal` (`57014`), or deadlock (`40P01`).
+     * Re-entrant per session across both session and transaction scopes.
+     * @param {string} sessionId - Stable session identifier
+     * @param {{ key: string, classid: number, objid: number, objsubid: 1|2 }} keyInfo - Normalized advisory key
+     * @param {'SHARE'|'EXCLUSIVE'} mode - Requested lock mode
+     * @param {Object} [options={}] - Options (`isXact`, `txId`, `pid`, `timeoutMs`, `signal`)
+     * @returns {Promise<boolean>}
+     */
+    async acquireAdvisoryLock(sessionId, keyInfo, mode, options = {}) {
+        if (!VALID_LOCK_MODES.has(mode)) {
+            throw new ValidationError(`Invalid advisory lock mode: ${mode}`, '0A000');
+        }
+        const isXact = Boolean(options.isXact);
+        const txId = options.txId ?? null;
+        const pid = options.pid ?? null;
+        const timeoutMs = options.timeoutMs ?? 0;
+        const signal = options.signal ?? null;
+
+        if (signal?.aborted) {
+            throw (signal.reason && signal.reason.sqlState)
+                ? signal.reason
+                : new ValidationError('canceling statement due to user request', '57014');
+        }
+
+        let entry = this.advisoryLocks.get(keyInfo.key);
+        if (!entry) {
+            entry = {
+                classid: keyInfo.classid,
+                objid: keyInfo.objid,
+                objsubid: keyInfo.objsubid,
+                holders: new Map(),
+                waitQueue: []
+            };
+            this.advisoryLocks.set(keyInfo.key, entry);
+            this._grantAdvisoryLock(entry, keyInfo.key, sessionId, pid, txId, mode, isXact);
+            return true;
+        }
+
+        const existing = entry.holders.get(sessionId);
+        if (existing) {
+            const hasExcl = existing.sessionExclusive > 0 || existing.xactExclusive.size > 0;
+            if (hasExcl || mode === 'SHARE' || !this._advisoryConflictsWithOtherHolders(entry, sessionId, mode)) {
+                this._grantAdvisoryLock(entry, keyInfo.key, sessionId, pid, txId, mode, isXact);
+                return true;
+            }
+            const insertIdx = this._findUpgradeInsertIndex(entry);
+            const candidateBlockers = this._computeAdvisoryBlockersForPosition(entry, sessionId, mode, true, insertIdx);
+            if (this._wouldCauseAdvisoryDeadlock(sessionId, candidateBlockers)) {
+                throw new ValidationError('deadlock detected', '40P01');
+            }
+            return this._enqueueAdvisoryWaiter(
+                entry, keyInfo.key, sessionId, pid, txId, mode, isXact, true, insertIdx, timeoutMs, signal
+            );
+        }
+
+        if (this._canGrantAdvisoryImmediately(entry, sessionId, mode)) {
+            this._grantAdvisoryLock(entry, keyInfo.key, sessionId, pid, txId, mode, isXact);
+            return true;
+        }
+
+        const insertIdx = entry.waitQueue.length;
+        const candidateBlockers = this._computeAdvisoryBlockersForPosition(entry, sessionId, mode, false, insertIdx);
+        if (this._wouldCauseAdvisoryDeadlock(sessionId, candidateBlockers)) {
+            throw new ValidationError('deadlock detected', '40P01');
+        }
+        return this._enqueueAdvisoryWaiter(
+            entry, keyInfo.key, sessionId, pid, txId, mode, isXact, false, insertIdx, timeoutMs, signal
+        );
+    }
+
+    /**
+     * Attempts to acquire an advisory lock without waiting. Returns `true` if granted, `false` otherwise.
+     * @param {string} sessionId - Stable session identifier
+     * @param {{ key: string, classid: number, objid: number, objsubid: 1|2 }} keyInfo - Normalized advisory key
+     * @param {'SHARE'|'EXCLUSIVE'} mode - Requested lock mode
+     * @param {Object} [options={}] - Options (`isXact`, `txId`, `pid`)
+     * @returns {boolean}
+     */
+    tryAcquireAdvisoryLock(sessionId, keyInfo, mode, options = {}) {
+        if (!VALID_LOCK_MODES.has(mode)) {
+            throw new ValidationError(`Invalid advisory lock mode: ${mode}`, '0A000');
+        }
+        const isXact = Boolean(options.isXact);
+        const txId = options.txId ?? null;
+        const pid = options.pid ?? null;
+
+        let entry = this.advisoryLocks.get(keyInfo.key);
+        if (!entry) {
+            entry = {
+                classid: keyInfo.classid,
+                objid: keyInfo.objid,
+                objsubid: keyInfo.objsubid,
+                holders: new Map(),
+                waitQueue: []
+            };
+            this.advisoryLocks.set(keyInfo.key, entry);
+            this._grantAdvisoryLock(entry, keyInfo.key, sessionId, pid, txId, mode, isXact);
+            return true;
+        }
+
+        const existing = entry.holders.get(sessionId);
+        if (existing) {
+            const hasExcl = existing.sessionExclusive > 0 || existing.xactExclusive.size > 0;
+            if (hasExcl || mode === 'SHARE' || !this._advisoryConflictsWithOtherHolders(entry, sessionId, mode)) {
+                this._grantAdvisoryLock(entry, keyInfo.key, sessionId, pid, txId, mode, isXact);
+                return true;
+            }
+            return false;
+        }
+
+        if (this._canGrantAdvisoryImmediately(entry, sessionId, mode)) {
+            this._grantAdvisoryLock(entry, keyInfo.key, sessionId, pid, txId, mode, isXact);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Decrements a session-level advisory lock count held by `sessionId` for `keyInfo` and `mode`.
+     * Does not release transaction-level advisory locks. Returns `true` if a lock was released.
+     * @param {string} sessionId - Stable session identifier
+     * @param {{ key: string }} keyInfo - Normalized advisory key
+     * @param {'SHARE'|'EXCLUSIVE'} mode - Lock mode to release
+     * @returns {boolean}
+     */
+    releaseAdvisoryLock(sessionId, keyInfo, mode) {
+        const entry = this.advisoryLocks.get(keyInfo.key);
+        if (!entry) {
+            return false;
+        }
+        const holder = entry.holders.get(sessionId);
+        if (!holder) {
+            return false;
+        }
+        if (mode === 'EXCLUSIVE') {
+            if (holder.sessionExclusive <= 0) {
+                return false;
+            }
+            holder.sessionExclusive -= 1;
+        } else {
+            if (holder.sessionShared <= 0) {
+                return false;
+            }
+            holder.sessionShared -= 1;
+        }
+
+        if (holder.sessionShared === 0 && holder.sessionExclusive === 0) {
+            const sessSet = this.sessionAdvisoryKeys.get(sessionId);
+            if (sessSet) {
+                sessSet.delete(keyInfo.key);
+                if (sessSet.size === 0) {
+                    this.sessionAdvisoryKeys.delete(sessionId);
+                }
+            }
+        }
+        if (isAdvisoryHolderEmpty(holder)) {
+            entry.holders.delete(sessionId);
+        }
+        this._promoteAdvisoryWaiters(keyInfo.key);
+        return true;
+    }
+
+    /**
+     * Releases all session-level advisory locks held by `sessionId`.
+     * When `cancelWaiters` is true (session disconnect), also aborts any queued advisory waits.
+     * @param {string} sessionId - Stable session identifier
+     * @param {boolean} [cancelWaiters=false] - Whether to reject pending advisory waiters for this session
+     */
+    releaseAllSessionAdvisoryLocks(sessionId, cancelWaiters = false) {
+        const affectedKeys = new Set();
+
+        if (cancelWaiters) {
+            const pending = this.advisoryWaiters.get(sessionId);
+            if (pending) {
+                for (const { key, waiter } of pending) {
+                    affectedKeys.add(key);
+                    if (!waiter.settled) {
+                        waiter.settled = true;
+                        this._clearWaiterHandles(waiter);
+                        const entry = this.advisoryLocks.get(key);
+                        if (entry) {
+                            const idx = entry.waitQueue.indexOf(waiter);
+                            if (idx !== -1) {
+                                entry.waitQueue.splice(idx, 1);
+                            }
+                        }
+                        waiter.reject(new ValidationError('terminating connection while waiting for advisory lock', '57P01'));
+                    }
+                }
+                this.advisoryWaiters.delete(sessionId);
+            }
+        }
+
+        const heldKeys = this.sessionAdvisoryKeys.get(sessionId);
+        if (heldKeys) {
+            for (const key of heldKeys) {
+                affectedKeys.add(key);
+                const entry = this.advisoryLocks.get(key);
+                const holder = entry?.holders.get(sessionId);
+                if (holder) {
+                    holder.sessionShared = 0;
+                    holder.sessionExclusive = 0;
+                    if (isAdvisoryHolderEmpty(holder)) {
+                        entry.holders.delete(sessionId);
+                    }
+                }
+            }
+            this.sessionAdvisoryKeys.delete(sessionId);
+        }
+
+        for (const key of affectedKeys) {
+            this._promoteAdvisoryWaiters(key);
+        }
+    }
+
+    /**
+     * Releases all transaction-level advisory locks acquired under `txId` (including
+     * ephemeral statement-scoped autocommit identifiers) and wakes compatible waiters.
+     * @param {number|string} txId - Transaction or ephemeral statement identifier
+     */
+    releaseTransactionAdvisoryLocks(txId) {
+        if (txId === null || txId === undefined) {
+            return;
+        }
+        const rec = this.txAdvisoryKeys.get(txId);
+        if (!rec) {
+            return;
+        }
+        this.txAdvisoryKeys.delete(txId);
+        for (const key of rec.keys) {
+            const entry = this.advisoryLocks.get(key);
+            const holder = entry?.holders.get(rec.sessionId);
+            if (holder) {
+                holder.xactShared.delete(txId);
+                holder.xactExclusive.delete(txId);
+                if (isAdvisoryHolderEmpty(holder)) {
+                    entry.holders.delete(rec.sessionId);
+                }
+            }
+            this._promoteAdvisoryWaiters(key);
+        }
+    }
+
+    /**
+     * Returns whether `sessionId` is currently waiting on an advisory lock.
+     * @param {string|null|undefined} sessionId - Stable session identifier
+     * @returns {boolean}
+     */
+    isSessionWaitingOnAdvisory(sessionId) {
+        if (!sessionId) return false;
+        const set = this.advisoryWaiters.get(sessionId);
+        return Boolean(set && set.size > 0);
+    }
+
+    /**
+     * Records a granted advisory lock on `entry` and its session/tx ownership index.
+     * @private
+     */
+    _grantAdvisoryLock(entry, key, sessionId, pid, txId, mode, isXact) {
+        let holder = entry.holders.get(sessionId);
+        if (!holder) {
+            holder = {
+                pid,
+                sessionShared: 0,
+                sessionExclusive: 0,
+                xactShared: new Map(),
+                xactExclusive: new Map()
+            };
+            entry.holders.set(sessionId, holder);
+        } else if (pid !== null && pid !== undefined) {
+            holder.pid = pid;
+        }
+
+        if (isXact) {
+            const targetMap = mode === 'EXCLUSIVE' ? holder.xactExclusive : holder.xactShared;
+            targetMap.set(txId, (targetMap.get(txId) || 0) + 1);
+            let txRec = this.txAdvisoryKeys.get(txId);
+            if (!txRec) {
+                txRec = { sessionId, keys: new Set() };
+                this.txAdvisoryKeys.set(txId, txRec);
+            }
+            txRec.keys.add(key);
+        } else {
+            if (mode === 'EXCLUSIVE') {
+                holder.sessionExclusive += 1;
+            } else {
+                holder.sessionShared += 1;
+            }
+            let sessSet = this.sessionAdvisoryKeys.get(sessionId);
+            if (!sessSet) {
+                sessSet = new Set();
+                this.sessionAdvisoryKeys.set(sessionId, sessSet);
+            }
+            sessSet.add(key);
+        }
+    }
+
+    /**
+     * Checks whether `mode` conflicts with any advisory lock holder other than `sessionId`.
+     * @private
+     */
+    _advisoryConflictsWithOtherHolders(entry, sessionId, mode) {
+        for (const [otherSessId, holder] of entry.holders.entries()) {
+            if (otherSessId === sessionId) {
+                continue;
+            }
+            const otherExcl = holder.sessionExclusive > 0 || holder.xactExclusive.size > 0;
+            const otherShared = holder.sessionShared > 0 || holder.xactShared.size > 0;
+            if (mode === 'EXCLUSIVE' && (otherExcl || otherShared)) {
+                return true;
+            }
+            if (mode === 'SHARE' && otherExcl) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Checks whether a non-holder advisory request can be granted without waiting.
+     * @private
+     */
+    _canGrantAdvisoryImmediately(entry, sessionId, mode) {
+        if (this._advisoryConflictsWithOtherHolders(entry, sessionId, mode)) {
+            return false;
+        }
+        for (const waiter of entry.waitQueue) {
+            if (waiter.sessionId === sessionId) {
+                continue;
+            }
+            if (!isCompatible(waiter.mode, mode)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Computes blocking session IDs for a queued advisory waiter at `position`.
+     * @private
+     */
+    _computeAdvisoryBlockersForPosition(entry, sessionId, mode, isUpgrade, position) {
+        const blockers = new Set();
+        for (const [otherSessId, holder] of entry.holders.entries()) {
+            if (otherSessId === sessionId) continue;
+            const otherExcl = holder.sessionExclusive > 0 || holder.xactExclusive.size > 0;
+            const otherShared = holder.sessionShared > 0 || holder.xactShared.size > 0;
+            if (isUpgrade || (mode === 'EXCLUSIVE' && (otherExcl || otherShared)) || (mode === 'SHARE' && otherExcl)) {
+                blockers.add(otherSessId);
+            }
+        }
+        for (let i = 0; i < position && i < entry.waitQueue.length; i++) {
+            const ahead = entry.waitQueue[i];
+            if (ahead.sessionId === sessionId) continue;
+            if (!isCompatible(ahead.mode, mode)) {
+                blockers.add(ahead.sessionId);
+            }
+        }
+        return blockers;
+    }
+
+    /**
+     * Recomputes wait-for blocker sets on all queued advisory waiters for `entry`.
+     * @private
+     */
+    _recomputeAdvisoryBlockers(entry) {
+        for (let i = 0; i < entry.waitQueue.length; i++) {
+            const waiter = entry.waitQueue[i];
+            waiter.blockers = this._computeAdvisoryBlockersForPosition(
+                entry, waiter.sessionId, waiter.mode, waiter.isUpgrade, i
+            );
+        }
+    }
+
+    /**
+     * Detects whether adding advisory wait edges `sessionId -> candidateBlockers` forms a cycle.
+     * @private
+     */
+    _wouldCauseAdvisoryDeadlock(sessionId, candidateBlockers) {
+        if (candidateBlockers.size === 0) return false;
+        const visited = new Set();
+        const stack = [...candidateBlockers];
+        while (stack.length > 0) {
+            const current = stack.pop();
+            if (current === sessionId) return true;
+            if (visited.has(current)) continue;
+            visited.add(current);
+            const waiterSet = this.advisoryWaiters.get(current);
+            if (!waiterSet) continue;
+            for (const { waiter } of waiterSet) {
+                for (const nextBlocker of waiter.blockers) {
+                    if (nextBlocker === sessionId) return true;
+                    if (!visited.has(nextBlocker)) stack.push(nextBlocker);
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Removes an advisory waiter tracking reference from `this.advisoryWaiters`.
+     * @private
+     */
+    _removeAdvisoryWaiterByObject(sessionId, waiter) {
+        const set = this.advisoryWaiters.get(sessionId);
+        if (!set) return;
+        for (const ref of set) {
+            if (ref.waiter === waiter) {
+                set.delete(ref);
+                break;
+            }
+        }
+        if (set.size === 0) {
+            this.advisoryWaiters.delete(sessionId);
+        }
+    }
+
+    /**
+     * Enqueues a blocking advisory lock waiter honoring `lock_timeout` and `AbortSignal`.
+     * @private
+     */
+    _enqueueAdvisoryWaiter(entry, key, sessionId, pid, txId, mode, isXact, isUpgrade, insertIdx, timeoutMs, signal) {
+        return new Promise((resolve, reject) => {
+            const waiter = {
+                sessionId,
+                pid,
+                txId,
+                mode,
+                isXact,
+                isUpgrade,
+                resolve,
+                reject,
+                timer: null,
+                signal,
+                onAbort: null,
+                settled: false,
+                blockers: new Set()
+            };
+            const waiterRef = { key, waiter };
+
+            entry.waitQueue.splice(insertIdx, 0, waiter);
+            let sessWaiters = this.advisoryWaiters.get(sessionId);
+            if (!sessWaiters) {
+                sessWaiters = new Set();
+                this.advisoryWaiters.set(sessionId, sessWaiters);
+            }
+            sessWaiters.add(waiterRef);
+            this._recomputeAdvisoryBlockers(entry);
+
+            const removeFromQueue = () => {
+                const idx = entry.waitQueue.indexOf(waiter);
+                if (idx !== -1) {
+                    entry.waitQueue.splice(idx, 1);
+                }
+                this._removeAdvisoryWaiterByObject(sessionId, waiter);
+                this._promoteAdvisoryWaiters(key);
+            };
+
+            if (timeoutMs > 0) {
+                waiter.timer = setTimeout(() => {
+                    if (waiter.settled) return;
+                    waiter.settled = true;
+                    this._clearWaiterHandles(waiter);
+                    removeFromQueue();
+                    reject(new ValidationError('canceling statement due to lock timeout', '55P03'));
+                }, timeoutMs);
+                waiter.timer.unref?.();
+            }
+
+            if (signal) {
+                waiter.onAbort = () => {
+                    if (waiter.settled) return;
+                    waiter.settled = true;
+                    this._clearWaiterHandles(waiter);
+                    removeFromQueue();
+                    reject(
+                        (signal.reason && signal.reason.sqlState)
+                            ? signal.reason
+                            : new ValidationError('canceling statement due to user request', '57014')
+                    );
+                };
+                signal.addEventListener('abort', waiter.onAbort, { once: true });
+            }
+        });
+    }
+
+    /**
+     * Promotes eligible queued advisory lock waiters in FIFO order.
+     * @private
+     */
+    _promoteAdvisoryWaiters(key) {
+        const entry = this.advisoryLocks.get(key);
+        if (!entry) return;
+
+        while (entry.waitQueue.length > 0) {
+            const front = entry.waitQueue[0];
+            if (this._advisoryConflictsWithOtherHolders(entry, front.sessionId, front.mode)) {
+                break;
+            }
+            entry.waitQueue.shift();
+            this._removeAdvisoryWaiterByObject(front.sessionId, front);
+            this._clearWaiterHandles(front);
+            this._grantAdvisoryLock(entry, key, front.sessionId, front.pid, front.txId, front.mode, front.isXact);
+            front.settled = true;
+            front.resolve(true);
+        }
+
+        if (entry.holders.size === 0 && entry.waitQueue.length === 0) {
+            this.advisoryLocks.delete(key);
+        } else {
+            this._recomputeAdvisoryBlockers(entry);
+        }
+    }
+
+    /**
+     * Captures a consistent snapshot of all held and waiting row, table, and advisory locks for `pg_locks`.
+     * @returns {Array<Object>}
      */
     getLocksSnapshot() {
         const snapshot = [];
@@ -1199,6 +1797,91 @@ export class LockManager {
                     key,
                     ...parsed,
                     transactionid: waiter.txId,
+                    mode: formatRowMode(waiter.mode),
+                    granted: false
+                });
+            }
+        }
+
+        for (const [key, entry] of this.advisoryLocks.entries()) {
+            for (const holder of entry.holders.values()) {
+                if (holder.sessionShared > 0) {
+                    snapshot.push({
+                        locktype: 'advisory',
+                        key,
+                        schemaName: null,
+                        tableName: null,
+                        encodedPk: null,
+                        classid: entry.classid,
+                        objid: entry.objid,
+                        objsubid: entry.objsubid,
+                        transactionid: null,
+                        pid: holder.pid ?? null,
+                        mode: 'ShareLock',
+                        granted: true
+                    });
+                }
+                if (holder.sessionExclusive > 0) {
+                    snapshot.push({
+                        locktype: 'advisory',
+                        key,
+                        schemaName: null,
+                        tableName: null,
+                        encodedPk: null,
+                        classid: entry.classid,
+                        objid: entry.objid,
+                        objsubid: entry.objsubid,
+                        transactionid: null,
+                        pid: holder.pid ?? null,
+                        mode: 'ExclusiveLock',
+                        granted: true
+                    });
+                }
+                for (const txId of holder.xactShared.keys()) {
+                    snapshot.push({
+                        locktype: 'advisory',
+                        key,
+                        schemaName: null,
+                        tableName: null,
+                        encodedPk: null,
+                        classid: entry.classid,
+                        objid: entry.objid,
+                        objsubid: entry.objsubid,
+                        transactionid: txId,
+                        pid: holder.pid ?? null,
+                        mode: 'ShareLock',
+                        granted: true
+                    });
+                }
+                for (const txId of holder.xactExclusive.keys()) {
+                    snapshot.push({
+                        locktype: 'advisory',
+                        key,
+                        schemaName: null,
+                        tableName: null,
+                        encodedPk: null,
+                        classid: entry.classid,
+                        objid: entry.objid,
+                        objsubid: entry.objsubid,
+                        transactionid: txId,
+                        pid: holder.pid ?? null,
+                        mode: 'ExclusiveLock',
+                        granted: true
+                    });
+                }
+            }
+            for (const waiter of entry.waitQueue) {
+                snapshot.push({
+                    locktype: 'advisory',
+                    key,
+                    schemaName: null,
+                    tableName: null,
+                    encodedPk: null,
+                    classid: entry.classid,
+                    objid: entry.objid,
+                    objsubid: entry.objsubid,
+                    transactionid: waiter.txId,
+                    pid: waiter.pid ?? null,
                     mode: formatRowMode(waiter.mode),
                     granted: false
                 });

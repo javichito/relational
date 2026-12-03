@@ -255,7 +255,35 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
     if ([
         'VERSION', 'CURRENT_SETTING', 'PG_GET_USERBYID',
         'CURRENT_DATABASE', 'CURRENT_SCHEMA', 'CURRENT_SCHEMAS',
-        'CURRENT_USER', 'SESSION_USER'
+        'CURRENT_USER', 'SESSION_USER',
+        'FORMAT_TYPE', 'PG_GET_EXPR', 'PG_GET_INDEXDEF',
+        'PG_GET_CONSTRAINTDEF', 'PG_GET_VIEWDEF',
+        'OBJ_DESCRIPTION', 'COL_DESCRIPTION'
+    ].includes(name)) {
+        return 'TEXT';
+    }
+    if (['PG_TABLE_IS_VISIBLE', 'PG_CANCEL_BACKEND', 'PG_TERMINATE_BACKEND'].includes(name)) {
+        return 'BOOLEAN';
+    }
+    if (name === 'PG_BACKEND_PID') {
+        return 'INTEGER';
+    }
+    if (name === 'PG_RELATION_SIZE' || name === 'PG_TOTAL_RELATION_SIZE') {
+        return 'BIGINT';
+    }
+
+    // Advisory locks
+    if ([
+        'PG_TRY_ADVISORY_LOCK', 'PG_TRY_ADVISORY_LOCK_SHARED',
+        'PG_TRY_ADVISORY_XACT_LOCK', 'PG_TRY_ADVISORY_XACT_LOCK_SHARED',
+        'PG_ADVISORY_UNLOCK', 'PG_ADVISORY_UNLOCK_SHARED'
+    ].includes(name)) {
+        return 'BOOLEAN';
+    }
+    if ([
+        'PG_ADVISORY_LOCK', 'PG_ADVISORY_LOCK_SHARED',
+        'PG_ADVISORY_XACT_LOCK', 'PG_ADVISORY_XACT_LOCK_SHARED',
+        'PG_ADVISORY_UNLOCK_ALL'
     ].includes(name)) {
         return 'TEXT';
     }

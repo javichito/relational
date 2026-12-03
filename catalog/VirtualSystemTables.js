@@ -2,70 +2,140 @@ import { ColumnDescriptor, computeAttTypmod, formatDefaultExpr } from './ColumnD
 import { TableDescriptor } from './TableDescriptor.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { GUC_DEFINITIONS, defaultGucRegistry } from '../execution-engine/GucRegistry.js';
-import { TimestampTZValue } from '../execution-engine/ValueUtils.js';
+import { TimestampTZValue, ArrayValue } from '../execution-engine/ValueUtils.js';
 import { getCurrentUser, getEffectiveRoles, isSuperuser } from '../execution-engine/AccessControl.js';
 import {
     PG_CATALOG_OID,
     INFORMATION_SCHEMA_OID,
     BTREE_AM_OID,
     POSTGRES_ROLE_OID,
+    DEFAULT_COLLATION_OID,
+    C_COLLATION_OID,
+    POSIX_COLLATION_OID,
+    DEFAULT_TABLESPACE_OID,
+    GLOBAL_TABLESPACE_OID,
     DATABASE_OID_BASE,
     BUILTIN_TYPE_OIDS,
     VIRTUAL_TABLE_OIDS,
     getSyntheticPkIndexOid,
     getTableOidFromSyntheticPkIndexOid,
     getConstraintOid,
-    getAttrdefOid
+    getAttrdefOid,
+    getSequenceOid
 } from './oid.js';
 
 const BUILTIN_TYPE_METADATA = Object.freeze([
-    { oid: BUILTIN_TYPE_OIDS.BOOLEAN,          typname: 'bool',        typlen: 1,  typcategory: 'B', sqlNames: ['BOOLEAN', 'BOOL'] },
-    { oid: BUILTIN_TYPE_OIDS.BYTEA,            typname: 'bytea',       typlen: -1, typcategory: 'U', sqlNames: ['BYTEA'] },
-    { oid: BUILTIN_TYPE_OIDS.BIGINT,           typname: 'int8',        typlen: 8,  typcategory: 'N', sqlNames: ['BIGINT', 'INT8'] },
-    { oid: BUILTIN_TYPE_OIDS.SMALLINT,         typname: 'int2',        typlen: 2,  typcategory: 'N', sqlNames: ['SMALLINT', 'INT2'] },
-    { oid: BUILTIN_TYPE_OIDS.INTEGER,          typname: 'int4',        typlen: 4,  typcategory: 'N', sqlNames: ['INTEGER', 'INT', 'INT4'] },
-    { oid: BUILTIN_TYPE_OIDS.TEXT,             typname: 'text',        typlen: -1, typcategory: 'S', sqlNames: ['TEXT', 'STRING'] },
-    { oid: BUILTIN_TYPE_OIDS.JSON,             typname: 'json',        typlen: -1, typcategory: 'U', sqlNames: ['JSON'] },
-    { oid: BUILTIN_TYPE_OIDS.REAL,             typname: 'float4',      typlen: 4,  typcategory: 'N', sqlNames: ['REAL', 'FLOAT4'] },
-    { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION, typname: 'float8',      typlen: 8,  typcategory: 'N', sqlNames: ['DOUBLE PRECISION', 'FLOAT8', 'FLOAT', 'DOUBLE'] },
-    { oid: BUILTIN_TYPE_OIDS.CHAR,             typname: 'bpchar',      typlen: -1, typcategory: 'S', sqlNames: ['CHAR', 'BPCHAR', 'CHARACTER'] },
-    { oid: BUILTIN_TYPE_OIDS.VARCHAR,          typname: 'varchar',     typlen: -1, typcategory: 'S', sqlNames: ['VARCHAR', 'CHARACTER VARYING'] },
-    { oid: BUILTIN_TYPE_OIDS.DATE,             typname: 'date',        typlen: 4,  typcategory: 'D', sqlNames: ['DATE'] },
-    { oid: BUILTIN_TYPE_OIDS.TIME,             typname: 'time',        typlen: 8,  typcategory: 'D', sqlNames: ['TIME'] },
-    { oid: BUILTIN_TYPE_OIDS.TIMESTAMP,        typname: 'timestamp',   typlen: 8,  typcategory: 'D', sqlNames: ['TIMESTAMP'] },
-    { oid: BUILTIN_TYPE_OIDS.TIMESTAMPTZ,      typname: 'timestamptz', typlen: 8,  typcategory: 'D', sqlNames: ['TIMESTAMPTZ'] },
-    { oid: BUILTIN_TYPE_OIDS.INTERVAL,         typname: 'interval',    typlen: 16, typcategory: 'T', sqlNames: ['INTERVAL'] },
-    { oid: BUILTIN_TYPE_OIDS.NUMERIC,          typname: 'numeric',     typlen: -1, typcategory: 'N', sqlNames: ['NUMERIC', 'DECIMAL'] },
-    { oid: BUILTIN_TYPE_OIDS.UUID,             typname: 'uuid',        typlen: 16, typcategory: 'U', sqlNames: ['UUID'] },
-    { oid: BUILTIN_TYPE_OIDS.JSONB,            typname: 'jsonb',       typlen: -1, typcategory: 'U', sqlNames: ['JSONB'] },
-    { oid: BUILTIN_TYPE_OIDS.INTEGER_ARRAY,    typname: '_int4',       typlen: -1, typcategory: 'A', sqlNames: ['INTEGER[]', 'INT[]', 'INT4[]'] },
-    { oid: BUILTIN_TYPE_OIDS.BIGINT_ARRAY,     typname: '_int8',       typlen: -1, typcategory: 'A', sqlNames: ['BIGINT[]', 'INT8[]'] },
-    { oid: BUILTIN_TYPE_OIDS.SMALLINT_ARRAY,   typname: '_int2',       typlen: -1, typcategory: 'A', sqlNames: ['SMALLINT[]', 'INT2[]'] },
-    { oid: BUILTIN_TYPE_OIDS.TEXT_ARRAY,       typname: '_text',       typlen: -1, typcategory: 'A', sqlNames: ['TEXT[]', 'STRING[]'] },
-    { oid: BUILTIN_TYPE_OIDS.VARCHAR_ARRAY,    typname: '_varchar',    typlen: -1, typcategory: 'A', sqlNames: ['VARCHAR[]', 'CHARACTER VARYING[]'] },
-    { oid: BUILTIN_TYPE_OIDS.CHAR_ARRAY,       typname: '_bpchar',     typlen: -1, typcategory: 'A', sqlNames: ['CHAR[]', 'BPCHAR[]', 'CHARACTER[]'] },
-    { oid: BUILTIN_TYPE_OIDS.BOOLEAN_ARRAY,    typname: '_bool',       typlen: -1, typcategory: 'A', sqlNames: ['BOOLEAN[]', 'BOOL[]'] },
-    { oid: BUILTIN_TYPE_OIDS.BYTEA_ARRAY,      typname: '_bytea',      typlen: -1, typcategory: 'A', sqlNames: ['BYTEA[]'] },
-    { oid: BUILTIN_TYPE_OIDS.UUID_ARRAY,       typname: '_uuid',       typlen: -1, typcategory: 'A', sqlNames: ['UUID[]'] },
-    { oid: BUILTIN_TYPE_OIDS.JSON_ARRAY,       typname: '_json',       typlen: -1, typcategory: 'A', sqlNames: ['JSON[]'] },
-    { oid: BUILTIN_TYPE_OIDS.JSONB_ARRAY,      typname: '_jsonb',      typlen: -1, typcategory: 'A', sqlNames: ['JSONB[]'] },
-    { oid: BUILTIN_TYPE_OIDS.NUMERIC_ARRAY,    typname: '_numeric',    typlen: -1, typcategory: 'A', sqlNames: ['NUMERIC[]', 'DECIMAL[]'] },
-    { oid: BUILTIN_TYPE_OIDS.REAL_ARRAY,       typname: '_float4',     typlen: -1, typcategory: 'A', sqlNames: ['REAL[]', 'FLOAT4[]'] },
-    { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION_ARRAY, typname: '_float8', typlen: -1, typcategory: 'A', sqlNames: ['DOUBLE PRECISION[]', 'FLOAT8[]', 'FLOAT[]', 'DOUBLE[]'] },
-    { oid: BUILTIN_TYPE_OIDS.DATE_ARRAY,       typname: '_date',       typlen: -1, typcategory: 'A', sqlNames: ['DATE[]'] },
-    { oid: BUILTIN_TYPE_OIDS.TIME_ARRAY,       typname: '_time',       typlen: -1, typcategory: 'A', sqlNames: ['TIME[]'] },
-    { oid: BUILTIN_TYPE_OIDS.TIMESTAMP_ARRAY,  typname: '_timestamp',  typlen: -1, typcategory: 'A', sqlNames: ['TIMESTAMP[]'] },
-    { oid: BUILTIN_TYPE_OIDS.TIMESTAMPTZ_ARRAY, typname: '_timestamptz', typlen: -1, typcategory: 'A', sqlNames: ['TIMESTAMPTZ[]'] },
-    { oid: BUILTIN_TYPE_OIDS.INTERVAL_ARRAY,   typname: '_interval',   typlen: -1, typcategory: 'A', sqlNames: ['INTERVAL[]'] }
+    { oid: BUILTIN_TYPE_OIDS.BOOLEAN,          typname: 'bool',        typlen: 1,  typcategory: 'B', typelem: 0, typarray: BUILTIN_TYPE_OIDS.BOOLEAN_ARRAY, sqlNames: ['BOOLEAN', 'BOOL'] },
+    { oid: BUILTIN_TYPE_OIDS.BYTEA,            typname: 'bytea',       typlen: -1, typcategory: 'U', typelem: 0, typarray: BUILTIN_TYPE_OIDS.BYTEA_ARRAY, sqlNames: ['BYTEA'] },
+    { oid: BUILTIN_TYPE_OIDS.BIGINT,           typname: 'int8',        typlen: 8,  typcategory: 'N', typelem: 0, typarray: BUILTIN_TYPE_OIDS.BIGINT_ARRAY, sqlNames: ['BIGINT', 'INT8'] },
+    { oid: BUILTIN_TYPE_OIDS.SMALLINT,         typname: 'int2',        typlen: 2,  typcategory: 'N', typelem: 0, typarray: BUILTIN_TYPE_OIDS.SMALLINT_ARRAY, sqlNames: ['SMALLINT', 'INT2'] },
+    { oid: BUILTIN_TYPE_OIDS.INTEGER,          typname: 'int4',        typlen: 4,  typcategory: 'N', typelem: 0, typarray: BUILTIN_TYPE_OIDS.INTEGER_ARRAY, sqlNames: ['INTEGER', 'INT', 'INT4'] },
+    { oid: BUILTIN_TYPE_OIDS.TEXT,             typname: 'text',        typlen: -1, typcategory: 'S', typelem: 0, typarray: BUILTIN_TYPE_OIDS.TEXT_ARRAY, sqlNames: ['TEXT', 'STRING'] },
+    { oid: BUILTIN_TYPE_OIDS.JSON,             typname: 'json',        typlen: -1, typcategory: 'U', typelem: 0, typarray: BUILTIN_TYPE_OIDS.JSON_ARRAY, sqlNames: ['JSON'] },
+    { oid: BUILTIN_TYPE_OIDS.REAL,             typname: 'float4',      typlen: 4,  typcategory: 'N', typelem: 0, typarray: BUILTIN_TYPE_OIDS.REAL_ARRAY, sqlNames: ['REAL', 'FLOAT4'] },
+    { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION, typname: 'float8',      typlen: 8,  typcategory: 'N', typelem: 0, typarray: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION_ARRAY, sqlNames: ['DOUBLE PRECISION', 'FLOAT8', 'FLOAT', 'DOUBLE'] },
+    { oid: BUILTIN_TYPE_OIDS.CHAR,             typname: 'bpchar',      typlen: -1, typcategory: 'S', typelem: 0, typarray: BUILTIN_TYPE_OIDS.CHAR_ARRAY, sqlNames: ['CHAR', 'BPCHAR', 'CHARACTER'] },
+    { oid: BUILTIN_TYPE_OIDS.VARCHAR,          typname: 'varchar',     typlen: -1, typcategory: 'S', typelem: 0, typarray: BUILTIN_TYPE_OIDS.VARCHAR_ARRAY, sqlNames: ['VARCHAR', 'CHARACTER VARYING'] },
+    { oid: BUILTIN_TYPE_OIDS.DATE,             typname: 'date',        typlen: 4,  typcategory: 'D', typelem: 0, typarray: BUILTIN_TYPE_OIDS.DATE_ARRAY, sqlNames: ['DATE'] },
+    { oid: BUILTIN_TYPE_OIDS.TIME,             typname: 'time',        typlen: 8,  typcategory: 'D', typelem: 0, typarray: BUILTIN_TYPE_OIDS.TIME_ARRAY, sqlNames: ['TIME'] },
+    { oid: BUILTIN_TYPE_OIDS.TIMESTAMP,        typname: 'timestamp',   typlen: 8,  typcategory: 'D', typelem: 0, typarray: BUILTIN_TYPE_OIDS.TIMESTAMP_ARRAY, sqlNames: ['TIMESTAMP'] },
+    { oid: BUILTIN_TYPE_OIDS.TIMESTAMPTZ,      typname: 'timestamptz', typlen: 8,  typcategory: 'D', typelem: 0, typarray: BUILTIN_TYPE_OIDS.TIMESTAMPTZ_ARRAY, sqlNames: ['TIMESTAMPTZ'] },
+    { oid: BUILTIN_TYPE_OIDS.INTERVAL,         typname: 'interval',    typlen: 16, typcategory: 'T', typelem: 0, typarray: BUILTIN_TYPE_OIDS.INTERVAL_ARRAY, sqlNames: ['INTERVAL'] },
+    { oid: BUILTIN_TYPE_OIDS.NUMERIC,          typname: 'numeric',     typlen: -1, typcategory: 'N', typelem: 0, typarray: BUILTIN_TYPE_OIDS.NUMERIC_ARRAY, sqlNames: ['NUMERIC', 'DECIMAL'] },
+    { oid: BUILTIN_TYPE_OIDS.UUID,             typname: 'uuid',        typlen: 16, typcategory: 'U', typelem: 0, typarray: BUILTIN_TYPE_OIDS.UUID_ARRAY, sqlNames: ['UUID'] },
+    { oid: BUILTIN_TYPE_OIDS.JSONB,            typname: 'jsonb',       typlen: -1, typcategory: 'U', typelem: 0, typarray: BUILTIN_TYPE_OIDS.JSONB_ARRAY, sqlNames: ['JSONB'] },
+    { oid: BUILTIN_TYPE_OIDS.INTEGER_ARRAY,    typname: '_int4',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.INTEGER, typarray: 0, sqlNames: ['INTEGER[]', 'INT[]', 'INT4[]'] },
+    { oid: BUILTIN_TYPE_OIDS.BIGINT_ARRAY,     typname: '_int8',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.BIGINT, typarray: 0, sqlNames: ['BIGINT[]', 'INT8[]'] },
+    { oid: BUILTIN_TYPE_OIDS.SMALLINT_ARRAY,   typname: '_int2',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.SMALLINT, typarray: 0, sqlNames: ['SMALLINT[]', 'INT2[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TEXT_ARRAY,       typname: '_text',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.TEXT, typarray: 0, sqlNames: ['TEXT[]', 'STRING[]'] },
+    { oid: BUILTIN_TYPE_OIDS.VARCHAR_ARRAY,    typname: '_varchar',    typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.VARCHAR, typarray: 0, sqlNames: ['VARCHAR[]', 'CHARACTER VARYING[]'] },
+    { oid: BUILTIN_TYPE_OIDS.CHAR_ARRAY,       typname: '_bpchar',     typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.CHAR, typarray: 0, sqlNames: ['CHAR[]', 'BPCHAR[]', 'CHARACTER[]'] },
+    { oid: BUILTIN_TYPE_OIDS.BOOLEAN_ARRAY,    typname: '_bool',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.BOOLEAN, typarray: 0, sqlNames: ['BOOLEAN[]', 'BOOL[]'] },
+    { oid: BUILTIN_TYPE_OIDS.BYTEA_ARRAY,      typname: '_bytea',      typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.BYTEA, typarray: 0, sqlNames: ['BYTEA[]'] },
+    { oid: BUILTIN_TYPE_OIDS.UUID_ARRAY,       typname: '_uuid',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.UUID, typarray: 0, sqlNames: ['UUID[]'] },
+    { oid: BUILTIN_TYPE_OIDS.JSON_ARRAY,       typname: '_json',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.JSON, typarray: 0, sqlNames: ['JSON[]'] },
+    { oid: BUILTIN_TYPE_OIDS.JSONB_ARRAY,      typname: '_jsonb',      typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.JSONB, typarray: 0, sqlNames: ['JSONB[]'] },
+    { oid: BUILTIN_TYPE_OIDS.NUMERIC_ARRAY,    typname: '_numeric',    typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.NUMERIC, typarray: 0, sqlNames: ['NUMERIC[]', 'DECIMAL[]'] },
+    { oid: BUILTIN_TYPE_OIDS.REAL_ARRAY,       typname: '_float4',     typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.REAL, typarray: 0, sqlNames: ['REAL[]', 'FLOAT4[]'] },
+    { oid: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION_ARRAY, typname: '_float8', typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.DOUBLE_PRECISION, typarray: 0, sqlNames: ['DOUBLE PRECISION[]', 'FLOAT8[]', 'FLOAT[]', 'DOUBLE[]'] },
+    { oid: BUILTIN_TYPE_OIDS.DATE_ARRAY,       typname: '_date',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.DATE, typarray: 0, sqlNames: ['DATE[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TIME_ARRAY,       typname: '_time',       typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.TIME, typarray: 0, sqlNames: ['TIME[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TIMESTAMP_ARRAY,  typname: '_timestamp',  typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.TIMESTAMP, typarray: 0, sqlNames: ['TIMESTAMP[]'] },
+    { oid: BUILTIN_TYPE_OIDS.TIMESTAMPTZ_ARRAY, typname: '_timestamptz', typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.TIMESTAMPTZ, typarray: 0, sqlNames: ['TIMESTAMPTZ[]'] },
+    { oid: BUILTIN_TYPE_OIDS.INTERVAL_ARRAY,   typname: '_interval',   typlen: -1, typcategory: 'A', typelem: BUILTIN_TYPE_OIDS.INTERVAL, typarray: 0, sqlNames: ['INTERVAL[]'] }
 ]);
 
 const SQL_TYPE_TO_PG_META = new Map();
+const OID_TO_PG_META = new Map();
 for (const entry of BUILTIN_TYPE_METADATA) {
+    OID_TO_PG_META.set(entry.oid, entry);
     for (const sqlName of entry.sqlNames) {
         SQL_TYPE_TO_PG_META.set(sqlName, entry);
     }
 }
 const DEFAULT_PG_TYPE_META = BUILTIN_TYPE_METADATA.find(t => t.oid === BUILTIN_TYPE_OIDS.TEXT);
+
+const STATIC_PG_PROCS = Object.freeze([
+    { oid: 10001, proname: 'count', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BIGINT, proargtypes: '' },
+    { oid: 10002, proname: 'sum', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10003, proname: 'avg', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10004, proname: 'min', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
+    { oid: 10005, proname: 'max', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
+    { oid: 10006, proname: 'version', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
+    { oid: 10007, proname: 'current_database', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
+    { oid: 10008, proname: 'current_schema', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
+    { oid: 10009, proname: 'current_schemas', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT_ARRAY, proargtypes: '16' },
+    { oid: 10010, proname: 'current_setting', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '25' },
+    { oid: 10011, proname: 'now', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.TIMESTAMPTZ, proargtypes: '' },
+    { oid: 10012, proname: 'format_type', prokind: 'f', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '23 23' },
+    { oid: 10013, proname: 'pg_get_expr', prokind: 'f', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '25 23' },
+    { oid: 10014, proname: 'pg_get_indexdef', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '23' },
+    { oid: 10015, proname: 'pg_get_constraintdef', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '23' },
+    { oid: 10016, proname: 'pg_get_viewdef', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '23' },
+    { oid: 10017, proname: 'pg_get_userbyid', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '23' },
+    { oid: 10018, proname: 'pg_get_serial_sequence', prokind: 'f', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '25 25' },
+    { oid: 10019, proname: 'pg_table_is_visible', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '23' },
+    { oid: 10020, proname: 'obj_description', prokind: 'f', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '23 25' },
+    { oid: 10021, proname: 'col_description', prokind: 'f', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '23 23' },
+    { oid: 10022, proname: 'pg_relation_size', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BIGINT, proargtypes: '25' },
+    { oid: 10023, proname: 'pg_total_relation_size', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BIGINT, proargtypes: '25' },
+    { oid: 10024, proname: 'pg_backend_pid', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.INTEGER, proargtypes: '' },
+    { oid: 10025, proname: 'pg_cancel_backend', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '23' },
+    { oid: 10026, proname: 'pg_terminate_backend', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '23' },
+    { oid: 10027, proname: 'pg_advisory_lock', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '20' },
+    { oid: 10028, proname: 'pg_advisory_lock_shared', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '20' },
+    { oid: 10029, proname: 'pg_try_advisory_lock', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '20' },
+    { oid: 10030, proname: 'pg_try_advisory_lock_shared', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '20' },
+    { oid: 10031, proname: 'pg_advisory_unlock', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '20' },
+    { oid: 10032, proname: 'pg_advisory_unlock_shared', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '20' },
+    { oid: 10033, proname: 'pg_advisory_unlock_all', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
+    { oid: 10034, proname: 'pg_advisory_xact_lock', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '20' },
+    { oid: 10035, proname: 'pg_advisory_xact_lock_shared', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '20' },
+    { oid: 10036, proname: 'pg_try_advisory_xact_lock', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '20' },
+    { oid: 10037, proname: 'pg_try_advisory_xact_lock_shared', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '20' },
+    { oid: 10038, proname: 'nextval', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BIGINT, proargtypes: '25' },
+    { oid: 10039, proname: 'currval', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BIGINT, proargtypes: '25' },
+    { oid: 10040, proname: 'setval', prokind: 'f', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.BIGINT, proargtypes: '25 20' },
+    { oid: 10041, proname: 'gen_random_uuid', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.UUID, proargtypes: '' },
+    { oid: 10042, proname: 'unnest', prokind: 'f', proretset: true, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '1009' },
+    { oid: 10043, proname: 'generate_series', prokind: 'f', proretset: true, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.INTEGER, proargtypes: '23 23' },
+    { oid: 10044, proname: 'generate_series', prokind: 'f', proretset: true, pronargs: 3, prorettype: BUILTIN_TYPE_OIDS.TIMESTAMP, proargtypes: '1114 1114 1186' },
+    { oid: 10045, proname: 'pg_is_in_recovery', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '' },
+    { oid: 10046, proname: 'pg_current_wal_lsn', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
+    { oid: 10047, proname: 'pg_reload_conf', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '' },
+    { oid: 10048, proname: 'pg_sleep', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '701' }
+]);
+
+const STATIC_PG_COLLATIONS = Object.freeze([
+    [DEFAULT_COLLATION_OID, 'default', PG_CATALOG_OID, POSTGRES_ROLE_OID, 'd', true, -1, null, null],
+    [C_COLLATION_OID, 'C', PG_CATALOG_OID, POSTGRES_ROLE_OID, 'c', true, -1, 'C', 'C'],
+    [POSIX_COLLATION_OID, 'POSIX', PG_CATALOG_OID, POSTGRES_ROLE_OID, 'c', true, -1, 'POSIX', 'POSIX']
+]);
+
+const STATIC_PG_TABLESPACES = Object.freeze([
+    [DEFAULT_TABLESPACE_OID, 'pg_default', POSTGRES_ROLE_OID, null, null],
+    [GLOBAL_TABLESPACE_OID, 'pg_global', POSTGRES_ROLE_OID, null, null]
+]);
 
 const STATIC_PG_SETTINGS = Object.freeze([
     {
@@ -120,7 +190,7 @@ const STATIC_PG_SETTINGS = Object.freeze([
     },
     {
         name: 'server_version_num',
-        setting: '90000',
+        setting: '150000',
         unit: null,
         category: 'Preset Options',
         short_desc: 'Shows the server version as an integer.',
@@ -139,14 +209,23 @@ const FK_ACTION_TO_PG_CODE = Object.freeze({
 });
 
 /**
- * Look up PostgreSQL built-in type metadata (`oid`, `typname`, `typlen`, `typcategory`)
+ * Look up PostgreSQL built-in type metadata (`oid`, `typname`, `typlen`, `typcategory`, `typelem`, `typarray`)
  * for an internal SQL type name.
  * @param {string|null|undefined} sqlType - Internal SQL type name (e.g. 'INTEGER', 'VARCHAR')
- * @returns {{ oid: number, typname: string, typlen: number, typcategory: string }}
+ * @returns {{ oid: number, typname: string, typlen: number, typcategory: string, typelem: number, typarray: number }}
  */
 export function getPgTypeMeta(sqlType) {
     if (!sqlType) return DEFAULT_PG_TYPE_META;
     return SQL_TYPE_TO_PG_META.get(String(sqlType).toUpperCase()) ?? DEFAULT_PG_TYPE_META;
+}
+
+/**
+ * Look up PostgreSQL built-in type metadata by OID, or return null if unknown.
+ * @param {number} oid - PostgreSQL type OID
+ * @returns {{ oid: number, typname: string, typlen: number, typcategory: string, typelem: number, typarray: number }|null}
+ */
+export function getPgTypeMetaByOid(oid) {
+    return OID_TO_PG_META.get(oid) ?? null;
 }
 
 const VIRTUAL_SCHEMA_DEFS = [
@@ -179,7 +258,16 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'relpersistence', dataType: 'TEXT', notNull: true },
                     { name: 'relowner', dataType: 'INTEGER', notNull: true },
                     { name: 'relam', dataType: 'INTEGER', notNull: true },
-                    { name: 'relpages', dataType: 'INTEGER', notNull: true }
+                    { name: 'relpages', dataType: 'INTEGER', notNull: true },
+                    { name: 'relchecks', dataType: 'SMALLINT', notNull: true },
+                    { name: 'relhastriggers', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'relhasrules', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'relrowsecurity', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'relispartition', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'reloptions', dataType: 'TEXT[]' },
+                    { name: 'relacl', dataType: 'TEXT[]' },
+                    { name: 'reltablespace', dataType: 'INTEGER', notNull: true },
+                    { name: 'reltype', dataType: 'INTEGER', notNull: true }
                 ]
             },
             {
@@ -194,7 +282,11 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'atttypmod', dataType: 'INTEGER', notNull: true },
                     { name: 'attnotnull', dataType: 'BOOLEAN', notNull: true },
                     { name: 'atthasdef', dataType: 'BOOLEAN', notNull: true },
-                    { name: 'attisdropped', dataType: 'BOOLEAN', notNull: true }
+                    { name: 'attisdropped', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'attidentity', dataType: 'TEXT', notNull: true },
+                    { name: 'attgenerated', dataType: 'TEXT', notNull: true },
+                    { name: 'attcollation', dataType: 'INTEGER', notNull: true },
+                    { name: 'attndims', dataType: 'SMALLINT', notNull: true }
                 ]
             },
             {
@@ -233,7 +325,7 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'indisunique', dataType: 'BOOLEAN', notNull: true },
                     { name: 'indisprimary', dataType: 'BOOLEAN', notNull: true },
                     { name: 'indisvalid', dataType: 'BOOLEAN', notNull: true },
-                    { name: 'indkey', dataType: 'TEXT', notNull: true },
+                    { name: 'indkey', dataType: 'SMALLINT[]', notNull: true },
                     { name: 'indisclustered', dataType: 'BOOLEAN', notNull: true }
                 ]
             },
@@ -249,7 +341,13 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'typcategory', dataType: 'TEXT', notNull: true },
                     { name: 'typisdefined', dataType: 'BOOLEAN', notNull: true },
                     { name: 'typdelim', dataType: 'TEXT', notNull: true },
-                    { name: 'typbasetype', dataType: 'INTEGER', notNull: true }
+                    { name: 'typbasetype', dataType: 'INTEGER', notNull: true },
+                    { name: 'typrelid', dataType: 'INTEGER', notNull: true },
+                    { name: 'typelem', dataType: 'INTEGER', notNull: true },
+                    { name: 'typarray', dataType: 'INTEGER', notNull: true },
+                    { name: 'typtypmod', dataType: 'INTEGER', notNull: true },
+                    { name: 'typnotnull', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'typdefault', dataType: 'TEXT' }
                 ]
             },
             {
@@ -285,8 +383,8 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'confupdtype', dataType: 'TEXT', notNull: true },
                     { name: 'confdeltype', dataType: 'TEXT', notNull: true },
                     { name: 'confmatchtype', dataType: 'TEXT', notNull: true },
-                    { name: 'conkey', dataType: 'TEXT' },
-                    { name: 'confkey', dataType: 'TEXT' }
+                    { name: 'conkey', dataType: 'SMALLINT[]' },
+                    { name: 'confkey', dataType: 'SMALLINT[]' }
                 ]
             },
             {
@@ -613,6 +711,147 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'confirmed_flush_lsn', dataType: 'TEXT' },
                     { name: 'wal_status', dataType: 'TEXT' }
                 ]
+            },
+            {
+                name: 'pg_views',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_views'],
+                columns: [
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'viewname', dataType: 'TEXT', notNull: true },
+                    { name: 'viewowner', dataType: 'TEXT', notNull: true },
+                    { name: 'definition', dataType: 'TEXT' }
+                ]
+            },
+            {
+                name: 'pg_sequences',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_sequences'],
+                columns: [
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'sequencename', dataType: 'TEXT', notNull: true },
+                    { name: 'sequenceowner', dataType: 'TEXT', notNull: true },
+                    { name: 'data_type', dataType: 'TEXT', notNull: true },
+                    { name: 'start_value', dataType: 'BIGINT', notNull: true },
+                    { name: 'min_value', dataType: 'BIGINT', notNull: true },
+                    { name: 'max_value', dataType: 'BIGINT', notNull: true },
+                    { name: 'increment_by', dataType: 'BIGINT', notNull: true },
+                    { name: 'cycle', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'cache_size', dataType: 'BIGINT', notNull: true },
+                    { name: 'last_value', dataType: 'BIGINT' }
+                ]
+            },
+            {
+                name: 'pg_enum',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_enum'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'enumtypid', dataType: 'INTEGER', notNull: true },
+                    { name: 'enumsortorder', dataType: 'REAL', notNull: true },
+                    { name: 'enumlabel', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_proc',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_proc'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'proname', dataType: 'TEXT', notNull: true },
+                    { name: 'pronamespace', dataType: 'INTEGER', notNull: true },
+                    { name: 'proowner', dataType: 'INTEGER', notNull: true },
+                    { name: 'prolang', dataType: 'INTEGER', notNull: true },
+                    { name: 'prokind', dataType: 'TEXT', notNull: true },
+                    { name: 'proretset', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'pronargs', dataType: 'SMALLINT', notNull: true },
+                    { name: 'prorettype', dataType: 'INTEGER', notNull: true },
+                    { name: 'proargtypes', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_depend',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_depend'],
+                columns: [
+                    { name: 'classid', dataType: 'INTEGER', notNull: true },
+                    { name: 'objid', dataType: 'INTEGER', notNull: true },
+                    { name: 'objsubid', dataType: 'INTEGER', notNull: true },
+                    { name: 'refclassid', dataType: 'INTEGER', notNull: true },
+                    { name: 'refobjid', dataType: 'INTEGER', notNull: true },
+                    { name: 'refobjsubid', dataType: 'INTEGER', notNull: true },
+                    { name: 'deptype', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_inherits',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_inherits'],
+                columns: [
+                    { name: 'inhrelid', dataType: 'INTEGER', notNull: true },
+                    { name: 'inhparent', dataType: 'INTEGER', notNull: true },
+                    { name: 'inhseqno', dataType: 'INTEGER', notNull: true },
+                    { name: 'inhdetachpending', dataType: 'BOOLEAN', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_extension',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_extension'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'extname', dataType: 'TEXT', notNull: true },
+                    { name: 'extowner', dataType: 'INTEGER', notNull: true },
+                    { name: 'extnamespace', dataType: 'INTEGER', notNull: true },
+                    { name: 'extrelocatable', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'extversion', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_collation',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_collation'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'collname', dataType: 'TEXT', notNull: true },
+                    { name: 'collnamespace', dataType: 'INTEGER', notNull: true },
+                    { name: 'collowner', dataType: 'INTEGER', notNull: true },
+                    { name: 'collprovider', dataType: 'TEXT', notNull: true },
+                    { name: 'collisdeterministic', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'collencoding', dataType: 'INTEGER', notNull: true },
+                    { name: 'collcollate', dataType: 'TEXT' },
+                    { name: 'collctype', dataType: 'TEXT' }
+                ]
+            },
+            {
+                name: 'pg_tablespace',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_tablespace'],
+                columns: [
+                    { name: 'oid', dataType: 'INTEGER', notNull: true },
+                    { name: 'spcname', dataType: 'TEXT', notNull: true },
+                    { name: 'spcowner', dataType: 'INTEGER', notNull: true },
+                    { name: 'spcacl', dataType: 'TEXT[]' },
+                    { name: 'spcoptions', dataType: 'TEXT[]' }
+                ]
+            },
+            {
+                name: 'pg_auth_members',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_auth_members'],
+                columns: [
+                    { name: 'roleid', dataType: 'INTEGER', notNull: true },
+                    { name: 'member', dataType: 'INTEGER', notNull: true },
+                    { name: 'grantor', dataType: 'INTEGER', notNull: true },
+                    { name: 'admin_option', dataType: 'BOOLEAN', notNull: true }
+                ]
+            },
+            {
+                name: 'pg_stats',
+                oid: VIRTUAL_TABLE_OIDS['pg_catalog.pg_stats'],
+                columns: [
+                    { name: 'schemaname', dataType: 'TEXT', notNull: true },
+                    { name: 'tablename', dataType: 'TEXT', notNull: true },
+                    { name: 'attname', dataType: 'TEXT', notNull: true },
+                    { name: 'inherited', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'null_frac', dataType: 'REAL', notNull: true },
+                    { name: 'avg_width', dataType: 'INTEGER', notNull: true },
+                    { name: 'n_distinct', dataType: 'REAL', notNull: true },
+                    { name: 'most_common_vals', dataType: 'TEXT' },
+                    { name: 'most_common_freqs', dataType: 'REAL[]' },
+                    { name: 'histogram_bounds', dataType: 'TEXT' },
+                    { name: 'correlation', dataType: 'REAL' }
+                ]
             }
         ]
     },
@@ -654,8 +893,131 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'character_maximum_length', dataType: 'INTEGER' },
                     { name: 'numeric_precision', dataType: 'INTEGER' },
                     { name: 'numeric_scale', dataType: 'INTEGER' },
+                    { name: 'datetime_precision', dataType: 'INTEGER' },
+                    { name: 'udt_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'udt_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'udt_name', dataType: 'TEXT', notNull: true },
                     { name: 'is_identity', dataType: 'TEXT', notNull: true },
+                    { name: 'is_generated', dataType: 'TEXT', notNull: true },
+                    { name: 'generation_expression', dataType: 'TEXT' },
                     { name: 'is_updatable', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'table_constraints',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.table_constraints'],
+                columns: [
+                    { name: 'constraint_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_name', dataType: 'TEXT', notNull: true },
+                    { name: 'table_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'table_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'table_name', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_type', dataType: 'TEXT', notNull: true },
+                    { name: 'is_deferrable', dataType: 'TEXT', notNull: true },
+                    { name: 'initially_deferred', dataType: 'TEXT', notNull: true },
+                    { name: 'enforced', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'key_column_usage',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.key_column_usage'],
+                columns: [
+                    { name: 'constraint_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_name', dataType: 'TEXT', notNull: true },
+                    { name: 'table_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'table_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'table_name', dataType: 'TEXT', notNull: true },
+                    { name: 'column_name', dataType: 'TEXT', notNull: true },
+                    { name: 'ordinal_position', dataType: 'INTEGER', notNull: true },
+                    { name: 'position_in_unique_constraint', dataType: 'INTEGER' }
+                ]
+            },
+            {
+                name: 'referential_constraints',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.referential_constraints'],
+                columns: [
+                    { name: 'constraint_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_name', dataType: 'TEXT', notNull: true },
+                    { name: 'unique_constraint_catalog', dataType: 'TEXT' },
+                    { name: 'unique_constraint_schema', dataType: 'TEXT' },
+                    { name: 'unique_constraint_name', dataType: 'TEXT' },
+                    { name: 'match_option', dataType: 'TEXT', notNull: true },
+                    { name: 'update_rule', dataType: 'TEXT', notNull: true },
+                    { name: 'delete_rule', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'constraint_column_usage',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.constraint_column_usage'],
+                columns: [
+                    { name: 'table_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'table_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'table_name', dataType: 'TEXT', notNull: true },
+                    { name: 'column_name', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_name', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'check_constraints',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.check_constraints'],
+                columns: [
+                    { name: 'constraint_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'constraint_name', dataType: 'TEXT', notNull: true },
+                    { name: 'check_clause', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'views',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.views'],
+                columns: [
+                    { name: 'table_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'table_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'table_name', dataType: 'TEXT', notNull: true },
+                    { name: 'view_definition', dataType: 'TEXT' },
+                    { name: 'check_option', dataType: 'TEXT', notNull: true },
+                    { name: 'is_updatable', dataType: 'TEXT', notNull: true },
+                    { name: 'is_insertable_into', dataType: 'TEXT', notNull: true },
+                    { name: 'is_trigger_updatable', dataType: 'TEXT', notNull: true },
+                    { name: 'is_trigger_deletable', dataType: 'TEXT', notNull: true },
+                    { name: 'is_trigger_insertable_into', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'sequences',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.sequences'],
+                columns: [
+                    { name: 'sequence_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'sequence_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'sequence_name', dataType: 'TEXT', notNull: true },
+                    { name: 'data_type', dataType: 'TEXT', notNull: true },
+                    { name: 'numeric_precision', dataType: 'INTEGER', notNull: true },
+                    { name: 'numeric_precision_radix', dataType: 'INTEGER', notNull: true },
+                    { name: 'numeric_scale', dataType: 'INTEGER', notNull: true },
+                    { name: 'start_value', dataType: 'TEXT', notNull: true },
+                    { name: 'minimum_value', dataType: 'TEXT', notNull: true },
+                    { name: 'maximum_value', dataType: 'TEXT', notNull: true },
+                    { name: 'increment', dataType: 'TEXT', notNull: true },
+                    { name: 'cycle_option', dataType: 'TEXT', notNull: true }
+                ]
+            },
+            {
+                name: 'table_privileges',
+                oid: VIRTUAL_TABLE_OIDS['information_schema.table_privileges'],
+                columns: [
+                    { name: 'grantor', dataType: 'TEXT', notNull: true },
+                    { name: 'grantee', dataType: 'TEXT', notNull: true },
+                    { name: 'table_catalog', dataType: 'TEXT', notNull: true },
+                    { name: 'table_schema', dataType: 'TEXT', notNull: true },
+                    { name: 'table_name', dataType: 'TEXT', notNull: true },
+                    { name: 'privilege_type', dataType: 'TEXT', notNull: true },
+                    { name: 'is_grantable', dataType: 'TEXT', notNull: true },
+                    { name: 'with_hierarchy', dataType: 'TEXT', notNull: true }
                 ]
             }
         ]
@@ -803,6 +1165,17 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     if (s && _matchesClassHints(idx.name, s.oid, 'i', hints)) {
                         yield _buildClassIndexRow(catalog, s, idx);
                     }
+                } else if (catalog.sequences instanceof Map) {
+                    for (const seqKey of catalog.sequences.keys()) {
+                        if (getSequenceOid(seqKey) === hints.oid) {
+                            const { schemaName: seqSchema, seqName } = _splitSequenceKey(seqKey);
+                            const s = catalog.getSchema(seqSchema);
+                            if (s && _matchesClassHints(seqName, s.oid, 'S', hints)) {
+                                yield _buildClassSequenceRow(catalog, s, seqKey, seqName);
+                            }
+                            break;
+                        }
+                    }
                 }
                 return;
             }
@@ -852,6 +1225,15 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         }
                     }
                 }
+                if ((hints.relkind === undefined || hints.relkind === 'S') && catalog.sequences instanceof Map) {
+                    const prefix = `${s.name}.`;
+                    for (const seqKey of catalog.sequences.keys()) {
+                        if (!seqKey.startsWith(prefix)) continue;
+                        const seqName = seqKey.slice(prefix.length);
+                        if (hints.relname !== undefined && seqName !== hints.relname) continue;
+                        yield _buildClassSequenceRow(catalog, s, seqKey, seqName);
+                    }
+                }
             }
             return;
         }
@@ -871,6 +1253,11 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     if (hints.attname !== undefined && col.name !== hints.attname) continue;
                     const meta = SQL_TYPE_TO_PG_META.get(col.dataType?.toUpperCase()) ?? DEFAULT_PG_TYPE_META;
                     const typmod = computeAttTypmod(col);
+                    const isStringCol = meta.typcategory === 'S' || (
+                        meta.typcategory === 'A' &&
+                        [BUILTIN_TYPE_OIDS.TEXT, BUILTIN_TYPE_OIDS.VARCHAR, BUILTIN_TYPE_OIDS.CHAR].includes(meta.typelem)
+                    );
+                    const attndims = String(col.dataType || '').trim().endsWith('[]') ? 1 : 0;
                     yield [
                         table.oid,
                         col.name,
@@ -880,7 +1267,11 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         typmod,
                         Boolean(col.notNull || col.primaryKey),
                         Boolean(col.hasDefault || col.isSerial),
-                        false
+                        false,
+                        '',
+                        '',
+                        isStringCol ? DEFAULT_COLLATION_OID : 0,
+                        attndims
                     ];
                 }
             }
@@ -1014,7 +1405,23 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
             for (const t of BUILTIN_TYPE_METADATA) {
                 if (hints.oid !== undefined && t.oid !== hints.oid) continue;
                 if (hints.typname !== undefined && t.typname !== hints.typname) continue;
-                yield [t.oid, t.typname, PG_CATALOG_OID, t.typlen, 'b', t.typcategory, true, ',', 0];
+                yield [
+                    t.oid,
+                    t.typname,
+                    PG_CATALOG_OID,
+                    t.typlen,
+                    'b',
+                    t.typcategory,
+                    true,
+                    ',',
+                    0,
+                    0,
+                    t.typelem,
+                    t.typarray,
+                    -1,
+                    false,
+                    null
+                ];
             }
             return;
         }
@@ -1300,13 +1707,17 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                 const datid = dbIdx >= 0 ? DATABASE_OID_BASE + dbIdx : DATABASE_OID_BASE;
                 const role = hasRoleLookup ? catalog.getRole(s.usename) : null;
                 const usesysid = role?.oid ?? POSTGRES_ROLE_OID;
-                const waiting = s.txId !== null && typeof catalog.isTxWaitingOnLock === 'function'
+                const txWaiting = s.txId !== null && typeof catalog.isTxWaitingOnLock === 'function'
                     ? catalog.isTxWaitingOnLock(s.txId)
                     : false;
+                const advWaiting = !txWaiting && s.advisorySessionId && typeof catalog.isSessionWaitingOnAdvisory === 'function'
+                    ? catalog.isSessionWaitingOnAdvisory(s.advisorySessionId)
+                    : false;
+                const waiting = txWaiting || advWaiting;
                 const waitEventType = waiting ? 'Lock' : s.waitEventType;
-                const waitEvent = waiting
+                const waitEvent = txWaiting
                     ? (typeof catalog.getWaitLockType === 'function' ? (catalog.getWaitLockType(s.txId) || 'tuple') : 'tuple')
-                    : s.waitEvent;
+                    : (advWaiting ? 'advisory' : s.waitEvent);
                 const canInspectSession = viewerIsSuperuser || Boolean(s.usename && effectiveRoles.has(s.usename));
 
                 yield [
@@ -1437,10 +1848,13 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     ? catalog.resolveTable(lock.schemaName, lock.tableName)
                     : null;
                 const relationOid = table?.oid ?? null;
-                const pid = typeof catalog.findPidByTxId === 'function'
-                    ? catalog.findPidByTxId(lock.transactionid)
-                    : null;
+                const pid = lock.pid !== undefined && lock.pid !== null
+                    ? lock.pid
+                    : (typeof catalog.findPidByTxId === 'function'
+                        ? catalog.findPidByTxId(lock.transactionid)
+                        : null);
 
+                if (hints.locktype !== undefined && lock.locktype !== hints.locktype) continue;
                 if (hints.pid !== undefined && pid !== hints.pid) continue;
                 if (hints.granted !== undefined && lock.granted !== hints.granted) continue;
                 if (hints.mode !== undefined && lock.mode !== hints.mode) continue;
@@ -1454,15 +1868,202 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     null,
                     null,
                     lock.locktype === 'tuple' && lock.transactionid !== null ? BigInt(lock.transactionid) : null,
-                    null,
-                    null,
-                    null,
+                    lock.classid ?? null,
+                    lock.objid ?? null,
+                    lock.objsubid ?? null,
                     lock.transactionid !== null ? String(lock.transactionid) : null,
                     pid,
                     lock.mode,
                     lock.granted,
                     false
                 ];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_views': {
+            let schemasIter = catalog.schemas.values();
+            if (hints.schemaname !== undefined) {
+                const s = catalog.getSchema(hints.schemaname);
+                schemasIter = s ? [s] : [];
+            }
+            for (const s of schemasIter) {
+                if (!s.views) continue;
+                if (hints.viewname !== undefined) {
+                    const v = s.views.get(hints.viewname);
+                    if (v) {
+                        yield [s.name, v.name, v.owner || 'postgres', v.querySql ?? null];
+                    }
+                } else {
+                    for (const v of s.views.values()) {
+                        yield [s.name, v.name, v.owner || 'postgres', v.querySql ?? null];
+                    }
+                }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_sequences': {
+            if (!(catalog.sequences instanceof Map)) return;
+            for (const [seqKey, seqState] of catalog.sequences.entries()) {
+                const { schemaName: sName, seqName } = _splitSequenceKey(seqKey);
+                if (hints.schemaname !== undefined && sName !== hints.schemaname) continue;
+                if (hints.sequencename !== undefined && seqName !== hints.sequencename) continue;
+                const owner = _resolveSequenceOwnerName(catalog, seqKey);
+                yield [
+                    sName,
+                    seqName,
+                    owner,
+                    'bigint',
+                    1n,
+                    1n,
+                    9223372036854775807n,
+                    1n,
+                    false,
+                    1n,
+                    seqState?.isCalled ? BigInt(seqState.value) : null
+                ];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_enum': {
+            return;
+        }
+
+        case 'pg_catalog.pg_proc': {
+            for (const p of STATIC_PG_PROCS) {
+                if (hints.oid !== undefined && p.oid !== hints.oid) continue;
+                if (hints.proname !== undefined && p.proname !== hints.proname) continue;
+                if (hints.pronamespace !== undefined && PG_CATALOG_OID !== hints.pronamespace) continue;
+                yield [
+                    p.oid,
+                    p.proname,
+                    PG_CATALOG_OID,
+                    POSTGRES_ROLE_OID,
+                    12,
+                    p.prokind,
+                    p.proretset,
+                    p.pronargs,
+                    p.prorettype,
+                    p.proargtypes
+                ];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_depend': {
+            const pgClassOid = VIRTUAL_TABLE_OIDS['pg_catalog.pg_class'];
+            const pgConstraintOid = VIRTUAL_TABLE_OIDS['pg_catalog.pg_constraint'];
+            for (const s of catalog.schemas.values()) {
+                if (s.isVirtual) continue;
+                for (const t of s.tables.values()) {
+                    if (t.isVirtual) continue;
+                    // Serial sequence -> owning table column auto-dependencies
+                    for (let i = 0; i < t.columns.length; i++) {
+                        const col = t.columns[i];
+                        if (!col.isSerial) continue;
+                        const seqKey = col.sequenceName || `${s.name}.${t.name}_${col.name}_seq`;
+                        const seqOid = getSequenceOid(seqKey);
+                        const row = [pgClassOid, seqOid, 0, pgClassOid, t.oid, i + 1, 'a'];
+                        if (hints.objid !== undefined && row[1] !== hints.objid) continue;
+                        if (hints.refobjid !== undefined && row[4] !== hints.refobjid) continue;
+                        yield row;
+                    }
+                    // Table constraint -> owning table dependencies
+                    for (const cRow of _buildTableConstraintRows(catalog, s, t)) {
+                        const row = [pgConstraintOid, cRow[0], 0, pgClassOid, t.oid, 0, 'a'];
+                        if (hints.objid !== undefined && row[1] !== hints.objid) continue;
+                        if (hints.refobjid !== undefined && row[4] !== hints.refobjid) continue;
+                        yield row;
+                    }
+                }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_inherits': {
+            return;
+        }
+
+        case 'pg_catalog.pg_extension': {
+            return;
+        }
+
+        case 'pg_catalog.pg_collation': {
+            for (const row of STATIC_PG_COLLATIONS) {
+                if (hints.oid !== undefined && row[0] !== hints.oid) continue;
+                if (hints.collname !== undefined && row[1] !== hints.collname) continue;
+                yield [...row];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_tablespace': {
+            for (const row of STATIC_PG_TABLESPACES) {
+                if (hints.oid !== undefined && row[0] !== hints.oid) continue;
+                if (hints.spcname !== undefined && row[1] !== hints.spcname) continue;
+                yield [...row];
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_auth_members': {
+            const rolesList = typeof catalog.listRoles === 'function' ? catalog.listRoles() : [];
+            const roleByName = new Map(rolesList.map(r => [r.name, r]));
+            for (const memberRole of rolesList) {
+                if (!memberRole.memberOf) continue;
+                for (const parentName of memberRole.memberOf) {
+                    const parentRole = roleByName.get(parentName);
+                    if (!parentRole) continue;
+                    if (hints.roleid !== undefined && parentRole.oid !== hints.roleid) continue;
+                    if (hints.member !== undefined && memberRole.oid !== hints.member) continue;
+                    yield [parentRole.oid, memberRole.oid, POSTGRES_ROLE_OID, false];
+                }
+            }
+            return;
+        }
+
+        case 'pg_catalog.pg_stats': {
+            let schemasIter = catalog.schemas.values();
+            if (hints.schemaname !== undefined) {
+                const s = catalog.getSchema(hints.schemaname);
+                schemasIter = s ? [s] : [];
+            }
+            for (const s of schemasIter) {
+                if (s.isVirtual) continue;
+                const tablesIter = hints.tablename !== undefined
+                    ? (s.tables.has(hints.tablename) ? [s.tables.get(hints.tablename)] : [])
+                    : s.tables.values();
+                for (const t of tablesIter) {
+                    if (t.isVirtual) continue;
+                    const colStats = typeof catalog.getColumnStats === 'function'
+                        ? catalog.getColumnStats(`${s.name}.${t.name}`)
+                        : null;
+                    if (!colStats || colStats.size === 0) continue;
+                    for (const [attname, st] of colStats.entries()) {
+                        if (hints.attname !== undefined && attname !== hints.attname) continue;
+                        const col = t.columns.find(c => c.name === attname);
+                        const meta = col ? getPgTypeMeta(col.dataType) : DEFAULT_PG_TYPE_META;
+                        const avgWidth = meta.typlen > 0 ? meta.typlen : 32;
+                        const histText = Array.isArray(st.histogram) && st.histogram.length > 0
+                            ? `{${st.histogram.map(v => String(v)).join(',')}}`
+                            : null;
+                        yield [
+                            s.name,
+                            t.name,
+                            attname,
+                            false,
+                            Number(st.nullFrac ?? 0),
+                            avgWidth,
+                            Number(st.nDistinct ?? 0),
+                            null,
+                            null,
+                            histText,
+                            null
+                        ];
+                    }
+                }
             }
             return;
         }
@@ -1512,6 +2113,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
         }
 
         case 'information_schema.columns': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
             let schemasIter = catalog.schemas.values();
             if (hints.table_schema !== undefined) {
                 const s = catalog.getSchema(hints.table_schema);
@@ -1526,7 +2128,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     for (let i = 0; i < t.columns.length; i++) {
                         const col = t.columns[i];
                         if (hints.column_name !== undefined && col.name !== hints.column_name) continue;
-                        yield _buildInfoSchemaColumnRow(s.name, t.name, col, i + 1, 'YES');
+                        yield _buildInfoSchemaColumnRow(dbName, s.name, t.name, col, i + 1, 'YES');
                     }
                 }
 
@@ -1538,7 +2140,249 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         for (let i = 0; i < v.columns.length; i++) {
                             const col = v.columns[i];
                             if (hints.column_name !== undefined && col.name !== hints.column_name) continue;
-                            yield _buildInfoSchemaColumnRow(s.name, v.name, col, i + 1, 'NO');
+                            yield _buildInfoSchemaColumnRow(dbName, s.name, v.name, col, i + 1, 'NO');
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        case 'information_schema.table_constraints': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            for (const { schema, table } of _iterateUserTablesWithHints(catalog, hints.table_schema ?? hints.constraint_schema, hints.table_name)) {
+                const pkCols = _getTablePkColumns(table);
+                if (pkCols.length > 0) {
+                    const name = _getPkIndexName(table);
+                    if (_matchesConstraintHints(schema.name, name, 'PRIMARY KEY', hints)) {
+                        yield [dbName, schema.name, name, dbName, schema.name, table.name, 'PRIMARY KEY', 'NO', 'NO', 'YES'];
+                    }
+                }
+                for (const fk of table.foreignKeys || []) {
+                    if (_matchesConstraintHints(schema.name, fk.name, 'FOREIGN KEY', hints)) {
+                        yield [
+                            dbName, schema.name, fk.name,
+                            dbName, schema.name, table.name,
+                            'FOREIGN KEY',
+                            fk.deferrable ? 'YES' : 'NO',
+                            fk.initiallyDeferred ? 'YES' : 'NO',
+                            'YES'
+                        ];
+                    }
+                }
+                for (const idx of table.indexes.values()) {
+                    if (!idx.unique) continue;
+                    if (_matchesConstraintHints(schema.name, idx.name, 'UNIQUE', hints)) {
+                        yield [dbName, schema.name, idx.name, dbName, schema.name, table.name, 'UNIQUE', 'NO', 'NO', 'YES'];
+                    }
+                }
+                for (const chk of table.checkConstraints || []) {
+                    if (_matchesConstraintHints(schema.name, chk.name, 'CHECK', hints)) {
+                        yield [dbName, schema.name, chk.name, dbName, schema.name, table.name, 'CHECK', 'NO', 'NO', 'YES'];
+                    }
+                }
+            }
+            return;
+        }
+
+        case 'information_schema.key_column_usage': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            for (const { schema, table } of _iterateUserTablesWithHints(catalog, hints.table_schema ?? hints.constraint_schema, hints.table_name)) {
+                const pkCols = _getTablePkColumns(table);
+                if (pkCols.length > 0) {
+                    const name = _getPkIndexName(table);
+                    if (hints.constraint_name === undefined || name === hints.constraint_name) {
+                        for (let i = 0; i < pkCols.length; i++) {
+                            if (hints.column_name !== undefined && pkCols[i] !== hints.column_name) continue;
+                            yield [dbName, schema.name, name, dbName, schema.name, table.name, pkCols[i], i + 1, null];
+                        }
+                    }
+                }
+                for (const fk of table.foreignKeys || []) {
+                    if (hints.constraint_name !== undefined && fk.name !== hints.constraint_name) continue;
+                    for (let i = 0; i < fk.columns.length; i++) {
+                        if (hints.column_name !== undefined && fk.columns[i] !== hints.column_name) continue;
+                        yield [dbName, schema.name, fk.name, dbName, schema.name, table.name, fk.columns[i], i + 1, i + 1];
+                    }
+                }
+                for (const idx of table.indexes.values()) {
+                    if (!idx.unique) continue;
+                    if (hints.constraint_name !== undefined && idx.name !== hints.constraint_name) continue;
+                    for (let i = 0; i < idx.columns.length; i++) {
+                        if (hints.column_name !== undefined && idx.columns[i] !== hints.column_name) continue;
+                        yield [dbName, schema.name, idx.name, dbName, schema.name, table.name, idx.columns[i], i + 1, null];
+                    }
+                }
+            }
+            return;
+        }
+
+        case 'information_schema.referential_constraints': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            for (const { schema, table } of _iterateUserTablesWithHints(catalog, hints.constraint_schema, undefined)) {
+                for (const fk of table.foreignKeys || []) {
+                    if (hints.constraint_name !== undefined && fk.name !== hints.constraint_name) continue;
+                    const refSchema = fk.refSchema ?? schema.name;
+                    const refTable = catalog.resolveTable(refSchema, fk.refTable);
+                    const uniqueConName = _resolveReferencedUniqueConstraintName(refTable, fk.refColumns);
+                    yield [
+                        dbName,
+                        schema.name,
+                        fk.name,
+                        uniqueConName ? dbName : null,
+                        uniqueConName ? refSchema : null,
+                        uniqueConName,
+                        'NONE',
+                        String(fk.onUpdate || 'NO ACTION').toUpperCase(),
+                        String(fk.onDelete || 'NO ACTION').toUpperCase()
+                    ];
+                }
+            }
+            return;
+        }
+
+        case 'information_schema.constraint_column_usage': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            for (const { schema, table } of _iterateUserTablesWithHints(catalog, undefined, undefined)) {
+                const pkCols = _getTablePkColumns(table);
+                if (pkCols.length > 0) {
+                    const name = _getPkIndexName(table);
+                    for (const colName of pkCols) {
+                        if (_matchesCcuHints(schema.name, table.name, colName, schema.name, name, hints)) {
+                            yield [dbName, schema.name, table.name, colName, dbName, schema.name, name];
+                        }
+                    }
+                }
+                for (const fk of table.foreignKeys || []) {
+                    const refSchema = fk.refSchema ?? schema.name;
+                    for (const refCol of fk.refColumns || []) {
+                        if (_matchesCcuHints(refSchema, fk.refTable, refCol, schema.name, fk.name, hints)) {
+                            yield [dbName, refSchema, fk.refTable, refCol, dbName, schema.name, fk.name];
+                        }
+                    }
+                }
+                for (const idx of table.indexes.values()) {
+                    if (!idx.unique) continue;
+                    for (const colName of idx.columns) {
+                        if (_matchesCcuHints(schema.name, table.name, colName, schema.name, idx.name, hints)) {
+                            yield [dbName, schema.name, table.name, colName, dbName, schema.name, idx.name];
+                        }
+                    }
+                }
+                for (const chk of table.checkConstraints || []) {
+                    const exprStr = String(formatDefaultExpr(chk.expression) ?? '');
+                    for (const col of table.columns) {
+                        const re = new RegExp(`\\b${col.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+                        if (re.test(exprStr)) {
+                            if (_matchesCcuHints(schema.name, table.name, col.name, schema.name, chk.name, hints)) {
+                                yield [dbName, schema.name, table.name, col.name, dbName, schema.name, chk.name];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        case 'information_schema.check_constraints': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            for (const { schema, table } of _iterateUserTablesWithHints(catalog, hints.constraint_schema, undefined)) {
+                for (const chk of table.checkConstraints || []) {
+                    if (hints.constraint_name !== undefined && chk.name !== hints.constraint_name) continue;
+                    yield [dbName, schema.name, chk.name, formatDefaultExpr(chk.expression) ?? ''];
+                }
+            }
+            return;
+        }
+
+        case 'information_schema.views': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            let schemasIter = catalog.schemas.values();
+            if (hints.table_schema !== undefined) {
+                const s = catalog.getSchema(hints.table_schema);
+                schemasIter = s ? [s] : [];
+            }
+            for (const s of schemasIter) {
+                if (!s.views) continue;
+                const viewsIter = hints.table_name !== undefined
+                    ? (s.views.has(hints.table_name) ? [s.views.get(hints.table_name)] : [])
+                    : s.views.values();
+                for (const v of viewsIter) {
+                    yield [dbName, s.name, v.name, v.querySql ?? null, 'NONE', 'NO', 'NO', 'NO', 'NO', 'NO'];
+                }
+            }
+            return;
+        }
+
+        case 'information_schema.sequences': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            if (!(catalog.sequences instanceof Map)) return;
+            for (const seqKey of catalog.sequences.keys()) {
+                const { schemaName: sName, seqName } = _splitSequenceKey(seqKey);
+                if (hints.sequence_schema !== undefined && sName !== hints.sequence_schema) continue;
+                if (hints.sequence_name !== undefined && seqName !== hints.sequence_name) continue;
+                yield [
+                    dbName,
+                    sName,
+                    seqName,
+                    'bigint',
+                    64,
+                    2,
+                    0,
+                    '1',
+                    '1',
+                    '9223372036854775807',
+                    '1',
+                    'NO'
+                ];
+            }
+            return;
+        }
+
+        case 'information_schema.table_privileges': {
+            const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
+            const OWNER_TABLE_PRIVS = ['INSERT', 'SELECT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
+            let schemasIter = catalog.schemas.values();
+            if (hints.table_schema !== undefined) {
+                const s = catalog.getSchema(hints.table_schema);
+                schemasIter = s ? [s] : [];
+            }
+            for (const s of schemasIter) {
+                if (s.isVirtual) continue;
+                const rels = [
+                    ...(hints.table_name !== undefined
+                        ? (s.tables.has(hints.table_name) ? [s.tables.get(hints.table_name)] : [])
+                        : s.tables.values()),
+                    ...(s.views
+                        ? (hints.table_name !== undefined
+                            ? (s.views.has(hints.table_name) ? [s.views.get(hints.table_name)] : [])
+                            : s.views.values())
+                        : [])
+                ];
+                for (const rel of rels) {
+                    if (rel.isVirtual) continue;
+                    const owner = rel.owner || 'postgres';
+                    const emitted = new Set();
+                    for (const priv of OWNER_TABLE_PRIVS) {
+                        const keyStr = `${owner}:${priv}`;
+                        emitted.add(keyStr);
+                        if (hints.grantee !== undefined && owner !== hints.grantee) continue;
+                        if (hints.privilege_type !== undefined && priv !== hints.privilege_type) continue;
+                        yield [owner, owner, dbName, s.name, rel.name, priv, 'YES', priv === 'SELECT' ? 'YES' : 'NO'];
+                    }
+                    if (rel.acl instanceof Map) {
+                        for (const [grantee, privSet] of rel.acl.entries()) {
+                            const grantOpts = rel.grantOptions?.get(grantee);
+                            for (const priv of privSet) {
+                                const upperPriv = String(priv).toUpperCase();
+                                const keyStr = `${grantee}:${upperPriv}`;
+                                if (emitted.has(keyStr)) continue;
+                                emitted.add(keyStr);
+                                if (hints.grantee !== undefined && grantee !== hints.grantee) continue;
+                                if (hints.privilege_type !== undefined && upperPriv !== hints.privilege_type) continue;
+                                const isGrantable = grantOpts?.has(priv) ? 'YES' : 'NO';
+                                yield [owner, grantee, dbName, s.name, rel.name, upperPriv, isGrantable, upperPriv === 'SELECT' ? 'YES' : 'NO'];
+                            }
                         }
                     }
                 }
@@ -1551,12 +2395,108 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
     }
 }
 
-function _buildInfoSchemaColumnRow(schemaName, tableName, col, ordinal, isUpdatable) {
+function _splitSequenceKey(seqKey) {
+    const str = String(seqKey);
+    const dotIdx = str.indexOf('.');
+    if (dotIdx === -1) {
+        return { schemaName: 'public', seqName: str };
+    }
+    return { schemaName: str.slice(0, dotIdx), seqName: str.slice(dotIdx + 1) };
+}
+
+function _resolveSequenceOwnerName(catalog, seqKey) {
+    for (const [sName, schema] of catalog.schemas.entries()) {
+        if (schema.isVirtual) continue;
+        for (const table of schema.tables.values()) {
+            for (const col of table.columns || []) {
+                if (col.isSerial) {
+                    const candidate = col.sequenceName || `${sName}.${table.name}_${col.name}_seq`;
+                    if (candidate === seqKey) {
+                        return table.owner || 'postgres';
+                    }
+                }
+            }
+        }
+    }
+    return 'postgres';
+}
+
+function* _iterateUserTablesWithHints(catalog, schemaHint, tableHint) {
+    let schemasIter = catalog.schemas.values();
+    if (schemaHint !== undefined) {
+        const s = catalog.getSchema(schemaHint);
+        schemasIter = s ? [s] : [];
+    }
+    for (const schema of schemasIter) {
+        if (schema.isVirtual) continue;
+        if (tableHint !== undefined) {
+            const table = schema.tables.get(tableHint);
+            if (table && !table.isVirtual) {
+                yield { schema, table };
+            }
+        } else {
+            for (const table of schema.tables.values()) {
+                if (!table.isVirtual) {
+                    yield { schema, table };
+                }
+            }
+        }
+    }
+}
+
+function _matchesConstraintHints(schemaName, conName, conType, hints) {
+    if (hints.constraint_schema !== undefined && schemaName !== hints.constraint_schema) return false;
+    if (hints.constraint_name !== undefined && conName !== hints.constraint_name) return false;
+    if (hints.constraint_type !== undefined && conType !== hints.constraint_type) return false;
+    return true;
+}
+
+function _matchesCcuHints(tblSchema, tblName, colName, conSchema, conName, hints) {
+    if (hints.table_schema !== undefined && tblSchema !== hints.table_schema) return false;
+    if (hints.table_name !== undefined && tblName !== hints.table_name) return false;
+    if (hints.column_name !== undefined && colName !== hints.column_name) return false;
+    if (hints.constraint_schema !== undefined && conSchema !== hints.constraint_schema) return false;
+    if (hints.constraint_name !== undefined && conName !== hints.constraint_name) return false;
+    return true;
+}
+
+function _resolveReferencedUniqueConstraintName(refTable, refColumns) {
+    if (!refTable || !Array.isArray(refColumns) || refColumns.length === 0) return null;
+    const pkCols = _getTablePkColumns(refTable);
+    if (pkCols.length === refColumns.length && pkCols.every((c, i) => c === refColumns[i])) {
+        return _getPkIndexName(refTable);
+    }
+    for (const idx of refTable.indexes.values()) {
+        if (idx.unique && idx.columns.length === refColumns.length && idx.columns.every((c, i) => c === refColumns[i])) {
+            return idx.name;
+        }
+    }
+    return pkCols.length > 0 ? _getPkIndexName(refTable) : null;
+}
+
+function _formatRelationAclArray(rel) {
+    if (!rel?.acl || rel.acl.size === 0) {
+        return null;
+    }
+    const entries = [];
+    const owner = rel.owner || 'postgres';
+    for (const [grantee, privs] of rel.acl.entries()) {
+        if (privs.size > 0) {
+            const rolePart = grantee === 'PUBLIC' ? '' : grantee;
+            entries.push(`${rolePart}=${[...privs].sort().join(',')}/${owner}`);
+        }
+    }
+    return entries.length > 0 ? new ArrayValue(entries, 'TEXT') : null;
+}
+
+function _buildInfoSchemaColumnRow(dbName, schemaName, tableName, col, ordinal, isUpdatable) {
     const upperType = (col.dataType || '').toUpperCase();
+    const meta = getPgTypeMeta(col.dataType);
     const isCharType = ['CHAR', 'CHARACTER', 'BPCHAR', 'VARCHAR', 'CHARACTER VARYING'].includes(upperType);
     const charMaxLen = isCharType ? (col.maxLength ?? null) : null;
     let numPrecision = null;
     let numScale = null;
+    let datetimePrecision = null;
     if (upperType === 'NUMERIC' || upperType === 'DECIMAL') {
         numPrecision = col.precision ?? col.maxLength ?? null;
         numScale = numPrecision !== null ? (col.scale ?? 0) : null;
@@ -1573,9 +2513,13 @@ function _buildInfoSchemaColumnRow(schemaName, tableName, col, ordinal, isUpdata
         numPrecision = 24;
     } else if (['DOUBLE PRECISION', 'FLOAT', 'FLOAT8', 'DOUBLE'].includes(upperType)) {
         numPrecision = 53;
+    } else if (upperType === 'DATE') {
+        datetimePrecision = 0;
+    } else if (['TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'INTERVAL'].includes(upperType)) {
+        datetimePrecision = 6;
     }
     return [
-        'relational',
+        dbName,
         schemaName,
         tableName,
         col.name,
@@ -1586,7 +2530,13 @@ function _buildInfoSchemaColumnRow(schemaName, tableName, col, ordinal, isUpdata
         charMaxLen,
         numPrecision,
         numScale,
+        datetimePrecision,
+        dbName,
+        'pg_catalog',
+        meta.typname,
         'NO',
+        'NEVER',
+        null,
         isUpdatable
     ];
 }
@@ -1630,6 +2580,42 @@ function _buildClassViewRow(catalog, schema, view) {
         'p',
         _resolveOwnerOid(catalog, view.owner),
         0,
+        0,
+        0,
+        false,
+        false,
+        false,
+        false,
+        null,
+        _formatRelationAclArray(view),
+        0,
+        0
+    ];
+}
+
+function _buildClassSequenceRow(catalog, schema, seqKey, seqName) {
+    const owner = _resolveSequenceOwnerName(catalog, seqKey);
+    return [
+        getSequenceOid(seqKey),
+        seqName,
+        schema.oid,
+        'S',
+        1,
+        3,
+        false,
+        true,
+        'p',
+        _resolveOwnerOid(catalog, owner),
+        0,
+        1,
+        0,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        0,
         0
     ];
 }
@@ -1667,6 +2653,15 @@ function _buildClassTableRow(catalog, schema, table) {
         'p',
         _resolveOwnerOid(catalog, table.owner),
         0,
+        0,
+        table.checkConstraints?.length ?? 0,
+        false,
+        false,
+        false,
+        false,
+        null,
+        _formatRelationAclArray(table),
+        0,
         0
     ];
 }
@@ -1685,6 +2680,15 @@ function _buildClassIndexRow(catalog, schema, index, table = null) {
         'p',
         _resolveOwnerOid(catalog, owningTable?.owner),
         BTREE_AM_OID,
+        0,
+        0,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        0,
         0
     ];
 }
@@ -1702,17 +2706,26 @@ function _buildClassPkIndexRow(catalog, schema, table, pkName, keyCount) {
         'p',
         _resolveOwnerOid(catalog, table.owner),
         BTREE_AM_OID,
+        0,
+        0,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        0,
         0
     ];
 }
 
 function _buildPgIndexRow(index, table) {
-    const indkey = table
+    const indkeyNums = table
         ? index.columns.map(colName => {
             const idx = table.columns.findIndex(c => c.name === colName);
             return idx >= 0 ? idx + 1 : 0;
-        }).join(' ')
-        : '';
+        })
+        : [];
     const pkCols = _getTablePkColumns(table);
     const isPrimary = Boolean(
         pkCols.length > 0 &&
@@ -1727,16 +2740,16 @@ function _buildPgIndexRow(index, table) {
         Boolean(index.unique),
         isPrimary,
         true,
-        indkey,
+        new ArrayValue(indkeyNums, 'SMALLINT'),
         false
     ];
 }
 
 function _buildPgPkIndexRow(table, pkCols) {
-    const indkey = pkCols.map(colName => {
+    const indkeyNums = pkCols.map(colName => {
         const idx = table.columns.findIndex(c => c.name === colName);
         return idx >= 0 ? idx + 1 : 0;
-    }).join(' ');
+    });
     return [
         getSyntheticPkIndexOid(table.oid),
         table.oid,
@@ -1745,7 +2758,7 @@ function _buildPgPkIndexRow(table, pkCols) {
         true,
         true,
         true,
-        indkey,
+        new ArrayValue(indkeyNums, 'SMALLINT'),
         false
     ];
 }
@@ -1806,7 +2819,7 @@ function _buildTableConstraintRows(catalog, schema, table) {
             ' ',
             ' ',
             ' ',
-            pkAttnums.join(' '),
+            new ArrayValue(pkAttnums, 'SMALLINT'),
             null
         ]);
     }
@@ -1814,9 +2827,9 @@ function _buildTableConstraintRows(catalog, schema, table) {
     for (const fk of table.foreignKeys || []) {
         const refSchema = fk.refSchema ?? schema.name;
         const refTable = catalog.resolveTable(refSchema, fk.refTable);
-        const conkey = fk.columns.map(c => table.columns.findIndex(col => col.name === c) + 1).join(' ');
-        const confkey = refTable
-            ? fk.refColumns.map(c => refTable.columns.findIndex(col => col.name === c) + 1).join(' ')
+        const conkeyNums = fk.columns.map(c => table.columns.findIndex(col => col.name === c) + 1);
+        const confkeyNums = refTable
+            ? fk.refColumns.map(c => refTable.columns.findIndex(col => col.name === c) + 1)
             : null;
         const refPkIndexOid = refTable && _getTablePkColumns(refTable).length > 0
             ? getSyntheticPkIndexOid(refTable.oid)
@@ -1837,14 +2850,14 @@ function _buildTableConstraintRows(catalog, schema, table) {
             upCode,
             delCode,
             's',
-            conkey,
-            confkey
+            new ArrayValue(conkeyNums, 'SMALLINT'),
+            confkeyNums ? new ArrayValue(confkeyNums, 'SMALLINT') : null
         ]);
     }
 
     for (const idx of table.indexes.values()) {
         if (!idx.unique) continue;
-        const attnums = idx.columns.map(c => table.columns.findIndex(col => col.name === c) + 1).join(' ');
+        const attnums = idx.columns.map(c => table.columns.findIndex(col => col.name === c) + 1);
         rows.push([
             getConstraintOid(table.oid, slot++),
             idx.name,
@@ -1859,7 +2872,7 @@ function _buildTableConstraintRows(catalog, schema, table) {
             ' ',
             ' ',
             ' ',
-            attnums,
+            new ArrayValue(attnums, 'SMALLINT'),
             null
         ]);
     }

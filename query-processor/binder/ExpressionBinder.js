@@ -582,8 +582,27 @@ export class ExpressionBinder {
                 argHint = 'TEXT';
             } else if (funcName === 'TO_TIMESTAMP') {
                 argHint = expr.arguments.length === 1 ? 'DOUBLE PRECISION' : 'TEXT';
-            } else if (funcName === 'PG_GET_USERBYID') {
+            } else if (funcName === 'PG_GET_USERBYID' || funcName === 'PG_TABLE_IS_VISIBLE' ||
+                funcName === 'PG_CANCEL_BACKEND' || funcName === 'PG_TERMINATE_BACKEND') {
                 argHint = 'INTEGER';
+            } else if (funcName === 'FORMAT_TYPE' || funcName === 'COL_DESCRIPTION') {
+                argHint = 'INTEGER';
+            } else if (funcName === 'OBJ_DESCRIPTION') {
+                argHint = idx === 0 ? 'INTEGER' : 'TEXT';
+            } else if (funcName === 'PG_GET_EXPR') {
+                argHint = idx === 0 ? 'TEXT' : (idx === 1 ? 'INTEGER' : 'BOOLEAN');
+            } else if (funcName === 'PG_GET_INDEXDEF') {
+                argHint = idx === 2 ? 'BOOLEAN' : 'INTEGER';
+            } else if (funcName === 'PG_GET_CONSTRAINTDEF') {
+                argHint = idx === 0 ? 'INTEGER' : 'BOOLEAN';
+            } else if ([
+                'PG_ADVISORY_LOCK', 'PG_ADVISORY_LOCK_SHARED',
+                'PG_TRY_ADVISORY_LOCK', 'PG_TRY_ADVISORY_LOCK_SHARED',
+                'PG_ADVISORY_UNLOCK', 'PG_ADVISORY_UNLOCK_SHARED',
+                'PG_ADVISORY_XACT_LOCK', 'PG_ADVISORY_XACT_LOCK_SHARED',
+                'PG_TRY_ADVISORY_XACT_LOCK', 'PG_TRY_ADVISORY_XACT_LOCK_SHARED'
+            ].includes(funcName)) {
+                argHint = expr.arguments.length === 1 ? 'BIGINT' : 'INTEGER';
             }
             return this.bindExpression(arg, context, aliases, argHint);
         });

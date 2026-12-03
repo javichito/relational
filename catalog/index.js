@@ -17,6 +17,12 @@ export {
     PK_INDEX_OID_OFFSET,
     CONSTRAINT_OID_OFFSET,
     ATTRDEF_OID_OFFSET,
+    SEQUENCE_OID_OFFSET,
+    DEFAULT_COLLATION_OID,
+    C_COLLATION_OID,
+    POSIX_COLLATION_OID,
+    DEFAULT_TABLESPACE_OID,
+    GLOBAL_TABLESPACE_OID,
     DATABASE_OID_BASE,
     WELL_KNOWN_SCHEMA_OIDS,
     BUILTIN_TYPE_OIDS,
@@ -27,6 +33,8 @@ export {
     getSyntheticPkIndexOid,
     getTableOidFromSyntheticPkIndexOid,
     getConstraintOid,
-    getAttrdefOid
+    decodeConstraintOid,
+    getAttrdefOid,
+    getSequenceOid
 } from './oid.js';
-export { streamVirtualTableRows, isVirtualSchemaName, getPgTypeMeta } from './VirtualSystemTables.js';
+export { streamVirtualTableRows, isVirtualSchemaName, getPgTypeMeta, getPgTypeMetaByOid } from './VirtualSystemTables.js';

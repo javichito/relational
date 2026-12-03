@@ -167,7 +167,7 @@ describe('Virtual System Tables (pg_catalog & information_schema)', () => {
                  JOIN pg_catalog.pg_class c ON i.indexrelid = c.oid
                  WHERE c.relname = 'idx_users_email';`
             );
-            expect(res.rows).toEqual([['idx_users_email', 1, false, '2']]);
+            expect(res.rows).toEqual([['idx_users_email', 1, false, '{2}']]);
         });
 
         test('pg_catalog.pg_type exposes built-in PostgreSQL type OIDs', async () => {

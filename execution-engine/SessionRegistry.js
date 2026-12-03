@@ -4,8 +4,39 @@
  */
 export class SessionRegistry {
     constructor() {
-        /** @type {Map<number, { pid: number, session: Object, clientAddr: string|null, clientPort: number|null, backendStart: Date, xactStart: Date|null, queryStart: Date|null, stateChange: Date, state: string, query: string, waitEventType: string|null, waitEvent: string|null, backendType: string }>} */
+        /** @type {Map<number, { pid: number, session: Object, clientAddr: string|null, clientPort: number|null, backendStart: Date, xactStart: Date|null, queryStart: Date|null, stateChange: Date, state: string, query: string, waitEventType: string|null, waitEvent: string|null, backendType: string, onTerminate: Function|null }>} */
         this.sessions = new Map();
+        /** @type {((session: Object) => void)|null} */
+        this._defaultTerminator = null;
+    }
+
+    /**
+     * Registers a fallback session cleanup handler invoked by `terminateSession` when a session
+     * has no transport-specific `onTerminate` hook (e.g., in-process test sessions).
+     * @param {(session: Object) => void} fn - Cleanup function
+     */
+    setDefaultTerminator(fn) {
+        this._defaultTerminator = typeof fn === 'function' ? fn : null;
+    }
+
+    /**
+     * Terminates the registered backend `pid` via its transport handler or default cleanup hook.
+     * @param {number} pid - Target backend identifier
+     * @returns {boolean} True when a live backend was found and terminated
+     */
+    terminateSession(pid) {
+        const entry = this.sessions.get(pid);
+        if (!entry) {
+            return false;
+        }
+        if (typeof entry.onTerminate === 'function') {
+            entry.onTerminate();
+        } else if (this._defaultTerminator) {
+            this._defaultTerminator(entry.session);
+        } else {
+            this.unregisterSession(pid);
+        }
+        return true;
     }
 
     /**
@@ -22,7 +53,8 @@ export class SessionRegistry {
         session,
         clientAddr = null,
         clientPort = null,
-        backendType = 'client backend'
+        backendType = 'client backend',
+        onTerminate = null
     }) {
         const now = new Date();
         const entry = {
@@ -38,7 +70,8 @@ export class SessionRegistry {
             query: '',
             waitEventType: null,
             waitEvent: null,
-            backendType
+            backendType,
+            onTerminate
         };
         if (session && typeof session === 'object') {
             session.backendPid = pid;
@@ -46,6 +79,18 @@ export class SessionRegistry {
         }
         this.sessions.set(pid, entry);
         return entry;
+    }
+
+    /**
+     * Looks up the live activity record for backend `pid`, or null if not registered.
+     * @param {number} pid - Backend process/connection identifier
+     * @returns {Object|null}
+     */
+    getSessionEntry(pid) {
+        if (pid === null || pid === undefined) {
+            return null;
+        }
+        return this.sessions.get(pid) ?? null;
     }
 
     /**
@@ -173,7 +218,8 @@ export class SessionRegistry {
                 waitEventType: entry.waitEventType,
                 waitEvent: entry.waitEvent,
                 backendType: entry.backendType,
-                txId: sess?.transaction?.txId ?? null
+                txId: sess?.transaction?.txId ?? null,
+                advisorySessionId: sess?._advisorySessionId ?? null
             });
         }
         return result;

@@ -4,7 +4,7 @@
 query T
 SELECT version()
 ----
-PostgreSQL 13.0.0 (compatible; Relational v0.1.0)
+PostgreSQL 15.0 (compatible; Relational v0.1.0)
 
 # Query version() in an expression (evaluated by the engine)
 query B
@@ -12,8 +12,8 @@ SELECT version() IS NOT NULL
 ----
 true
 
-# Query version() and verify exact non-spoofed engine version
+# Query version() in an expression and verify unified PG 15.0 engine version
 query T
 SELECT (version())
 ----
-Relational v0.1.0
+PostgreSQL 15.0 (compatible; Relational v0.1.0)

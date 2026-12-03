@@ -549,6 +549,44 @@ export class ProtocolHandler {
     }
 
     /**
+     * Terminates this client backend connection on administrator request (`pg_terminate_backend`),
+     * sending FATAL 57P01, aborting any active query, releasing session resources, and closing the socket.
+     */
+    terminateConnection() {
+        this.beginShutdown();
+        this._terminatedForShutdown = true;
+        this._clearIdleInTxTimer();
+        this.replicationHandler?.stop();
+        const termErr = new Error('terminating connection due to administrator command');
+        termErr.sqlState = '57P01';
+        this._abortActiveCopyIn(termErr);
+        const controller = this.session?.activeQueryController;
+        if (controller && !controller.signal.aborted) {
+            controller.abort(termErr);
+        }
+        if (this.socket && !this.socket.destroyed) {
+            try {
+                if (!this.socket.writableEnded) {
+                    this.socket.write(
+                        MessageBuilder.errorResponse('FATAL', '57P01', 'terminating connection due to administrator command')
+                    );
+                    this.socket.end();
+                } else {
+                    this.socket.destroy();
+                }
+            } catch {
+                this.socket.destroy();
+            }
+        }
+        if (!this._shutdownController.signal.aborted) {
+            this._shutdownController.abort(termErr);
+        }
+        cleanupSession(this.session);
+        this.pendingExecute = false;
+        this._resolveIdleWaiters();
+    }
+
+    /**
      * Derives the ReadyForQuery status byte from current session state.
      * 'I' = idle (no transaction), 'T' = in transaction, 'E' = failed transaction.
      * @returns {string}

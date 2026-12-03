@@ -9,7 +9,7 @@ describe('GucRegistry Unit Tests', () => {
         expect(reg.get('search_path')).toBe('public');
         expect(reg.get('client_encoding')).toBe('UTF8');
         expect(reg.get('server_encoding')).toBe('UTF8');
-        expect(reg.get('server_version')).toBe('9.0');
+        expect(reg.get('server_version')).toBe('15.0');
         expect(reg.get('extra_float_digits')).toBe('0');
         expect(reg.get('application_name')).toBe('');
         expect(reg.get('TimeZone')).toBe('UTC');
@@ -205,7 +205,7 @@ describe('Execution Engine GUC Integration Tests (SET, SHOW, current_setting, Qu
         const byName = new Map(res.rows.map(([name, setting]) => [name, setting]));
         expect(byName.get('search_path')).toBe('public');
         expect(byName.get('client_encoding')).toBe('UTF8');
-        expect(byName.get('server_version')).toBe('9.0');
+        expect(byName.get('server_version')).toBe('15.0');
         expect(byName.get('transaction_isolation')).toBe('read committed');
     });
 

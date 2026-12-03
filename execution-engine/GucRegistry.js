@@ -423,7 +423,7 @@ export const GUC_DEFINITIONS = Object.freeze({
     server_version: {
         name: 'server_version',
         type: 'string',
-        defaultValue: '9.0',
+        defaultValue: '15.0',
         readOnly: true,
         description: 'Shows the server version.'
     },

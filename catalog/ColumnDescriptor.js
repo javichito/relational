@@ -67,7 +67,12 @@ const BINARY_OP_SYMBOLS = {
  */
 export function formatDefaultExpr(expr) {
     if (!expr) return null;
+    if (typeof expr === 'string') return expr;
     switch (expr.type) {
+        case 'IDENTIFIER':
+            return String(expr.value ?? '');
+        case 'SCOPED_IDENTIFIER':
+            return expr.schema ? `${expr.schema}.${expr.table}.${expr.attribute}` : `${expr.table}.${expr.attribute}`;
         case 'LITERAL':
             if (expr.value === null || expr.value === undefined) return 'NULL';
             if (typeof expr.value === 'string' && expr.dataType !== 'NUMERIC' && expr.dataType !== 'DECIMAL') {
@@ -95,6 +100,12 @@ export function formatDefaultExpr(expr) {
             const sym = BINARY_OP_SYMBOLS[expr.operator] || expr.operator;
             return `(${formatDefaultExpr(expr.left)} ${sym} ${formatDefaultExpr(expr.right)})`;
         }
+        case 'IS_NULL_EXPRESSION':
+            return `(${formatDefaultExpr(expr.left)} IS ${expr.isNot ? 'NOT ' : ''}NULL)`;
+        case 'BETWEEN_EXPRESSION':
+            return `(${formatDefaultExpr(expr.left)} BETWEEN ${formatDefaultExpr(expr.lowerBound)} AND ${formatDefaultExpr(expr.upperBound)})`;
+        case 'IN_LIST_EXPRESSION':
+            return `(${formatDefaultExpr(expr.left)} ${expr.negated ? 'NOT ' : ''}IN (${(expr.values || []).map(formatDefaultExpr).join(', ')}))`;
         case 'CAST_EXPRESSION': {
             const target = expr.targetType?.dataType ? expr.targetType.dataType.toLowerCase() : 'text';
             return `${formatDefaultExpr(expr.expression)}::${target}`;

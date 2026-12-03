@@ -796,45 +796,65 @@ export default class Parser {
         return { schemaName: null, tableName: firstIdentifier };
     }
 
+    _parseTableFunctionCall(upperName) {
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        const args = [];
+        if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+            args.push(this.parseExpression());
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                args.push(this.parseExpression());
+            }
+        }
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+        let alias = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            alias = this.consumeAnyIdentifierOrKeyword().value;
+        } else if (
+            this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                !CLAUSE_KEYWORDS.has(this.currentToken.value))
+        ) {
+            alias = this.consumeIdentifier().value;
+        }
+
+        let columnAliases = null;
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            columnAliases = this._parseParenthesizedColumnList();
+        }
+
+        return {
+            type: 'TABLE_FUNCTION',
+            functionName: upperName,
+            arguments: args,
+            alias: alias || upperName.toLowerCase(),
+            columnAliases
+        };
+    }
+
     parseFromTable() {
         if (
             this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
-            String(this.currentToken.value).toLowerCase() === 'unnest' &&
+            ['unnest', 'generate_series'].includes(String(this.currentToken.value).toLowerCase()) &&
             this._peekNextToken().type === TOKEN_TYPES.PARENTHESIS_OPEN
         ) {
+            const upperName = String(this.currentToken.value).toUpperCase();
             this.eat(TOKEN_TYPES.IDENTIFIER);
-            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            const argExpr = this.parseExpression();
-            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
-
-            let alias = null;
-            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
-                this.eat(TOKEN_TYPES.KEYWORD);
-                alias = this.consumeAnyIdentifierOrKeyword().value;
-            } else if (
-                this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
-                (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
-                    UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
-                    !CLAUSE_KEYWORDS.has(this.currentToken.value))
-            ) {
-                alias = this.consumeIdentifier().value;
-            }
-
-            let columnAliases = null;
-            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
-                columnAliases = this._parseParenthesizedColumnList();
-            }
-
-            return {
-                type: 'TABLE_FUNCTION',
-                functionName: 'UNNEST',
-                arguments: [argExpr],
-                alias: alias || 'unnest',
-                columnAliases
-            };
+            return this._parseTableFunctionCall(upperName);
         }
         if (this.isUnreservedIdentifierToken()) {
             const { schemaName, tableName } = this.parseQualifiedTableName();
+            if (
+                schemaName &&
+                schemaName.toLowerCase() === 'pg_catalog' &&
+                ['unnest', 'generate_series'].includes(String(tableName).toLowerCase()) &&
+                this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
+            ) {
+                return this._parseTableFunctionCall(String(tableName).toUpperCase());
+            }
             let alias = null;
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
                 this.eat(TOKEN_TYPES.KEYWORD);

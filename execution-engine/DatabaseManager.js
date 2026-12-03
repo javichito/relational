@@ -892,7 +892,9 @@ export class DatabaseManager {
             catalog.listActiveSessions = () => sessionRegistry.listSessions();
             catalog.findPidByTxId = (txId) => sessionRegistry.findPidByTxId(txId);
             catalog.getLockSnapshot = () => lockManager.getLocksSnapshot();
+            catalog.getLockManager = () => lockManager;
             catalog.isTxWaitingOnLock = (txId) => lockManager.isWaiting(txId);
+            catalog.isSessionWaitingOnAdvisory = (sessionId) => lockManager.isSessionWaitingOnAdvisory(sessionId);
             catalog.getWaitLockType = (txId) => lockManager.getWaitLockType(txId);
             catalog.getReplicationStandbys = () => this.replicationManager.getStandbyStats();
             catalog.getWalReceiverStats = () => this.replicationManager.getWalReceiverStats();

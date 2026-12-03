@@ -1,0 +1,538 @@
+# ORM Compatibility: PG 15 version, extended information_schema & pg_catalog,
+# int2[] indkey/conkey, catalog helper functions, generate_series, and advisory locks (#274)
+
+# ============================================================================
+# 1. Unified PostgreSQL 15.0 version reporting
+# ============================================================================
+
+query T
+SHOW server_version
+----
+15.0
+
+query T
+SELECT current_setting('server_version')
+----
+15.0
+
+query T
+SELECT setting FROM pg_catalog.pg_settings WHERE name = 'server_version_num'
+----
+150000
+
+query T
+SELECT version()
+----
+PostgreSQL 15.0 (compatible; Relational v0.1.0)
+
+query T
+SELECT (version())
+----
+PostgreSQL 15.0 (compatible; Relational v0.1.0)
+
+# ============================================================================
+# 2. Setup test schema, tables, constraints, views, roles, and stats
+# ============================================================================
+
+statement ok
+CREATE SCHEMA orm_alt
+
+statement ok
+CREATE TABLE orm_parent (
+    id SERIAL PRIMARY KEY,
+    code VARCHAR(40) NOT NULL DEFAULT 'abc',
+    big BIGINT,
+    small SMALLINT,
+    flag BOOLEAN,
+    amount NUMERIC(10, 2),
+    created_at TIMESTAMPTZ,
+    plain_ts TIMESTAMP,
+    birth_date DATE,
+    alarm TIME,
+    span INTERVAL,
+    doc_id UUID,
+    raw_bin BYTEA,
+    j JSON,
+    jb JSONB,
+    nums INTEGER[],
+    CONSTRAINT chk_orm_parent_small CHECK (small >= 0)
+)
+
+statement ok
+CREATE UNIQUE INDEX idx_orm_parent_code ON orm_parent (code)
+
+statement ok
+CREATE TABLE orm_child (
+    cid INTEGER PRIMARY KEY,
+    parent_id INTEGER REFERENCES orm_parent(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    note TEXT
+)
+
+statement ok
+CREATE TABLE orm_alt.orm_parent (
+    id INTEGER PRIMARY KEY
+)
+
+statement ok
+CREATE VIEW orm_parent_view AS SELECT id, code FROM orm_parent
+
+statement ok
+INSERT INTO orm_parent (code, big, small, flag, amount) VALUES ('k1', 100, 1, true, 12.50), ('k2', 200, 2, false, 25.00)
+
+statement ok
+ANALYZE orm_parent
+
+statement ok
+CREATE ROLE orm_group
+
+statement ok
+CREATE ROLE orm_member LOGIN
+
+statement ok
+GRANT orm_group TO orm_member
+
+statement ok
+GRANT SELECT ON orm_parent TO orm_member
+
+# ============================================================================
+# 3. information_schema.columns: udt_catalog, udt_schema, udt_name, datetime_precision, generated
+# ============================================================================
+
+query TTTTTTI
+SELECT column_name, udt_catalog, udt_schema, udt_name, is_generated, COALESCE(generation_expression, 'NONE'), COALESCE(datetime_precision, -1)
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'orm_parent'
+ORDER BY ordinal_position
+----
+id	relational	pg_catalog	int4	NEVER	NONE	-1
+code	relational	pg_catalog	varchar	NEVER	NONE	-1
+big	relational	pg_catalog	int8	NEVER	NONE	-1
+small	relational	pg_catalog	int2	NEVER	NONE	-1
+flag	relational	pg_catalog	bool	NEVER	NONE	-1
+amount	relational	pg_catalog	numeric	NEVER	NONE	-1
+created_at	relational	pg_catalog	timestamptz	NEVER	NONE	6
+plain_ts	relational	pg_catalog	timestamp	NEVER	NONE	6
+birth_date	relational	pg_catalog	date	NEVER	NONE	0
+alarm	relational	pg_catalog	time	NEVER	NONE	6
+span	relational	pg_catalog	interval	NEVER	NONE	6
+doc_id	relational	pg_catalog	uuid	NEVER	NONE	-1
+raw_bin	relational	pg_catalog	bytea	NEVER	NONE	-1
+j	relational	pg_catalog	json	NEVER	NONE	-1
+jb	relational	pg_catalog	jsonb	NEVER	NONE	-1
+nums	relational	pg_catalog	_int4	NEVER	NONE	-1
+
+# ============================================================================
+# 4. Extended information_schema tables
+# ============================================================================
+
+query TTTT
+SELECT table_name, constraint_name, constraint_type, enforced
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name IN ('orm_parent', 'orm_child')
+ORDER BY table_name, constraint_type, constraint_name
+----
+orm_child	orm_child_parent_id_fkey	FOREIGN KEY	YES
+orm_child	orm_child_pkey	PRIMARY KEY	YES
+orm_parent	chk_orm_parent_small	CHECK	YES
+orm_parent	orm_parent_pkey	PRIMARY KEY	YES
+orm_parent	idx_orm_parent_code	UNIQUE	YES
+
+query TTTII
+SELECT table_name, constraint_name, column_name, ordinal_position, COALESCE(position_in_unique_constraint, 0)
+FROM information_schema.key_column_usage
+WHERE table_schema = 'public' AND table_name IN ('orm_parent', 'orm_child')
+ORDER BY table_name, constraint_name, ordinal_position
+----
+orm_child	orm_child_parent_id_fkey	parent_id	1	1
+orm_child	orm_child_pkey	cid	1	0
+orm_parent	idx_orm_parent_code	code	1	0
+orm_parent	orm_parent_pkey	id	1	0
+
+query TTTTT
+SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule
+FROM information_schema.referential_constraints
+WHERE constraint_schema = 'public' AND constraint_name = 'orm_child_parent_id_fkey'
+----
+orm_child_parent_id_fkey	orm_parent_pkey	NONE	RESTRICT	CASCADE
+
+query TTTT
+SELECT table_name, column_name, constraint_name, constraint_schema
+FROM information_schema.constraint_column_usage
+WHERE constraint_name = 'orm_child_parent_id_fkey'
+----
+orm_parent	id	orm_child_parent_id_fkey	public
+
+query TT
+SELECT constraint_name, check_clause
+FROM information_schema.check_constraints
+WHERE constraint_schema = 'public' AND constraint_name = 'chk_orm_parent_small'
+----
+chk_orm_parent_small	(small >= 0)
+
+query TTTT
+SELECT table_schema, table_name, view_definition, is_updatable
+FROM information_schema.views
+WHERE table_schema = 'public' AND table_name = 'orm_parent_view'
+----
+public	orm_parent_view	SELECT id, code FROM orm_parent	NO
+
+query TTTT
+SELECT sequence_schema, sequence_name, data_type, cycle_option
+FROM information_schema.sequences
+WHERE sequence_schema = 'public' AND sequence_name = 'orm_parent_id_seq'
+----
+public	orm_parent_id_seq	bigint	NO
+
+query TTTT
+SELECT grantee, table_name, privilege_type, is_grantable
+FROM information_schema.table_privileges
+WHERE table_schema = 'public' AND table_name = 'orm_parent' AND grantee = 'orm_member'
+----
+orm_member	orm_parent	SELECT	NO
+
+# ============================================================================
+# 5. Extended pg_catalog tables & columns + int2[] indkey/conkey
+# ============================================================================
+
+query TTIBBBBI
+SELECT c.relname, c.relkind, c.relchecks, c.relhastriggers, c.relhasrules, c.relrowsecurity, c.relispartition, c.reltablespace
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+WHERE n.nspname = 'public' AND c.relname IN ('orm_parent', 'orm_parent_id_seq', 'orm_parent_view')
+ORDER BY c.relname
+----
+orm_parent	r	1	false	false	false	false	0
+orm_parent_id_seq	S	0	false	false	false	false	0
+orm_parent_view	v	0	false	false	false	false	0
+
+query TTTII
+SELECT a.attname, a.attidentity, a.attgenerated, a.attcollation, a.attndims
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+WHERE n.nspname = 'public' AND c.relname = 'orm_parent' AND a.attname IN ('id', 'code', 'nums')
+ORDER BY a.attnum
+----
+id	(empty)	(empty)	0	0
+code	(empty)	(empty)	100	0
+nums	(empty)	(empty)	0	1
+
+query TIIIB
+SELECT typname, typelem, typarray, typtypmod, typnotnull
+FROM pg_catalog.pg_type
+WHERE typname IN ('int4', '_int4', 'text', '_text')
+ORDER BY oid
+----
+int4	0	1007	-1	false
+text	0	1009	-1	false
+_int4	23	0	-1	false
+_text	25	0	-1	false
+
+# SMALLINT[] indkey & conkey array operations
+query TII
+SELECT ci.relname, i.indkey[1], cardinality(i.indkey)
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class ci ON i.indexrelid = ci.oid
+WHERE ci.relname = 'idx_orm_parent_code'
+----
+idx_orm_parent_code	2	1
+
+query TII
+SELECT con.conname, con.conkey[1], con.confkey[1]
+FROM pg_catalog.pg_constraint con
+WHERE con.conname = 'orm_child_parent_id_fkey'
+----
+orm_child_parent_id_fkey	2	1
+
+# New pg_catalog views & tables
+query TTT
+SELECT schemaname, viewname, viewowner FROM pg_catalog.pg_views WHERE viewname = 'orm_parent_view'
+----
+public	orm_parent_view	postgres
+
+query TTTTII
+SELECT schemaname, sequencename, sequenceowner, data_type, start_value, last_value
+FROM pg_catalog.pg_sequences
+WHERE sequencename = 'orm_parent_id_seq'
+----
+public	orm_parent_id_seq	postgres	bigint	1	2
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_enum
+----
+0
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_inherits
+----
+0
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_extension
+----
+0
+
+query TB
+SELECT proname, proretset FROM pg_catalog.pg_proc WHERE proname IN ('format_type', 'generate_series', 'pg_advisory_lock') ORDER BY proname, proretset LIMIT 3
+----
+format_type	false
+generate_series	true
+generate_series	true
+
+query B
+SELECT COUNT(*) > 0 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON d.refobjid = c.oid WHERE c.relname = 'orm_parent' AND d.deptype = 'a'
+----
+true
+
+query IT
+SELECT oid, collname FROM pg_catalog.pg_collation ORDER BY oid
+----
+100	default
+950	C
+951	POSIX
+
+query IT
+SELECT oid, spcname FROM pg_catalog.pg_tablespace ORDER BY oid
+----
+1663	pg_default
+1664	pg_global
+
+query TT
+SELECT r_parent.rolname, r_member.rolname
+FROM pg_catalog.pg_auth_members am
+JOIN pg_catalog.pg_roles r_parent ON am.roleid = r_parent.oid
+JOIN pg_catalog.pg_roles r_member ON am.member = r_member.oid
+WHERE r_parent.rolname = 'orm_group'
+----
+orm_group	orm_member
+
+query TTTB
+SELECT schemaname, tablename, attname, n_distinct >= 0
+FROM pg_catalog.pg_stats
+WHERE tablename = 'orm_parent' AND attname = 'code'
+----
+public	orm_parent	code	true
+
+# ============================================================================
+# 6. pg_catalog helper & backend functions
+# ============================================================================
+
+query TTTTT
+SELECT format_type(23, -1), format_type(1043, 44), format_type(1700, 655366), format_type(1007, -1), pg_catalog.format_type(1184, -1)
+----
+integer	character varying(40)	numeric(10,2)	integer[]	timestamp with time zone
+
+query TT
+SELECT a.attname, pg_get_expr(d.adbin, d.adrelid)
+FROM pg_catalog.pg_attrdef d
+JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+JOIN pg_catalog.pg_class c ON c.oid = d.adrelid
+WHERE c.relname = 'orm_parent'
+ORDER BY a.attnum
+----
+id	nextval('public.orm_parent_id_seq'::regclass)
+code	'abc'
+
+query TT
+SELECT pg_get_indexdef(i.indexrelid), pg_get_indexdef(i.indexrelid, 1, false)
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class c ON i.indexrelid = c.oid
+WHERE c.relname = 'idx_orm_parent_code'
+----
+CREATE UNIQUE INDEX idx_orm_parent_code ON public.orm_parent USING btree (code)	code
+
+query TT
+SELECT con.conname, pg_get_constraintdef(con.oid)
+FROM pg_catalog.pg_constraint con
+JOIN pg_catalog.pg_class c ON con.conrelid = c.oid
+WHERE c.relname = 'orm_child'
+ORDER BY con.contype
+----
+orm_child_parent_id_fkey	FOREIGN KEY (parent_id) REFERENCES orm_parent(id) ON UPDATE RESTRICT ON DELETE CASCADE
+orm_child_pkey	PRIMARY KEY (cid)
+
+query TT
+SELECT pg_get_viewdef('orm_parent_view'), pg_get_viewdef(c.oid)
+FROM pg_catalog.pg_class c
+WHERE c.relname = 'orm_parent_view'
+----
+SELECT id, code FROM orm_parent	SELECT id, code FROM orm_parent
+
+# pg_table_is_visible honors search_path and schema shadowing
+query TB
+SELECT n.nspname, pg_table_is_visible(c.oid)
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+WHERE c.relname = 'orm_parent' AND c.relkind = 'r'
+ORDER BY n.nspname
+----
+orm_alt	false
+public	true
+
+statement ok
+SET search_path TO orm_alt, public
+
+query TB
+SELECT n.nspname, pg_table_is_visible(c.oid)
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+WHERE c.relname = 'orm_parent' AND c.relkind = 'r'
+ORDER BY n.nspname
+----
+orm_alt	true
+public	false
+
+statement ok
+SET search_path TO public
+
+query TT
+SELECT obj_description(1259, 'pg_class'), col_description(1259, 1)
+----
+NULL	NULL
+
+query BB
+SELECT pg_relation_size('orm_parent') > 0, pg_total_relation_size('orm_parent') >= pg_relation_size('orm_parent')
+----
+true	true
+
+query BBB
+SELECT pg_backend_pid() > 0, pg_cancel_backend(9999999), pg_terminate_backend(9999999)
+----
+true	false	false
+
+# ============================================================================
+# 7. generate_series table-valued function in FROM
+# ============================================================================
+
+query I
+SELECT generate_series FROM generate_series(1, 4)
+----
+1
+2
+3
+4
+
+query I
+SELECT g FROM pg_catalog.generate_series(10, 2, -3) AS g
+----
+10
+7
+4
+
+query I
+SELECT s.n FROM generate_series(1, 5, 2) AS s(n) WHERE s.n > 1 ORDER BY s.n DESC
+----
+5
+3
+
+query I
+SELECT COUNT(*) FROM generate_series(5, 1)
+----
+0
+
+query T
+SELECT d FROM generate_series(TIMESTAMP '2025-01-01 00:00:00', TIMESTAMP '2025-01-03 00:00:00', INTERVAL '1 day') AS d
+----
+2025-01-01T00:00:00
+2025-01-02T00:00:00
+2025-01-03T00:00:00
+
+query T
+SELECT d FROM generate_series(TIMESTAMPTZ '2025-06-01 00:00:00+00', TIMESTAMPTZ '2025-06-01 02:00:00+00', INTERVAL '1 hour') AS d
+----
+2025-06-01T00:00:00.000Z
+2025-06-01T01:00:00.000Z
+2025-06-01T02:00:00.000Z
+
+statement error
+SELECT * FROM generate_series(1, 5, 0)
+
+# ============================================================================
+# 8. Single-session advisory lock SQL round-trip & pg_locks visibility
+# ============================================================================
+
+query B
+SELECT pg_try_advisory_lock(4242)
+----
+true
+
+query TIIITB
+SELECT locktype, classid, objid, objsubid, mode, granted
+FROM pg_catalog.pg_locks
+WHERE locktype = 'advisory'
+----
+advisory	0	4242	1	ExclusiveLock	true
+
+query BB
+SELECT pg_advisory_unlock(4242), pg_advisory_unlock(4242)
+----
+true	false
+
+query B
+SELECT pg_try_advisory_lock_shared(11, 22)
+----
+true
+
+query TIIITB
+SELECT locktype, classid, objid, objsubid, mode, granted
+FROM pg_catalog.pg_locks
+WHERE locktype = 'advisory'
+----
+advisory	11	22	2	ShareLock	true
+
+statement ok
+SELECT pg_advisory_unlock_all()
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory'
+----
+0
+
+statement ok
+BEGIN
+
+query B
+SELECT pg_try_advisory_xact_lock(99, 100)
+----
+true
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory'
+----
+1
+
+statement ok
+COMMIT
+
+query I
+SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory'
+----
+0
+
+# ============================================================================
+# 9. Cleanup
+# ============================================================================
+
+statement ok
+DROP VIEW orm_parent_view
+
+statement ok
+DROP TABLE orm_child
+
+statement ok
+DROP TABLE orm_parent
+
+statement ok
+DROP TABLE orm_alt.orm_parent
+
+statement ok
+DROP SCHEMA orm_alt
+
+statement ok
+REVOKE orm_group FROM orm_member
+
+statement ok
+DROP ROLE orm_member
+
+statement ok
+DROP ROLE orm_group
