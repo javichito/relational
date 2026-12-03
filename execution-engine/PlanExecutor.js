@@ -4,6 +4,7 @@ import { GucRegistry } from './GucRegistry.js';
 import {
     createOverlayFilteredLsm,
     createTransactionalCatalogView,
+    getHiddenCommittedTables,
     hasCatalogOverlay
 } from './TransactionCatalogOverlay.js';
 import { checkCancellation } from './QueryCancellation.js';
@@ -477,8 +478,9 @@ export class PlanExecutor {
                 tx.viewOverlay
             );
             const effectiveTables = effectiveCatalog.getTablesView();
-            const effectiveLsm = tx.catalogOverlay?.droppedCommittedTables?.size > 0
-                ? createOverlayFilteredLsm(this.lsm, tx.catalogOverlay.droppedCommittedTables)
+            const hiddenTables = getHiddenCommittedTables(tx.catalogOverlay);
+            const effectiveLsm = hiddenTables.size > 0
+                ? createOverlayFilteredLsm(this.lsm, hiddenTables)
                 : this.lsm;
             return {
                 catalog: effectiveCatalog,

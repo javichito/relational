@@ -1,4 +1,4 @@
-import { ColumnDescriptor } from './ColumnDescriptor.js';
+import { ColumnDescriptor, serializeDefaultExpr, deserializeDefaultExpr } from './ColumnDescriptor.js';
 import {
     serializeAclMap,
     deserializeAclMap,
@@ -65,7 +65,7 @@ export class TableDescriptor {
         this.checkConstraints = Array.isArray(options.checkConstraints)
             ? options.checkConstraints.map(cc => ({
                 name: cc.name,
-                expression: cc.expression
+                expression: deserializeDefaultExpr(cc.expression)
             }))
             : [];
         this.indexes = new Map();
@@ -137,7 +137,12 @@ export class TableDescriptor {
             ...(this.grantOptions.size > 0 && { grantOptions: serializeAclMap(this.grantOptions) }),
             ...(this.primaryKeyConstraintName && { primaryKeyConstraintName: this.primaryKeyConstraintName }),
             ...(this.foreignKeys.length > 0 && { foreignKeys: this.foreignKeys }),
-            ...(this.checkConstraints.length > 0 && { checkConstraints: this.checkConstraints })
+            ...(this.checkConstraints.length > 0 && {
+                checkConstraints: this.checkConstraints.map(cc => ({
+                    name: cc.name,
+                    expression: serializeDefaultExpr(cc.expression)
+                }))
+            })
         };
     }
 

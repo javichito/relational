@@ -1,0 +1,775 @@
+# Comprehensive ALTER TABLE DDL test suite (issue #129)
+
+# ============================================================================
+# 1. ALTER TABLE IF EXISTS
+# ============================================================================
+
+statement error
+ALTER TABLE nonexistent_tbl ADD COLUMN a INTEGER
+
+statement ok
+ALTER TABLE IF EXISTS nonexistent_tbl ADD COLUMN a INTEGER
+
+statement ok
+ALTER TABLE IF EXISTS nonexistent_tbl DROP COLUMN a
+
+statement ok
+ALTER TABLE IF EXISTS nonexistent_tbl RENAME TO other_tbl
+
+# ============================================================================
+# 2. ADD COLUMN (nullable, DEFAULT, NOT NULL, IF NOT EXISTS, SERIAL, constraints)
+# ============================================================================
+
+statement ok
+CREATE TABLE at_add (id INTEGER PRIMARY KEY, name TEXT NOT NULL)
+
+statement ok
+INSERT INTO at_add VALUES (1, 'alice'), (2, 'bob')
+
+# Nullable column backfills NULL on existing rows
+statement ok
+ALTER TABLE at_add ADD COLUMN bio TEXT
+
+query ITT
+SELECT id, name, bio FROM at_add ORDER BY id
+----
+1	alice	NULL
+2	bob	NULL
+
+# NOT NULL without DEFAULT fails on non-empty table
+statement error
+ALTER TABLE at_add ADD COLUMN required_no_def INTEGER NOT NULL
+
+# NOT NULL with DEFAULT succeeds and backfills existing rows
+statement ok
+ALTER TABLE at_add ADD COLUMN score INTEGER NOT NULL DEFAULT 100
+
+query ITTI
+SELECT id, name, bio, score FROM at_add ORDER BY id
+----
+1	alice	NULL	100
+2	bob	NULL	100
+
+# Omit optional COLUMN keyword + expression DEFAULT
+statement ok
+ALTER TABLE at_add ADD bonus INTEGER DEFAULT (10 + 5)
+
+query II
+SELECT id, bonus FROM at_add ORDER BY id
+----
+1	15
+2	15
+
+# Duplicate column fails without IF NOT EXISTS, succeeds with IF NOT EXISTS
+statement error
+ALTER TABLE at_add ADD COLUMN score INTEGER
+
+statement ok
+ALTER TABLE at_add ADD COLUMN IF NOT EXISTS score INTEGER
+
+statement ok
+ALTER TABLE at_add ADD IF NOT EXISTS score INTEGER
+
+# NOT NULL without DEFAULT succeeds on an empty table
+statement ok
+CREATE TABLE at_empty (id INTEGER PRIMARY KEY)
+
+statement ok
+ALTER TABLE at_empty ADD COLUMN must_have TEXT NOT NULL
+
+statement error
+INSERT INTO at_empty VALUES (1, NULL)
+
+statement ok
+INSERT INTO at_empty VALUES (1, 'ok')
+
+query IT
+SELECT id, must_have FROM at_empty
+----
+1	ok
+
+# SERIAL column backfills sequential numbers and continues on subsequent INSERT
+statement ok
+ALTER TABLE at_add ADD COLUMN seq_no SERIAL
+
+query II
+SELECT id, seq_no FROM at_add ORDER BY id
+----
+1	1
+2	2
+
+statement ok
+INSERT INTO at_add (id, name) VALUES (3, 'charlie')
+
+query ITII
+SELECT id, name, score, seq_no FROM at_add ORDER BY id
+----
+1	alice	100	1
+2	bob	100	2
+3	charlie	100	3
+
+# Inline CHECK, UNIQUE, REFERENCES on ADD COLUMN
+statement ok
+CREATE TABLE at_ref_parent (pid INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO at_ref_parent VALUES (10), (20)
+
+# Inline CHECK violated by backfill DEFAULT fails
+statement error
+ALTER TABLE at_add ADD COLUMN bad_chk INTEGER DEFAULT -5 CHECK (bad_chk > 0)
+
+# Inline CHECK satisfied by backfill DEFAULT succeeds and enforces on future INSERT
+statement ok
+ALTER TABLE at_add ADD COLUMN level INTEGER DEFAULT 1 CONSTRAINT chk_level CHECK (level >= 1)
+
+statement error
+INSERT INTO at_add (id, name, level) VALUES (4, 'dave', 0)
+
+# Inline UNIQUE violated by identical non-NULL backfill DEFAULT fails
+statement error
+ALTER TABLE at_add ADD COLUMN dup_code TEXT DEFAULT 'SAME' UNIQUE
+
+# Inline UNIQUE with NULL backfill succeeds and enforces uniqueness on future rows
+statement ok
+ALTER TABLE at_add ADD COLUMN email TEXT UNIQUE
+
+statement ok
+UPDATE at_add SET email = 'a@x.com' WHERE id = 1
+
+statement error
+UPDATE at_add SET email = 'a@x.com' WHERE id = 2
+
+# Inline REFERENCES violated by backfill DEFAULT fails
+statement error
+ALTER TABLE at_add ADD COLUMN bad_pid INTEGER DEFAULT 999 REFERENCES at_ref_parent(pid)
+
+# Inline REFERENCES satisfied by backfill DEFAULT succeeds and enforces FK
+statement ok
+ALTER TABLE at_add ADD COLUMN pid INTEGER DEFAULT 10 REFERENCES at_ref_parent(pid)
+
+statement error
+INSERT INTO at_add (id, name, pid) VALUES (5, 'eve', 999)
+
+statement ok
+INSERT INTO at_add (id, name, pid) VALUES (5, 'eve', 20)
+
+query II
+SELECT id, pid FROM at_add WHERE id = 5
+----
+5	20
+
+# ============================================================================
+# 3. DROP COLUMN (IF EXISTS, RESTRICT, CASCADE across PK/FK/index/check/view)
+# ============================================================================
+
+statement ok
+CREATE TABLE at_drop (
+    id INTEGER PRIMARY KEY,
+    a INTEGER,
+    b TEXT,
+    c INTEGER CONSTRAINT chk_c_pos CHECK (c > 0),
+    u TEXT UNIQUE
+)
+
+statement ok
+INSERT INTO at_drop VALUES (1, 10, 'x', 5, 'u1'), (2, 20, 'y', 6, 'u2')
+
+statement ok
+CREATE INDEX idx_at_drop_a ON at_drop (a)
+
+statement ok
+CREATE VIEW v_at_drop_b AS SELECT id, b FROM at_drop
+
+statement ok
+CREATE TABLE at_drop_child (
+    cid INTEGER PRIMARY KEY,
+    parent_u TEXT REFERENCES at_drop(u)
+)
+
+statement ok
+INSERT INTO at_drop_child VALUES (100, 'u1')
+
+# Missing column fails without IF EXISTS, succeeds with IF EXISTS
+statement error
+ALTER TABLE at_drop DROP COLUMN no_such_col
+
+statement ok
+ALTER TABLE at_drop DROP COLUMN IF EXISTS no_such_col
+
+# Dropping PK column rejected under RESTRICT
+statement error
+ALTER TABLE at_drop DROP COLUMN id
+
+statement error
+ALTER TABLE at_drop DROP COLUMN id RESTRICT
+
+# Dropping indexed column rejected under RESTRICT, allowed under CASCADE
+statement error
+ALTER TABLE at_drop DROP COLUMN a
+
+statement ok
+ALTER TABLE at_drop DROP COLUMN a CASCADE
+
+statement error
+SELECT a FROM at_drop
+
+# Dropping column referenced by VIEW rejected under RESTRICT, allowed under CASCADE
+statement error
+ALTER TABLE at_drop DROP COLUMN b
+
+statement ok
+ALTER TABLE at_drop DROP COLUMN b CASCADE
+
+statement error
+SELECT * FROM v_at_drop_b
+
+# Dropping column referenced by CHECK constraint rejected under RESTRICT, allowed under CASCADE
+statement error
+ALTER TABLE at_drop DROP COLUMN c
+
+statement ok
+ALTER TABLE at_drop DROP COLUMN c CASCADE
+
+# Dropping column referenced by UNIQUE + incoming FK rejected under RESTRICT, allowed under CASCADE
+statement error
+ALTER TABLE at_drop DROP COLUMN u
+
+statement ok
+ALTER TABLE at_drop DROP COLUMN u CASCADE
+
+# Child FK was cascaded away so orphan insert into child now succeeds
+statement ok
+INSERT INTO at_drop_child VALUES (101, 'orphan_ok')
+
+query I
+SELECT id FROM at_drop ORDER BY id
+----
+1
+2
+
+# Dropping PK column with CASCADE succeeds
+statement ok
+ALTER TABLE at_drop ADD COLUMN extra TEXT DEFAULT 'keep'
+
+statement ok
+ALTER TABLE at_drop DROP COLUMN id CASCADE
+
+query T
+SELECT extra FROM at_drop ORDER BY extra
+----
+keep
+keep
+
+# ============================================================================
+# 4. ALTER COLUMN TYPE (with & without USING, PK, indexes, error rollback)
+# ============================================================================
+
+statement ok
+CREATE TABLE at_type (
+    id INTEGER PRIMARY KEY,
+    qty TEXT,
+    price NUMERIC(10, 2),
+    tag VARCHAR(10),
+    flag TEXT
+)
+
+statement ok
+INSERT INTO at_type VALUES (1, '10', 12.50, 'alpha', 'true'), (2, '25', 99.00, 'beta', 'false')
+
+statement ok
+CREATE INDEX idx_at_type_qty ON at_type (qty)
+
+statement ok
+CREATE UNIQUE INDEX idx_at_type_tag ON at_type (tag)
+
+# Convert TEXT -> INTEGER and verify index still finds rows by integer value
+statement ok
+ALTER TABLE at_type ALTER COLUMN qty SET DATA TYPE INTEGER
+
+query II
+SELECT id, qty FROM at_type WHERE qty = 25
+----
+2	25
+
+# Invalid conversion fails and leaves column type & rows untouched
+statement ok
+INSERT INTO at_type VALUES (3, 30, 5.00, 'gamma', 'not_a_bool')
+
+statement error
+ALTER TABLE at_type ALTER COLUMN tag TYPE INTEGER
+
+# Verify tag is still intact
+query T
+SELECT tag FROM at_type WHERE id = 1
+----
+alpha
+
+# VARCHAR narrowing overflow fails
+statement error
+ALTER TABLE at_type ALTER COLUMN tag TYPE VARCHAR(3)
+
+# USING expression transforms values
+statement ok
+ALTER TABLE at_type ALTER COLUMN price TYPE INTEGER USING price * 100
+
+query II
+SELECT id, price FROM at_type ORDER BY id
+----
+1	1250
+2	9900
+3	500
+
+# Shorthand ALTER col TYPE ... USING fails when unique index would collide (LENGTH('alpha') = LENGTH('gamma') = 5)
+statement error
+ALTER TABLE at_type ALTER tag TYPE INTEGER USING LENGTH(tag)
+
+# Once tags have distinct lengths, ALTER TYPE USING succeeds and rebuilds unique index
+statement ok
+UPDATE at_type SET tag = 'epsilon' WHERE id = 3
+
+statement ok
+ALTER TABLE at_type ALTER tag TYPE INTEGER USING LENGTH(tag)
+
+query II
+SELECT id, tag FROM at_type WHERE tag = 4
+----
+2	4
+
+# Narrowing UNIQUE column that produces duplicates fails cleanly
+statement ok
+CREATE TABLE at_type_uniq (id INTEGER PRIMARY KEY, num NUMERIC(6, 2) UNIQUE)
+
+statement ok
+INSERT INTO at_type_uniq VALUES (1, 1.10), (2, 1.20)
+
+statement error
+ALTER TABLE at_type_uniq ALTER COLUMN num TYPE INTEGER
+
+# Type change on PRIMARY KEY column re-keys storage and keeps secondary indexes working
+statement ok
+CREATE TABLE at_type_pk (id INTEGER PRIMARY KEY, val TEXT)
+
+statement ok
+CREATE INDEX idx_at_type_pk_val ON at_type_pk (val)
+
+statement ok
+INSERT INTO at_type_pk VALUES (1, 'one'), (2, 'two')
+
+statement ok
+ALTER TABLE at_type_pk ALTER COLUMN id TYPE BIGINT
+
+query IT
+SELECT id, val FROM at_type_pk WHERE id = 2
+----
+2	two
+
+query IT
+SELECT id, val FROM at_type_pk WHERE val = 'one'
+----
+1	one
+
+# ============================================================================
+# 5. ALTER COLUMN SET / DROP DEFAULT & SET / DROP NOT NULL
+# ============================================================================
+
+statement ok
+CREATE TABLE at_def_nn (id INTEGER PRIMARY KEY, count INTEGER, label TEXT)
+
+statement ok
+INSERT INTO at_def_nn VALUES (1, NULL, 'first')
+
+# SET NOT NULL fails when NULL exists
+statement error
+ALTER TABLE at_def_nn ALTER COLUMN count SET NOT NULL
+
+statement ok
+UPDATE at_def_nn SET count = 7 WHERE id = 1
+
+# SET NOT NULL succeeds once NULLs are gone
+statement ok
+ALTER TABLE at_def_nn ALTER COLUMN count SET NOT NULL
+
+statement error
+INSERT INTO at_def_nn VALUES (2, NULL, 'bad')
+
+# DROP NOT NULL on PK column rejected
+statement error
+ALTER TABLE at_def_nn ALTER COLUMN id DROP NOT NULL
+
+# DROP NOT NULL on non-PK column allows NULL again
+statement ok
+ALTER TABLE at_def_nn ALTER COLUMN count DROP NOT NULL
+
+statement ok
+INSERT INTO at_def_nn VALUES (2, NULL, 'second')
+
+# SET DEFAULT + incompatible default rejection + DROP DEFAULT
+statement error
+ALTER TABLE at_def_nn ALTER COLUMN count SET DEFAULT 'not_an_int'
+
+statement ok
+ALTER TABLE at_def_nn ALTER COLUMN count SET DEFAULT 42
+
+statement ok
+INSERT INTO at_def_nn (id, label) VALUES (3, 'third')
+
+query II
+SELECT id, count FROM at_def_nn WHERE id = 3
+----
+3	42
+
+statement ok
+ALTER TABLE at_def_nn ALTER COLUMN count DROP DEFAULT
+
+statement ok
+INSERT INTO at_def_nn (id, label) VALUES (4, 'fourth')
+
+query II
+SELECT id, count FROM at_def_nn WHERE id = 4
+----
+4	NULL
+
+# ============================================================================
+# 6. RENAME COLUMN (PK, indexes, covering INCLUDE, CHECK, FK)
+# ============================================================================
+
+statement ok
+CREATE TABLE at_ren_parent (
+    pid INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    amount INTEGER CONSTRAINT chk_amt CHECK (amount > 0),
+    note TEXT
+)
+
+statement ok
+CREATE INDEX idx_ren_code_inc ON at_ren_parent (code) INCLUDE (note)
+
+statement ok
+CREATE TABLE at_ren_child (
+    cid INTEGER PRIMARY KEY,
+    ref_pid INTEGER REFERENCES at_ren_parent(pid)
+)
+
+statement ok
+INSERT INTO at_ren_parent VALUES (1, 'C1', 50, 'hello'), (2, 'C2', 75, 'world')
+
+statement ok
+INSERT INTO at_ren_child VALUES (10, 1)
+
+# Missing column & duplicate column errors
+statement error
+ALTER TABLE at_ren_parent RENAME COLUMN no_col TO x
+
+statement error
+ALTER TABLE at_ren_parent RENAME COLUMN code TO note
+
+# Rename PK column -> child FK still enforces parent integrity
+statement ok
+ALTER TABLE at_ren_parent RENAME COLUMN pid TO parent_id
+
+statement error
+SELECT pid FROM at_ren_parent
+
+query I
+SELECT parent_id FROM at_ren_parent ORDER BY parent_id
+----
+1
+2
+
+statement error
+INSERT INTO at_ren_child VALUES (11, 999)
+
+statement ok
+INSERT INTO at_ren_child VALUES (11, 2)
+
+# Rename CHECK-constrained column -> CHECK still enforced
+statement ok
+ALTER TABLE at_ren_parent RENAME COLUMN amount TO total_amount
+
+statement error
+INSERT INTO at_ren_parent VALUES (3, 'C3', -10, 'neg')
+
+statement ok
+INSERT INTO at_ren_parent VALUES (3, 'C3', 10, 'pos')
+
+# Rename indexed + INCLUDE column -> index scan & uniqueness still work
+statement ok
+ALTER TABLE at_ren_parent RENAME code TO item_code
+
+statement ok
+ALTER TABLE at_ren_parent RENAME COLUMN note TO memo
+
+statement error
+INSERT INTO at_ren_parent VALUES (4, 'C1', 10, 'dup')
+
+query ITT
+SELECT parent_id, item_code, memo FROM at_ren_parent WHERE item_code = 'C2'
+----
+2	C2	world
+
+# ============================================================================
+# 7. RENAME TABLE (LSM migration, indexes, FKs, collision)
+# ============================================================================
+
+statement ok
+CREATE TABLE at_tbl_old (id INTEGER PRIMARY KEY, k TEXT UNIQUE, val INTEGER)
+
+statement ok
+CREATE TABLE at_tbl_child (cid INTEGER PRIMARY KEY, old_id INTEGER REFERENCES at_tbl_old(id))
+
+statement ok
+INSERT INTO at_tbl_old VALUES (1, 'k1', 100), (2, 'k2', 200)
+
+statement ok
+INSERT INTO at_tbl_child VALUES (10, 1)
+
+# Collision with existing table fails
+statement error
+ALTER TABLE at_tbl_old RENAME TO at_tbl_child
+
+# Rename table succeeds
+statement ok
+ALTER TABLE at_tbl_old RENAME TO at_tbl_new
+
+# Old name no longer exists
+statement error
+SELECT * FROM at_tbl_old
+
+# New name has all rows, working PK, working UNIQUE index, and child FK points to it
+query ITI
+SELECT id, k, val FROM at_tbl_new ORDER BY id
+----
+1	k1	100
+2	k2	200
+
+statement error
+INSERT INTO at_tbl_new VALUES (3, 'k1', 300)
+
+statement error
+INSERT INTO at_tbl_child VALUES (11, 999)
+
+statement ok
+INSERT INTO at_tbl_new VALUES (3, 'k3', 300)
+
+statement ok
+INSERT INTO at_tbl_child VALUES (11, 3)
+
+query II
+SELECT cid, old_id FROM at_tbl_child ORDER BY cid
+----
+10	1
+11	3
+
+# ============================================================================
+# 8. ADD CONSTRAINT (UNIQUE / CHECK) & DROP CONSTRAINT (RESTRICT / CASCADE / IF EXISTS)
+# ============================================================================
+
+statement ok
+CREATE TABLE at_con (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO at_con VALUES (1, 10, 1), (2, 20, 2)
+
+# ADD CONSTRAINT CHECK fails when existing rows violate it
+statement error
+ALTER TABLE at_con ADD CONSTRAINT chk_fail CHECK (a > 15)
+
+# ADD CONSTRAINT CHECK succeeds when all existing rows pass and enforces future rows
+statement ok
+ALTER TABLE at_con ADD CONSTRAINT chk_a_pos CHECK (a > 0)
+
+statement error
+INSERT INTO at_con VALUES (3, -5, 3)
+
+# ADD CONSTRAINT UNIQUE succeeds and enforces uniqueness
+statement ok
+ALTER TABLE at_con ADD CONSTRAINT uq_ab UNIQUE (a, b)
+
+statement error
+INSERT INTO at_con VALUES (3, 10, 1)
+
+statement ok
+INSERT INTO at_con VALUES (3, 10, 2)
+
+# DROP CONSTRAINT missing fails without IF EXISTS, succeeds with IF EXISTS
+statement error
+ALTER TABLE at_con DROP CONSTRAINT no_such_con
+
+statement ok
+ALTER TABLE at_con DROP CONSTRAINT IF EXISTS no_such_con
+
+# DROP CHECK constraint allows previously rejected values
+statement ok
+ALTER TABLE at_con DROP CONSTRAINT chk_a_pos
+
+statement ok
+INSERT INTO at_con VALUES (4, -5, 4)
+
+# DROP UNIQUE constraint drops backing unique index and allows duplicates
+statement ok
+ALTER TABLE at_con DROP CONSTRAINT uq_ab
+
+statement ok
+INSERT INTO at_con VALUES (5, 10, 1)
+
+# DROP PRIMARY KEY constraint blocked under RESTRICT when child FK references it, allowed under CASCADE
+statement ok
+CREATE TABLE at_con_child (cid INTEGER PRIMARY KEY, con_id INTEGER REFERENCES at_con(id))
+
+statement ok
+INSERT INTO at_con_child VALUES (1, 1)
+
+statement error
+ALTER TABLE at_con DROP CONSTRAINT at_con_pkey
+
+statement ok
+ALTER TABLE at_con DROP CONSTRAINT at_con_pkey CASCADE
+
+# Child FK dropped via CASCADE -> orphan allowed
+statement ok
+INSERT INTO at_con_child VALUES (2, 999)
+
+# ============================================================================
+# 9. Multi-action ALTER TABLE statements & atomicity
+# ============================================================================
+
+statement ok
+CREATE TABLE at_multi (id INTEGER PRIMARY KEY, x INTEGER)
+
+statement ok
+INSERT INTO at_multi VALUES (1, 5), (2, 10)
+
+# Multi-action atomic failure: second action fails -> first action MUST NOT take effect
+statement error
+ALTER TABLE at_multi ADD COLUMN y INTEGER DEFAULT 1, ADD COLUMN bad_nn INTEGER NOT NULL
+
+statement error
+SELECT y FROM at_multi
+
+# Multi-action success: add, alter default/not null, add check, rename column
+statement ok
+ALTER TABLE at_multi
+    ADD COLUMN y INTEGER DEFAULT 20,
+    ALTER COLUMN y SET NOT NULL,
+    ADD CONSTRAINT chk_y CHECK (y >= 20),
+    RENAME COLUMN y TO y_val
+
+query III
+SELECT id, x, y_val FROM at_multi ORDER BY id
+----
+1	5	20
+2	10	20
+
+statement error
+INSERT INTO at_multi VALUES (3, 15, 5)
+
+# ============================================================================
+# 10. Transactional ALTER TABLE (BEGIN / ROLLBACK / SAVEPOINT / COMMIT)
+# ============================================================================
+
+statement ok
+CREATE TABLE at_tx (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)
+
+statement ok
+INSERT INTO at_tx VALUES (1, 10, 'one'), (2, 20, 'two')
+
+# Full ROLLBACK leaves schema and rows completely intact
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE at_tx ADD COLUMN c INTEGER DEFAULT 99
+
+statement ok
+UPDATE at_tx SET c = 100 WHERE id = 1
+
+query IITI
+SELECT id, a, b, c FROM at_tx ORDER BY id
+----
+1	10	one	100
+2	20	two	99
+
+statement ok
+ALTER TABLE at_tx RENAME TO at_tx_temp
+
+query IITI
+SELECT id, a, b, c FROM at_tx_temp ORDER BY id
+----
+1	10	one	100
+2	20	two	99
+
+statement ok
+ROLLBACK
+
+statement error
+SELECT * FROM at_tx_temp
+
+query IIT
+SELECT id, a, b FROM at_tx ORDER BY id
+----
+1	10	one
+2	20	two
+
+# SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE at_tx ADD COLUMN c INTEGER DEFAULT 7
+
+statement ok
+SAVEPOINT sp_after_add
+
+statement ok
+ALTER TABLE at_tx DROP COLUMN b
+
+statement error
+SELECT b FROM at_tx
+
+statement ok
+ROLLBACK TO SAVEPOINT sp_after_add
+
+query IITI
+SELECT id, a, b, c FROM at_tx ORDER BY id
+----
+1	10	one	7
+2	20	two	7
+
+statement ok
+UPDATE at_tx SET c = 77 WHERE id = 2
+
+statement ok
+COMMIT
+
+query IITI
+SELECT id, a, b, c FROM at_tx ORDER BY id
+----
+1	10	one	7
+2	20	two	77
+
+# Transactional RENAME TABLE + INSERT + ALTER COLUMN TYPE + COMMIT
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE at_tx ALTER COLUMN a TYPE BIGINT
+
+statement ok
+ALTER TABLE at_tx RENAME TO at_tx_final
+
+statement ok
+INSERT INTO at_tx_final VALUES (3, 30, 'three', 33)
+
+statement ok
+COMMIT
+
+statement error
+SELECT * FROM at_tx
+
+query IITI
+SELECT id, a, b, c FROM at_tx_final ORDER BY id
+----
+1	10	one	7
+2	20	two	77
+3	30	three	33

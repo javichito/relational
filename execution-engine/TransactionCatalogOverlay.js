@@ -8,7 +8,7 @@ import { parseRowKey } from '../storage/lsm/keyUtils.js';
 
 /**
  * Create a blank transaction-local catalog DDL overlay.
- * @returns {{ ops: Array<Object>, schemas: Map<string, Object>, tables: Map<string, Object>, indexes: Map<string, Object>, sequences: Map<string, Object>, droppedCommittedTables: Set<string> }}
+ * @returns {{ ops: Array<Object>, schemas: Map<string, Object>, tables: Map<string, Object>, indexes: Map<string, Object>, sequences: Map<string, Object>, droppedCommittedTables: Set<string>, rewrittenCommittedTables: Set<string> }}
  */
 export function createEmptyCatalogOverlay() {
     return {
@@ -17,7 +17,8 @@ export function createEmptyCatalogOverlay() {
         tables: new Map(),
         indexes: new Map(),
         sequences: new Map(),
-        droppedCommittedTables: new Set()
+        droppedCommittedTables: new Set(),
+        rewrittenCommittedTables: new Set()
     };
 }
 
@@ -35,7 +36,8 @@ export function hasCatalogOverlay(tx) {
         ov.tables.size > 0 ||
         ov.indexes.size > 0 ||
         ov.sequences.size > 0 ||
-        ov.droppedCommittedTables.size > 0
+        ov.droppedCommittedTables.size > 0 ||
+        (ov.rewrittenCommittedTables?.size ?? 0) > 0
     );
 }
 
@@ -149,7 +151,25 @@ export function cloneCatalogOverlay(overlay) {
         copy.sequences.set(k, { value: seq.value, isCalled: Boolean(seq.isCalled) });
     }
     copy.droppedCommittedTables = new Set(overlay.droppedCommittedTables || []);
+    copy.rewrittenCommittedTables = new Set(overlay.rewrittenCommittedTables || []);
     return copy;
+}
+
+/**
+ * Return the combined set of committed table keys (`schema.table`) whose disk rows
+ * must be hidden from `effectiveLsm` because they were dropped or rewritten into `writeOverlay`.
+ * @param {Object|null|undefined} catalogOverlay - Transaction catalog overlay
+ * @returns {Set<string>}
+ */
+export function getHiddenCommittedTables(catalogOverlay) {
+    const hidden = new Set();
+    if (catalogOverlay?.droppedCommittedTables) {
+        for (const k of catalogOverlay.droppedCommittedTables) hidden.add(k);
+    }
+    if (catalogOverlay?.rewrittenCommittedTables) {
+        for (const k of catalogOverlay.rewrittenCommittedTables) hidden.add(k);
+    }
+    return hidden;
 }
 
 /**
@@ -168,6 +188,25 @@ export function getDroppedIndexNames(catalogOverlay) {
         }
     }
     return dropped;
+}
+
+/**
+ * Collect qualified `${schema}.${indexName}` identifiers of committed indexes dropped OR
+ * modified (invalidated in-tx) so committed index LSM unique checks defer to overlay checks.
+ * @param {Object|null|undefined} catalogOverlay - Transaction catalog overlay
+ * @returns {Set<string>}
+ */
+export function getSupersededIndexNames(catalogOverlay) {
+    const superseded = new Set();
+    if (!catalogOverlay?.indexes) {
+        return superseded;
+    }
+    for (const [key, entry] of catalogOverlay.indexes.entries()) {
+        if (entry.op === 'drop' || entry.op === 'alter') {
+            superseded.add(key);
+        }
+    }
+    return superseded;
 }
 
 /**
@@ -257,11 +296,11 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
     for (const [idxKey, idxDesc] of baseCatalog.indexes.entries()) {
         const idxSchema = idxDesc.schema ?? 'public';
         const schemaDesc = schemas.get(idxSchema);
-        if (!schemaDesc || !schemaDesc.tables.has(idxDesc.tableName)) {
+        const ovIdx = catalogOverlay?.indexes?.get(idxKey);
+        if (ovIdx?.op === 'drop' || ovIdx?.op === 'alter') {
             continue;
         }
-        const ovIdx = catalogOverlay?.indexes?.get(idxKey);
-        if (ovIdx?.op === 'drop') {
+        if (!schemaDesc || !schemaDesc.tables.has(idxDesc.tableName)) {
             continue;
         }
         const clonedIdx = new IndexDescriptor({
@@ -274,7 +313,7 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
 
     if (catalogOverlay?.indexes) {
         for (const [idxKey, entry] of catalogOverlay.indexes.entries()) {
-            if (entry.op === 'create' && entry.descriptor) {
+            if ((entry.op === 'create' || entry.op === 'alter') && entry.descriptor) {
                 const idxSchema = entry.schemaName ?? entry.descriptor.schema ?? 'public';
                 const schemaDesc = schemas.get(idxSchema);
                 if (!schemaDesc || !schemaDesc.tables.has(entry.descriptor.tableName)) {
@@ -584,7 +623,7 @@ export async function findOverlayUniqueViolation({
     const uncommittedUniqueIndexes = [];
     for (const entry of catalogOverlay.indexes.values()) {
         if (
-            entry.op === 'create' &&
+            (entry.op === 'create' || entry.op === 'alter') &&
             entry.descriptor &&
             entry.descriptor.unique &&
             (entry.schemaName ?? entry.descriptor.schema ?? 'public') === schemaName &&
@@ -605,7 +644,9 @@ export async function findOverlayUniqueViolation({
 
     // Build visible row list across filtered committed storage, transaction writeOverlay, and batch siblings.
     const visibleByPk = new Map();
-    const isCommittedDropped = catalogOverlay.droppedCommittedTables?.has(`${schemaName}.${tableName}`);
+    const isCommittedDropped =
+        catalogOverlay.droppedCommittedTables?.has(`${schemaName}.${tableName}`) ||
+        catalogOverlay.rewrittenCommittedTables?.has(`${schemaName}.${tableName}`);
     if (!isCommittedDropped && lsm) {
         const prefix = `row:${schemaName}.${tableName}:`;
         const endPrefix = `row:${schemaName}.${tableName}:~`;

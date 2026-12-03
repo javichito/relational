@@ -339,6 +339,48 @@ export class IndexManager {
     }
 
     /**
+     * Updates in-memory table-to-index mappings and index definitions when a table is renamed.
+     * @param {string} schemaName - Owning schema name
+     * @param {string} oldTableName - Previous table name
+     * @param {string} newTableName - New table name
+     */
+    renameTable(schemaName, oldTableName, newTableName) {
+        if (oldTableName === newTableName) return;
+        const oldKey = `${schemaName}.${oldTableName}`;
+        const newKey = `${schemaName}.${newTableName}`;
+        const idxSet = this.tableIndexes.get(oldKey);
+        if (!idxSet) return;
+        this.tableIndexes.delete(oldKey);
+        if (!this.tableIndexes.has(newKey)) {
+            this.tableIndexes.set(newKey, new Set());
+        }
+        const targetSet = this.tableIndexes.get(newKey);
+        for (const qualifiedIdxName of idxSet) {
+            targetSet.add(qualifiedIdxName);
+            const idx = this.indexes.get(qualifiedIdxName);
+            if (idx) {
+                idx.indexDef = { ...idx.indexDef, tableName: newTableName };
+            }
+        }
+    }
+
+    /**
+     * Updates in-memory index column references when a table column is renamed.
+     * @param {string} schemaName - Owning schema name
+     * @param {string} tableName - Table name
+     * @param {string} oldColumnName - Previous column name
+     * @param {string} newColumnName - New column name
+     */
+    renameColumn(schemaName, tableName, oldColumnName, newColumnName) {
+        if (oldColumnName === newColumnName) return;
+        for (const idx of this.getIndexesForTable(tableName, schemaName)) {
+            const cols = (idx.indexDef.columns || []).map(c => (c === oldColumnName ? newColumnName : c));
+            const incCols = (idx.indexDef.includeColumns || []).map(c => (c === oldColumnName ? newColumnName : c));
+            idx.indexDef = { ...idx.indexDef, columns: cols, includeColumns: incCols };
+        }
+    }
+
+    /**
      * Clean up orphaned index files (from incomplete CREATE).
      * @param {string} indexName - Name of orphaned index (bare or schema-qualified)
      * @param {string} [schemaName='public'] - Schema name when indexName is unqualified

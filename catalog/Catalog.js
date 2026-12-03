@@ -2,8 +2,9 @@ import { mkdir, readFile } from 'node:fs/promises';
 import path from 'path';
 import { TableDescriptor } from './TableDescriptor.js';
 import { ViewDescriptor } from './ViewDescriptor.js';
-import { ColumnDescriptor } from './ColumnDescriptor.js';
+import { ColumnDescriptor, serializeDefaultExpr, deserializeDefaultExpr } from './ColumnDescriptor.js';
 import { IndexDescriptor } from './IndexDescriptor.js';
+import { renameColumnInExpr, renameTableInExpr } from './ExprAstUtils.js';
 import { Statistics } from './Statistics.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { FIRST_NORMAL_OID, getWellKnownSchemaOid } from './oid.js';
@@ -519,6 +520,262 @@ export class Catalog {
                         if (edit.primaryKeyConstraintName !== undefined) {
                             table.primaryKeyConstraintName = edit.primaryKeyConstraintName;
                         }
+                        if (edit.checkConstraints !== undefined) {
+                            table.checkConstraints = edit.checkConstraints.map(cc => ({
+                                name: cc.name,
+                                expression: deserializeDefaultExpr(cc.expression)
+                            }));
+                        }
+                    }
+                }
+                break;
+            }
+            case 'ALTER_ADD_COLUMN': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                if (table && !table.columns.some(c => c.name === edit.column.name)) {
+                    const col = ColumnDescriptor.fromJSON(edit.column);
+                    table.columns.push(col);
+                    if (col.isSerial) {
+                        const seqKey = col.sequenceName || `${schemaName}.${table.name}_${col.name}_seq`;
+                        if (!this.sequences.has(seqKey)) {
+                            this.sequences.set(seqKey, { value: 1n, isCalled: false });
+                        }
+                    }
+                }
+                break;
+            }
+            case 'ALTER_DROP_COLUMN': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                if (table) {
+                    const droppedCol = table.getColumn(edit.columnName);
+                    if (droppedCol) {
+                        if (droppedCol.isSerial) {
+                            this.sequences.delete(
+                                droppedCol.sequenceName || `${schemaName}.${table.name}_${droppedCol.name}_seq`
+                            );
+                        }
+                        table.columns = table.columns.filter(c => c.name !== edit.columnName);
+                        // Rebuild check constraint objects without cached bound expressions because column indices shifted
+                        table.checkConstraints = (table.checkConstraints || []).map(cc => ({
+                            name: cc.name,
+                            expression: cc.expression
+                        }));
+                    }
+                }
+                break;
+            }
+            case 'ALTER_COLUMN_TYPE': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                if (table) {
+                    const idx = table.columns.findIndex(c => c.name === edit.columnName);
+                    if (idx !== -1) {
+                        table.columns[idx] = ColumnDescriptor.fromJSON(edit.column);
+                        table.checkConstraints = (table.checkConstraints || []).map(cc => ({
+                            name: cc.name,
+                            expression: cc.expression
+                        }));
+                    }
+                }
+                break;
+            }
+            case 'ALTER_COLUMN_DEFAULT': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                if (table) {
+                    const idx = table.columns.findIndex(c => c.name === edit.columnName);
+                    if (idx !== -1) {
+                        const prevJson = table.columns[idx].toJSON();
+                        delete prevJson.hasDefault;
+                        delete prevJson.defaultExpr;
+                        delete prevJson.default;
+                        if (!edit.hasDefault) {
+                            // Clearing default on a SERIAL column disables automatic sequence allocation on INSERT
+                            delete prevJson.isSerial;
+                            delete prevJson.sequenceName;
+                        }
+                        table.columns[idx] = new ColumnDescriptor({
+                            ...prevJson,
+                            ...(edit.hasDefault ? { hasDefault: true, defaultExpr: edit.defaultExpr } : {})
+                        });
+                    }
+                }
+                break;
+            }
+            case 'ALTER_COLUMN_NOT_NULL': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                if (table) {
+                    const idx = table.columns.findIndex(c => c.name === edit.columnName);
+                    if (idx !== -1) {
+                        table.columns[idx] = new ColumnDescriptor({
+                            ...table.columns[idx].toJSON(),
+                            notNull: Boolean(edit.notNull)
+                        });
+                    }
+                }
+                break;
+            }
+            case 'ALTER_RENAME_COLUMN': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                const { oldColumnName, newColumnName } = edit;
+                if (table && oldColumnName !== newColumnName && table.getColumn(oldColumnName) && !table.getColumn(newColumnName)) {
+                    table.columns = table.columns.map(col => (
+                        col.name === oldColumnName
+                            ? new ColumnDescriptor({ ...col.toJSON(), name: newColumnName })
+                            : col
+                    ));
+                    if (table.primaryKey === oldColumnName) {
+                        table.primaryKey = newColumnName;
+                    }
+                    if (Array.isArray(table.primaryKeyColumns)) {
+                        table.primaryKeyColumns = table.primaryKeyColumns.map(c => (c === oldColumnName ? newColumnName : c));
+                    }
+                    table.foreignKeys = (table.foreignKeys || []).map(fk => ({
+                        ...fk,
+                        columns: fk.columns.map(c => (c === oldColumnName ? newColumnName : c)),
+                        refColumns: ((fk.refSchema ?? schemaName) === schemaName && fk.refTable === table.name)
+                            ? fk.refColumns.map(c => (c === oldColumnName ? newColumnName : c))
+                            : [...fk.refColumns]
+                    }));
+                    // Update incoming FK references on other tables pointing to this renamed column
+                    for (const otherSchema of this.schemas.values()) {
+                        if (otherSchema.isVirtual) continue;
+                        for (const otherTable of otherSchema.tables.values()) {
+                            if (otherTable === table) continue;
+                            let changed = false;
+                            const nextFks = (otherTable.foreignKeys || []).map(fk => {
+                                if ((fk.refSchema ?? otherSchema.name) === schemaName && fk.refTable === table.name && fk.refColumns.includes(oldColumnName)) {
+                                    changed = true;
+                                    return {
+                                        ...fk,
+                                        refColumns: fk.refColumns.map(c => (c === oldColumnName ? newColumnName : c))
+                                    };
+                                }
+                                return fk;
+                            });
+                            if (changed) {
+                                otherTable.foreignKeys = nextFks;
+                            }
+                        }
+                    }
+                    table.checkConstraints = (table.checkConstraints || []).map(cc => ({
+                        name: cc.name,
+                        expression: renameColumnInExpr(cc.expression, oldColumnName, newColumnName)
+                    }));
+                    for (const [idxName, idxDesc] of table.indexes.entries()) {
+                        const updatedIdx = new IndexDescriptor({
+                            ...idxDesc.toJSON(),
+                            columns: idxDesc.columns.map(c => (c === oldColumnName ? newColumnName : c)),
+                            includeColumns: (idxDesc.includeColumns || []).map(c => (c === oldColumnName ? newColumnName : c))
+                        });
+                        table.indexes.set(idxName, updatedIdx);
+                        this.indexes.set(this._indexKey(idxName, schemaName), updatedIdx);
+                        this._recordOid(updatedIdx.oid, 'index', updatedIdx);
+                    }
+                }
+                break;
+            }
+            case 'ALTER_RENAME_TABLE': {
+                const schemaName = edit.schema ?? 'public';
+                const schema = this.schemas.get(schemaName);
+                const { oldName, newName } = edit;
+                const table = schema?.tables.get(oldName);
+                if (table && oldName !== newName && !schema.tables.has(newName)) {
+                    schema.tables.delete(oldName);
+                    table.name = newName;
+                    schema.tables.set(newName, table);
+                    this._recordOid(table.oid, 'table', table);
+                    for (const [idxName, idxDesc] of table.indexes.entries()) {
+                        const updatedIdx = new IndexDescriptor({
+                            ...idxDesc.toJSON(),
+                            tableName: newName
+                        });
+                        table.indexes.set(idxName, updatedIdx);
+                        this.indexes.set(this._indexKey(idxName, schemaName), updatedIdx);
+                        this._recordOid(updatedIdx.oid, 'index', updatedIdx);
+                    }
+                    // Rewrite all FKs (including self-references) targeting this renamed table
+                    for (const otherSchema of this.schemas.values()) {
+                        if (otherSchema.isVirtual) continue;
+                        for (const otherTable of otherSchema.tables.values()) {
+                            let changed = false;
+                            const nextFks = (otherTable.foreignKeys || []).map(fk => {
+                                if ((fk.refSchema ?? otherSchema.name) === schemaName && fk.refTable === oldName) {
+                                    changed = true;
+                                    return { ...fk, refTable: newName };
+                                }
+                                return fk;
+                            });
+                            if (changed) {
+                                otherTable.foreignKeys = nextFks;
+                            }
+                        }
+                    }
+                    table.checkConstraints = (table.checkConstraints || []).map(cc => ({
+                        name: cc.name,
+                        expression: renameTableInExpr(cc.expression, oldName, newName)
+                    }));
+                    this.stats.renameTable(`${schemaName}.${oldName}`, `${schemaName}.${newName}`);
+                }
+                break;
+            }
+            case 'ALTER_ADD_CONSTRAINT': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                if (table && edit.constraint) {
+                    if (edit.constraintType === 'CHECK') {
+                        if (!(table.checkConstraints || []).some(cc => cc.name === edit.constraint.name)) {
+                            table.checkConstraints = [
+                                ...(table.checkConstraints || []),
+                                {
+                                    name: edit.constraint.name,
+                                    expression: deserializeDefaultExpr(edit.constraint.expression)
+                                }
+                            ];
+                        }
+                    } else if (edit.constraintType === 'FOREIGN_KEY') {
+                        if (!(table.foreignKeys || []).some(fk => fk.name === edit.constraint.name)) {
+                            const fk = edit.constraint;
+                            table.foreignKeys = [
+                                ...(table.foreignKeys || []),
+                                {
+                                    name: fk.name,
+                                    columns: [...fk.columns],
+                                    refSchema: fk.refSchema ?? schemaName,
+                                    refTable: fk.refTable,
+                                    refColumns: [...fk.refColumns],
+                                    onDelete: fk.onDelete ?? 'NO ACTION',
+                                    onUpdate: fk.onUpdate ?? 'NO ACTION',
+                                    ...(fk.deferrable ? { deferrable: true } : {}),
+                                    ...(fk.initiallyDeferred ? { initiallyDeferred: true } : {})
+                                }
+                            ];
+                        }
+                    }
+                }
+                break;
+            }
+            case 'ALTER_DROP_CONSTRAINT': {
+                const schemaName = edit.schema ?? 'public';
+                const table = this.schemas.get(schemaName)?.tables.get(edit.name);
+                if (table) {
+                    if (edit.constraintType === 'CHECK') {
+                        table.checkConstraints = (table.checkConstraints || []).filter(cc => cc.name !== edit.constraintName);
+                    } else if (edit.constraintType === 'FOREIGN_KEY') {
+                        table.foreignKeys = (table.foreignKeys || []).filter(fk => fk.name !== edit.constraintName);
+                    } else if (edit.constraintType === 'PRIMARY_KEY') {
+                        table.primaryKey = null;
+                        table.primaryKeyColumns = [];
+                        table.primaryKeyConstraintName = null;
+                        table.columns = table.columns.map(col => (
+                            col.primaryKey
+                                ? new ColumnDescriptor({ ...col.toJSON(), primaryKey: false })
+                                : col
+                        ));
                     }
                 }
                 break;
@@ -678,9 +935,23 @@ export class Catalog {
                 case 'CREATE_TABLE':
                 case 'DROP_TABLE':
                 case 'UPDATE_TABLE_CONSTRAINTS':
+                case 'ALTER_ADD_COLUMN':
+                case 'ALTER_DROP_COLUMN':
+                case 'ALTER_COLUMN_TYPE':
+                case 'ALTER_COLUMN_DEFAULT':
+                case 'ALTER_COLUMN_NOT_NULL':
+                case 'ALTER_ADD_CONSTRAINT':
+                case 'ALTER_DROP_CONSTRAINT':
                     this._notifyChangeListeners({
                         type: edit.type,
                         tableKey: `${edit.schema ?? 'public'}.${edit.name}`
+                    });
+                    break;
+                case 'ALTER_RENAME_COLUMN':
+                case 'ALTER_RENAME_TABLE':
+                    this._notifyChangeListeners({
+                        type: edit.type,
+                        tableKey: null
                     });
                     break;
                 case 'CREATE_INDEX':
@@ -864,7 +1135,76 @@ export class Catalog {
                 if (edit.primaryKeyConstraintName !== undefined && table.primaryKeyConstraintName !== edit.primaryKeyConstraintName) {
                     return false;
                 }
+                if (edit.checkConstraints !== undefined && JSON.stringify(
+                    (table.checkConstraints || []).map(cc => ({ name: cc.name, expression: serializeDefaultExpr(cc.expression) }))
+                ) !== JSON.stringify(edit.checkConstraints)) {
+                    return false;
+                }
                 return true;
+            }
+            case 'ALTER_ADD_COLUMN': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                return !table || Boolean(table.getColumn(edit.column?.name));
+            }
+            case 'ALTER_DROP_COLUMN': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                return !table || !table.getColumn(edit.columnName);
+            }
+            case 'ALTER_COLUMN_TYPE': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                if (!table) return true;
+                const col = table.getColumn(edit.columnName);
+                if (!col) return true;
+                const targetJson = ColumnDescriptor.fromJSON(edit.column).toJSON();
+                return JSON.stringify(col.toJSON()) === JSON.stringify(targetJson);
+            }
+            case 'ALTER_COLUMN_DEFAULT': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                if (!table) return true;
+                const col = table.getColumn(edit.columnName);
+                if (!col) return true;
+                if (col.hasDefault !== Boolean(edit.hasDefault)) return false;
+                if (!edit.hasDefault) return !col.isSerial;
+                return JSON.stringify(serializeDefaultExpr(col.defaultExpr)) === JSON.stringify(edit.defaultExpr ?? null);
+            }
+            case 'ALTER_COLUMN_NOT_NULL': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                if (!table) return true;
+                const col = table.getColumn(edit.columnName);
+                return !col || col.notNull === Boolean(edit.notNull);
+            }
+            case 'ALTER_RENAME_COLUMN': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                return !table || (!table.getColumn(edit.oldColumnName) && Boolean(table.getColumn(edit.newColumnName)));
+            }
+            case 'ALTER_RENAME_TABLE': {
+                const schemaName = edit.schema ?? 'public';
+                return !this.resolveTable(schemaName, edit.oldName) && Boolean(this.resolveTable(schemaName, edit.newName));
+            }
+            case 'ALTER_ADD_CONSTRAINT': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                if (!table || !edit.constraint) return true;
+                if (edit.constraintType === 'CHECK') {
+                    return (table.checkConstraints || []).some(cc => cc.name === edit.constraint.name);
+                }
+                if (edit.constraintType === 'FOREIGN_KEY') {
+                    return (table.foreignKeys || []).some(fk => fk.name === edit.constraint.name);
+                }
+                return false;
+            }
+            case 'ALTER_DROP_CONSTRAINT': {
+                const table = this.resolveTable(edit.schema ?? 'public', edit.name);
+                if (!table) return true;
+                if (edit.constraintType === 'CHECK') {
+                    return !(table.checkConstraints || []).some(cc => cc.name === edit.constraintName);
+                }
+                if (edit.constraintType === 'FOREIGN_KEY') {
+                    return !(table.foreignKeys || []).some(fk => fk.name === edit.constraintName);
+                }
+                if (edit.constraintType === 'PRIMARY_KEY') {
+                    return table.getPrimaryKeyColumns().length === 0;
+                }
+                return false;
             }
             case 'UPDATE_ACL': {
                 const aclStr = JSON.stringify(edit.acl ?? null);
@@ -983,7 +1323,12 @@ export class Catalog {
                     ...(pkCols.length > 0 && { primaryKeyColumns: pkCols }),
                     ...(table.primaryKeyConstraintName && { primaryKeyConstraintName: table.primaryKeyConstraintName }),
                     ...(table.foreignKeys.length > 0 && { foreignKeys: table.foreignKeys }),
-                    ...(table.checkConstraints.length > 0 && { checkConstraints: table.checkConstraints })
+                    ...(table.checkConstraints.length > 0 && {
+                        checkConstraints: table.checkConstraints.map(cc => ({
+                            name: cc.name,
+                            expression: serializeDefaultExpr(cc.expression)
+                        }))
+                    })
                 });
             }
             for (const view of schema.views.values()) {
@@ -1333,7 +1678,12 @@ export class Catalog {
             ...(primaryKeyColumns.length > 0 && { primaryKeyColumns }),
             ...(primaryKeyConstraintName && { primaryKeyConstraintName }),
             ...(foreignKeys.length > 0 && { foreignKeys }),
-            ...(checkConstraints.length > 0 && { checkConstraints })
+            ...(checkConstraints.length > 0 && {
+                checkConstraints: checkConstraints.map(cc => ({
+                    name: cc.name,
+                    expression: serializeDefaultExpr(cc.expression)
+                }))
+            })
         };
 
         await this._commitEdit(edit);
@@ -1374,6 +1724,199 @@ export class Catalog {
      */
     async updateTableForeignKeys(schema, name, foreignKeys) {
         return this.updateTableConstraints(schema, name, { foreignKeys });
+    }
+
+    /**
+     * Append a new column to an existing table and persist `ALTER_ADD_COLUMN` in MANIFEST.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {ColumnDescriptor|Object} column - Column descriptor to add
+     */
+    async alterAddColumn(schema, name, column) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        const colDesc = column instanceof ColumnDescriptor ? column : new ColumnDescriptor(column);
+        await this._commitEdit({
+            type: 'ALTER_ADD_COLUMN',
+            schema,
+            name,
+            column: colDesc.toJSON()
+        });
+    }
+
+    /**
+     * Drop a column from an existing table and persist `ALTER_DROP_COLUMN` in MANIFEST.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string} columnName - Column name to remove
+     */
+    async alterDropColumn(schema, name, columnName) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        await this._commitEdit({
+            type: 'ALTER_DROP_COLUMN',
+            schema,
+            name,
+            columnName
+        });
+    }
+
+    /**
+     * Update a column's data type descriptor and persist `ALTER_COLUMN_TYPE` in MANIFEST.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string} columnName - Column name
+     * @param {ColumnDescriptor|Object} updatedColumn - Updated column descriptor
+     */
+    async alterColumnType(schema, name, columnName, updatedColumn) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        const colDesc = updatedColumn instanceof ColumnDescriptor ? updatedColumn : new ColumnDescriptor(updatedColumn);
+        await this._commitEdit({
+            type: 'ALTER_COLUMN_TYPE',
+            schema,
+            name,
+            columnName,
+            column: colDesc.toJSON()
+        });
+    }
+
+    /**
+     * Set or clear a column's DEFAULT expression and persist `ALTER_COLUMN_DEFAULT` in MANIFEST.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string} columnName - Column name
+     * @param {boolean} hasDefault - Whether a default expression is set
+     * @param {Object|null} [defaultExpr=null] - Raw default expression AST (or null when dropping)
+     */
+    async alterColumnDefault(schema, name, columnName, hasDefault, defaultExpr = null) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        await this._commitEdit({
+            type: 'ALTER_COLUMN_DEFAULT',
+            schema,
+            name,
+            columnName,
+            hasDefault: Boolean(hasDefault),
+            defaultExpr: hasDefault ? serializeDefaultExpr(defaultExpr) : null
+        });
+    }
+
+    /**
+     * Set or drop a column's NOT NULL flag and persist `ALTER_COLUMN_NOT_NULL` in MANIFEST.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string} columnName - Column name
+     * @param {boolean} notNull - New NOT NULL flag
+     */
+    async alterColumnNotNull(schema, name, columnName, notNull) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        await this._commitEdit({
+            type: 'ALTER_COLUMN_NOT_NULL',
+            schema,
+            name,
+            columnName,
+            notNull: Boolean(notNull)
+        });
+    }
+
+    /**
+     * Rename a table column across constraints and indexes and persist `ALTER_RENAME_COLUMN`.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string} oldColumnName - Existing column name
+     * @param {string} newColumnName - Target column name
+     */
+    async alterRenameColumn(schema, name, oldColumnName, newColumnName) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        await this._commitEdit({
+            type: 'ALTER_RENAME_COLUMN',
+            schema,
+            name,
+            oldColumnName,
+            newColumnName
+        });
+    }
+
+    /**
+     * Rename a table and update referencing constraints/indexes, persisting `ALTER_RENAME_TABLE`.
+     * @param {string} schema - Schema name
+     * @param {string} oldName - Existing table name
+     * @param {string} newName - Target table name
+     */
+    async alterRenameTable(schema, oldName, newName) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(oldName)) {
+            throw catalogError(`Table ${oldName} doesn't exist in schema ${schema}`, '42P01');
+        }
+        if (oldName !== newName && (s.tables.has(newName) || s.views.has(newName))) {
+            throw catalogError(`Relation "${newName}" already exists in schema ${schema}`, '42P07');
+        }
+        await this._commitEdit({
+            type: 'ALTER_RENAME_TABLE',
+            schema,
+            oldName,
+            newName
+        });
+    }
+
+    /**
+     * Add a CHECK or FOREIGN KEY constraint to a table and persist `ALTER_ADD_CONSTRAINT`.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {'CHECK'|'FOREIGN_KEY'} constraintType - Constraint category
+     * @param {Object} constraint - Constraint descriptor payload
+     */
+    async alterAddConstraint(schema, name, constraintType, constraint) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        const serialized = constraintType === 'CHECK'
+            ? { name: constraint.name, expression: serializeDefaultExpr(constraint.expression) }
+            : constraint;
+        await this._commitEdit({
+            type: 'ALTER_ADD_CONSTRAINT',
+            schema,
+            name,
+            constraintType,
+            constraint: serialized
+        });
+    }
+
+    /**
+     * Drop a CHECK, FOREIGN_KEY, or PRIMARY_KEY constraint and persist `ALTER_DROP_CONSTRAINT`.
+     * @param {string} schema - Schema name
+     * @param {string} name - Table name
+     * @param {string} constraintName - Constraint name
+     * @param {'CHECK'|'FOREIGN_KEY'|'PRIMARY_KEY'} constraintType - Constraint category
+     */
+    async alterDropConstraint(schema, name, constraintName, constraintType) {
+        const s = this.schemas.get(schema);
+        if (!s || !s.tables.has(name)) {
+            throw catalogError(`Table ${name} doesn't exist in schema ${schema}`, '42P01');
+        }
+        await this._commitEdit({
+            type: 'ALTER_DROP_CONSTRAINT',
+            schema,
+            name,
+            constraintName,
+            constraintType
+        });
     }
 
     /**

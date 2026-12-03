@@ -2,7 +2,7 @@ import evaluateExpression, { evaluateExpressionAsync } from '../../execution-eng
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import {
     checkOverlayUniqueConstraints,
-    getDroppedIndexNames,
+    getSupersededIndexNames,
     hasCatalogOverlay
 } from '../../execution-engine/TransactionCatalogOverlay.js';
 import { compareValues, encodeCompositePrimaryKey, fromStorageRow, toStorageRow, validateAndCastValue } from '../../execution-engine/ValueUtils.js';
@@ -456,7 +456,7 @@ export class PhysicalUpdate extends PhysicalNode {
                         }
                     }
 
-                    const excludedIndexNames = getDroppedIndexNames(tx.catalogOverlay);
+                    const excludedIndexNames = getSupersededIndexNames(tx.catalogOverlay);
                     for (const u of plannedUpdates) {
                         const otherLiveRows = overlayLiveRows.filter(r => r.encodedPk !== u.newEncodedPk);
                         // eslint-disable-next-line no-await-in-loop

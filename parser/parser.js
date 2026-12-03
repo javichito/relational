@@ -4311,85 +4311,293 @@ export default class Parser {
     }
 
     /**
-     * Parses ALTER TABLE [schema.]table (OWNER TO role | ADD [CONSTRAINT name] (PRIMARY KEY | FOREIGN KEY ...)).
+     * Parses ALTER TABLE [IF EXISTS] [schema.]table with one or more comma-separated actions.
+     * Supports ADD/DROP/ALTER COLUMN, RENAME COLUMN/TABLE, ADD/DROP CONSTRAINT, and OWNER TO.
      * @returns {Object} AST node for ALTER_TABLE_STATEMENT
      */
     parseAlterTableStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
-        const { schemaName, tableName } = this.parseQualifiedTableName();
 
+        let ifExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            const nextTok = this._peekNextToken();
+            if (nextTok.type === TOKEN_TYPES.KEYWORD && nextTok.value === 'EXISTS') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifExists = true;
+            }
+        }
+
+        const { schemaName, tableName } = this.parseQualifiedTableName();
+        const actions = [this._parseAlterTableAction(tableName)];
+
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            actions.push(this._parseAlterTableAction(tableName));
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'ALTER_TABLE_STATEMENT',
+            schemaName,
+            tableName,
+            ifExists,
+            action: actions.length === 1 ? actions[0].type : 'MULTI_ACTION',
+            actions
+        };
+    }
+
+    /**
+     * Parses a single ALTER TABLE action sub-clause.
+     * @param {string} tableName - Target table name (used for default constraint naming)
+     * @returns {Object} Parsed ALTER TABLE action descriptor
+     * @private
+     */
+    _parseAlterTableAction(tableName) {
         if (this._isContextualWord('OWNER')) {
             this.eat(this.currentToken.type); // OWNER
             this._eatContextualWord('TO', "Parser error: Expected 'TO' after OWNER");
             const owner = this.consumeIdentifier().value;
-            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
-                this.eat(TOKEN_TYPES.SEMICOLON);
-            }
-            return {
-                type: 'ALTER_TABLE_STATEMENT',
-                schemaName,
-                tableName,
-                action: 'OWNER_TO',
-                owner
-            };
+            return { type: 'OWNER_TO', owner };
         }
 
-        this._eatContextualWord('ADD', "Parser error: Expected 'ADD' or 'OWNER' in ALTER TABLE");
-
-        let constraintName = null;
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
-            this.eat(TOKEN_TYPES.KEYWORD);
-            constraintName = this.consumeIdentifier().value;
+        if (this._isContextualWord('RENAME')) {
+            this.eat(this.currentToken.type); // RENAME
+            if (this._isContextualWord('TO')) {
+                this.eat(this.currentToken.type); // TO
+                const newTableName = this.consumeIdentifier().value;
+                return { type: 'RENAME_TABLE', newTableName };
+            }
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'COLUMN') {
+                this.eat(TOKEN_TYPES.KEYWORD); // COLUMN
+            }
+            const oldColumnName = this.consumeIdentifier().value;
+            this._eatContextualWord('TO', "Parser error: Expected 'TO' in ALTER TABLE ... RENAME COLUMN");
+            const newColumnName = this.consumeIdentifier().value;
+            return { type: 'RENAME_COLUMN', oldColumnName, newColumnName };
         }
 
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
-            this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
-            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
-                throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
-            }
-            this.eat(TOKEN_TYPES.KEYWORD); // KEY
-            const columns = this._parseParenthesizedColumnList();
-            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
-                this.eat(TOKEN_TYPES.SEMICOLON);
-            }
-            return {
-                type: 'ALTER_TABLE_STATEMENT',
-                schemaName,
-                tableName,
-                action: 'ADD_PRIMARY_KEY',
-                constraintName,
-                columns
-            };
+        if (this._isContextualWord('ADD')) {
+            this.eat(this.currentToken.type); // ADD
+            return this._parseAlterTableAddAction(tableName);
         }
 
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FOREIGN') {
-            this.eat(TOKEN_TYPES.KEYWORD); // FOREIGN
-            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
-                throw new Error("Parser error: Expected 'KEY' after 'FOREIGN'");
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DROP') {
+            this.eat(TOKEN_TYPES.KEYWORD); // DROP
+            return this._parseAlterTableDropAction();
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ALTER') {
+            this.eat(TOKEN_TYPES.KEYWORD); // ALTER
+            return this._parseAlterTableAlterColumnAction();
+        }
+
+        throw new Error(
+            `Parser error: Expected ADD, DROP, ALTER, RENAME, or OWNER in ALTER TABLE, got ${this.currentToken.value}`
+        );
+    }
+
+    /**
+     * Parses the clause following `ALTER TABLE ... ADD`.
+     * Disambiguates table constraints (`ADD [CONSTRAINT name] PRIMARY KEY | FOREIGN KEY | UNIQUE | CHECK`)
+     * from column additions (`ADD [COLUMN] [IF NOT EXISTS] <col_def>`).
+     * @param {string} tableName - Target table name
+     * @returns {Object} Parsed ADD action
+     * @private
+     */
+    _parseAlterTableAddAction(tableName) {
+        const isExplicitColumn = this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'COLUMN';
+        const isTableConstraint = !isExplicitColumn &&
+            this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+            ['CONSTRAINT', 'PRIMARY', 'FOREIGN', 'UNIQUE', 'CHECK'].includes(this.currentToken.value);
+
+        if (isTableConstraint) {
+            let constraintName = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                constraintName = this.consumeIdentifier().value;
             }
-            this.eat(TOKEN_TYPES.KEYWORD); // KEY
-            const fkCols = this._parseParenthesizedColumnList();
-            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'REFERENCES') {
-                throw new Error("Parser error: Expected 'REFERENCES' in FOREIGN KEY constraint");
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
+                this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                    throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // KEY
+                const columns = this._parseParenthesizedColumnList();
+                return {
+                    type: 'ADD_PRIMARY_KEY',
+                    constraintName,
+                    columns
+                };
             }
-            this.eat(TOKEN_TYPES.KEYWORD); // REFERENCES
-            const refInfo = this._parseReferencesClause();
-            if (refInfo.refColumns && refInfo.refColumns.length !== fkCols.length) {
-                const err = new Error('number of referencing and referenced columns for foreign key disagree');
-                err.sqlState = '42830';
-                throw err;
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'FOREIGN') {
+                this.eat(TOKEN_TYPES.KEYWORD); // FOREIGN
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                    throw new Error("Parser error: Expected 'KEY' after 'FOREIGN'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // KEY
+                const fkCols = this._parseParenthesizedColumnList();
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'REFERENCES') {
+                    throw new Error("Parser error: Expected 'REFERENCES' in FOREIGN KEY constraint");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // REFERENCES
+                const refInfo = this._parseReferencesClause();
+                if (refInfo.refColumns && refInfo.refColumns.length !== fkCols.length) {
+                    const err = new Error('number of referencing and referenced columns for foreign key disagree');
+                    err.sqlState = '42830';
+                    throw err;
+                }
+                return {
+                    type: 'ADD_FOREIGN_KEY',
+                    constraint: {
+                        name: constraintName || `${tableName}_${fkCols.join('_')}_fkey`,
+                        columns: fkCols,
+                        refSchema: refInfo.refSchema,
+                        refTable: refInfo.refTable,
+                        refColumns: refInfo.refColumns,
+                        onDelete: refInfo.onDelete,
+                        onUpdate: refInfo.onUpdate,
+                        ...(refInfo.deferrable ? { deferrable: true } : {}),
+                        ...(refInfo.initiallyDeferred ? { initiallyDeferred: true } : {})
+                    }
+                };
             }
-            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
-                this.eat(TOKEN_TYPES.SEMICOLON);
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UNIQUE') {
+                this.eat(TOKEN_TYPES.KEYWORD); // UNIQUE
+                const columns = this._parseParenthesizedColumnList();
+                return {
+                    type: 'ADD_UNIQUE',
+                    constraintName,
+                    columns
+                };
             }
-            return {
-                type: 'ALTER_TABLE_STATEMENT',
-                schemaName,
-                tableName,
-                action: 'ADD_FOREIGN_KEY',
-                constraint: {
-                    name: constraintName || `${tableName}_${fkCols.join('_')}_fkey`,
-                    columns: fkCols,
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CHECK') {
+                this.eat(TOKEN_TYPES.KEYWORD); // CHECK
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                const expression = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                return {
+                    type: 'ADD_CHECK',
+                    constraintName,
+                    expression
+                };
+            }
+
+            throw new Error(
+                `Parser error: Expected PRIMARY KEY, FOREIGN KEY, UNIQUE, or CHECK in ALTER TABLE ... ADD, got ${this.currentToken.value}`
+            );
+        }
+
+        if (isExplicitColumn) {
+            this.eat(TOKEN_TYPES.KEYWORD); // COLUMN
+        }
+
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            const nextTok = this._peekNextToken();
+            if (nextTok.type === TOKEN_TYPES.KEYWORD && nextTok.value === 'NOT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                this.eat(TOKEN_TYPES.KEYWORD); // NOT
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                    throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifNotExists = true;
+            }
+        }
+
+        const colName = this.consumeIdentifier().value;
+        const typeInfo = this.parseColumnType();
+
+        let isPrimaryKey = false;
+        let primaryKeyConstraintName = null;
+        let isNotNull = false;
+        let isExplicitNull = false;
+        let hasDefault = false;
+        let defaultExpr = null;
+        const uniqueConstraints = [];
+        const checkConstraints = [];
+        const foreignKeys = [];
+
+        while (this.currentToken.type === TOKEN_TYPES.KEYWORD || this.currentToken.type === TOKEN_TYPES.NULL) {
+            let inlineConstraintName = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINT
+                inlineConstraintName = this.consumeIdentifier().value;
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // NOT
+                if (this.currentToken.type !== TOKEN_TYPES.NULL) {
+                    throw new Error("Parser error: Expected 'NULL' after 'NOT'");
+                }
+                this.eat(TOKEN_TYPES.NULL); // NULL
+                if (isNotNull) {
+                    throw new Error('Parser error: Duplicate NOT NULL constraint');
+                }
+                if (isExplicitNull) {
+                    throw new ValidationError(`Conflicting NULL/NOT NULL declarations for column "${colName}"`, '42601');
+                }
+                isNotNull = true;
+            } else if (this.currentToken.type === TOKEN_TYPES.NULL) {
+                this.eat(TOKEN_TYPES.NULL);
+                if (isNotNull) {
+                    throw new ValidationError(`Conflicting NULL/NOT NULL declarations for column "${colName}"`, '42601');
+                }
+                isExplicitNull = true;
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+                if (inlineConstraintName !== null) {
+                    const err = new Error(`Parser error: CONSTRAINT name "${inlineConstraintName}" cannot be used with DEFAULT`);
+                    err.sqlState = '42601';
+                    throw err;
+                }
+                if (hasDefault) {
+                    throw new ValidationError(`Multiple default values specified for column "${colName}"`, '42601');
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // DEFAULT
+                defaultExpr = this.parseDefaultExpression();
+                hasDefault = true;
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'PRIMARY') {
+                this.eat(TOKEN_TYPES.KEYWORD); // PRIMARY
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'KEY') {
+                    throw new Error("Parser error: Expected 'KEY' after 'PRIMARY'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // KEY
+                isPrimaryKey = true;
+                primaryKeyConstraintName = inlineConstraintName;
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UNIQUE') {
+                this.eat(TOKEN_TYPES.KEYWORD); // UNIQUE
+                uniqueConstraints.push({
+                    name: inlineConstraintName || null,
+                    columns: [colName]
+                });
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CHECK') {
+                this.eat(TOKEN_TYPES.KEYWORD); // CHECK
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                const checkExpr = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                checkConstraints.push({
+                    name: inlineConstraintName || null,
+                    expression: checkExpr
+                });
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'REFERENCES') {
+                this.eat(TOKEN_TYPES.KEYWORD); // REFERENCES
+                const refInfo = this._parseReferencesClause();
+                if (refInfo.refColumns && refInfo.refColumns.length !== 1) {
+                    const err = new Error('foreign key constraint cannot have multiple referenced columns for a single column');
+                    err.sqlState = '42830';
+                    throw err;
+                }
+                foreignKeys.push({
+                    name: inlineConstraintName || null,
+                    columns: [colName],
                     refSchema: refInfo.refSchema,
                     refTable: refInfo.refTable,
                     refColumns: refInfo.refColumns,
@@ -4397,11 +4605,156 @@ export default class Parser {
                     onUpdate: refInfo.onUpdate,
                     ...(refInfo.deferrable ? { deferrable: true } : {}),
                     ...(refInfo.initiallyDeferred ? { initiallyDeferred: true } : {})
+                });
+            } else {
+                if (inlineConstraintName !== null) {
+                    throw new Error(`Parser error: Unexpected token '${this.currentToken.value}' after CONSTRAINT ${inlineConstraintName}`);
                 }
-            };
+                break;
+            }
         }
 
-        throw new Error(`Parser error: Expected PRIMARY KEY or FOREIGN KEY in ALTER TABLE ... ADD, got ${this.currentToken.value}`);
+        return {
+            type: 'ADD_COLUMN',
+            ifNotExists,
+            column: {
+                name: colName,
+                dataType: typeInfo.dataType,
+                ...(typeInfo.maxLength !== null && { maxLength: typeInfo.maxLength }),
+                ...(typeInfo.precision !== undefined && typeInfo.precision !== null && { precision: typeInfo.precision }),
+                ...(typeInfo.scale !== undefined && typeInfo.scale !== null && { scale: typeInfo.scale }),
+                ...(isPrimaryKey && { primaryKey: true }),
+                ...((isNotNull || isPrimaryKey || typeInfo.isSerial) && { notNull: true }),
+                ...(typeInfo.isSerial && { isSerial: true }),
+                ...(hasDefault && { hasDefault: true, defaultExpr })
+            },
+            primaryKeyConstraintName,
+            uniqueConstraints,
+            checkConstraints,
+            foreignKeys
+        };
+    }
+
+    /**
+     * Parses `DROP [COLUMN] [IF EXISTS] col [RESTRICT|CASCADE]` or
+     * `DROP CONSTRAINT [IF EXISTS] name [RESTRICT|CASCADE]`.
+     * @returns {Object} Parsed DROP action
+     * @private
+     */
+    _parseAlterTableDropAction() {
+        const isConstraint = this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CONSTRAINT';
+        if (isConstraint) {
+            this.eat(TOKEN_TYPES.KEYWORD); // CONSTRAINT
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'COLUMN') {
+            this.eat(TOKEN_TYPES.KEYWORD); // COLUMN
+        }
+
+        let ifExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            const nextTok = this._peekNextToken();
+            if (nextTok.type === TOKEN_TYPES.KEYWORD && nextTok.value === 'EXISTS') {
+                this.eat(TOKEN_TYPES.KEYWORD); // IF
+                this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+                ifExists = true;
+            }
+        }
+
+        const targetName = this.consumeIdentifier().value;
+
+        let cascade = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CASCADE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            cascade = true;
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RESTRICT') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            cascade = false;
+        }
+
+        if (isConstraint) {
+            return { type: 'DROP_CONSTRAINT', constraintName: targetName, ifExists, cascade };
+        }
+        return { type: 'DROP_COLUMN', columnName: targetName, ifExists, cascade };
+    }
+
+    /**
+     * Parses `ALTER [COLUMN] col ( [SET DATA] TYPE type [USING expr] | SET DEFAULT expr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL )`.
+     * @returns {Object} Parsed ALTER COLUMN action
+     * @private
+     */
+    _parseAlterTableAlterColumnAction() {
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'COLUMN') {
+            this.eat(TOKEN_TYPES.KEYWORD); // COLUMN
+        }
+
+        const columnName = this.consumeIdentifier().value;
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SET') {
+            this.eat(TOKEN_TYPES.KEYWORD); // SET
+
+            if (this._isContextualWord('DATA')) {
+                this.eat(this.currentToken.type); // DATA
+                this._eatContextualWord('TYPE', "Parser error: Expected 'TYPE' after 'SET DATA'");
+                const targetType = this.parseColumnType();
+                let usingExpr = null;
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'USING') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                    usingExpr = this.parseExpression();
+                }
+                return { type: 'ALTER_COLUMN_TYPE', columnName, targetType, usingExpr };
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // DEFAULT
+                const defaultExpr = this.parseDefaultExpression();
+                return { type: 'ALTER_COLUMN_SET_DEFAULT', columnName, defaultExpr };
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // NOT
+                if (this.currentToken.type !== TOKEN_TYPES.NULL) {
+                    throw new Error("Parser error: Expected 'NULL' after 'SET NOT'");
+                }
+                this.eat(TOKEN_TYPES.NULL);
+                return { type: 'ALTER_COLUMN_SET_NOT_NULL', columnName };
+            }
+
+            throw new Error(`Parser error: Expected DATA TYPE, DEFAULT, or NOT NULL after SET, got ${this.currentToken.value}`);
+        }
+
+        if (this._isContextualWord('TYPE')) {
+            this.eat(this.currentToken.type); // TYPE
+            const targetType = this.parseColumnType();
+            let usingExpr = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'USING') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                usingExpr = this.parseExpression();
+            }
+            return { type: 'ALTER_COLUMN_TYPE', columnName, targetType, usingExpr };
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DROP') {
+            this.eat(TOKEN_TYPES.KEYWORD); // DROP
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DEFAULT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // DEFAULT
+                return { type: 'ALTER_COLUMN_DROP_DEFAULT', columnName };
+            }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // NOT
+                if (this.currentToken.type !== TOKEN_TYPES.NULL) {
+                    throw new Error("Parser error: Expected 'NULL' after 'DROP NOT'");
+                }
+                this.eat(TOKEN_TYPES.NULL);
+                return { type: 'ALTER_COLUMN_DROP_NOT_NULL', columnName };
+            }
+
+            throw new Error(`Parser error: Expected DEFAULT or NOT NULL after DROP, got ${this.currentToken.value}`);
+        }
+
+        throw new Error(
+            `Parser error: Expected SET, DROP, or TYPE in ALTER COLUMN ${columnName}, got ${this.currentToken.value}`
+        );
     }
 
     /**
