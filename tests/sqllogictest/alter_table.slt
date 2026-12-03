@@ -773,3 +773,70 @@ SELECT id, a, b, c FROM at_tx_final ORDER BY id
 1	10	one	7
 2	20	two	77
 3	30	three	33
+
+# ============================================================================
+# Cleanup: leave public schema clean for subsequent suites in the same worker
+# ============================================================================
+
+statement ok
+DROP VIEW IF EXISTS v_at_drop_b
+
+statement ok
+DROP TABLE IF EXISTS at_add
+
+statement ok
+DROP TABLE IF EXISTS at_ref_parent
+
+statement ok
+DROP TABLE IF EXISTS at_empty
+
+statement ok
+DROP TABLE IF EXISTS at_drop_child
+
+statement ok
+DROP TABLE IF EXISTS at_drop
+
+statement ok
+DROP TABLE IF EXISTS at_type
+
+statement ok
+DROP TABLE IF EXISTS at_type_uniq
+
+statement ok
+DROP TABLE IF EXISTS at_type_pk
+
+statement ok
+DROP TABLE IF EXISTS at_def_nn
+
+statement ok
+DROP TABLE IF EXISTS at_ren_child
+
+statement ok
+DROP TABLE IF EXISTS at_ren_parent
+
+statement ok
+DROP TABLE IF EXISTS at_tbl_child
+
+statement ok
+DROP TABLE IF EXISTS at_tbl_new
+
+statement ok
+DROP TABLE IF EXISTS at_tbl_old
+
+statement ok
+DROP TABLE IF EXISTS at_con_child
+
+statement ok
+DROP TABLE IF EXISTS at_con
+
+statement ok
+DROP TABLE IF EXISTS at_multi
+
+statement ok
+DROP TABLE IF EXISTS at_tx_final
+
+statement ok
+DROP TABLE IF EXISTS at_tx_temp
+
+statement ok
+DROP TABLE IF EXISTS at_tx
