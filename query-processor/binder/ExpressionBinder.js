@@ -1576,6 +1576,11 @@ export class ExpressionBinder {
         if (a.type !== b.type || a.type !== 'BoundSelect') return false;
         if (Boolean(a.distinct) !== Boolean(b.distinct)) return false;
 
+        const aDistinctOn = a.distinctOn || [];
+        const bDistinctOn = b.distinctOn || [];
+        if (Boolean(a.distinctOn) !== Boolean(b.distinctOn) || aDistinctOn.length !== bDistinctOn.length) return false;
+        if (!aDistinctOn.every((d, i) => this.areBoundExpressionsEqual(d, bDistinctOn[i]))) return false;
+
         if (!this.areBoundFromsEqual(a.from, b.from)) return false;
         if ((a.selectList?.length || 0) !== (b.selectList?.length || 0)) return false;
         if (!a.selectList.every((s, i) =>

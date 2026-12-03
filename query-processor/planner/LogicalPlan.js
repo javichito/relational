@@ -167,6 +167,25 @@ export class LogicalDistinct extends LogicalNode {
     }
 }
 
+/**
+ * Logical streaming deduplication operator for `SELECT DISTINCT ON (expr, ...)`.
+ * Expects its child input to be ordered by the DISTINCT ON expressions.
+ */
+export class LogicalDistinctOn extends LogicalNode {
+    /**
+     * @param {LogicalNode} input - Child logical plan node
+     * @param {Array<Object>} distinctOnExpressions - Bound DISTINCT ON key expressions
+     */
+    constructor(input, distinctOnExpressions) {
+        super('LogicalDistinctOn', [input]);
+        this.distinctOnExpressions = distinctOnExpressions;
+    }
+
+    toString() {
+        return `LogicalDistinctOn [${this.distinctOnExpressions.length} exprs]`;
+    }
+}
+
 export class LogicalAggregate extends LogicalNode {
     constructor(input, groupByExprs, havingExpr, hasAggregates) {
         super('LogicalAggregate', [input]);

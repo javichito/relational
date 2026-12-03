@@ -1,0 +1,509 @@
+# SELECT DISTINCT ON (expr, ...) integration tests (#139)
+
+# ============================================================================
+# Setup: Employees & Departments tables
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS don_emp
+
+statement ok
+DROP TABLE IF EXISTS don_dept
+
+statement ok
+CREATE TABLE don_dept (
+    id INTEGER PRIMARY KEY,
+    dept_name TEXT NOT NULL
+)
+
+statement ok
+CREATE TABLE don_emp (
+    id INTEGER PRIMARY KEY,
+    dept TEXT,
+    role TEXT,
+    name TEXT,
+    salary INTEGER,
+    bonus NUMERIC
+)
+
+statement ok
+INSERT INTO don_dept VALUES
+    (1, 'eng'),
+    (2, 'sales'),
+    (3, 'ops')
+
+statement ok
+INSERT INTO don_emp VALUES
+    (1, 'eng',   'senior', 'Alice',   150, 10.0),
+    (2, 'eng',   'junior', 'bob',     100, 10.00),
+    (3, 'eng',   'senior', 'Charlie', 180, 15.5),
+    (4, 'sales', 'lead',   'Dave',    120, NULL),
+    (5, 'sales', 'rep',    'dave',    140, 20.0),
+    (6, 'sales', 'lead',   'Eve',     140, 5.0),
+    (7, NULL,    'intern', 'Frank',   60,  NULL),
+    (8, NULL,    'intern', 'Grace',   90,  NULL),
+    (9, NULL,    NULL,     'Heidi',   NULL, 1.0),
+    (10, 'ops',  'lead',   'Ivan',    NULL, 2.0)
+
+# ============================================================================
+# 1. Single DISTINCT ON with ORDER BY tie-breaking (ASC/DESC, NULLS FIRST/LAST)
+# ============================================================================
+
+# Highest-paid employee per department (NULLS LAST default for ASC dept, NULLS FIRST default for DESC salary)
+query TTI
+SELECT DISTINCT ON (dept) dept, name, salary
+FROM don_emp
+ORDER BY dept ASC, salary DESC, id ASC
+----
+eng	Charlie	180
+ops	Ivan	NULL
+sales	dave	140
+NULL	Heidi	NULL
+
+# Highest-paid employee per department with DESC NULLS LAST on salary tie-breaker
+query TTI
+SELECT DISTINCT ON (dept) dept, name, salary
+FROM don_emp
+ORDER BY dept ASC NULLS FIRST, salary DESC NULLS LAST, id ASC
+----
+NULL	Grace	90
+eng	Charlie	180
+ops	Ivan	NULL
+sales	dave	140
+
+# Lowest-paid employee per department (ASC NULLS LAST on salary, tie-broken by id DESC)
+query TTI
+SELECT DISTINCT ON (dept) dept, name, salary
+FROM don_emp
+ORDER BY dept DESC NULLS LAST, salary ASC NULLS LAST, id DESC
+----
+sales	Dave	120
+ops	Ivan	NULL
+eng	bob	100
+NULL	Frank	60
+
+# ============================================================================
+# 2. DISTINCT ON column NOT present in the SELECT list
+# ============================================================================
+
+query TI
+SELECT DISTINCT ON (dept) name, salary
+FROM don_emp
+ORDER BY dept ASC NULLS LAST, salary DESC NULLS LAST, id ASC
+----
+Charlie	180
+Ivan	NULL
+dave	140
+Grace	90
+
+# Neither DISTINCT ON column nor tie-breaker column in SELECT list
+query T
+SELECT DISTINCT ON (dept) name
+FROM don_emp
+ORDER BY dept ASC NULLS LAST, salary DESC NULLS LAST, id DESC
+----
+Charlie
+Ivan
+Eve
+Grace
+
+# ============================================================================
+# 3. Multiple DISTINCT ON expressions, permutations, and partial ORDER BY
+# ============================================================================
+
+query TTTI
+SELECT DISTINCT ON (dept, role) dept, role, name, salary
+FROM don_emp
+ORDER BY dept ASC NULLS LAST, role ASC NULLS LAST, salary DESC NULLS LAST, id ASC
+----
+eng	junior	bob	100
+eng	senior	Charlie	180
+ops	lead	Ivan	NULL
+sales	lead	Eve	140
+sales	rep	dave	140
+NULL	intern	Grace	90
+NULL	NULL	Heidi	NULL
+
+# Initial ORDER BY in permuted order relative to DISTINCT ON (role DESC, dept ASC)
+query TTTI
+SELECT DISTINCT ON (dept, role) dept, role, name, salary
+FROM don_emp
+ORDER BY role DESC NULLS LAST, dept ASC NULLS LAST, salary DESC NULLS LAST, id ASC
+----
+eng	senior	Charlie	180
+sales	rep	dave	140
+ops	lead	Ivan	NULL
+sales	lead	Eve	140
+eng	junior	bob	100
+NULL	intern	Grace	90
+NULL	NULL	Heidi	NULL
+
+# Partial ORDER BY covering a prefix of DISTINCT ON synthesizes remaining sort keys
+query I
+SELECT COUNT(*) FROM (
+    SELECT DISTINCT ON (dept, role) dept, role
+    FROM don_emp
+    ORDER BY dept DESC NULLS LAST
+) AS sub
+----
+7
+
+# Duplicate expressions in DISTINCT ON are deduplicated cleanly
+query TT
+SELECT DISTINCT ON (dept, dept) dept, name
+FROM don_emp
+WHERE dept IS NOT NULL
+ORDER BY dept ASC, salary DESC NULLS LAST, id ASC
+----
+eng	Charlie
+ops	Ivan
+sales	dave
+
+# ============================================================================
+# 4. Omitted ORDER BY (synthesizes implicit sort so groups are deduplicated)
+# ============================================================================
+
+query T rowsort
+SELECT DISTINCT ON (dept) dept
+FROM don_emp
+----
+NULL
+eng
+ops
+sales
+
+query I
+SELECT COUNT(*) FROM (
+    SELECT DISTINCT ON (dept) name FROM don_emp
+) AS sub
+----
+4
+
+# ============================================================================
+# 5. Expressions, aliases, ordinals, and rich-type canonical equality
+# ============================================================================
+
+# Expression in DISTINCT ON: LOWER(name) merges 'Dave' (id 4) and 'dave' (id 5)
+query IT
+SELECT DISTINCT ON (LOWER(name)) id, name
+FROM don_emp
+WHERE dept = 'sales'
+ORDER BY LOWER(name) ASC, id DESC
+----
+5	dave
+6	Eve
+
+# Alias in SELECT referenced by DISTINCT ON and ORDER BY
+query TT
+SELECT DISTINCT ON (lname) LOWER(name) AS lname, name
+FROM don_emp
+WHERE dept = 'sales'
+ORDER BY lname ASC, id ASC
+----
+dave	Dave
+eve	Eve
+
+# Cross-matching: expression in DISTINCT ON matched by alias in ORDER BY
+query TT
+SELECT DISTINCT ON (LOWER(name)) LOWER(name) AS lname, name
+FROM don_emp
+WHERE dept = 'sales'
+ORDER BY lname ASC, id DESC
+----
+dave	dave
+eve	Eve
+
+# Ordinal positions in DISTINCT ON and ORDER BY
+query TI
+SELECT DISTINCT ON (1) dept, salary
+FROM don_emp
+WHERE dept IS NOT NULL
+ORDER BY 1 ASC, 2 DESC NULLS LAST
+----
+eng	180
+ops	NULL
+sales	140
+
+# Ordinal in DISTINCT ON matched by column name in ORDER BY, and vice versa
+query TI
+SELECT DISTINCT ON (1) dept, salary
+FROM don_emp
+WHERE dept IS NOT NULL
+ORDER BY dept ASC, salary ASC NULLS LAST
+----
+eng	100
+ops	NULL
+sales	120
+
+query TI
+SELECT DISTINCT ON (dept) dept, salary
+FROM don_emp
+WHERE dept IS NOT NULL
+ORDER BY 1 ASC, salary DESC NULLS LAST
+----
+eng	180
+ops	NULL
+sales	140
+
+# Numeric literal in SELECT list referenced via ordinal does not confuse PhysicalSort
+query II
+SELECT DISTINCT ON (1) 42, id
+FROM don_emp
+ORDER BY 1, id ASC
+----
+42	1
+
+# NUMERIC scale normalization in DISTINCT ON: 10.0 and 10.00 deduplicate together (7 non-null rows -> 6 distinct)
+query I
+SELECT COUNT(*) FROM (
+    SELECT DISTINCT ON (bonus) id, bonus
+    FROM don_emp
+    WHERE bonus IS NOT NULL
+    ORDER BY bonus ASC, id ASC
+) AS sub
+----
+6
+
+# COALESCE expression in DISTINCT ON
+query TT
+SELECT DISTINCT ON (COALESCE(dept, 'unassigned')) COALESCE(dept, 'unassigned') AS d, name
+FROM don_emp
+ORDER BY COALESCE(dept, 'unassigned') ASC, id ASC
+----
+eng	Alice
+ops	Ivan
+sales	Dave
+unassigned	Frank
+
+# ============================================================================
+# 6. Validation errors (42P10, 42601, 0A000)
+# ============================================================================
+
+# ORDER BY does not start with DISTINCT ON expression (42P10)
+statement error
+SELECT DISTINCT ON (dept) dept, name FROM don_emp ORDER BY salary DESC
+
+# Non-DISTINCT ON column interrupts multi-column DISTINCT ON prefix (42P10)
+statement error
+SELECT DISTINCT ON (dept, role) dept, role, name FROM don_emp ORDER BY dept ASC, salary DESC, role ASC
+
+# Expression mismatch between DISTINCT ON and ORDER BY (42P10)
+statement error
+SELECT DISTINCT ON (LOWER(name)) name FROM don_emp ORDER BY name ASC
+
+# Out-of-range ordinal in DISTINCT ON (42P10)
+statement error
+SELECT DISTINCT ON (3) dept, name FROM don_emp ORDER BY 1
+
+statement error
+SELECT DISTINCT ON (0) dept, name FROM don_emp ORDER BY 1
+
+statement error
+SELECT DISTINCT ON (-1) dept, name FROM don_emp ORDER BY 1
+
+# Out-of-range ordinal in ORDER BY with DISTINCT ON (42P10)
+statement error
+SELECT DISTINCT ON (dept) dept, name FROM don_emp ORDER BY 5
+
+# Empty DISTINCT ON () syntax error (42601)
+statement error
+SELECT DISTINCT ON () dept FROM don_emp
+
+# FOR UPDATE disallowed with DISTINCT ON (0A000)
+statement error
+SELECT DISTINCT ON (dept) dept FROM don_emp ORDER BY dept FOR UPDATE
+
+# ============================================================================
+# 7. DISTINCT ON with JOIN, WHERE, GROUP BY, LIMIT, OFFSET, CTEs, subqueries, views
+# ============================================================================
+
+# JOIN + WHERE + LIMIT + OFFSET
+query TTI
+SELECT DISTINCT ON (d.dept_name) d.dept_name, e.name, e.salary
+FROM don_dept d
+INNER JOIN don_emp e ON d.dept_name = e.dept
+WHERE e.salary IS NOT NULL
+ORDER BY d.dept_name ASC, e.salary DESC, e.id ASC
+LIMIT 1 OFFSET 1
+----
+sales	dave	140
+
+# Parenthesized DISTINCT ON re-sorted by an outer ORDER BY + LIMIT
+query TTI
+(
+    SELECT DISTINCT ON (dept) dept, name, salary
+    FROM don_emp
+    WHERE salary IS NOT NULL
+    ORDER BY dept ASC NULLS LAST, salary DESC, id ASC
+)
+ORDER BY salary DESC
+LIMIT 2
+----
+eng	Charlie	180
+sales	dave	140
+
+# Parenthesized DISTINCT ON without inner ORDER BY, followed by outer ORDER BY
+query T
+(
+    SELECT DISTINCT ON (dept) dept
+    FROM don_emp
+    WHERE dept IS NOT NULL
+)
+ORDER BY dept DESC
+----
+sales
+ops
+eng
+
+# CTE with DISTINCT ON
+query TI
+WITH top_per_dept AS (
+    SELECT DISTINCT ON (dept) dept, salary
+    FROM don_emp
+    WHERE dept IS NOT NULL AND salary IS NOT NULL
+    ORDER BY dept ASC, salary DESC
+)
+SELECT dept, salary FROM top_per_dept ORDER BY salary DESC
+----
+eng	180
+sales	140
+
+# Correlated subquery using DISTINCT ON
+query TT
+SELECT d.dept_name, (
+    SELECT DISTINCT ON (e.dept) e.name
+    FROM don_emp e
+    WHERE e.dept = d.dept_name
+    ORDER BY e.dept, e.salary DESC NULLS LAST, e.id ASC
+) AS top_earner
+FROM don_dept d
+ORDER BY d.id
+----
+eng	Charlie
+sales	dave
+ops	Ivan
+
+# GROUP BY + aggregate + DISTINCT ON
+query TTI
+SELECT DISTINCT ON (dept) dept, role, SUM(salary) AS role_total
+FROM don_emp
+WHERE dept IS NOT NULL AND salary IS NOT NULL
+GROUP BY dept, role
+ORDER BY dept ASC, SUM(salary) DESC, role ASC
+----
+eng	senior	330
+sales	lead	260
+
+# View defined with DISTINCT ON
+statement ok
+CREATE VIEW don_top_emp AS
+SELECT DISTINCT ON (dept) dept, name, salary
+FROM don_emp
+WHERE dept IS NOT NULL
+ORDER BY dept ASC, salary DESC NULLS LAST, id ASC
+
+query TTI
+SELECT dept, name, salary FROM don_top_emp ORDER BY dept
+----
+eng	Charlie	180
+ops	Ivan	NULL
+sales	dave	140
+
+statement ok
+DROP VIEW don_top_emp
+
+# DISTINCT ON with no FROM clause
+query II
+SELECT DISTINCT ON (1) 10, 20 ORDER BY 1
+----
+10	20
+
+# ============================================================================
+# 8. EXPLAIN: Sort + Unique vs. Sort Elimination with Index & Primary Key
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS don_indexed
+
+statement ok
+CREATE TABLE don_indexed (
+    id INTEGER PRIMARY KEY,
+    grp TEXT NOT NULL,
+    score INTEGER NOT NULL
+)
+
+statement ok
+CREATE INDEX idx_don_grp_score ON don_indexed (grp, score)
+
+statement ok
+INSERT INTO don_indexed VALUES
+    (1, 'a', 30),
+    (2, 'a', 10),
+    (3, 'b', 20),
+    (4, 'b', 5),
+    (5, 'c', 50),
+    (6, 'c', 40)
+
+# Unindexed sort order (score DESC) uses Sort -> Unique
+query T
+EXPLAIN SELECT DISTINCT ON (grp) grp, score FROM don_indexed ORDER BY grp ASC, score DESC
+----
+Project (cost=6.18)
+  Unique (cost=6.17)
+    Sort (cost=6.16)
+      SeqScan [don_indexed] (cost=6.06)
+
+# Indexed range predicate + matching ASC order eliminates Sort completely!
+query T
+EXPLAIN SELECT DISTINCT ON (grp) grp, score FROM don_indexed WHERE grp >= 'a' ORDER BY grp ASC, score ASC
+----
+Project (cost=3.02)
+  Unique (cost=3.02)
+    Filter (cost=3.01)
+      IndexScan [don_indexed USE INDEX idx_don_grp_score (grp, score)] (cost=3.00)
+
+query TI
+SELECT DISTINCT ON (grp) grp, score FROM don_indexed WHERE grp >= 'a' ORDER BY grp ASC, score ASC
+----
+a	10
+b	5
+c	40
+
+# Omitted ORDER BY with indexed predicate also eliminates synthesized Sort!
+query T
+EXPLAIN SELECT DISTINCT ON (grp) grp FROM don_indexed WHERE grp >= 'b'
+----
+Project (cost=3.02)
+  Unique (cost=3.02)
+    Filter (cost=3.01)
+      IndexScan [don_indexed USE INDEX idx_don_grp_score (grp, score)] (cost=3.00)
+
+query T
+SELECT DISTINCT ON (grp) grp FROM don_indexed WHERE grp >= 'b'
+----
+b
+c
+
+# Primary Key range scan also eliminates Sort!
+query T
+EXPLAIN SELECT DISTINCT ON (id) id, grp FROM don_indexed WHERE id >= 3 ORDER BY id ASC
+----
+Project (cost=2.41)
+  Unique (cost=2.40)
+    PkScan [don_indexed (id)] (cost=2.40)
+
+query IT
+SELECT DISTINCT ON (id) id, grp FROM don_indexed WHERE id >= 3 ORDER BY id ASC LIMIT 2
+----
+3	b
+4	b
+
+# Cleanup
+statement ok
+DROP TABLE don_indexed
+
+statement ok
+DROP TABLE don_emp
+
+statement ok
+DROP TABLE don_dept

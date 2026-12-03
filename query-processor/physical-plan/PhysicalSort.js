@@ -282,7 +282,7 @@ export class PhysicalSort extends PhysicalNode {
                 return order;
             }
             let expr = order.expression;
-            if ((expr.type === 'LITERAL' || expr.type === 'BoundLiteral') && typeof expr.value === 'number') {
+            if (!order.isResolvedExpression && (expr.type === 'LITERAL' || expr.type === 'BoundLiteral') && typeof expr.value === 'number') {
                 const index = expr.value - 1;
                 if (index >= 0 && index < ctx.selectExpressions.length) {
                     expr = ctx.selectExpressions[index].boundExpression || ctx.selectExpressions[index].expression;

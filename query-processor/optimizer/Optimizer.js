@@ -12,6 +12,7 @@ import {
     PhysicalLimit,
     PhysicalAggregate,
     PhysicalDistinct,
+    PhysicalDistinctOn,
     PhysicalLockRows,
     PhysicalUpdate,
     PhysicalDelete,
@@ -251,6 +252,9 @@ export class Optimizer {
 
             case 'LogicalDistinct':
                 return new PhysicalDistinct(optimizedChildren[0]);
+
+            case 'LogicalDistinctOn':
+                return new PhysicalDistinctOn(optimizedChildren[0], logicalNode.distinctOnExpressions);
 
             case 'LogicalSetOperation':
                 return new PhysicalSetOperation(
@@ -801,7 +805,7 @@ export class Optimizer {
 
         // Traverse down through operations that don't change row ordering
         let currentNode = physicalNode;
-        while (currentNode && ['PhysicalProject', 'PhysicalFilter', 'PhysicalLimit'].includes(currentNode.type)) {
+        while (currentNode && ['PhysicalProject', 'PhysicalFilter', 'PhysicalLimit', 'PhysicalDistinctOn'].includes(currentNode.type)) {
             currentNode = currentNode.children[0];
         }
 

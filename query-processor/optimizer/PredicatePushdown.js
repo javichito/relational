@@ -582,6 +582,9 @@ function collectTablesFromSubquery(boundNode, tableRefMap, subqueryDepth, flags)
         collectTablesFromBoundFrom(boundNode.from, tableRefMap, subqueryDepth, flags);
     }
 
+    for (const d of boundNode.distinctOn || []) {
+        collectTablesFromExpr(d, tableRefMap, subqueryDepth, flags);
+    }
     for (const se of boundNode.selectList || []) {
         collectTablesFromExpr(se.boundExpression || se.expression, tableRefMap, subqueryDepth, flags);
     }

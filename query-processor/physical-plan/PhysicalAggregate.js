@@ -363,6 +363,7 @@ export class PhysicalAggregate extends PhysicalNode {
         const aggRoots = [
             ...(ctx.selectExpressions || []).map(se => se?.boundExpression ?? se?.expression ?? se),
             this.havingExpr,
+            ...(ctx.fromClause?.distinctOn || []),
             ...(ctx.fromClause?.orderBy || []).map(o => o?.expression ?? o)
         ];
         const aggSpecs = collectAggregateExpressions(aggRoots);
