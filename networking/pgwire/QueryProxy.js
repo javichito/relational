@@ -252,7 +252,7 @@ export class QueryProxy {
             // PGWire compatibility: spoof PostgreSQL version for client drivers/ORMs
             // that probe version() during connection initialization
             if (/^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
-                const versionString = `PostgreSQL 13.0.0 (compatible; Relational v${RELATIONAL_VERSION})`;
+                const versionString = `PostgreSQL 15.0 (compatible; Relational v${RELATIONAL_VERSION})`;
                 return callback(null, {
                     column_names: ['version'],
                     column_types: ['TEXT'],

@@ -831,7 +831,7 @@ describe('PgWire Protocol Integration', () => {
             // ParameterStatus messages present with required keys
             const paramMsgs = handshake.filter(m => m.type === 'S');
             const params = Object.fromEntries(paramMsgs.map(m => [m.paramName, m.paramValue]));
-            expect(params.server_version).toBe('9.0');
+            expect(params.server_version).toBe('15.0');
             expect(params.server_encoding).toBe('UTF8');
             expect(params.client_encoding).toBe('UTF8');
             expect(params.integer_datetimes).toBe('on');
@@ -1893,7 +1893,7 @@ describe('PgWire Protocol Integration', () => {
             const versionMsgs = await client.query('SELECT version();');
             const versionRow = findMsg(versionMsgs, 'D');
             expect(versionRow).toBeDefined();
-            expect(versionRow.values[0]).toMatch(/^PostgreSQL 13\.0\.0 \(compatible; Relational v\d+\.\d+\.\d+\)$/);
+            expect(versionRow.values[0]).toMatch(/^PostgreSQL 15\.0 \(compatible; Relational v\d+\.\d+\.\d+\)$/);
 
             // 2. SET command via GUC registry
             const setMsgs = await client.query('SET extra_float_digits = 3;');
@@ -1923,11 +1923,11 @@ describe('PgWire Protocol Integration', () => {
             expect(showTablesTag).toBeDefined();
             expect(showTablesTag.tag).toBe('SHOW');
 
-            // 6. Direct engine version check (without pgwire spoofing)
+            // 6. Direct engine version check (unified with PG 15.0 reporting)
             const engineVersionMsgs = await client.query("SELECT (version());");
             const engineVersionRow = findMsg(engineVersionMsgs, 'D');
             expect(engineVersionRow).toBeDefined();
-            expect(engineVersionRow.values[0]).toBe('Relational v0.1.0');
+            expect(engineVersionRow.values[0]).toMatch(/^PostgreSQL 15\.0 \(compatible; Relational v\d+\.\d+\.\d+\)$/);
 
             client.destroy();
         });

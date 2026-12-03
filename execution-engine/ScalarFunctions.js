@@ -9,7 +9,17 @@ import {
     isSuperuser
 } from './AccessControl.js';
 import { checkCancellation, createUserCancelError } from './QueryCancellation.js';
+import { buildAdvisoryLockKey, parseLockTimeoutMs } from './LockManager.js';
+import { getSessionRegistry } from './SessionRegistry.js';
 import { formatLsn, diffLsn, ZERO_LSN } from '../storage/replication/lsn.js';
+import {
+    BUILTIN_TYPE_OIDS,
+    getTableOidFromSyntheticPkIndexOid,
+    decodeConstraintOid,
+    getSequenceOid
+} from '../catalog/oid.js';
+import { formatDefaultExpr } from '../catalog/ColumnDescriptor.js';
+import { getPgTypeMeta, getPgTypeMetaByOid } from '../catalog/VirtualSystemTables.js';
 import { reloadConfig } from '../utils/config.js';
 import { getLogger } from '../utils/Logger.js';
 import {
@@ -24,7 +34,284 @@ import {
     getZonedDateTimeParts, zonedComponentsToTimestampTz, decomposeInterval
 } from './ValueUtils.js';
 
-const ASYNC_SCALAR_FUNCTIONS = new Set(['NEXTVAL', 'SETVAL', 'SLEEP', 'PG_SLEEP', 'PG_PROMOTE']);
+const ASYNC_SCALAR_FUNCTIONS = new Set([
+    'NEXTVAL',
+    'SETVAL',
+    'SLEEP',
+    'PG_SLEEP',
+    'PG_PROMOTE',
+    'PG_ADVISORY_LOCK',
+    'PG_ADVISORY_LOCK_SHARED',
+    'PG_ADVISORY_XACT_LOCK',
+    'PG_ADVISORY_XACT_LOCK_SHARED'
+]);
+
+let nextAdvisorySessionSeq = 0;
+let nextAdvisoryStmtTxSeq = 0;
+
+/**
+ * Ensures a session object carries a stable advisory-lock owner identifier.
+ * @param {Object|null|undefined} session - Active client session
+ * @returns {string}
+ */
+function ensureAdvisorySessionId(session) {
+    if (session && typeof session === 'object') {
+        if (!session._advisorySessionId) {
+            session._advisorySessionId = `adv-sess-${++nextAdvisorySessionSeq}`;
+        }
+        return session._advisorySessionId;
+    }
+    return `adv-anon-${++nextAdvisorySessionSeq}`;
+}
+
+/**
+ * Parses 1-argument (BIGINT) or 2-argument (INT4, INT4) advisory lock function arguments.
+ * Returns null if any argument is NULL (PostgreSQL STRICT function semantics).
+ * @param {Array<*>} args - Evaluated SQL arguments
+ * @param {string} fnName - Calling SQL function name
+ * @returns {{ key: string, classid: number, objid: number, objsubid: 1|2 }|null}
+ */
+function parseAdvisoryLockArgs(args, fnName) {
+    if (args.length !== 1 && args.length !== 2) {
+        throw new ValidationError(`${fnName.toLowerCase()} takes 1 or 2 arguments, got ${args.length}`, '42883');
+    }
+    if (args.some(a => a === null || a === undefined)) {
+        return null;
+    }
+    if (args.length === 1) {
+        const raw = args[0];
+        if (!isNumeric(raw)) {
+            throw new ValidationError(`Invalid argument type for ${fnName}: expected bigint`, '42883');
+        }
+        const bigKey = typeof raw === 'bigint'
+            ? raw
+            : (isDecimal(raw) ? BigInt(raw.trunc().toString()) : BigInt(requireInteger(raw, fnName)));
+        return buildAdvisoryLockKey(bigKey);
+    }
+    const k1 = requireInteger(args[0], fnName);
+    const k2 = requireInteger(args[1], fnName);
+    return buildAdvisoryLockKey(k1, k2);
+}
+
+/**
+ * Resolves LockManager, session ownership ID, and (for xact locks) transaction or
+ * statement-scoped ephemeral txId for an advisory lock operation.
+ * @param {Object|null} catalog - Active catalog
+ * @param {Object|null} session - Active session
+ * @param {boolean} isXact - True for transaction-level advisory lock functions
+ * @param {boolean} registerForDisconnect - True when acquiring a session-level lock
+ * @returns {{ lockManager: import('./LockManager.js').LockManager, sessionId: string, pid: number|null, txId: number|string|null, releaseImmediately: boolean }}
+ */
+function resolveAdvisoryContext(catalog, session, isXact, registerForDisconnect) {
+    const lockManager = catalog?.getLockManager?.();
+    if (!lockManager) {
+        throw new ValidationError('LockManager unavailable for advisory lock operation');
+    }
+    const sessionId = ensureAdvisorySessionId(session);
+    const pid = session?.backendPid ?? null;
+    if (registerForDisconnect && session && typeof session === 'object') {
+        if (!(session._advisoryLockManagers instanceof Set)) {
+            session._advisoryLockManagers = new Set();
+        }
+        session._advisoryLockManagers.add(lockManager);
+    }
+
+    if (!isXact) {
+        return { lockManager, sessionId, pid, txId: null, releaseImmediately: false };
+    }
+    if (session?.transaction) {
+        if (!session.transaction.lockManager) {
+            session.transaction.lockManager = lockManager;
+        }
+        return { lockManager, sessionId, pid, txId: session.transaction.txId, releaseImmediately: false };
+    }
+    const ephemeralTxId = `adv-stmt-${++nextAdvisoryStmtTxSeq}`;
+    if (session && typeof session === 'object') {
+        if (!Array.isArray(session._statementAdvisoryTxIds)) {
+            session._statementAdvisoryTxIds = [];
+        }
+        session._statementAdvisoryTxIds.push({ lockManager, txId: ephemeralTxId });
+        return { lockManager, sessionId, pid, txId: ephemeralTxId, releaseImmediately: false };
+    }
+    return { lockManager, sessionId, pid, txId: ephemeralTxId, releaseImmediately: true };
+}
+
+/**
+ * Formats a PostgreSQL built-in type OID + `typmod` into canonical SQL syntax (`format_type`).
+ * @param {number} typeOid - PostgreSQL type OID
+ * @param {number|null} typmod - Type modifier (`-1` or null for unconstrained)
+ * @returns {string}
+ */
+function formatPgType(typeOid, typmod) {
+    const meta = getPgTypeMetaByOid(typeOid);
+    if (!meta) {
+        return '???';
+    }
+    if (meta.typcategory === 'A' && meta.typelem) {
+        return `${formatPgType(meta.typelem, typmod)}[]`;
+    }
+    const mod = (typmod === null || typmod === undefined) ? -1 : typmod;
+    switch (typeOid) {
+        case BUILTIN_TYPE_OIDS.BOOLEAN: return 'boolean';
+        case BUILTIN_TYPE_OIDS.BYTEA: return 'bytea';
+        case BUILTIN_TYPE_OIDS.BIGINT: return 'bigint';
+        case BUILTIN_TYPE_OIDS.SMALLINT: return 'smallint';
+        case BUILTIN_TYPE_OIDS.INTEGER: return 'integer';
+        case BUILTIN_TYPE_OIDS.TEXT: return 'text';
+        case BUILTIN_TYPE_OIDS.JSON: return 'json';
+        case BUILTIN_TYPE_OIDS.JSONB: return 'jsonb';
+        case BUILTIN_TYPE_OIDS.UUID: return 'uuid';
+        case BUILTIN_TYPE_OIDS.REAL: return 'real';
+        case BUILTIN_TYPE_OIDS.DOUBLE_PRECISION: return 'double precision';
+        case BUILTIN_TYPE_OIDS.DATE: return 'date';
+        case BUILTIN_TYPE_OIDS.TIME: return 'time without time zone';
+        case BUILTIN_TYPE_OIDS.TIMESTAMP: return 'timestamp without time zone';
+        case BUILTIN_TYPE_OIDS.TIMESTAMPTZ: return 'timestamp with time zone';
+        case BUILTIN_TYPE_OIDS.INTERVAL: return 'interval';
+        case BUILTIN_TYPE_OIDS.CHAR:
+            return mod >= 4 ? `character(${mod - 4})` : 'character';
+        case BUILTIN_TYPE_OIDS.VARCHAR:
+            return mod >= 4 ? `character varying(${mod - 4})` : 'character varying';
+        case BUILTIN_TYPE_OIDS.NUMERIC: {
+            if (mod >= 4) {
+                const raw = mod - 4;
+                const precision = (raw >> 16) & 0xffff;
+                const scale = raw & 0xffff;
+                return `numeric(${precision},${scale})`;
+            }
+            return 'numeric';
+        }
+        default:
+            return meta.typname;
+    }
+}
+
+/**
+ * Strips optional double quotes and normalizes an unquoted SQL identifier to lowercase.
+ * @param {string} raw
+ * @returns {string}
+ */
+function normalizeRegclassIdent(raw) {
+    const trimmed = String(raw).trim();
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+        return trimmed.slice(1, -1).replace(/""/g, '"');
+    }
+    return trimmed.toLowerCase();
+}
+
+/**
+ * Resolves a relation by OID or string name (optionally schema-qualified) for
+ * `pg_relation_size`, `pg_total_relation_size`, and `pg_get_viewdef`.
+ * @param {Object} catalog - Active catalog
+ * @param {number|bigint|string} relArg - Relation OID or name
+ * @param {string[]} searchPath - Session search_path
+ * @returns {{ kind: 'table'|'view'|'index'|'pk_index'|'sequence', schema: string, name: string, descriptor: Object }|null}
+ */
+function resolveRelationByOidOrName(catalog, relArg, searchPath) {
+    if (!catalog) return null;
+    if (isNumeric(relArg)) {
+        const oid = requireInteger(relArg, 'relation lookup');
+        const pkTableOid = getTableOidFromSyntheticPkIndexOid(oid);
+        if (pkTableOid !== null) {
+            const obj = catalog.getObjectByOid?.(pkTableOid);
+            if (obj?.type === 'table') {
+                const t = obj.descriptor;
+                return {
+                    kind: 'pk_index',
+                    schema: t.schema ?? 'public',
+                    name: t.primaryKeyConstraintName || `${t.name}_pkey`,
+                    descriptor: t
+                };
+            }
+            return null;
+        }
+        const obj = catalog.getObjectByOid?.(oid);
+        if (obj) {
+            const desc = obj.descriptor;
+            return {
+                kind: obj.type,
+                schema: desc.schema ?? 'public',
+                name: desc.name,
+                descriptor: desc
+            };
+        }
+        if (catalog.sequences instanceof Map) {
+            for (const seqKey of catalog.sequences.keys()) {
+                if (getSequenceOid(seqKey) === oid) {
+                    const dot = seqKey.indexOf('.');
+                    return {
+                        kind: 'sequence',
+                        schema: dot === -1 ? 'public' : seqKey.slice(0, dot),
+                        name: dot === -1 ? seqKey : seqKey.slice(dot + 1),
+                        descriptor: catalog.sequences.get(seqKey)
+                    };
+                }
+            }
+        }
+        return null;
+    }
+
+    const raw = valueToString(relArg).trim();
+    let schemaName = null;
+    let relName = null;
+    if (raw.includes('.')) {
+        const dotIdx = raw.indexOf('.');
+        schemaName = normalizeRegclassIdent(raw.slice(0, dotIdx));
+        relName = normalizeRegclassIdent(raw.slice(dotIdx + 1));
+        const tbl = catalog.resolveTable?.(schemaName, relName);
+        if (tbl) return { kind: 'table', schema: schemaName, name: tbl.name, descriptor: tbl };
+        const view = catalog.resolveView?.(schemaName, relName);
+        if (view) return { kind: 'view', schema: schemaName, name: view.name, descriptor: view };
+        const idx = catalog.resolveIndex?.(schemaName, relName);
+        if (idx) return { kind: 'index', schema: schemaName, name: idx.name, descriptor: idx };
+        return null;
+    }
+
+    relName = normalizeRegclassIdent(raw);
+    const effectiveSchemas = searchPath.includes('pg_catalog') ? searchPath : ['pg_catalog', ...searchPath];
+    for (const s of effectiveSchemas) {
+        const tbl = catalog.resolveTable?.(s, relName);
+        if (tbl) return { kind: 'table', schema: s, name: tbl.name, descriptor: tbl };
+        const view = catalog.resolveView?.(s, relName);
+        if (view) return { kind: 'view', schema: s, name: view.name, descriptor: view };
+        const idx = catalog.resolveIndex?.(s, relName);
+        if (idx) return { kind: 'index', schema: s, name: idx.name, descriptor: idx };
+    }
+    return null;
+}
+
+/**
+ * Estimates the on-disk byte size of a table heap or index from row count and column widths.
+ * @param {Object} catalog - Active catalog
+ * @param {string} schema - Schema name
+ * @param {Object} table - TableDescriptor
+ * @returns {bigint}
+ */
+function estimateTableHeapBytes(catalog, schema, table) {
+    if (!table || table.isVirtual) return 0n;
+    const rowCount = catalog.getRowCount?.(`${schema}.${table.name}`) || 0;
+    if (rowCount <= 0) return 0n;
+    let rowWidth = 24;
+    for (const col of table.columns || []) {
+        const meta = getPgTypeMeta(col.dataType);
+        rowWidth += meta.typlen > 0 ? meta.typlen : 32;
+    }
+    return BigInt(Math.max(8192, rowCount * rowWidth));
+}
+
+/**
+ * Estimates the on-disk byte size of a single index from its owning table's row count.
+ * @param {Object} catalog - Active catalog
+ * @param {string} schema - Schema name
+ * @param {string} tableName - Owning table name
+ * @param {number} keyCount - Number of indexed columns
+ * @returns {bigint}
+ */
+function estimateIndexBytes(catalog, schema, tableName, keyCount) {
+    const rowCount = catalog.getRowCount?.(`${schema}.${tableName}`) || 0;
+    if (rowCount <= 0) return 0n;
+    return BigInt(Math.max(8192, rowCount * (16 + keyCount * 8)));
+}
 
 /**
  * Checks whether a scalar function requires asynchronous execution (e.g. MANIFEST persistence or timer).
@@ -1498,6 +1785,331 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             }
         }
 
+        // ==================== pg_catalog Helper & Backend Functions ====================
+        case 'FORMAT_TYPE': {
+            if (args.length !== 2) {
+                throw new ValidationError(`format_type takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            const typeOid = requireInteger(args[0], 'FORMAT_TYPE');
+            const typmod = (args[1] === null || args[1] === undefined) ? -1 : requireInteger(args[1], 'FORMAT_TYPE');
+            return { handled: true, value: formatPgType(typeOid, typmod) };
+        }
+        case 'PG_GET_EXPR': {
+            if (args.length < 2 || args.length > 3) {
+                throw new ValidationError(`pg_get_expr takes 2 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: valueToString(args[0], session) };
+        }
+        case 'PG_GET_INDEXDEF': {
+            if (args.length !== 1 && args.length !== 3) {
+                throw new ValidationError(`pg_get_indexdef takes 1 or 3 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            const indexOid = requireInteger(args[0], 'PG_GET_INDEXDEF');
+            const colNo = args.length === 3 && args[1] !== null && args[1] !== undefined
+                ? requireInteger(args[1], 'PG_GET_INDEXDEF')
+                : 0;
+            if (!catalog) {
+                return { handled: true, value: null };
+            }
+            const pkTableOid = getTableOidFromSyntheticPkIndexOid(indexOid);
+            if (pkTableOid !== null) {
+                const obj = catalog.getObjectByOid?.(pkTableOid);
+                if (obj?.type === 'table' && !obj.descriptor.isVirtual) {
+                    const t = obj.descriptor;
+                    const pkCols = typeof t.getPrimaryKeyColumns === 'function'
+                        ? t.getPrimaryKeyColumns()
+                        : (t.primaryKey ? [t.primaryKey] : []);
+                    if (pkCols.length > 0) {
+                        if (colNo > 0) {
+                            return { handled: true, value: pkCols[colNo - 1] ?? null };
+                        }
+                        const pkName = t.primaryKeyConstraintName || `${t.name}_pkey`;
+                        const schemaName = t.schema ?? 'public';
+                        return {
+                            handled: true,
+                            value: `CREATE UNIQUE INDEX ${pkName} ON ${schemaName}.${t.name} USING btree (${pkCols.join(', ')})`
+                        };
+                    }
+                }
+                return { handled: true, value: null };
+            }
+            const obj = catalog.getObjectByOid?.(indexOid);
+            if (obj?.type === 'index') {
+                const idx = obj.descriptor;
+                if (colNo > 0) {
+                    return { handled: true, value: idx.columns[colNo - 1] ?? null };
+                }
+                const uniqueSql = idx.unique ? 'UNIQUE ' : '';
+                const schemaName = idx.schema ?? 'public';
+                return {
+                    handled: true,
+                    value: `CREATE ${uniqueSql}INDEX ${idx.name} ON ${schemaName}.${idx.tableName} USING btree (${idx.columns.join(', ')})`
+                };
+            }
+            return { handled: true, value: null };
+        }
+        case 'PG_GET_CONSTRAINTDEF': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`pg_get_constraintdef takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            const conOid = requireInteger(args[0], 'PG_GET_CONSTRAINTDEF');
+            const decoded = decodeConstraintOid(conOid);
+            if (!decoded || !catalog) {
+                return { handled: true, value: null };
+            }
+            const obj = catalog.getObjectByOid?.(decoded.tableOid);
+            if (!obj || obj.type !== 'table' || obj.descriptor.isVirtual) {
+                return { handled: true, value: null };
+            }
+            const table = obj.descriptor;
+            const tableSchema = table.schema ?? 'public';
+            const defs = [];
+            const pkCols = typeof table.getPrimaryKeyColumns === 'function'
+                ? table.getPrimaryKeyColumns()
+                : (table.primaryKey ? [table.primaryKey] : []);
+            if (pkCols.length > 0) {
+                defs.push(`PRIMARY KEY (${pkCols.join(', ')})`);
+            }
+            for (const fk of table.foreignKeys || []) {
+                const refSchema = fk.refSchema ?? tableSchema;
+                const refTarget = refSchema === 'public' ? fk.refTable : `${refSchema}.${fk.refTable}`;
+                let sql = `FOREIGN KEY (${fk.columns.join(', ')}) REFERENCES ${refTarget}(${fk.refColumns.join(', ')})`;
+                const onUp = String(fk.onUpdate || 'NO ACTION').toUpperCase();
+                const onDel = String(fk.onDelete || 'NO ACTION').toUpperCase();
+                if (onUp !== 'NO ACTION') sql += ` ON UPDATE ${onUp}`;
+                if (onDel !== 'NO ACTION') sql += ` ON DELETE ${onDel}`;
+                if (fk.deferrable) {
+                    sql += fk.initiallyDeferred ? ' DEFERRABLE INITIALLY DEFERRED' : ' DEFERRABLE';
+                }
+                defs.push(sql);
+            }
+            for (const idx of table.indexes.values()) {
+                if (!idx.unique) continue;
+                defs.push(`UNIQUE (${idx.columns.join(', ')})`);
+            }
+            for (const chk of table.checkConstraints || []) {
+                defs.push(`CHECK (${formatDefaultExpr(chk.expression) ?? ''})`);
+            }
+            return { handled: true, value: defs[decoded.slot] ?? null };
+        }
+        case 'PG_GET_VIEWDEF': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`pg_get_viewdef takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            if (!catalog) {
+                return { handled: true, value: null };
+            }
+            const resolved = resolveRelationByOidOrName(catalog, args[0], searchPath);
+            if (!resolved) {
+                if (typeof args[0] === 'string') {
+                    throw new ValidationError(`relation "${args[0]}" does not exist`, '42P01');
+                }
+                return { handled: true, value: null };
+            }
+            if (resolved.kind !== 'view') {
+                return { handled: true, value: null };
+            }
+            return { handled: true, value: resolved.descriptor.querySql ?? null };
+        }
+        case 'PG_TABLE_IS_VISIBLE': {
+            if (args.length !== 1) {
+                throw new ValidationError(`pg_table_is_visible takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            if (!catalog) {
+                return { handled: true, value: false };
+            }
+            const relid = requireInteger(args[0], 'PG_TABLE_IS_VISIBLE');
+            const resolved = resolveRelationByOidOrName(catalog, relid, searchPath);
+            if (!resolved) {
+                return { handled: true, value: null };
+            }
+            const effectivePath = searchPath.includes('pg_catalog')
+                ? [...searchPath]
+                : ['pg_catalog', ...searchPath];
+            const targetIdx = effectivePath.indexOf(resolved.schema);
+            if (targetIdx === -1) {
+                return { handled: true, value: false };
+            }
+            // Relation is hidden if an earlier schema on search_path defines an object with the same name
+            for (let i = 0; i < targetIdx; i++) {
+                const earlierSchema = effectivePath[i];
+                if (earlierSchema === resolved.schema) continue;
+                const sDesc = catalog.getSchema?.(earlierSchema);
+                if (!sDesc) continue;
+                if (
+                    sDesc.tables?.has(resolved.name) ||
+                    sDesc.views?.has(resolved.name) ||
+                    (catalog.sequences instanceof Map && catalog.sequences.has(`${earlierSchema}.${resolved.name}`))
+                ) {
+                    return { handled: true, value: false };
+                }
+            }
+            return { handled: true, value: true };
+        }
+        case 'OBJ_DESCRIPTION': {
+            if (args.length < 1 || args.length > 2) {
+                throw new ValidationError(`obj_description takes 1 or 2 arguments, got ${args.length}`, '42883');
+            }
+            return { handled: true, value: null };
+        }
+        case 'COL_DESCRIPTION': {
+            if (args.length !== 2) {
+                throw new ValidationError(`col_description takes 2 arguments, got ${args.length}`, '42883');
+            }
+            return { handled: true, value: null };
+        }
+        case 'PG_RELATION_SIZE':
+        case 'PG_TOTAL_RELATION_SIZE': {
+            const maxArgs = functionName === 'PG_RELATION_SIZE' ? 2 : 1;
+            if (args.length < 1 || args.length > maxArgs) {
+                throw new ValidationError(`${functionName.toLowerCase()} takes ${maxArgs === 1 ? '1 argument' : '1 or 2 arguments'}, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            if (!catalog) {
+                return { handled: true, value: 0n };
+            }
+            const resolved = resolveRelationByOidOrName(catalog, args[0], searchPath);
+            if (!resolved) {
+                if (!isNumeric(args[0])) {
+                    throw new ValidationError(`relation "${args[0]}" does not exist`, '42P01');
+                }
+                return { handled: true, value: null };
+            }
+            if (resolved.kind === 'view') {
+                return { handled: true, value: 0n };
+            }
+            if (resolved.kind === 'sequence') {
+                return { handled: true, value: 8192n };
+            }
+            if (resolved.kind === 'index') {
+                const idx = resolved.descriptor;
+                return { handled: true, value: estimateIndexBytes(catalog, resolved.schema, idx.tableName, idx.columns.length) };
+            }
+            if (resolved.kind === 'pk_index') {
+                const tbl = resolved.descriptor;
+                const pkCols = typeof tbl.getPrimaryKeyColumns === 'function'
+                    ? tbl.getPrimaryKeyColumns()
+                    : (tbl.primaryKey ? [tbl.primaryKey] : []);
+                return { handled: true, value: estimateIndexBytes(catalog, resolved.schema, tbl.name, Math.max(1, pkCols.length)) };
+            }
+            const tbl = resolved.descriptor;
+            let bytes = estimateTableHeapBytes(catalog, resolved.schema, tbl);
+            if (functionName === 'PG_TOTAL_RELATION_SIZE' && !tbl.isVirtual) {
+                const pkCols = typeof tbl.getPrimaryKeyColumns === 'function'
+                    ? tbl.getPrimaryKeyColumns()
+                    : (tbl.primaryKey ? [tbl.primaryKey] : []);
+                if (pkCols.length > 0) {
+                    bytes += estimateIndexBytes(catalog, resolved.schema, tbl.name, pkCols.length);
+                }
+                for (const idx of tbl.indexes?.values?.() || []) {
+                    bytes += estimateIndexBytes(catalog, resolved.schema, tbl.name, idx.columns.length);
+                }
+            }
+            return { handled: true, value: bytes };
+        }
+        case 'PG_BACKEND_PID': {
+            if (args.length !== 0) {
+                throw new ValidationError(`pg_backend_pid takes 0 arguments, got ${args.length}`, '42883');
+            }
+            return { handled: true, value: session?.backendPid ?? process.pid };
+        }
+        case 'PG_CANCEL_BACKEND':
+        case 'PG_TERMINATE_BACKEND': {
+            if (args.length !== 1) {
+                throw new ValidationError(`${functionName.toLowerCase()} takes 1 argument, got ${args.length}`, '42883');
+            }
+            if (args[0] === null || args[0] === undefined) {
+                return { handled: true, value: null };
+            }
+            const targetPid = requireInteger(args[0], functionName);
+            const registry = getSessionRegistry();
+            const targetEntry = registry.getSessionEntry(targetPid);
+            if (!targetEntry) {
+                return { handled: true, value: false };
+            }
+            const activeRole = getCurrentUser(session);
+            const targetRole = targetEntry.session?.currentRole || targetEntry.session?.user || 'postgres';
+            const callerIsSuper = typeof catalog?.getRole === 'function'
+                ? isSuperuser(catalog, activeRole)
+                : activeRole === 'postgres';
+            if (!callerIsSuper && activeRole !== targetRole) {
+                const verb = functionName === 'PG_CANCEL_BACKEND' ? 'canceled' : 'terminated';
+                throw new ValidationError(
+                    `must be a member of the role whose ${functionName === 'PG_CANCEL_BACKEND' ? 'query is being' : 'process is being'} ${verb} or member of pg_signal_backend`,
+                    '42501'
+                );
+            }
+            if (functionName === 'PG_CANCEL_BACKEND') {
+                const controller = targetEntry.session?.activeQueryController;
+                if (controller && !controller.signal.aborted) {
+                    controller.abort(createUserCancelError());
+                }
+                return { handled: true, value: true };
+            }
+            return { handled: true, value: registry.terminateSession(targetPid) };
+        }
+
+        // ==================== Non-Blocking Advisory Lock Functions ====================
+        case 'PG_TRY_ADVISORY_LOCK':
+        case 'PG_TRY_ADVISORY_LOCK_SHARED':
+        case 'PG_TRY_ADVISORY_XACT_LOCK':
+        case 'PG_TRY_ADVISORY_XACT_LOCK_SHARED': {
+            const keyInfo = parseAdvisoryLockArgs(args, functionName);
+            if (!keyInfo) {
+                return { handled: true, value: null };
+            }
+            const isXact = functionName.includes('_XACT_');
+            const mode = functionName.endsWith('_SHARED') ? 'SHARE' : 'EXCLUSIVE';
+            const advCtx = resolveAdvisoryContext(catalog, session, isXact, !isXact);
+            const granted = advCtx.lockManager.tryAcquireAdvisoryLock(advCtx.sessionId, keyInfo, mode, {
+                isXact,
+                txId: advCtx.txId,
+                pid: advCtx.pid
+            });
+            if (granted && advCtx.releaseImmediately) {
+                advCtx.lockManager.releaseTransactionAdvisoryLocks(advCtx.txId);
+            }
+            return { handled: true, value: granted };
+        }
+        case 'PG_ADVISORY_UNLOCK':
+        case 'PG_ADVISORY_UNLOCK_SHARED': {
+            const keyInfo = parseAdvisoryLockArgs(args, functionName);
+            if (!keyInfo) {
+                return { handled: true, value: null };
+            }
+            const mode = functionName === 'PG_ADVISORY_UNLOCK_SHARED' ? 'SHARE' : 'EXCLUSIVE';
+            const advCtx = resolveAdvisoryContext(catalog, session, false, false);
+            return { handled: true, value: advCtx.lockManager.releaseAdvisoryLock(advCtx.sessionId, keyInfo, mode) };
+        }
+        case 'PG_ADVISORY_UNLOCK_ALL': {
+            if (args.length !== 0) {
+                throw new ValidationError(`pg_advisory_unlock_all takes 0 arguments, got ${args.length}`, '42883');
+            }
+            const advCtx = resolveAdvisoryContext(catalog, session, false, false);
+            advCtx.lockManager.releaseAllSessionAdvisoryLocks(advCtx.sessionId, false);
+            return { handled: true, value: null };
+        }
+
         default:
             return { handled: false };
     }
@@ -1629,6 +2241,31 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
             }
             const res = await replMgr.promote();
             return Boolean(res?.promoted);
+        }
+        case 'PG_ADVISORY_LOCK':
+        case 'PG_ADVISORY_LOCK_SHARED':
+        case 'PG_ADVISORY_XACT_LOCK':
+        case 'PG_ADVISORY_XACT_LOCK_SHARED': {
+            const keyInfo = parseAdvisoryLockArgs(args, functionName);
+            if (!keyInfo) {
+                return null;
+            }
+            const isXact = functionName.includes('_XACT_');
+            const mode = functionName.endsWith('_SHARED') ? 'SHARE' : 'EXCLUSIVE';
+            const advCtx = resolveAdvisoryContext(catalog, session, isXact, !isXact);
+            const timeoutMs = parseLockTimeoutMs(session?.gucs?.getOrNull?.('lock_timeout'));
+            const signal = session?.activeQueryController?.signal ?? null;
+            await advCtx.lockManager.acquireAdvisoryLock(advCtx.sessionId, keyInfo, mode, {
+                isXact,
+                txId: advCtx.txId,
+                pid: advCtx.pid,
+                timeoutMs,
+                signal
+            });
+            if (advCtx.releaseImmediately) {
+                advCtx.lockManager.releaseTransactionAdvisoryLocks(advCtx.txId);
+            }
+            return null;
         }
         default: {
             const syncRes = evaluateScalarFunction(functionName, args, ctx);

@@ -1113,11 +1113,25 @@ export function cleanupSession(session) {
     }
     const gucs = session.gucs instanceof GucRegistry ? session.gucs : null;
     rollbackTransactionState(session, gucs);
+    if (session._advisorySessionId && session._advisoryLockManagers instanceof Set) {
+        for (const lm of session._advisoryLockManagers) {
+            lm.releaseAllSessionAdvisoryLocks(session._advisorySessionId, true);
+        }
+        session._advisoryLockManagers.clear();
+    }
+    if (Array.isArray(session._statementAdvisoryTxIds) && session._statementAdvisoryTxIds.length > 0) {
+        for (const { lockManager: lm, txId } of session._statementAdvisoryTxIds) {
+            lm.releaseTransactionAdvisoryLocks(txId);
+        }
+        session._statementAdvisoryTxIds.length = 0;
+    }
     const pid = session.backendPid ?? session._activity?.pid ?? null;
     if (pid !== null && pid !== undefined) {
         getSessionRegistry().unregisterSession(pid);
     }
 }
+
+getSessionRegistry().setDefaultTerminator(cleanupSession);
 
 const TABLE_LOCK_STRENGTH = Object.freeze({
     'ACCESS SHARE': 1,
@@ -2927,6 +2941,13 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
         if (session && session.activeQueryController === controller) {
             session.activeQueryController = null;
             session.activeQueryDeadline = 0;
+        }
+        // Release any autocommit statement-scoped transaction advisory locks acquired during this statement
+        if (session && Array.isArray(session._statementAdvisoryTxIds) && session._statementAdvisoryTxIds.length > 0) {
+            for (const { lockManager: lm, txId } of session._statementAdvisoryTxIds) {
+                lm.releaseTransactionAdvisoryLocks(txId);
+            }
+            session._statementAdvisoryTxIds.length = 0;
         }
         const durationMs = performance.now() - startedAt;
         metricsRegistry.recordQuery(

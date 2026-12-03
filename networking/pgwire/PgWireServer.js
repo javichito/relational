@@ -211,7 +211,17 @@ export class PgWireServer {
                         this.sessionRegistry.registerSession(pid, {
                             session,
                             clientAddr: socket.remoteAddress || null,
-                            clientPort: socket.remotePort ?? null
+                            clientPort: socket.remotePort ?? null,
+                            onTerminate: () => {
+                                if (connEntry.handler && typeof connEntry.handler.terminateConnection === 'function') {
+                                    connEntry.handler.terminateConnection();
+                                } else {
+                                    cleanupSession(session);
+                                    if (socket && !socket.destroyed) {
+                                        socket.destroy();
+                                    }
+                                }
+                            }
                         });
                     },
                     onCancelRequest: (pid, key) => this.handleCancelRequest(pid, key)
