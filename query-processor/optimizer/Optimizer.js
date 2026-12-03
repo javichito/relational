@@ -132,19 +132,20 @@ export class Optimizer {
      *
      * @param {import('../planner/LogicalPlan.js').LogicalNode} logicalNode
      * @param {Array<*>|null} [params=null] - Optional bound query parameters for index bound extraction
+     * @param {Map<string, import('../physical-plan/index.js').PhysicalNode>} [ctePhysCache] - Per-query CTE physical plan cache
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    optimize(logicalNode, params = null) {
+    optimize(logicalNode, params = null, ctePhysCache = new Map()) {
         if (!logicalNode) return null;
 
         if (logicalNode.type === 'LogicalJoin') {
             const flattened = this._flattenFlattenableJoinTree(logicalNode);
             if (flattened && flattened.leaves.length >= 3) {
-                return this._optimizeMultiWayJoin(flattened.leaves, flattened.joinPreds, params);
+                return this._optimizeMultiWayJoin(flattened.leaves, flattened.joinPreds, params, ctePhysCache);
             }
         }
 
-        const optimizedChildren = (logicalNode.children || []).map(child => this.optimize(child, params));
+        const optimizedChildren = (logicalNode.children || []).map(child => this.optimize(child, params, ctePhysCache));
 
         switch (logicalNode.type) {
             case 'LogicalUpdate':
@@ -178,12 +179,25 @@ export class Optimizer {
                 return new PhysicalVirtualScan(logicalNode.tableName, logicalNode.alias, logicalNode.tableDescriptor);
 
             case 'LogicalDerivedScan': {
-                const subPhysPlan = logicalNode.subqueryPlan ? this.optimize(logicalNode.subqueryPlan, params) : null;
+                let subPhysPlan = null;
+                if (logicalNode.subqueryPlan) {
+                    if (logicalNode.cteId && ctePhysCache.has(logicalNode.cteId)) {
+                        subPhysPlan = ctePhysCache.get(logicalNode.cteId);
+                    } else {
+                        subPhysPlan = this.optimize(logicalNode.subqueryPlan, params, ctePhysCache);
+                        if (logicalNode.cteId) {
+                            ctePhysCache.set(logicalNode.cteId, subPhysPlan);
+                        }
+                    }
+                }
                 return new PhysicalDerivedScan(
                     logicalNode.alias,
                     logicalNode.tableDescriptor,
                     logicalNode.boundSubquery,
-                    subPhysPlan
+                    subPhysPlan,
+                    logicalNode.cteId || null,
+                    logicalNode.cteName || null,
+                    logicalNode.materialized ?? null
                 );
             }
 
@@ -574,7 +588,7 @@ export class Optimizer {
      * @param {Array<*>|null} params - Optional bound query parameters
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    _optimizeMultiWayJoin(leaves, joinPreds, params = null) {
+    _optimizeMultiWayJoin(leaves, joinPreds, params = null, ctePhysCache = new Map()) {
         const leafCount = leaves.length;
         const leafInfos = leaves.map(leaf => collectSubtreeTableInfo(leaf));
         const leafSinglePreds = Array.from({ length: leafCount }, () => []);
@@ -631,7 +645,7 @@ export class Optimizer {
                 }
             }
 
-            const physLeaf = this.optimize(logicalLeaf, params);
+            const physLeaf = this.optimize(logicalLeaf, params, ctePhysCache);
             this.annotatePlanCosts(physLeaf);
             const rows = this._estimateLeafRows(physLeaf, params);
 

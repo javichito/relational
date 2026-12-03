@@ -23,13 +23,120 @@ const VOLATILE_SUBQUERY_FUNCTIONS = new Set([
 ]);
 
 /**
+ * Checks recursively whether a bound expression node references any outer-scope column
+ * beyond `depth`.
+ * @param {Object|null} expr - Bound expression AST node
+ * @param {number} depth - Nesting depth relative to candidate query root
+ * @param {WeakMap<object, boolean>} memo - Memoization map to avoid exponential walks on CTE DAGs
+ * @returns {boolean}
+ */
+function exprHasOuterColumnRefs(expr, depth, memo) {
+    if (!expr || typeof expr !== 'object') return false;
+    switch (expr.type) {
+        case 'BoundColumn':
+            return (expr.outerLevel || 0) > depth;
+        case 'BoundLiteral':
+        case 'BoundParameter':
+        case 'BoundStar':
+        case 'BoundDefault':
+            return false;
+        case 'BoundBinaryExpression':
+            return exprHasOuterColumnRefs(expr.left, depth, memo) || exprHasOuterColumnRefs(expr.right, depth, memo);
+        case 'BoundUnaryExpression':
+            return exprHasOuterColumnRefs(expr.right || expr.operand, depth, memo);
+        case 'BoundFunction': {
+            const args = expr.args || expr.arguments || [];
+            return args.some(arg => exprHasOuterColumnRefs(arg, depth, memo));
+        }
+        case 'BoundCastExpression':
+            return exprHasOuterColumnRefs(expr.expression, depth, memo);
+        case 'BoundAtTimeZoneExpression':
+            return exprHasOuterColumnRefs(expr.expression, depth, memo) || exprHasOuterColumnRefs(expr.timezone, depth, memo);
+        case 'BoundBetweenExpression':
+            return exprHasOuterColumnRefs(expr.left, depth, memo) ||
+                exprHasOuterColumnRefs(expr.lowerBound, depth, memo) ||
+                exprHasOuterColumnRefs(expr.upperBound, depth, memo);
+        case 'BoundIsNullExpression':
+            return exprHasOuterColumnRefs(expr.left, depth, memo);
+        case 'BoundCaseExpression':
+            return exprHasOuterColumnRefs(expr.baseExpression, depth, memo) ||
+                (expr.cases || []).some(c => exprHasOuterColumnRefs(c.condition, depth, memo) || exprHasOuterColumnRefs(c.result, depth, memo)) ||
+                exprHasOuterColumnRefs(expr.elseResult, depth, memo);
+        case 'BoundCoalesceExpression':
+            return (expr.arguments || []).some(a => exprHasOuterColumnRefs(a, depth, memo));
+        case 'BoundNullIfExpression':
+            return exprHasOuterColumnRefs(expr.left, depth, memo) || exprHasOuterColumnRefs(expr.right, depth, memo);
+        case 'BoundInListExpression':
+            return exprHasOuterColumnRefs(expr.left, depth, memo) || (expr.values || []).some(v => exprHasOuterColumnRefs(v, depth, memo));
+        case 'BoundSubqueryExists':
+        case 'BoundScalarSubquery':
+            return hasOuterColumnRefs(expr.subquery, depth + 1, memo);
+        case 'BoundSubqueryIn':
+        case 'BoundSubqueryAny':
+        case 'BoundSubqueryAll':
+            return exprHasOuterColumnRefs(expr.left, depth, memo) || hasOuterColumnRefs(expr.subquery, depth + 1, memo);
+        default:
+            return false;
+    }
+}
+
+/**
+ * Returns true if a bound query (`BoundSelect` or `BoundSetOperation`) references any
+ * outer-scope column beyond `depth`.
+ * @param {Object|null} boundNode - Bound query AST node
+ * @param {number} [depth=0] - Current nesting depth
+ * @param {WeakMap<object, boolean>} [memo=new WeakMap()] - Memoization map for shared CTE DAGs
+ * @returns {boolean}
+ */
+function hasOuterColumnRefs(boundNode, depth = 0, memo = new WeakMap()) {
+    if (!boundNode || typeof boundNode !== 'object') return false;
+    if (depth === 0 && memo.has(boundNode)) {
+        return memo.get(boundNode);
+    }
+
+    let result = false;
+    if (boundNode.type === 'BoundSetOperation') {
+        result = hasOuterColumnRefs(boundNode.left, depth, memo) ||
+            hasOuterColumnRefs(boundNode.right, depth, memo) ||
+            exprHasOuterColumnRefs(boundNode.limit, depth, memo) ||
+            exprHasOuterColumnRefs(boundNode.offset, depth, memo);
+    } else if (boundNode.type === 'BoundSelect') {
+        const checkFrom = (fromNode) => {
+            if (!fromNode) return false;
+            if (fromNode.type === 'BoundTable') return false;
+            if (fromNode.type === 'BoundDerivedTable') return hasOuterColumnRefs(fromNode.subquery, depth, memo);
+            if (fromNode.type === 'BoundTableFunction') return (fromNode.args || []).some(a => exprHasOuterColumnRefs(a, depth, memo));
+            if (fromNode.type === 'BoundJoin') {
+                return checkFrom(fromNode.left) || checkFrom(fromNode.right) || exprHasOuterColumnRefs(fromNode.condition, depth, memo);
+            }
+            return false;
+        };
+
+        result = checkFrom(boundNode.from) ||
+            (boundNode.selectList || []).some(se => exprHasOuterColumnRefs(se.boundExpression || se.expression, depth, memo)) ||
+            exprHasOuterColumnRefs(boundNode.where, depth, memo) ||
+            (boundNode.groupBy || []).some(g => exprHasOuterColumnRefs(g, depth, memo)) ||
+            exprHasOuterColumnRefs(boundNode.having, depth, memo) ||
+            (boundNode.orderBy || []).some(o => exprHasOuterColumnRefs(o.expression, depth, memo)) ||
+            exprHasOuterColumnRefs(boundNode.limit, depth, memo) ||
+            exprHasOuterColumnRefs(boundNode.offset, depth, memo);
+    }
+
+    if (depth === 0) {
+        memo.set(boundNode, result);
+    }
+    return result;
+}
+
+/**
  * Checks recursively whether a bound expression node references no outer scope above
  * `depth` and invokes no volatile or side-effecting SQL functions.
  * @param {Object|null} expr - Bound expression AST node
  * @param {number} depth - Nesting depth relative to candidate subquery root
+ * @param {WeakMap<object, boolean>} [memo] - Optional memo map for shared CTE DAGs
  * @returns {boolean}
  */
-function isExprCacheable(expr, depth) {
+function isExprCacheable(expr, depth, memo = null) {
     if (!expr || typeof expr !== 'object') return true;
     switch (expr.type) {
         case 'BoundColumn':
@@ -40,42 +147,42 @@ function isExprCacheable(expr, depth) {
         case 'BoundDefault':
             return true;
         case 'BoundBinaryExpression':
-            return isExprCacheable(expr.left, depth) && isExprCacheable(expr.right, depth);
+            return isExprCacheable(expr.left, depth, memo) && isExprCacheable(expr.right, depth, memo);
         case 'BoundUnaryExpression':
-            return isExprCacheable(expr.right, depth);
+            return isExprCacheable(expr.right, depth, memo);
         case 'BoundFunction': {
             const fnName = (expr.name || expr.functionName || '').toUpperCase();
             if (VOLATILE_SUBQUERY_FUNCTIONS.has(fnName)) return false;
             const args = expr.args || expr.arguments || [];
-            return args.every(arg => isExprCacheable(arg, depth));
+            return args.every(arg => isExprCacheable(arg, depth, memo));
         }
         case 'BoundCastExpression':
-            return isExprCacheable(expr.expression, depth);
+            return isExprCacheable(expr.expression, depth, memo);
         case 'BoundAtTimeZoneExpression':
-            return isExprCacheable(expr.expression, depth) && isExprCacheable(expr.timezone, depth);
+            return isExprCacheable(expr.expression, depth, memo) && isExprCacheable(expr.timezone, depth, memo);
         case 'BoundBetweenExpression':
-            return isExprCacheable(expr.left, depth) &&
-                isExprCacheable(expr.lowerBound, depth) &&
-                isExprCacheable(expr.upperBound, depth);
+            return isExprCacheable(expr.left, depth, memo) &&
+                isExprCacheable(expr.lowerBound, depth, memo) &&
+                isExprCacheable(expr.upperBound, depth, memo);
         case 'BoundIsNullExpression':
-            return isExprCacheable(expr.left, depth);
+            return isExprCacheable(expr.left, depth, memo);
         case 'BoundCaseExpression':
-            return isExprCacheable(expr.baseExpression, depth) &&
-                (expr.cases || []).every(c => isExprCacheable(c.condition, depth) && isExprCacheable(c.result, depth)) &&
-                isExprCacheable(expr.elseResult, depth);
+            return isExprCacheable(expr.baseExpression, depth, memo) &&
+                (expr.cases || []).every(c => isExprCacheable(c.condition, depth, memo) && isExprCacheable(c.result, depth, memo)) &&
+                isExprCacheable(expr.elseResult, depth, memo);
         case 'BoundCoalesceExpression':
-            return (expr.arguments || []).every(a => isExprCacheable(a, depth));
+            return (expr.arguments || []).every(a => isExprCacheable(a, depth, memo));
         case 'BoundNullIfExpression':
-            return isExprCacheable(expr.left, depth) && isExprCacheable(expr.right, depth);
+            return isExprCacheable(expr.left, depth, memo) && isExprCacheable(expr.right, depth, memo);
         case 'BoundInListExpression':
-            return isExprCacheable(expr.left, depth) && (expr.values || []).every(v => isExprCacheable(v, depth));
+            return isExprCacheable(expr.left, depth, memo) && (expr.values || []).every(v => isExprCacheable(v, depth, memo));
         case 'BoundSubqueryExists':
         case 'BoundScalarSubquery':
-            return isSubqueryCacheable(expr.subquery, depth + 1);
+            return isSubqueryCacheable(expr.subquery, depth + 1, memo);
         case 'BoundSubqueryIn':
         case 'BoundSubqueryAny':
         case 'BoundSubqueryAll':
-            return isExprCacheable(expr.left, depth) && isSubqueryCacheable(expr.subquery, depth + 1);
+            return isExprCacheable(expr.left, depth, memo) && isSubqueryCacheable(expr.subquery, depth + 1, memo);
         default:
             return false;
     }
@@ -87,44 +194,50 @@ function isExprCacheable(expr, depth) {
  * can be safely memoized within a single top-level query execution.
  * @param {Object|null} boundNode - Candidate subquery AST node
  * @param {number} [depth=0] - Current nesting depth relative to candidate root
+ * @param {WeakMap<object, boolean>|null} [memo=null] - Memoization map for shared CTE DAGs
  * @returns {boolean}
  */
-export function isSubqueryCacheable(boundNode, depth = 0) {
+export function isSubqueryCacheable(boundNode, depth = 0, memo = null) {
     if (!boundNode || typeof boundNode !== 'object') return true;
+    const activeMemo = memo || new WeakMap();
+    if (depth === 0 && activeMemo.has(boundNode)) {
+        return activeMemo.get(boundNode);
+    }
+
+    let result;
     if (boundNode.type === 'BoundSetOperation') {
-        return isSubqueryCacheable(boundNode.left, depth) &&
-            isSubqueryCacheable(boundNode.right, depth) &&
-            isExprCacheable(boundNode.limit, depth) &&
-            isExprCacheable(boundNode.offset, depth);
-    }
-    if (boundNode.type !== 'BoundSelect') return false;
+        result = isSubqueryCacheable(boundNode.left, depth, activeMemo) &&
+            isSubqueryCacheable(boundNode.right, depth, activeMemo) &&
+            isExprCacheable(boundNode.limit, depth, activeMemo) &&
+            isExprCacheable(boundNode.offset, depth, activeMemo);
+    } else if (boundNode.type !== 'BoundSelect') {
+        result = false;
+    } else {
+        const checkFrom = (fromNode) => {
+            if (!fromNode) return true;
+            if (fromNode.type === 'BoundTable') return true;
+            if (fromNode.type === 'BoundDerivedTable') return isSubqueryCacheable(fromNode.subquery, depth, activeMemo);
+            if (fromNode.type === 'BoundTableFunction') return (fromNode.args || []).every(a => isExprCacheable(a, depth, activeMemo));
+            if (fromNode.type === 'BoundJoin') {
+                return checkFrom(fromNode.left) && checkFrom(fromNode.right) && isExprCacheable(fromNode.condition, depth, activeMemo);
+            }
+            return false;
+        };
 
-    const checkFrom = (fromNode) => {
-        if (!fromNode) return true;
-        if (fromNode.type === 'BoundTable') return true;
-        if (fromNode.type === 'BoundDerivedTable') return isSubqueryCacheable(fromNode.subquery, depth);
-        if (fromNode.type === 'BoundTableFunction') return (fromNode.args || []).every(a => isExprCacheable(a, depth));
-        if (fromNode.type === 'BoundJoin') {
-            return checkFrom(fromNode.left) && checkFrom(fromNode.right) && isExprCacheable(fromNode.condition, depth);
-        }
-        return false;
-    };
+        result = checkFrom(boundNode.from) &&
+            (boundNode.selectList || []).every(se => isExprCacheable(se.boundExpression || se.expression, depth, activeMemo)) &&
+            isExprCacheable(boundNode.where, depth, activeMemo) &&
+            (boundNode.groupBy || []).every(g => isExprCacheable(g, depth, activeMemo)) &&
+            isExprCacheable(boundNode.having, depth, activeMemo) &&
+            (boundNode.orderBy || []).every(o => isExprCacheable(o.expression, depth, activeMemo)) &&
+            isExprCacheable(boundNode.limit, depth, activeMemo) &&
+            isExprCacheable(boundNode.offset, depth, activeMemo);
+    }
 
-    if (!checkFrom(boundNode.from)) return false;
-    for (const se of boundNode.selectList || []) {
-        if (!isExprCacheable(se.boundExpression || se.expression, depth)) return false;
+    if (depth === 0) {
+        activeMemo.set(boundNode, result);
     }
-    if (!isExprCacheable(boundNode.where, depth)) return false;
-    for (const g of boundNode.groupBy || []) {
-        if (!isExprCacheable(g, depth)) return false;
-    }
-    if (!isExprCacheable(boundNode.having, depth)) return false;
-    for (const o of boundNode.orderBy || []) {
-        if (!isExprCacheable(o.expression, depth)) return false;
-    }
-    if (!isExprCacheable(boundNode.limit, depth)) return false;
-    if (!isExprCacheable(boundNode.offset, depth)) return false;
-    return true;
+    return result;
 }
 
 /**
@@ -423,7 +536,7 @@ export class PlanExecutor {
         const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
 
         // Build execution context shared by all nodes
-        const subqueryCache = { full: new Map(), exists: new Map() };
+        const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
         const ctx = {
             catalog: effectiveCatalog,
             lsm: effectiveLsm,
@@ -441,8 +554,8 @@ export class PlanExecutor {
             params,
             subqueryExecutor: (boundSelect, outerRow, outerColumns, opt) =>
                 this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache),
-            derivedExecutor: (boundSubquery) =>
-                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params, subqueryCache)
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, null, [], readTs, params, subqueryCache)
         };
 
         // For JOINs, set up left/right column counts for NULL padding
@@ -510,7 +623,7 @@ export class PlanExecutor {
      * @returns {Promise<string|Object>} Wire-protocol JSON result string or structured result object.
      */
     async executeSetOperation(boundNode, session = null, readTs = Infinity, params = null, options = null) {
-        const subqueryCache = { full: new Map(), exists: new Map() };
+        const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
         const resultRows = await this._collectSetOperationRows(boundNode, session, null, [], readTs, params, subqueryCache);
         const leftSelectList = this._getLeftmostSelectList(boundNode);
         if (options?.streamCallbacks) {
@@ -554,8 +667,47 @@ export class PlanExecutor {
             [],
             readTs,
             params,
-            { full: new Map(), exists: new Map() }
+            { full: new Map(), exists: new Map(), cte: new Map() }
         );
+    }
+
+    /**
+     * Executes a derived table, view, or CTE query, memoizing CTE results per query execution
+     * in `subqueryCache.cte` keyed by `cteId` so reused/chained CTEs execute once rather than exponentially.
+     * @param {Object} boundSubquery - BoundSelect or BoundSetOperation node
+     * @param {{ cteId?: string, cteName?: string, materialized?: boolean|null }|null} cteMeta - CTE metadata
+     * @param {Object|null} session - Client session state
+     * @param {Object|null} outerRow - Optional outer row when inside a correlated subquery
+     * @param {Array} outerColumns - Optional outer column metadata
+     * @param {number} readTs - MVCC snapshot read timestamp
+     * @param {Array<*>|null} params - Bound query parameters
+     * @param {{ full: Map, exists: Map, cte?: Map }|null} subqueryCache - Per-query memoization cache
+     * @returns {Promise<Array<Array>>} Projected value tuples
+     */
+    async _executeDerived(boundSubquery, cteMeta, session, outerRow, outerColumns, readTs, params, subqueryCache) {
+        const isCorrelated = Boolean(outerRow) && hasOuterColumnRefs(boundSubquery);
+        const canCacheCte = Boolean(
+            cteMeta?.cteId &&
+            subqueryCache?.cte &&
+            !isCorrelated &&
+            (cteMeta.materialized !== false || isSubqueryCacheable(boundSubquery))
+        );
+        if (canCacheCte && subqueryCache.cte.has(cteMeta.cteId)) {
+            return subqueryCache.cte.get(cteMeta.cteId);
+        }
+        const rows = await this._collectSetOperationRows(
+            boundSubquery,
+            session,
+            isCorrelated ? outerRow : null,
+            isCorrelated ? outerColumns : [],
+            readTs,
+            params,
+            subqueryCache
+        );
+        if (canCacheCte) {
+            subqueryCache.cte.set(cteMeta.cteId, rows);
+        }
+        return rows;
     }
 
     /**
@@ -594,12 +746,13 @@ export class PlanExecutor {
      * @returns {Promise<Array<Array>>} Array of value arrays.
      */
     async _executeSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = [], readTs = Infinity, params = null, subqueryCache = null) {
+        const effectiveContext = this._resolveEffectiveContext(session);
         const {
             catalog: effectiveCatalog,
             tables: effectiveTables,
             lsm: effectiveLsm,
             optimizer: effectiveOptimizer
-        } = this._resolveEffectiveContext(session);
+        } = effectiveContext;
 
         if (!boundSelect.from) {
             const values = [];
@@ -625,9 +778,14 @@ export class PlanExecutor {
         const mergedColumns = outerColumns.length > 0 ? [...columns, ...outerColumns] : columns;
         const selectExpressions = boundSelect.selectList;
 
-        const logicalPlan = this.logicalPlanner.plan(boundSelect);
-        const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
-        const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        let physicalPlan;
+        if (!outerRow) {
+            physicalPlan = this._getOrBuildPhysicalPlan(boundSelect, effectiveContext, params);
+        } else {
+            const logicalPlan = this.logicalPlanner.plan(boundSelect);
+            const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+            physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        }
 
         const ctx = {
             catalog: effectiveCatalog,
@@ -647,8 +805,8 @@ export class PlanExecutor {
             params,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns, innerOptions) =>
                 this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params, innerOptions, subqueryCache),
-            derivedExecutor: (boundSubquery) =>
-                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params, subqueryCache)
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, outerRow, outerColumns, readTs, params, subqueryCache)
         };
 
         if (boundSelect.from?.type === 'BoundJoin') {
@@ -1057,8 +1215,8 @@ export class PlanExecutor {
             params,
             subqueryExecutor: (innerBoundSelect, innerRow, innerColumns, innerOptions) =>
                 this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params, innerOptions, subqueryCache),
-            derivedExecutor: (boundSubquery) =>
-                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params, subqueryCache)
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, outerRow, outerColumns, readTs, params, subqueryCache)
         };
 
         if (effectiveSelect.from?.type === 'BoundJoin') {
@@ -1117,7 +1275,7 @@ export class PlanExecutor {
         const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
         const physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
 
-        const subqueryCache = { full: new Map(), exists: new Map() };
+        const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
         const ctx = {
             catalog: effectiveCatalog,
             lsm: effectiveLsm,
@@ -1135,8 +1293,8 @@ export class PlanExecutor {
             fromClause: boundNode,
             subqueryExecutor: (boundSelect, outerRow, outerColumns, options) =>
                 this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, options, subqueryCache),
-            derivedExecutor: (boundSubquery) =>
-                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params, subqueryCache)
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, null, [], readTs, params, subqueryCache)
         };
 
         if (fromClause.type === 'BoundJoin') {
@@ -1160,11 +1318,14 @@ export class PlanExecutor {
      * Recursively wraps each node's execute() to measure rows and time.
      */
     instrumentNode(node, stats) {
+        if (!node) return;
         const nodeId = stats.size;
         stats.set(node, { id: nodeId, rows: 0, timeMs: 0 });
 
-        for (const child of node.children) {
-            this.instrumentNode(child, stats);
+        for (const child of node.children || []) {
+            if (child) {
+                this.instrumentNode(child, stats);
+            }
         }
 
         const originalExecute = node.execute.bind(node);
@@ -1187,11 +1348,14 @@ export class PlanExecutor {
     }
 
     buildAnalyzeOutput(node, stats, indent = '') {
+        if (!node) return '';
         const stat = stats.get(node);
         const timing = `(actual rows=${stat.rows} time=${stat.timeMs.toFixed(3)}ms)`;
         let result = `${indent}${node.toString()} ${timing}\n`;
-        for (const child of node.children) {
-            result += this.buildAnalyzeOutput(child, stats, indent + '  ');
+        for (const child of node.children || []) {
+            if (child) {
+                result += this.buildAnalyzeOutput(child, stats, indent + '  ');
+            }
         }
         return result;
     }
@@ -1338,7 +1502,7 @@ export class PlanExecutor {
     async executeSelectNoFrom(boundNode, session = null, readTs = Infinity, params = null, options = null) {
         const effectiveCtx = this._resolveEffectiveContext(session);
         const selectExpressions = boundNode.selectList;
-        const subqueryCache = { full: new Map(), exists: new Map() };
+        const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
         const values = [];
         for (const se of selectExpressions) {
             const expr = se.boundExpression || se.expression;
@@ -1392,7 +1556,7 @@ export class PlanExecutor {
 
         const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
 
-        const subqueryCache = { full: new Map(), exists: new Map() };
+        const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
         const ctx = {
             catalog: effectiveCatalog,
             lsm: effectiveLsm,
@@ -1412,8 +1576,8 @@ export class PlanExecutor {
             fromClause: null,
             subqueryExecutor: (boundSelect, outerRow, outerColumns, options) =>
                 this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, options, subqueryCache),
-            derivedExecutor: (boundSubquery) =>
-                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params, subqueryCache)
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, null, [], readTs, params, subqueryCache)
         };
 
         if (fromClause) {
@@ -1461,7 +1625,7 @@ export class PlanExecutor {
 
         const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
 
-        const subqueryCache = { full: new Map(), exists: new Map() };
+        const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
         const ctx = {
             catalog: effectiveCatalog,
             lsm: effectiveLsm,
@@ -1481,8 +1645,8 @@ export class PlanExecutor {
             fromClause: null,
             subqueryExecutor: (boundSelect, outerRow, outerColumns, options) =>
                 this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, options, subqueryCache),
-            derivedExecutor: (boundSubquery) =>
-                this._collectSetOperationRows(boundSubquery, session, null, [], readTs, params, subqueryCache)
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, null, [], readTs, params, subqueryCache)
         };
 
         if (usingClause) {

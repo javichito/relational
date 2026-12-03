@@ -22,29 +22,29 @@ import {
  * into a tree of LogicalNode objects.
  */
 export class LogicalPlanner {
-    plan(boundNode) {
+    plan(boundNode, ctePlanCache = new Map()) {
         if (!boundNode) return null;
 
         switch (boundNode.type) {
             case 'BoundSelect':
-                return this.planSelect(boundNode);
+                return this.planSelect(boundNode, ctePlanCache);
             case 'BoundInsert':
                 return new LogicalInsert(boundNode.table, boundNode.values);
             case 'BoundUpdate':
-                return this.planUpdate(boundNode);
+                return this.planUpdate(boundNode, ctePlanCache);
             case 'BoundDelete':
-                return this.planDelete(boundNode);
+                return this.planDelete(boundNode, ctePlanCache);
             case 'BoundSetOperation':
-                return this.planSetOperation(boundNode);
+                return this.planSetOperation(boundNode, ctePlanCache);
             default:
                 // Pass-through for nodes that don't need planning yet (DDL, etc.)
                 return boundNode;
         }
     }
 
-    planSelect(node) {
+    planSelect(node, ctePlanCache = new Map()) {
         // 1. Base: FROM clause (Scan or Join)
-        let root = this.planFrom(node.from);
+        let root = this.planFrom(node.from, ctePlanCache);
 
         // 2. Filter: WHERE clause
         if (node.where) {
@@ -130,7 +130,7 @@ export class LogicalPlanner {
         return root;
     }
 
-    planFrom(node) {
+    planFrom(node, ctePlanCache = new Map()) {
         if (!node) return null;
 
         if (node.type === 'BoundTable') {
@@ -141,8 +141,25 @@ export class LogicalPlanner {
         }
 
         if (node.type === 'BoundDerivedTable') {
-            const subqueryPlan = this.plan(node.subquery);
-            return new LogicalDerivedScan(subqueryPlan, node.alias, node.tableDescriptor, node.subquery);
+            let subqueryPlan;
+            // Memoize CTE logical subplans by cteId so chained/repeated CTE references stay O(N)
+            if (node.cteId && ctePlanCache.has(node.cteId)) {
+                subqueryPlan = ctePlanCache.get(node.cteId);
+            } else {
+                subqueryPlan = this.plan(node.subquery, ctePlanCache);
+                if (node.cteId) {
+                    ctePlanCache.set(node.cteId, subqueryPlan);
+                }
+            }
+            return new LogicalDerivedScan(
+                subqueryPlan,
+                node.alias,
+                node.tableDescriptor,
+                node.subquery,
+                node.cteId || null,
+                node.cteName || null,
+                node.materialized ?? null
+            );
         }
 
         if (node.type === 'BoundTableFunction') {
@@ -150,19 +167,19 @@ export class LogicalPlanner {
         }
 
         if (node.type === 'BoundJoin') {
-            const left = this.planFrom(node.left);
-            const right = this.planFrom(node.right);
+            const left = this.planFrom(node.left, ctePlanCache);
+            const right = this.planFrom(node.right, ctePlanCache);
             return new LogicalJoin(left, right, node.joinType, node.condition);
         }
 
         throw new Error(`Unsupported bound FROM node type: ${node.type}`);
     }
 
-    planUpdate(node) {
+    planUpdate(node, ctePlanCache = new Map()) {
         let root = new LogicalScan(node.table, node.alias, node.tableDescriptor);
 
         if (node.from) {
-            root = new LogicalJoin(root, this.planFrom(node.from), 'INNER JOIN', null);
+            root = new LogicalJoin(root, this.planFrom(node.from, ctePlanCache), 'INNER JOIN', null);
         }
 
         if (node.where) {
@@ -172,11 +189,11 @@ export class LogicalPlanner {
         return new LogicalUpdate(root, node.table, node.updates, node.returning, node.schema, node.where);
     }
 
-    planDelete(node) {
+    planDelete(node, ctePlanCache = new Map()) {
         let root = new LogicalScan(node.table, node.alias, node.tableDescriptor);
 
         if (node.using) {
-            root = new LogicalJoin(root, this.planFrom(node.using), 'INNER JOIN', null);
+            root = new LogicalJoin(root, this.planFrom(node.using, ctePlanCache), 'INNER JOIN', null);
         }
 
         if (node.where) {
@@ -190,11 +207,12 @@ export class LogicalPlanner {
      * Plans a bound set operation by recursively planning both operands and
      * applying any trailing ORDER BY / LIMIT / OFFSET clauses.
      * @param {Object} node - BoundSetOperation node.
+     * @param {Map<string, import('./LogicalPlan.js').LogicalNode>} [ctePlanCache] - Per-query CTE plan cache.
      * @returns {import('./LogicalPlan.js').LogicalNode}
      */
-    planSetOperation(node) {
-        const left = this.plan(node.left);
-        const right = this.plan(node.right);
+    planSetOperation(node, ctePlanCache = new Map()) {
+        const left = this.plan(node.left, ctePlanCache);
+        const right = this.plan(node.right, ctePlanCache);
         const root = new LogicalSetOperation(left, right, node.operator, node.all, node.selectList);
         return this._applySortLimitModifiers(root, node);
     }

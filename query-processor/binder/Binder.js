@@ -41,6 +41,92 @@ export class Binder {
         }
         this.expressionBinder = new ExpressionBinder(this);
         this._viewExpansionStack = new Set();
+        this._cteScopes = [];
+        this._cteIdCounter = 0;
+    }
+
+    /**
+     * Looks up an unqualified CTE name across active lexical WITH scopes (innermost first).
+     * @param {string} name - Unqualified relation name
+     * @returns {Object|null} Bound CTE entry or null when not shadowed by a CTE
+     */
+    _resolveCte(name) {
+        const normalized = name.toLowerCase();
+        for (let i = this._cteScopes.length - 1; i >= 0; i--) {
+            const entry = this._cteScopes[i].get(normalized);
+            if (entry) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Binds any WITH CTE scopes attached to `node` sequentially so earlier CTEs are visible
+     * to later CTEs while preventing self-reference and forward references in non-recursive CTEs.
+     * Executes `fn` with those scopes active and restores the lexical scope stack on exit.
+     * @param {Object} node - Statement AST node that may carry `ctes` or `cteScopes`
+     * @param {BindingContext|null} parentContext - Enclosing subquery scope, or null for top-level queries
+     * @param {Function} fn - Callback that binds the main statement body
+     * @returns {*} Result of `fn()`
+     */
+    _withCteScopes(node, parentContext, fn) {
+        const rawScopes = node?.cteScopes
+            ? node.cteScopes
+            : (node?.ctes ? [node.ctes] : null);
+        if (!rawScopes || rawScopes.length === 0) {
+            return fn();
+        }
+
+        let pushedCount = 0;
+        try {
+            for (const cteList of rawScopes) {
+                const scopeMap = new Map();
+                this._cteScopes.push(scopeMap);
+                pushedCount++;
+
+                for (const cte of cteList) {
+                    const normalizedName = String(cte.name).toLowerCase();
+                    if (scopeMap.has(normalizedName)) {
+                        throw new ValidationError(`WITH query name "${cte.name}" specified more than once`, '42P07');
+                    }
+                    if (Array.isArray(cte.columnAliases)) {
+                        const seenCols = new Set();
+                        for (const col of cte.columnAliases) {
+                            const normalizedCol = String(col).toLowerCase();
+                            if (seenCols.has(normalizedCol)) {
+                                throw new ValidationError(`column name "${col}" specified more than once`, '42701');
+                            }
+                            seenCols.add(normalizedCol);
+                        }
+                    }
+
+                    // Bind the CTE body before registering it in scopeMap so non-recursive self-references
+                    // and forward references cannot resolve to unpublished CTEs in the same WITH clause.
+                    const boundQuery = parentContext
+                        ? this.bindSubquerySelect(cte.query, parentContext)
+                        : this.bind(cte.query);
+                    const colDescriptors = this.deriveQueryOutputColumns(boundQuery, cte.columnAliases || null);
+                    const cteId = `cte_${++this._cteIdCounter}`;
+
+                    scopeMap.set(normalizedName, {
+                        cteId,
+                        name: normalizedName,
+                        columnAliases: cte.columnAliases || null,
+                        materialized: cte.materialized ?? null,
+                        boundQuery,
+                        colDescriptors
+                    });
+                }
+            }
+
+            return fn();
+        } finally {
+            while (pushedCount > 0) {
+                this._cteScopes.pop();
+                pushedCount--;
+            }
+        }
     }
 
     /**
@@ -379,6 +465,15 @@ export class Binder {
     bind(ast) {
         if (!ast) return null;
 
+        return this._withCteScopes(ast, null, () => this._bindStatement(ast));
+    }
+
+    /**
+     * Dispatches binding for a single statement AST node after any attached WITH CTE scopes are active.
+     * @param {Object} ast - Statement AST node
+     * @returns {Object|null} Bound statement node
+     */
+    _bindStatement(ast) {
         switch (ast.type) {
             case 'SELECT':
             case 'SELECT_STATEMENT':
@@ -456,10 +551,21 @@ export class Binder {
      * @returns {Object} BoundSelect or BoundSetOperation node.
      */
     bindSubquerySelect(ast, parentContext) {
-        if (ast.type === 'SET_OPERATION') {
-            return this.bindSetOperation(ast, parentContext);
-        }
+        return this._withCteScopes(ast, parentContext, () => {
+            if (ast.type === 'SET_OPERATION') {
+                return this.bindSetOperation(ast, parentContext);
+            }
+            return this._bindSubquerySelectBody(ast, parentContext);
+        });
+    }
 
+    /**
+     * Binds the body of a subquery SELECT_STATEMENT once any attached WITH CTE scopes are active.
+     * @param {Object} ast - Raw SELECT_STATEMENT AST.
+     * @param {BindingContext} parentContext - The parent scope for column resolution.
+     * @returns {Object} BoundSelect node.
+     */
+    _bindSubquerySelectBody(ast, parentContext) {
         const context = new BindingContext(parentContext);
 
         const boundFrom = this.bindFrom(ast.from, context);
@@ -1151,7 +1257,9 @@ export class Binder {
         }
 
         const updates = node.updates.map(u => {
-            const { column } = context.resolveColumn(typeof u.column === 'string' ? u.column : u.column.name);
+            const targetColName = typeof u.column === 'string' ? u.column : u.column.name;
+            // LHS of SET always targets the updated table, avoiding false ambiguity with FROM/CTE columns
+            const { column } = context.resolveColumn(targetColName, alias || name, schema);
             if (u.value && u.value.type === 'DEFAULT') {
                 return { column: column.name, value: { type: 'DEFAULT', dataType: column.dataType } };
             }
@@ -1277,6 +1385,31 @@ export class Binder {
         }
 
         if (node.type === 'TABLE_REFERENCE') {
+            // Per PostgreSQL scoping rules, unqualified relation names match active CTEs before
+            // catalog tables/views, whereas schema-qualified names (e.g. public.t) bypass CTEs.
+            if (!node.schemaName) {
+                const cteEntry = this._resolveCte(node.tableName) || context?.resolveCte?.(node.tableName) || null;
+                if (cteEntry) {
+                    const alias = node.alias || node.tableName;
+                    const clonedCols = cteEntry.colDescriptors.map(c => new ColumnDescriptor(
+                        typeof c.toJSON === 'function' ? c.toJSON() : { ...c }
+                    ));
+                    const cteTableDesc = new TableDescriptor(alias, clonedCols, null, '__derived__', null, true);
+                    cteTableDesc.isDerived = true;
+                    context.registerTable(alias, cteTableDesc, '__derived__');
+                    return {
+                        type: 'BoundDerivedTable',
+                        subquery: cteEntry.boundQuery,
+                        alias,
+                        columnAliases: cteEntry.columnAliases || null,
+                        tableDescriptor: cteTableDesc,
+                        cteId: cteEntry.cteId,
+                        cteName: cteEntry.name,
+                        materialized: cteEntry.materialized
+                    };
+                }
+            }
+
             const rel = this.resolveRelation(node.schemaName || null, node.tableName);
             if (rel.kind === 'view') {
                 if (this.authContext) {
@@ -1293,6 +1426,9 @@ export class Binder {
                 }
                 this._viewExpansionStack.add(viewKey);
                 const prevRole = this.authContext ? this.authContext.activeRole : null;
+                const savedCteScopes = this._cteScopes;
+                // Views resolve relations in their own namespace without seeing caller-scoped CTEs
+                this._cteScopes = [];
                 if (this.authContext) {
                     // Expand view internals under definer permissions (PostgreSQL view security model)
                     this.authContext.activeRole = rel.view.owner || 'postgres';
@@ -1302,6 +1438,7 @@ export class Binder {
                     const alias = node.alias || rel.view.name;
                     return this.bindDerivedTable(viewQueryAst, alias, rel.view.columnAliases || null, context);
                 } finally {
+                    this._cteScopes = savedCteScopes;
                     if (this.authContext) {
                         this.authContext.activeRole = prevRole;
                     }

@@ -2740,7 +2740,7 @@ export function describeSql(ast, session = null, paramTypes = []) {
 
     if (boundNode?.type === 'EXPLAIN_STATEMENT' || ast.type === 'EXPLAIN_STATEMENT') {
         const innerBound = boundNode?.statement;
-        if (!innerBound || !['BoundSelect', 'BoundUpdate', 'BoundDelete'].includes(innerBound.type)) {
+        if (!innerBound || !['BoundSelect', 'BoundSetOperation', 'BoundUpdate', 'BoundDelete'].includes(innerBound.type)) {
             throw new ValidationError('EXPLAIN currently only supports SELECT, UPDATE and DELETE statements', '0A000');
         }
         return { inferredParamTypes, resultColumns: makeTextCols(['QUERY PLAN']) };
@@ -5929,21 +5929,27 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     rows.push(evaluatedRow);
                 }
             } else if (curBound && curBound.type === 'BoundInsert') {
-                rows = [];
-                for (const rowExprs of curBound.values) {
-                    const evaluatedRow = [];
-                    for (let colIdx = 0; colIdx < rowExprs.length; colIdx++) {
-                        const expr = rowExprs[colIdx];
-                        if (expr.type === 'BoundDefault' || expr.type === 'DEFAULT') {
-                            // eslint-disable-next-line no-await-in-loop -- sequential allocation preserves deterministic serial order
-                            evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
-                        } else {
-                            // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order (e.g. nextval)
-                            evaluatedRow.push(await evaluateExpressionAsync(effectiveTables, expr, [], [], [], null, null, false, session, params));
+                rows = await withStatementSnapshot(txManager, session, async (readTs) => {
+                    const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
+                    const subqueryExecutor = (innerBoundSelect, outerRow, outerColumns, opt) =>
+                        planExecutor.executeSubquery(innerBoundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache);
+                    const evaluatedRows = [];
+                    for (const rowExprs of curBound.values) {
+                        const evaluatedRow = [];
+                        for (let colIdx = 0; colIdx < rowExprs.length; colIdx++) {
+                            const expr = rowExprs[colIdx];
+                            if (expr.type === 'BoundDefault' || expr.type === 'DEFAULT') {
+                                // eslint-disable-next-line no-await-in-loop -- sequential allocation preserves deterministic serial order
+                                evaluatedRow.push(await evaluateInsertDefault(table, table.columns[colIdx], schemaName, effectiveCatalog, effectiveTables, searchPath, session));
+                            } else {
+                                // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order (e.g. nextval)
+                                evaluatedRow.push(await evaluateExpressionAsync(effectiveTables, expr, [], [], [], null, subqueryExecutor, false, session, params));
+                            }
                         }
+                        evaluatedRows.push(evaluatedRow);
                     }
-                    rows.push(evaluatedRow);
-                }
+                    return evaluatedRows;
+                });
             } else {
                 rows = [];
                 const rowDefs = ast.expressions.filter(exp => exp.type === 'ROW_DEFINITION');
@@ -6935,7 +6941,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         const target = (boundNode && boundNode.type === 'EXPLAIN_STATEMENT') ? boundNode : ast;
         const innerBound = target.statement;
 
-        if (!innerBound || !['BoundSelect', 'BoundUpdate', 'BoundDelete'].includes(innerBound.type)) {
+        if (!innerBound || !['BoundSelect', 'BoundSetOperation', 'BoundUpdate', 'BoundDelete'].includes(innerBound.type)) {
             throw new ValidationError('EXPLAIN currently only supports SELECT, UPDATE and DELETE statements', '0A000');
         }
 

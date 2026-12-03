@@ -231,6 +231,16 @@ function serializeAstValue(value, tables, state, visited) {
         state.hasParams = true;
     }
 
+    if (value.type === 'BoundDerivedTable' && value.cteId) {
+        if (state.seenCtes.has(value.cteId)) {
+            visited.delete(value);
+            const aliasKey = JSON.stringify(value.alias ?? '');
+            const colsKey = value.columnAliases ? JSON.stringify(value.columnAliases) : 'null';
+            return `{type:"BoundDerivedTable",alias:${aliasKey},cteRef:${JSON.stringify(value.cteId)},columnAliases:${colsKey},materialized:${String(value.materialized ?? null)}}`;
+        }
+        state.seenCtes.add(value.cteId);
+    }
+
     // Record base relation dependencies so DDL / ANALYZE / TRUNCATE on any referenced table
     // invalidates every dependent plan cleanly.
     if (
@@ -240,7 +250,7 @@ function serializeAstValue(value, tables, state, visited) {
         const td = value.tableDescriptor;
         const schemaName = (value.schema ?? td?.schema ?? 'public').toLowerCase();
         const tableName = (td?.name ?? value.table).toLowerCase();
-        if (!td?.isVirtual && !td?.isTableFunction && schemaName !== '__func__') {
+        if (!td?.isVirtual && !td?.isDerived && !td?.isTableFunction && schemaName !== '__func__' && schemaName !== '__derived__') {
             tables.add(`${schemaName}.${tableName}`);
         }
     }
@@ -257,7 +267,15 @@ function serializeAstValue(value, tables, state, visited) {
             const tableName = (propVal?.name ?? '').toLowerCase();
             const oid = propVal?.oid ?? '';
             fields.push(`tableDescriptor:@${schemaName}.${tableName}#${oid}`);
-            if (propVal && !propVal.isVirtual && !propVal.isTableFunction && schemaName !== '__func__' && tableName) {
+            if (
+                propVal &&
+                !propVal.isVirtual &&
+                !propVal.isDerived &&
+                !propVal.isTableFunction &&
+                schemaName !== '__func__' &&
+                schemaName !== '__derived__' &&
+                tableName
+            ) {
                 tables.add(`${schemaName}.${tableName}`);
             }
             continue;
@@ -278,7 +296,7 @@ function serializeAstValue(value, tables, state, visited) {
  */
 export function analyzeAndKeyBoundNode(boundNode) {
     const tables = new Set();
-    const state = { hasParams: false };
+    const state = { hasParams: false, seenCtes: new Set() };
     const key = serializeAstValue(boundNode, tables, state, new WeakSet());
     return {
         key,

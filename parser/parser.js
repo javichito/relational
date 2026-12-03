@@ -255,6 +255,149 @@ export default class Parser {
     }
 
     /**
+     * Attaches a parsed WITH CTE list to a statement AST node, preserving nested
+     * scopes when an outer WITH wraps a parenthesized inner WITH query.
+     * @param {Object} stmt - Target statement AST node.
+     * @param {Array<Object>} ctes - Parsed CTE definition nodes for the outer WITH clause.
+     * @returns {Object} The statement AST node with CTE metadata attached.
+     */
+    _attachCtes(stmt, ctes) {
+        if (!ctes || ctes.length === 0) return stmt;
+        if (stmt.cteScopes) {
+            stmt.cteScopes = [ctes, ...stmt.cteScopes];
+        } else if (stmt.ctes) {
+            stmt.cteScopes = [ctes, stmt.ctes];
+            delete stmt.ctes;
+        } else {
+            stmt.ctes = ctes;
+        }
+        return stmt;
+    }
+
+    /**
+     * Parses a SQL `WITH` clause:
+     * `WITH cte_name [(col1, ...)] AS [[NOT] MATERIALIZED] ( <query> ) [, ...]`
+     * Rejects `WITH RECURSIVE` with SQLSTATE `0A000` and duplicate CTE names with `42P07`.
+     * @returns {Array<{ type: 'CTE_DEFINITION', name: string, columnAliases: string[]|null, materialized: boolean|null, query: Object }>}
+     */
+    parseWithClause() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT WITH
+
+        if (!this.currentToken.quoted && this._isContextualWord('RECURSIVE')) {
+            throw new ValidationError('WITH RECURSIVE is not yet supported', '0A000');
+        }
+
+        const syntaxError = (msg) => {
+            const err = new Error(msg);
+            err.sqlState = '42601';
+            return err;
+        };
+
+        const ctes = [];
+        const seenNames = new Set();
+
+        while (true) {
+            if (!this.isUnreservedIdentifierToken()) {
+                throw syntaxError(
+                    `Parser error: Expected CTE name in WITH clause, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+            }
+            const name = this.consumeIdentifier('Parser error: Expected CTE name in WITH clause').value;
+            if (seenNames.has(name)) {
+                throw new ValidationError(`WITH query name "${name}" specified more than once`, '42P07');
+            }
+            seenNames.add(name);
+
+            let columnAliases = null;
+            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                columnAliases = this._parseParenthesizedColumnList();
+                const seenCols = new Set();
+                for (const col of columnAliases) {
+                    if (seenCols.has(col)) {
+                        throw new ValidationError(`column name "${col}" specified more than once`, '42701');
+                    }
+                    seenCols.add(col);
+                }
+            }
+
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'AS') {
+                throw syntaxError(
+                    `Parser error: Expected 'AS' after CTE name '${name}', got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT AS
+
+            let materialized = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
+                this.eat(TOKEN_TYPES.KEYWORD); // EAT NOT
+                if (this.currentToken.quoted || !this._isContextualWord('MATERIALIZED')) {
+                    throw syntaxError(
+                        `Parser error: Expected 'MATERIALIZED' after 'NOT' in WITH clause, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                    );
+                }
+                this.eat(this.currentToken.type); // EAT MATERIALIZED
+                materialized = false;
+            } else if (!this.currentToken.quoted && this._isContextualWord('MATERIALIZED')) {
+                this.eat(this.currentToken.type); // EAT MATERIALIZED
+                materialized = true;
+            }
+
+            if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_OPEN) {
+                throw syntaxError(
+                    `Parser error: Expected '(' for CTE '${name}' query body, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            const query = this.parseSelectOrSetOperation({ consumeSemicolon: false });
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+
+            ctes.push({
+                type: 'CTE_DEFINITION',
+                name,
+                columnAliases,
+                materialized,
+                query
+            });
+
+            if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                continue;
+            }
+            break;
+        }
+
+        return ctes;
+    }
+
+    /**
+     * Parses a statement prefixed by a `WITH` clause (`SELECT`, set operation, `INSERT`, `UPDATE`, or `DELETE`).
+     * @returns {Object} Statement AST node with CTE definitions attached.
+     */
+    parseWithStatement() {
+        const ctes = this.parseWithClause();
+        let stmt;
+        if (
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
+            this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
+        ) {
+            stmt = this.parseSelectOrSetOperation();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INSERT') {
+            stmt = this.parseInsertStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
+            stmt = this.parseUpdateStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
+            stmt = this.parseDeleteStatement();
+        } else {
+            const err = new Error(
+                `Parser error: Expected SELECT, INSERT, UPDATE, or DELETE after WITH clause, got ${this.currentToken?.value ?? this.currentToken?.type}`
+            );
+            err.sqlState = '42601';
+            throw err;
+        }
+        return this._attachCtes(stmt, ctes);
+    }
+
+    /**
      * Parses a SELECT statement followed by optional set operations (UNION, INTERSECT, EXCEPT)
      * and trailing ORDER BY / LIMIT / OFFSET / FOR locking clauses.
      * Implements PostgreSQL precedence: INTERSECT > UNION = EXCEPT, left-to-right.
@@ -263,6 +406,11 @@ export default class Parser {
      * @returns {Object} AST node — either SELECT_STATEMENT or SET_OPERATION.
      */
     parseSelectOrSetOperation({ consumeSemicolon = true } = {}) {
+        let ctes = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+            ctes = this.parseWithClause();
+        }
+
         let { node: left, parenthesized } = this._parseIntersectChainWithInfo();
 
         while (
@@ -312,6 +460,10 @@ export default class Parser {
 
         if (consumeSemicolon && this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        if (ctes) {
+            this._attachCtes(left, ctes);
         }
 
         return left;
@@ -376,6 +528,13 @@ export default class Parser {
             const inner = this.parseSelectOrSetOperation({ consumeSemicolon: false });
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
             return { node: inner, parenthesized: true };
+        }
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'SELECT') {
+            const err = new Error(
+                `Parser error: Expected 'SELECT' in query, got ${this.currentToken?.value ?? this.currentToken?.type}`
+            );
+            err.sqlState = '42601';
+            throw err;
         }
         return {
             node: this.parseSelectStatement({ includeTrailingClauses: false }),
@@ -697,7 +856,7 @@ export default class Parser {
         } else if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
             if (
-                (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'SELECT' || this.currentToken.value === 'WITH')) ||
                 this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
             ) {
                 const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
@@ -946,7 +1105,7 @@ export default class Parser {
             } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'IN') {
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                 this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'SELECT' || this.currentToken.value === 'WITH')) {
                     const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                     this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                     node = { type: 'SUBQUERY_IN', left: node, subquery, negated: false };
@@ -971,7 +1130,7 @@ export default class Parser {
                     if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IN') {
                         this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-                        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+                        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'SELECT' || this.currentToken.value === 'WITH')) {
                             const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                             node = { type: 'SUBQUERY_IN', left: node, subquery, negated: true };
@@ -1373,8 +1532,8 @@ export default class Parser {
             }
         } else if (token.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            // Scalar subquery: (SELECT ...)
-            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
+            // Scalar subquery: (SELECT ...) or (WITH ... SELECT ...)
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'SELECT' || this.currentToken.value === 'WITH')) {
                 const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
                 this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
                 return { type: 'SCALAR_SUBQUERY', subquery };
@@ -3006,7 +3165,7 @@ export default class Parser {
         const nextTok = this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN ? this._peekNextToken() : null;
         const startsParenthesizedSelect = Boolean(
             nextTok && (
-                (nextTok.type === TOKEN_TYPES.KEYWORD && nextTok.value === 'SELECT') ||
+                (nextTok.type === TOKEN_TYPES.KEYWORD && (nextTok.value === 'SELECT' || nextTok.value === 'WITH')) ||
                 nextTok.type === TOKEN_TYPES.PARENTHESIS_OPEN
             )
         );
@@ -3035,7 +3194,7 @@ export default class Parser {
                 defaultValues: true
             };
         } else if (
-            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'SELECT' || this.currentToken.value === 'WITH')) ||
             this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
         ) {
             const query = this.parseSelectOrSetOperation({ consumeSemicolon: false });
@@ -3352,7 +3511,18 @@ export default class Parser {
         let using = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'USING') {
             this.eat(TOKEN_TYPES.KEYWORD); // EAT USING
-            using = this.parseFromTable();
+            using = this.parseFromItem();
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                const right = this.parseFromItem();
+                using = {
+                    type: 'JOIN_CLAUSE',
+                    joinType: 'CROSS',
+                    left: using,
+                    right,
+                    condition: null
+                };
+            }
         }
 
         let where = null;
@@ -3553,7 +3723,9 @@ export default class Parser {
         }
 
         let statement;
-        if (
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+            statement = this.parseWithStatement();
+        } else if (
             (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
             this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
         ) {
@@ -4524,6 +4696,8 @@ export default class Parser {
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'EXPLAIN') {
             ast = this.parseExplainStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+            ast = this.parseWithStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') {
             ast = this.parseSelectOrSetOperation();
         } else if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {

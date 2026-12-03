@@ -349,7 +349,9 @@ export class QueryProxy {
                     'DESCRIBE_STATEMENT': 'DESCRIBE'
                 };
                 if (!result.command && ast && ast.type) {
-                    if (ast.type === 'INSERT_INTO_EXPRESSION') {
+                    if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION') {
+                        result.command = `SELECT ${Array.isArray(result.rows) ? result.rows.length : (result.rowCount ?? 0)}`;
+                    } else if (ast.type === 'INSERT_INTO_EXPRESSION') {
                         result.command = `INSERT 0 ${result.rowCount ?? 0}`;
                     } else if (ast.type === 'UPDATE_STATEMENT') {
                         result.command = `UPDATE ${result.rowCount ?? 0}`;
