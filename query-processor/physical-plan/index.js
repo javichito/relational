@@ -14,6 +14,7 @@ export { PhysicalMergeJoin } from './PhysicalMergeJoin.js';
 export { PhysicalSort } from './PhysicalSort.js';
 export { PhysicalLimit } from './PhysicalLimit.js';
 export { PhysicalAggregate } from './PhysicalAggregate.js';
+export { PhysicalDistinct } from './PhysicalDistinct.js';
 export { PhysicalLockRows } from './PhysicalLockRows.js';
 export { PhysicalUpdate } from './PhysicalUpdate.js';
 export { PhysicalDelete } from './PhysicalDelete.js';

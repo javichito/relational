@@ -51,7 +51,8 @@ function exprNeedsAsync(node) {
 }
 
 /**
- * Compares two pre-evaluated sort-key arrays according to `sortExpressions` (`ASC`/`DESC`).
+ * Compares two pre-evaluated sort-key arrays according to `sortExpressions` (`ASC`/`DESC`
+ * and `NULLS FIRST`/`NULLS LAST`, defaulting to PostgreSQL's `ASC -> LAST`, `DESC -> FIRST`).
  * @param {Array<*>} keysA
  * @param {Array<*>} keysB
  * @param {Array<Object>} sortExpressions
@@ -59,9 +60,21 @@ function exprNeedsAsync(node) {
  */
 function compareSortKeys(keysA, keysB, sortExpressions) {
     for (let i = 0; i < sortExpressions.length; i++) {
-        const cmp = compareValues(keysA[i], keysB[i]);
+        const valA = keysA[i];
+        const valB = keysB[i];
+        const aNull = valA === null || valA === undefined;
+        const bNull = valB === null || valB === undefined;
+        const desc = sortExpressions[i].order === 'DESC' || sortExpressions[i].direction === 'DESC';
+        if (aNull || bNull) {
+            if (aNull && bNull) continue;
+            const nullsFirst = sortExpressions[i].nullsOrder
+                ? sortExpressions[i].nullsOrder === 'FIRST'
+                : desc;
+            if (aNull) return nullsFirst ? -1 : 1;
+            return nullsFirst ? 1 : -1;
+        }
+        const cmp = compareValues(valA, valB);
         if (cmp !== 0) {
-            const desc = sortExpressions[i].order === 'DESC' || sortExpressions[i].direction === 'DESC';
             return desc ? -cmp : cmp;
         }
     }

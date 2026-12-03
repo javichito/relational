@@ -68,6 +68,15 @@ function canonicalizeExprNode(node) {
         case 'IS_NULL_EXPRESSION':
         case 'BoundIsNullExpression':
             return `isnull(${Boolean(node.negated)},${canonicalizeExprNode(node.left)})`;
+        case 'IS_DISTINCT_FROM_EXPRESSION':
+        case 'BoundIsDistinctFromExpression':
+            return `isdistinct(${Boolean(node.isNot)},${canonicalizeExprNode(node.left)},${canonicalizeExprNode(node.right)})`;
+        case 'IS_BOOLEAN_TEST_EXPRESSION':
+        case 'BoundIsBooleanTestExpression':
+            return `isbool(${Boolean(node.isNot)},${node.target},${canonicalizeExprNode(node.left)})`;
+        case 'ARRAY_QUANTIFIED_EXPRESSION':
+        case 'BoundArrayQuantifiedExpression':
+            return `arrq(${node.operator},${node.quantifier},${canonicalizeExprNode(node.left)},${canonicalizeExprNode(node.arrayExpr)})`;
         case 'IN_LIST_EXPRESSION':
         case 'BoundInListExpression':
             return `in(${Boolean(node.negated)},${canonicalizeExprNode(node.left)},[${(node.values || []).map(canonicalizeExprNode).join(',')}])`;

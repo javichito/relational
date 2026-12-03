@@ -165,7 +165,16 @@ function isExprCacheable(expr, depth, memo = null) {
                 isExprCacheable(expr.lowerBound, depth, memo) &&
                 isExprCacheable(expr.upperBound, depth, memo);
         case 'BoundIsNullExpression':
+        case 'BoundIsBooleanTestExpression':
             return isExprCacheable(expr.left, depth, memo);
+        case 'BoundIsDistinctFromExpression':
+            return isExprCacheable(expr.left, depth, memo) && isExprCacheable(expr.right, depth, memo);
+        case 'BoundArrayQuantifiedExpression':
+            return isExprCacheable(expr.left, depth, memo) && isExprCacheable(expr.arrayExpr, depth, memo);
+        case 'BoundArrayLiteral':
+            return (expr.elements || []).every(el => isExprCacheable(el, depth, memo));
+        case 'BoundSubscriptExpression':
+            return isExprCacheable(expr.target, depth, memo) && isExprCacheable(expr.index, depth, memo);
         case 'BoundCaseExpression':
             return isExprCacheable(expr.baseExpression, depth, memo) &&
                 (expr.cases || []).every(c => isExprCacheable(c.condition, depth, memo) && isExprCacheable(c.result, depth, memo)) &&
@@ -309,9 +318,34 @@ export function substituteOuterLevelOneRefs(expr, resolveOuterCol) {
                 ? expr
                 : { ...expr, left, lowerBound, upperBound };
         }
-        case 'BoundIsNullExpression': {
+        case 'BoundIsNullExpression':
+        case 'BoundIsBooleanTestExpression': {
             const left = substituteOuterLevelOneRefs(expr.left, resolveOuterCol);
             return left === expr.left ? expr : { ...expr, left };
+        }
+        case 'BoundIsDistinctFromExpression': {
+            const left = substituteOuterLevelOneRefs(expr.left, resolveOuterCol);
+            const right = substituteOuterLevelOneRefs(expr.right, resolveOuterCol);
+            return (left === expr.left && right === expr.right) ? expr : { ...expr, left, right };
+        }
+        case 'BoundArrayQuantifiedExpression': {
+            const left = substituteOuterLevelOneRefs(expr.left, resolveOuterCol);
+            const arrayExpr = substituteOuterLevelOneRefs(expr.arrayExpr, resolveOuterCol);
+            return (left === expr.left && arrayExpr === expr.arrayExpr) ? expr : { ...expr, left, arrayExpr };
+        }
+        case 'BoundArrayLiteral': {
+            let changed = false;
+            const elements = (expr.elements || []).map(el => {
+                const cloned = substituteOuterLevelOneRefs(el, resolveOuterCol);
+                if (cloned !== el) changed = true;
+                return cloned;
+            });
+            return changed ? { ...expr, elements } : expr;
+        }
+        case 'BoundSubscriptExpression': {
+            const target = substituteOuterLevelOneRefs(expr.target, resolveOuterCol);
+            const index = substituteOuterLevelOneRefs(expr.index, resolveOuterCol);
+            return (target === expr.target && index === expr.index) ? expr : { ...expr, target, index };
         }
         case 'BoundCaseExpression': {
             const baseExpression = substituteOuterLevelOneRefs(expr.baseExpression, resolveOuterCol);
@@ -878,9 +912,21 @@ export class PlanExecutor {
         }
         return [...rows].sort((a, b) => {
             for (const item of orderBy) {
-                const cmp = compareValues(a[item.columnIndex], b[item.columnIndex]);
+                const valA = a[item.columnIndex];
+                const valB = b[item.columnIndex];
+                const aNull = valA === null || valA === undefined;
+                const bNull = valB === null || valB === undefined;
+                const isDesc = item.direction === 'DESC' || item.order === 'DESC';
+                if (aNull || bNull) {
+                    if (aNull && bNull) continue;
+                    const nullsFirst = item.nullsOrder
+                        ? item.nullsOrder === 'FIRST'
+                        : isDesc;
+                    if (aNull) return nullsFirst ? -1 : 1;
+                    return nullsFirst ? 1 : -1;
+                }
+                const cmp = compareValues(valA, valB);
                 if (cmp !== 0) {
-                    const isDesc = item.direction === 'DESC' || item.order === 'DESC';
                     return isDesc ? -cmp : cmp;
                 }
             }

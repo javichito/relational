@@ -11,6 +11,7 @@ import {
     PhysicalSort,
     PhysicalLimit,
     PhysicalAggregate,
+    PhysicalDistinct,
     PhysicalLockRows,
     PhysicalUpdate,
     PhysicalDelete,
@@ -248,6 +249,9 @@ export class Optimizer {
                     logicalNode.hasAggregates
                 );
 
+            case 'LogicalDistinct':
+                return new PhysicalDistinct(optimizedChildren[0]);
+
             case 'LogicalSetOperation':
                 return new PhysicalSetOperation(
                     optimizedChildren[0],
@@ -454,7 +458,7 @@ export class Optimizer {
             if (keyExprs.length > sortExprs.length) return false;
             for (let i = 0; i < keyExprs.length; i++) {
                 const s = sortExprs[i];
-                if (!s || s.order === 'DESC' || s.direction === 'DESC') return false;
+                if (!s || s.order === 'DESC' || s.direction === 'DESC' || s.nullsOrder === 'FIRST') return false;
                 const sExpr = s.expression;
                 if (!sExpr || sExpr.type !== 'BoundColumn' || !sExpr.column) return false;
                 if (sExpr.column.toLowerCase() !== keyExprs[i].column.toLowerCase()) return false;

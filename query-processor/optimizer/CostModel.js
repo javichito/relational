@@ -389,6 +389,11 @@ export function annotateCosts(physicalNode, catalog, classifyFn, visited = new W
             ownCost = estimateMergeJoinCost(leftRows, rightRows);
             break;
         }
+        case 'PhysicalDistinct': {
+            const inputRows = estimateInputRows(physicalNode.children[0], catalog);
+            ownCost = HASH_BUILD_STARTUP + (inputRows * HASH_BUILD_PER_ROW);
+            break;
+        }
         case 'PhysicalProject':
         case 'PhysicalLimit':
         case 'PhysicalAggregate':
@@ -441,6 +446,10 @@ export function estimateInputRows(node, catalog) {
     // Filters reduce rows; conservative 33% passthrough
     if (node.type === 'PhysicalFilter') {
         return estimateInputRows(node.children[0], catalog) * 0.33;
+    }
+    if (node.type === 'PhysicalDistinct') {
+        const inputRows = estimateInputRows(node.children[0], catalog);
+        return inputRows > 0 ? Math.max(1, inputRows * 0.5) : 0;
     }
     // Pass-through nodes
     if (node.children && node.children.length > 0) {

@@ -19,6 +19,7 @@ export const SPILL_DIR_PREFIXES = Object.freeze([
     'relational-hashjoin-',
     'relational-sort-',
     'relational-agg-',
+    'relational-distinct-',
     'relational-mergejoin-',
     'relational-copy-'
 ]);
@@ -295,7 +296,7 @@ export async function closeAllWriters(writers) {
  * and stamps an owner PID marker so startup sweeps can reclaim orphaned crash directories
  * without deleting active spill directories of live concurrent processes.
  *
- * @param {'hashjoin'|'sort'|'agg'|'mergejoin'|'copy'} kind - Operator spill category
+ * @param {'hashjoin'|'sort'|'agg'|'distinct'|'mergejoin'|'copy'} kind - Operator spill category
  * @param {string} [baseDir=os.tmpdir()] - Parent temporary directory
  * @returns {Promise<string>} Created temporary spill directory path
  */

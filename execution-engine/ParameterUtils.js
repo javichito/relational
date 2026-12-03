@@ -8,6 +8,13 @@ import {
     parseTimestamp,
     parseTimestampTZ,
     parseInterval,
+    parseUuid,
+    parseBytea,
+    parseJson,
+    parseJsonb,
+    parseArrayLiteral,
+    isArrayTypeName,
+    getArrayBaseType,
     getSessionTimeZone
 } from './ValueUtils.js';
 
@@ -184,7 +191,42 @@ export function coerceTextParameter(str, targetType, session = null) {
                 throw new ValidationError(err.message, err.sqlState || '22007');
             }
 
+        case 'UUID':
+            try {
+                return parseUuid(str);
+            } catch (err) {
+                throw new ValidationError(err.message, err.sqlState || '22P02');
+            }
+
+        case 'BYTEA':
+            try {
+                return parseBytea(str);
+            } catch (err) {
+                throw new ValidationError(err.message, err.sqlState || '22P02');
+            }
+
+        case 'JSON':
+            try {
+                return parseJson(str);
+            } catch (err) {
+                throw new ValidationError(err.message, err.sqlState || '22P02');
+            }
+
+        case 'JSONB':
+            try {
+                return parseJsonb(str);
+            } catch (err) {
+                throw new ValidationError(err.message, err.sqlState || '22P02');
+            }
+
         default:
+            if (isArrayTypeName(type)) {
+                try {
+                    return parseArrayLiteral(str, getArrayBaseType(type), {}, session);
+                } catch (err) {
+                    throw new ValidationError(err.message, err.sqlState || '22P02');
+                }
+            }
             return str;
     }
 }

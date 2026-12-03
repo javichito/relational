@@ -9,6 +9,7 @@ import {
     LogicalJoin,
     LogicalLimit,
     LogicalSort,
+    LogicalDistinct,
     LogicalAggregate,
     LogicalLockRows,
     LogicalInsert,
@@ -94,6 +95,11 @@ export class LogicalPlanner {
         // 4. Project: SELECT list
         if (node.selectList && node.selectList.length > 0) {
             root = new LogicalProject(root, node.selectList);
+        }
+
+        // 4b. Distinct: deduplicate projected rows before ORDER BY / LIMIT
+        if (node.distinct) {
+            root = new LogicalDistinct(root);
         }
 
         // 5. Sort & Limit/Offset (including any outer modifiers from parenthesized expressions)

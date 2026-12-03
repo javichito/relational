@@ -5014,6 +5014,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             }
             assertSchemaPrivilege(databaseManager, targetSchemaDesc, currentUser, 'CREATE');
             if (targetCatalog.resolveTable(targetSchema, ast.tableName) || targetCatalog.resolveView(targetSchema, ast.tableName)) {
+                if (ast.ifNotExists) {
+                    return { alreadyExists: true };
+                }
                 throw new ValidationError(`Table ${ast.tableName} already exists`, '42P07');
             }
             const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
@@ -5051,8 +5054,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         };
 
         if (session && session.transaction) {
-            const { targetSchema, columns, checkConstraints, uniqueConstraints, resolvedForeignKeys } =
-                prepareCreateTable(effectiveCatalog, effectiveTables);
+            const prepared = prepareCreateTable(effectiveCatalog, effectiveTables);
+            if (prepared.alreadyExists) {
+                return `{"status":"ok"}\0`;
+            }
+            const { targetSchema, columns, checkConstraints, uniqueConstraints, resolvedForeignKeys } = prepared;
             const ov = ensureCatalogOverlay(session.transaction);
             const builtTable = buildOverlayTableDescriptor({
                 schemaName: targetSchema,
@@ -5111,8 +5117,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
 
         return await commitMutex.runExclusive(async () => {
-            const { targetSchema, columns, checkConstraints, uniqueConstraints, resolvedForeignKeys } =
-                prepareCreateTable(catalog, catalog.tables);
+            const prepared = prepareCreateTable(catalog, catalog.tables);
+            if (prepared.alreadyExists) {
+                return `{"status":"ok"}\0`;
+            }
+            const { targetSchema, columns, checkConstraints, uniqueConstraints, resolvedForeignKeys } = prepared;
 
             const createdTable = await catalog.createTable(targetSchema, ast.tableName, columns, {
                 primaryKeyColumns: ast.primaryKeyColumns ?? null,
@@ -6095,6 +6104,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         }
         throw new ValidationError('DELETE statement was not bound');
     } else if (ast.type === 'CREATE_INDEX_STATEMENT') {
+        if (ast.accessMethod && ast.accessMethod.toLowerCase() !== 'btree') {
+            throw new ValidationError(`access method "${ast.accessMethod}" is not supported`, '0A000');
+        }
         if (session && session.transaction) {
             const tx = session.transaction;
             const initialResolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
@@ -6112,6 +6124,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
 
                 if (effectiveCatalog.hasIndex(ast.indexName, schemaName)) {
+                    if (ast.ifNotExists) {
+                        return `{"status":"ok"}\0`;
+                    }
                     throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
                 }
 
@@ -6169,6 +6184,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
 
                 if (catalog.hasIndex(ast.indexName, schemaName)) {
+                    if (ast.ifNotExists) {
+                        return `{"status":"ok"}\0`;
+                    }
                     throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
                 }
 

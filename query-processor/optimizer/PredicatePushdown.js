@@ -108,7 +108,16 @@ export function containsVolatileFunction(expr) {
                 containsVolatileFunction(expr.lowerBound) ||
                 containsVolatileFunction(expr.upperBound);
         case 'BoundIsNullExpression':
+        case 'BoundIsBooleanTestExpression':
             return containsVolatileFunction(expr.left);
+        case 'BoundIsDistinctFromExpression':
+            return containsVolatileFunction(expr.left) || containsVolatileFunction(expr.right);
+        case 'BoundArrayQuantifiedExpression':
+            return containsVolatileFunction(expr.left) || containsVolatileFunction(expr.arrayExpr);
+        case 'BoundArrayLiteral':
+            return (expr.elements || []).some(el => containsVolatileFunction(el));
+        case 'BoundSubscriptExpression':
+            return containsVolatileFunction(expr.target) || containsVolatileFunction(expr.index);
         case 'BoundLikeExpression':
             return containsVolatileFunction(expr.left || expr.expression) ||
                 containsVolatileFunction(expr.right || expr.pattern);
@@ -199,6 +208,30 @@ function arePredicatesEquivalent(a, b) {
         case 'BoundIsNullExpression':
             return Boolean(a.isNot) === Boolean(b.isNot) &&
                 arePredicatesEquivalent(a.left, b.left);
+        case 'BoundIsBooleanTestExpression':
+            return a.target === b.target &&
+                Boolean(a.isNot) === Boolean(b.isNot) &&
+                arePredicatesEquivalent(a.left, b.left);
+        case 'BoundIsDistinctFromExpression':
+            return Boolean(a.isNot) === Boolean(b.isNot) && (
+                (arePredicatesEquivalent(a.left, b.left) && arePredicatesEquivalent(a.right, b.right)) ||
+                (arePredicatesEquivalent(a.left, b.right) && arePredicatesEquivalent(a.right, b.left))
+            );
+        case 'BoundArrayQuantifiedExpression':
+            return a.operator === b.operator &&
+                a.quantifier === b.quantifier &&
+                arePredicatesEquivalent(a.left, b.left) &&
+                arePredicatesEquivalent(a.arrayExpr, b.arrayExpr);
+        case 'BoundArrayLiteral': {
+            const aElems = a.elements || [];
+            const bElems = b.elements || [];
+            return a.elementType === b.elementType &&
+                aElems.length === bElems.length &&
+                aElems.every((el, i) => arePredicatesEquivalent(el, bElems[i]));
+        }
+        case 'BoundSubscriptExpression':
+            return arePredicatesEquivalent(a.target, b.target) &&
+                arePredicatesEquivalent(a.index, b.index);
         case 'BoundInListExpression': {
             const aVals = a.values || [];
             const bVals = b.values || [];
@@ -478,7 +511,29 @@ function collectTablesFromExpr(expr, tableRefMap, subqueryDepth = 0, flags = nul
             return;
 
         case 'BoundIsNullExpression':
+        case 'BoundIsBooleanTestExpression':
             collectTablesFromExpr(expr.left, tableRefMap, subqueryDepth, flags);
+            return;
+
+        case 'BoundIsDistinctFromExpression':
+            collectTablesFromExpr(expr.left, tableRefMap, subqueryDepth, flags);
+            collectTablesFromExpr(expr.right, tableRefMap, subqueryDepth, flags);
+            return;
+
+        case 'BoundArrayQuantifiedExpression':
+            collectTablesFromExpr(expr.left, tableRefMap, subqueryDepth, flags);
+            collectTablesFromExpr(expr.arrayExpr, tableRefMap, subqueryDepth, flags);
+            return;
+
+        case 'BoundArrayLiteral':
+            for (const el of expr.elements || []) {
+                collectTablesFromExpr(el, tableRefMap, subqueryDepth, flags);
+            }
+            return;
+
+        case 'BoundSubscriptExpression':
+            collectTablesFromExpr(expr.target, tableRefMap, subqueryDepth, flags);
+            collectTablesFromExpr(expr.index, tableRefMap, subqueryDepth, flags);
             return;
 
         case 'BoundLikeExpression':
