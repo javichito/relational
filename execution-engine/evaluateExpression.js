@@ -121,15 +121,151 @@ function compileSafeRegex(pattern, caseInsensitive) {
  */
 const applyComparisonOp = (operator, cmp) => {
     switch (operator) {
-        case TOKEN_TYPES.LESS_THAN: return cmp < 0;
-        case TOKEN_TYPES.LESS_THAN_OR_EQUAL: return cmp <= 0;
-        case TOKEN_TYPES.MORE_THAN: return cmp > 0;
-        case TOKEN_TYPES.GREATER_THAN_OR_EQUAL: return cmp >= 0;
-        case TOKEN_TYPES.EQUAL: return cmp === 0;
-        case TOKEN_TYPES.NOT_EQUAL: return cmp !== 0;
-        default: return false;
+        case TOKEN_TYPES.LESS_THAN:
+        case '<':
+            return cmp < 0;
+        case TOKEN_TYPES.LESS_THAN_OR_EQUAL:
+        case '<=':
+            return cmp <= 0;
+        case TOKEN_TYPES.MORE_THAN:
+        case '>':
+            return cmp > 0;
+        case TOKEN_TYPES.GREATER_THAN_OR_EQUAL:
+        case '>=':
+            return cmp >= 0;
+        case TOKEN_TYPES.EQUAL:
+        case '=':
+            return cmp === 0;
+        case TOKEN_TYPES.NOT_EQUAL:
+        case '<>':
+        case '!=':
+            return cmp !== 0;
+        default:
+            return false;
     }
 };
+
+/**
+ * Evaluates a single non-null quantified element comparison across comparison and LIKE/ILIKE operators.
+ * @param {*} leftVal - Non-null left-hand value
+ * @param {*} elemVal - Non-null right-hand element value
+ * @param {string} operator - Comparison or LIKE/ILIKE operator
+ * @returns {boolean}
+ */
+function evaluateQuantifiedElementComparison(leftVal, elemVal, operator) {
+    if (operator === 'LIKE') {
+        return matchLikePattern(String(leftVal), String(elemVal), false);
+    }
+    if (operator === 'ILIKE') {
+        return matchLikePattern(String(leftVal), String(elemVal), true);
+    }
+    if (operator === 'NOT_LIKE') {
+        return !matchLikePattern(String(leftVal), String(elemVal), false);
+    }
+    if (operator === 'NOT_ILIKE') {
+        return !matchLikePattern(String(leftVal), String(elemVal), true);
+    }
+    const leftTemporal = getTemporalType(leftVal);
+    const rightTemporal = getTemporalType(elemVal);
+    if (leftTemporal && rightTemporal && !TypeSystem.isComparableTemporalPair(leftTemporal, rightTemporal)) {
+        throw new ValidationError(`Cannot compare ${leftTemporal} with ${rightTemporal}. Temporal types must match.`, '42804');
+    }
+    return applyComparisonOp(operator, compareValues(leftVal, elemVal));
+}
+
+/**
+ * Evaluates `left <op> ANY|ALL (array_expr)` with strict SQL three-valued NULL semantics:
+ * empty array -> false for ANY / true for ALL (even if lhs is NULL); NULL array -> NULL.
+ * @param {*} leftVal - Evaluated left-hand value
+ * @param {*} arrayVal - Evaluated right-hand array value
+ * @param {string} operator - Comparison or LIKE/ILIKE operator
+ * @param {'ANY'|'ALL'} quantifier - Quantifier kind
+ * @returns {boolean|null}
+ */
+function evaluateArrayQuantified(leftVal, arrayVal, operator, quantifier) {
+    if (arrayVal === null || arrayVal === undefined) {
+        return null;
+    }
+    if (!isArrayValue(arrayVal)) {
+        throw new ValidationError(`op ${quantifier} (array) requires array on right side`, '42809');
+    }
+    const elements = arrayVal.elements;
+    if (elements.length === 0) {
+        return quantifier === 'ALL';
+    }
+    if (leftVal === null || leftVal === undefined) {
+        return null;
+    }
+
+    let hasNull = false;
+    for (const elem of elements) {
+        if (elem === null || elem === undefined) {
+            hasNull = true;
+            continue;
+        }
+        const matched = evaluateQuantifiedElementComparison(leftVal, elem, operator);
+        if (quantifier === 'ANY') {
+            if (matched) return true;
+        } else if (!matched) {
+            return false;
+        }
+    }
+
+    if (hasNull) return null;
+    return quantifier === 'ALL';
+}
+
+/**
+ * Evaluates `left IS [NOT] DISTINCT FROM right`, treating NULL as equal to NULL and never returning NULL.
+ * @param {*} left - Left operand value
+ * @param {*} right - Right operand value
+ * @param {boolean} isNot - True for IS NOT DISTINCT FROM
+ * @returns {boolean}
+ */
+function evaluateIsDistinctFrom(left, right, isNot) {
+    const leftNull = left === null || left === undefined;
+    const rightNull = right === null || right === undefined;
+    let isDistinct;
+    if (leftNull && rightNull) {
+        isDistinct = false;
+    } else if (leftNull || rightNull) {
+        isDistinct = true;
+    } else {
+        const leftTemporal = getTemporalType(left);
+        const rightTemporal = getTemporalType(right);
+        if (leftTemporal && rightTemporal && !TypeSystem.isComparableTemporalPair(leftTemporal, rightTemporal)) {
+            throw new ValidationError(`Cannot compare ${leftTemporal} with ${rightTemporal}. Temporal types must match.`, '42804');
+        }
+        isDistinct = compareValues(left, right) !== 0;
+    }
+    return isNot ? !isDistinct : isDistinct;
+}
+
+/**
+ * Evaluates `left IS [NOT] TRUE | FALSE | UNKNOWN`, always returning a non-null boolean.
+ * @param {*} left - Boolean or NULL operand value
+ * @param {'TRUE'|'FALSE'|'UNKNOWN'} target - Truth value being tested
+ * @param {boolean} isNot - True when negated with NOT
+ * @returns {boolean}
+ */
+function evaluateIsBooleanTest(left, target, isNot) {
+    const val = left === undefined ? null : left;
+    if (val !== null && typeof val !== 'boolean') {
+        throw new ValidationError(
+            `argument of IS ${isNot ? 'NOT ' : ''}${target} must be type boolean, not type ${typeof val}`,
+            '42804'
+        );
+    }
+    let matched;
+    if (target === 'TRUE') {
+        matched = val === true;
+    } else if (target === 'FALSE') {
+        matched = val === false;
+    } else {
+        matched = val === null;
+    }
+    return isNot ? !matched : matched;
+}
 
 /**
  * Converts a value to Decimal if needed for arithmetic.
@@ -244,7 +380,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         if (isArrayTypeName(expression.dataType)) {
             return isArrayValue(expression.value)
                 ? expression.value
-                : parseArrayLiteral(expression.value, getArrayBaseType(expression.dataType), session);
+                : parseArrayLiteral(expression.value, getArrayBaseType(expression.dataType), {}, session);
         }
 
         return expression.value;
@@ -520,6 +656,23 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
     if (expression.type === 'IS_NULL_EXPRESSION' || expression.type === 'BoundIsNullExpression') {
         const left = evalChild(expression.left);
         return expression.isNot ? left !== null : left === null;
+    }
+
+    if (expression.type === 'IS_DISTINCT_FROM_EXPRESSION' || expression.type === 'BoundIsDistinctFromExpression') {
+        const left = evalChild(expression.left);
+        const right = evalChild(expression.right);
+        return evaluateIsDistinctFrom(left, right, Boolean(expression.isNot));
+    }
+
+    if (expression.type === 'IS_BOOLEAN_TEST_EXPRESSION' || expression.type === 'BoundIsBooleanTestExpression') {
+        const left = evalChild(expression.left);
+        return evaluateIsBooleanTest(left, expression.target, Boolean(expression.isNot));
+    }
+
+    if (expression.type === 'ARRAY_QUANTIFIED_EXPRESSION' || expression.type === 'BoundArrayQuantifiedExpression') {
+        const left = evalChild(expression.left);
+        const arrayVal = evalChild(expression.arrayExpr);
+        return evaluateArrayQuantified(left, arrayVal, expression.operator, expression.quantifier);
     }
 
     if (expression.type === 'CASE_EXPRESSION' || expression.type === 'BoundCaseExpression') {
@@ -1201,8 +1354,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         let hasNull = false;
         for (const val of subValues) {
             if (val === null) { hasNull = true; continue; }
-            const cmp = compareValues(leftValue, val);
-            if (applyComparisonOp(expression.operator, cmp)) return true;
+            if (evaluateQuantifiedElementComparison(leftValue, val, expression.operator)) return true;
         }
 
         return hasNull ? null : false;
@@ -1222,8 +1374,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         let hasNull = false;
         for (const val of subValues) {
             if (val === null) { hasNull = true; continue; }
-            const cmp = compareValues(leftValue, val);
-            if (!applyComparisonOp(expression.operator, cmp)) return false;
+            if (!evaluateQuantifiedElementComparison(leftValue, val, expression.operator)) return false;
         }
 
         return hasNull ? null : true;
@@ -1262,6 +1413,23 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     if (expression.type === 'IS_NULL_EXPRESSION' || expression.type === 'BoundIsNullExpression') {
         const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
         return expression.isNot ? left !== null : left === null;
+    }
+
+    if (expression.type === 'IS_DISTINCT_FROM_EXPRESSION' || expression.type === 'BoundIsDistinctFromExpression') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const right = await evaluateExpressionAsync(tables, expression.right, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        return evaluateIsDistinctFrom(left, right, Boolean(expression.isNot));
+    }
+
+    if (expression.type === 'IS_BOOLEAN_TEST_EXPRESSION' || expression.type === 'BoundIsBooleanTestExpression') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        return evaluateIsBooleanTest(left, expression.target, Boolean(expression.isNot));
+    }
+
+    if (expression.type === 'ARRAY_QUANTIFIED_EXPRESSION' || expression.type === 'BoundArrayQuantifiedExpression') {
+        const left = await evaluateExpressionAsync(tables, expression.left, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        const arrayVal = await evaluateExpressionAsync(tables, expression.arrayExpr, row, tableColumns, selectExpressions, fromClause, subqueryExecutor, isOrderBy, session, params);
+        return evaluateArrayQuantified(left, arrayVal, expression.operator, expression.quantifier);
     }
 
     if (expression.type === 'BETWEEN_EXPRESSION' || expression.type === 'BoundBetweenExpression') {

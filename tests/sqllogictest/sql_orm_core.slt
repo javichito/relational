@@ -1,0 +1,763 @@
+# Core SQL & ORM ergonomics (#273):
+# - SELECT DISTINCT / SELECT ALL
+# - expr <op> ANY|SOME|ALL (array_expr)
+# - IF NOT EXISTS on CREATE TABLE & CREATE INDEX, USING btree on CREATE INDEX
+# - ORDER BY ... [ASC|DESC] [NULLS FIRST | NULLS LAST]
+# - IS [NOT] DISTINCT FROM and IS [NOT] TRUE | FALSE | UNKNOWN
+
+# ============================================================================
+# 1. CREATE TABLE IF NOT EXISTS, CREATE INDEX IF NOT EXISTS, and USING btree
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS orm_items
+
+statement ok
+CREATE TABLE IF NOT EXISTS orm_items (
+    id INTEGER PRIMARY KEY,
+    grp TEXT,
+    val INTEGER,
+    price NUMERIC,
+    active BOOLEAN
+)
+
+statement ok
+INSERT INTO orm_items VALUES
+    (1, 'alpha', 10, 1.0, TRUE),
+    (2, 'alpha', 20, 1.00, TRUE),
+    (3, 'beta', NULL, 2.50, FALSE),
+    (4, 'beta', 10, 2.5, NULL),
+    (5, NULL, NULL, NULL, NULL),
+    (6, NULL, 30, 3.00, FALSE),
+    (7, 'alpha', 10, 1.000, TRUE)
+
+# Re-running CREATE TABLE IF NOT EXISTS is a no-op and preserves existing data & schema
+statement ok
+CREATE TABLE IF NOT EXISTS orm_items (
+    id INTEGER PRIMARY KEY,
+    unrelated TEXT
+)
+
+query I
+SELECT COUNT(*) FROM orm_items
+----
+7
+
+# Without IF NOT EXISTS, duplicate CREATE TABLE still fails
+statement error
+CREATE TABLE orm_items (id INTEGER PRIMARY KEY)
+
+# Schema existence is still checked even with IF NOT EXISTS
+statement error
+CREATE TABLE IF NOT EXISTS nonexistent_schema_273.orm_items (id INTEGER)
+
+statement error
+CREATE TABLE IF NOT EXISTS pg_catalog.orm_items (id INTEGER)
+
+# CREATE INDEX with USING btree (case-insensitive) and IF NOT EXISTS
+statement ok
+CREATE INDEX idx_orm_grp ON orm_items USING btree (grp)
+
+statement ok
+CREATE INDEX IF NOT EXISTS idx_orm_grp ON orm_items USING BTREE (grp)
+
+statement error
+CREATE INDEX idx_orm_grp ON orm_items (grp)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orm_id_u ON orm_items USING BTree (id)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orm_id_u ON orm_items USING btree (id)
+
+# Unsupported index access methods are rejected even with IF NOT EXISTS
+statement error
+CREATE INDEX idx_bad_hash ON orm_items USING hash (grp)
+
+statement error
+CREATE INDEX idx_bad_gin ON orm_items USING gin (grp)
+
+statement error
+CREATE INDEX idx_bad_gist ON orm_items USING gist (grp)
+
+statement error
+CREATE INDEX idx_bad_brin ON orm_items USING brin (grp)
+
+statement error
+CREATE INDEX IF NOT EXISTS idx_orm_grp ON orm_items USING gin (grp)
+
+# Transactional IF NOT EXISTS DDL
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE IF NOT EXISTS orm_tx_tbl (id INT PRIMARY KEY, k TEXT)
+
+statement ok
+CREATE TABLE IF NOT EXISTS orm_tx_tbl (id INT PRIMARY KEY, z INT)
+
+statement ok
+CREATE INDEX IF NOT EXISTS idx_orm_tx_k ON orm_tx_tbl USING btree (k)
+
+statement ok
+CREATE INDEX IF NOT EXISTS idx_orm_tx_k ON orm_tx_tbl USING btree (k)
+
+statement ok
+COMMIT
+
+statement ok
+DROP TABLE orm_tx_tbl
+
+# ============================================================================
+# 2. ORDER BY ... [ASC|DESC] [NULLS FIRST | NULLS LAST]
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS orm_nulls_sort
+
+statement ok
+CREATE TABLE orm_nulls_sort (
+    id INTEGER PRIMARY KEY,
+    grp TEXT,
+    val INTEGER
+)
+
+statement ok
+INSERT INTO orm_nulls_sort VALUES
+    (1, 'b', 20),
+    (2, 'a', NULL),
+    (3, 'a', 10),
+    (4, 'a', 30),
+    (5, NULL, 5),
+    (6, NULL, NULL),
+    (7, 'b', NULL)
+
+# PostgreSQL defaults: ASC -> NULLS LAST, DESC -> NULLS FIRST
+query II
+SELECT id, val FROM orm_nulls_sort ORDER BY val ASC, id ASC
+----
+5	5
+3	10
+1	20
+4	30
+2	NULL
+6	NULL
+7	NULL
+
+query II
+SELECT id, val FROM orm_nulls_sort ORDER BY val DESC, id ASC
+----
+2	NULL
+6	NULL
+7	NULL
+4	30
+1	20
+3	10
+5	5
+
+# Explicit ASC NULLS FIRST
+query II
+SELECT id, val FROM orm_nulls_sort ORDER BY val ASC NULLS FIRST, id ASC
+----
+2	NULL
+6	NULL
+7	NULL
+5	5
+3	10
+1	20
+4	30
+
+# Explicit ASC NULLS LAST
+query II
+SELECT id, val FROM orm_nulls_sort ORDER BY val ASC NULLS LAST, id ASC
+----
+5	5
+3	10
+1	20
+4	30
+2	NULL
+6	NULL
+7	NULL
+
+# Explicit DESC NULLS LAST
+query II
+SELECT id, val FROM orm_nulls_sort ORDER BY val DESC NULLS LAST, id ASC
+----
+4	30
+1	20
+3	10
+5	5
+2	NULL
+6	NULL
+7	NULL
+
+# Explicit DESC NULLS FIRST
+query II
+SELECT id, val FROM orm_nulls_sort ORDER BY val DESC NULLS FIRST, id ASC
+----
+2	NULL
+6	NULL
+7	NULL
+4	30
+1	20
+3	10
+5	5
+
+# Omitted direction with explicit NULLS FIRST defaults to ASC NULLS FIRST
+query II
+SELECT id, val FROM orm_nulls_sort ORDER BY val NULLS FIRST, id ASC
+----
+2	NULL
+6	NULL
+7	NULL
+5	5
+3	10
+1	20
+4	30
+
+# Multi-key mixed NULLS FIRST / NULLS LAST
+query ITI
+SELECT id, grp, val FROM orm_nulls_sort ORDER BY grp ASC NULLS FIRST, val DESC NULLS LAST, id ASC
+----
+5	NULL	5
+6	NULL	NULL
+4	a	30
+3	a	10
+2	a	NULL
+1	b	20
+7	b	NULL
+
+# NULLS FIRST / LAST on set operation ORDER BY
+query I
+SELECT val FROM orm_nulls_sort WHERE id IN (2, 3)
+UNION
+SELECT val FROM orm_nulls_sort WHERE id IN (1, 6)
+ORDER BY val DESC NULLS LAST
+----
+20
+10
+NULL
+
+query I
+SELECT val FROM orm_nulls_sort WHERE id IN (2, 3)
+UNION
+SELECT val FROM orm_nulls_sort WHERE id IN (1, 6)
+ORDER BY val ASC NULLS FIRST
+----
+NULL
+10
+20
+
+# Invalid NULLS direction fails
+statement error
+SELECT val FROM orm_nulls_sort ORDER BY val ASC NULLS MIDDLE
+
+# Unquoted identifiers named first, last, nulls remain usable
+statement ok
+CREATE TABLE orm_unreserved_words (first INT, last INT, nulls INT)
+
+statement ok
+INSERT INTO orm_unreserved_words VALUES (1, 2, 3)
+
+query III
+SELECT first, last, nulls FROM orm_unreserved_words ORDER BY nulls ASC NULLS FIRST
+----
+1	2	3
+
+statement ok
+DROP TABLE orm_unreserved_words
+
+# ============================================================================
+# 3. SELECT DISTINCT and SELECT ALL
+# ============================================================================
+
+# Single column with NULL deduplication (NULL = NULL)
+query T
+SELECT DISTINCT grp FROM orm_items ORDER BY grp ASC NULLS LAST
+----
+alpha
+beta
+NULL
+
+# SELECT ALL preserves duplicates
+query I
+SELECT COUNT(*) FROM (SELECT ALL grp FROM orm_items) AS sub
+----
+7
+
+# Multi-column DISTINCT with NULLs
+query TB
+SELECT DISTINCT grp, active FROM orm_items ORDER BY grp ASC NULLS LAST, active ASC NULLS LAST
+----
+alpha	true
+beta	false
+beta	NULL
+NULL	false
+NULL	NULL
+
+# SELECT DISTINCT with ORDER BY alias, ordinal, expression, and LIMIT/OFFSET
+query T
+SELECT DISTINCT grp AS g FROM orm_items ORDER BY g DESC NULLS LAST LIMIT 2
+----
+beta
+alpha
+
+query T
+SELECT DISTINCT grp FROM orm_items ORDER BY 1 ASC NULLS FIRST LIMIT 2 OFFSET 1
+----
+alpha
+beta
+
+query I
+SELECT DISTINCT val + 1 FROM orm_items ORDER BY val + 1 ASC NULLS LAST
+----
+11
+21
+31
+NULL
+
+# PostgreSQL rule: ORDER BY expression must appear in SELECT DISTINCT list
+statement error
+SELECT DISTINCT grp FROM orm_items ORDER BY id
+
+statement error
+SELECT DISTINCT grp FROM orm_items ORDER BY val + 1
+
+statement error
+SELECT DISTINCT grp FROM orm_items ORDER BY 2
+
+# SELECT DISTINCT with FOR UPDATE is rejected
+statement error
+SELECT DISTINCT grp FROM orm_items FOR UPDATE
+
+# SELECT DISTINCT with GROUP BY / aggregates
+query I
+SELECT DISTINCT COUNT(*) FROM orm_items GROUP BY grp ORDER BY 1
+----
+2
+3
+
+# PlanCache separation: SELECT vs SELECT DISTINCT return distinct plans & results
+query T
+SELECT grp FROM orm_items WHERE grp = 'alpha' ORDER BY grp
+----
+alpha
+alpha
+alpha
+
+query T
+SELECT DISTINCT grp FROM orm_items WHERE grp = 'alpha' ORDER BY grp
+----
+alpha
+
+# EXPLAIN shows Distinct physical node
+query T
+EXPLAIN SELECT DISTINCT grp FROM orm_items
+----
+Distinct (cost=17.44)
+  Project (cost=7.09)
+    SeqScan [orm_items] (cost=7.07)
+
+# SELECT DISTINCT across Decimal, Temporal, UUID, JSONB, and ARRAY types
+statement ok
+CREATE TABLE orm_rich_types (
+    id INT PRIMARY KEY,
+    dec_v NUMERIC,
+    ts_v TIMESTAMP,
+    uid_v UUID,
+    jb_v JSONB,
+    arr_v INTEGER[]
+)
+
+statement ok
+INSERT INTO orm_rich_types VALUES
+    (1, 1.0, TIMESTAMP '2024-05-01 12:00:00', UUID '550e8400-e29b-41d4-a716-446655440000', '{"a":1,"b":2}'::jsonb, ARRAY[1, 2]),
+    (2, 1.00, TIMESTAMP '2024-05-01 12:00:00.000000', UUID '550E8400-E29B-41D4-A716-446655440000', '{"b":2,"a":1}'::jsonb, ARRAY[1, 2]),
+    (3, 2.50, TIMESTAMP '2024-05-02 00:00:00', NULL, NULL, ARRAY[1, NULL]),
+    (4, 2.5, TIMESTAMP '2024-05-02 00:00:00', NULL, NULL, ARRAY[1, NULL])
+
+query I
+SELECT COUNT(*) FROM (SELECT DISTINCT dec_v FROM orm_rich_types) AS s
+----
+2
+
+query I
+SELECT COUNT(*) FROM (SELECT DISTINCT ts_v FROM orm_rich_types) AS s
+----
+2
+
+query I
+SELECT COUNT(*) FROM (SELECT DISTINCT uid_v FROM orm_rich_types) AS s
+----
+2
+
+query I
+SELECT COUNT(*) FROM (SELECT DISTINCT jb_v FROM orm_rich_types) AS s
+----
+2
+
+query I
+SELECT COUNT(*) FROM (SELECT DISTINCT arr_v FROM orm_rich_types) AS s
+----
+2
+
+# SELECT DISTINCT inside subquery
+query I
+SELECT id FROM orm_items WHERE val IN (SELECT DISTINCT val FROM orm_items WHERE grp = 'beta') ORDER BY id
+----
+1
+4
+7
+
+statement ok
+DROP TABLE orm_rich_types
+
+# ============================================================================
+# 4. expr <op> ANY|SOME|ALL (array_expr)
+# ============================================================================
+
+# Basic comparisons with ANY / SOME / ALL
+query BBBB
+SELECT
+    2 = ANY(ARRAY[1, 2, 3]),
+    2 = SOME(ARRAY[1, 2, 3]),
+    4 = ANY(ARRAY[1, 2, 3]),
+    2 <> ANY(ARRAY[2, 3])
+----
+true	true	false	true
+
+query BBBB
+SELECT
+    2 != ALL(ARRAY[1, 3, 4]),
+    2 <> ALL(ARRAY[1, 2, 3]),
+    5 > ALL(ARRAY[1, 2, 4]),
+    5 >= ALL(ARRAY[1, 5, 4])
+----
+true	false	true	true
+
+query BBBB
+SELECT
+    1 < ANY(ARRAY[0, 2]),
+    1 <= ANY(ARRAY[0, 1]),
+    3 < ALL(ARRAY[4, 5]),
+    3 <= ALL(ARRAY[3, 5])
+----
+true	true	true	true
+
+# LIKE / ILIKE with ANY / ALL
+query BBBB
+SELECT
+    'hello_world' LIKE ANY(ARRAY['foo%', 'hello%']),
+    'HELLO_WORLD' ILIKE ANY(ARRAY['foo%', 'hello%']),
+    'hello_world' LIKE ALL(ARRAY['hello%', '%world']),
+    'HELLO' ILIKE ALL(ARRAY['h%', '%o'])
+----
+true	true	true	true
+
+query BB
+SELECT
+    'abc' NOT LIKE ANY(ARRAY['a%', 'z%']),
+    'abc' NOT ILIKE ALL(ARRAY['x%', 'y%'])
+----
+true	true
+
+# Strict SQL 3-valued NULL semantics
+# Empty array: ANY -> false, ALL -> true (even when lhs is NULL!)
+query BBBB
+SELECT
+    1 = ANY(ARRAY[]::int[]),
+    NULL = ANY(ARRAY[]::int[]),
+    1 = ALL(ARRAY[]::int[]),
+    NULL = ALL(ARRAY[]::int[])
+----
+false	false	true	true
+
+# NULL array -> NULL
+query ???
+SELECT
+    1 = ANY(NULL::int[]),
+    1 = ALL(NULL::int[]),
+    NULL = ANY(NULL::int[])
+----
+NULL	NULL	NULL
+
+# Array containing NULLs
+query B?B?
+SELECT
+    1 = ANY(ARRAY[1, NULL]),
+    2 = ANY(ARRAY[1, NULL]),
+    2 = ALL(ARRAY[1, NULL]),
+    1 = ALL(ARRAY[1, NULL])
+----
+true	NULL	false	NULL
+
+query ??
+SELECT
+    NULL = ANY(ARRAY[1, 2]),
+    NULL = ALL(ARRAY[1, 2])
+----
+NULL	NULL
+
+# Array expressions: column ref, function call, cast, parenthesized array expr
+statement ok
+CREATE TABLE orm_tagged (
+    id INT PRIMARY KEY,
+    name TEXT,
+    tags TEXT[]
+)
+
+statement ok
+INSERT INTO orm_tagged VALUES
+    (1, 'Alice', ARRAY['admin', 'eng']),
+    (2, 'Bob', ARRAY['sales', NULL]),
+    (3, 'Carol', ARRAY[]::text[]),
+    (4, 'Dave', NULL)
+
+query IT
+SELECT id, name FROM orm_tagged WHERE 'admin' = ANY(tags) ORDER BY id
+----
+1	Alice
+
+query IT
+SELECT id, name FROM orm_tagged WHERE id = ANY('{1,3}'::int[]) ORDER BY id
+----
+1	Alice
+3	Carol
+
+query IT
+SELECT id, name FROM orm_tagged WHERE name = ANY(string_to_array('Bob,Dave', ',')) ORDER BY id
+----
+2	Bob
+4	Dave
+
+query IT
+SELECT id, name FROM orm_tagged WHERE id = ANY((ARRAY[2, 4])) ORDER BY id
+----
+2	Bob
+4	Dave
+
+# Coexistence with quantified subqueries
+query I
+SELECT id FROM orm_tagged WHERE id = ANY(SELECT id FROM orm_items WHERE grp = 'beta') ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM orm_tagged WHERE id >= ALL(SELECT id FROM orm_tagged) ORDER BY id
+----
+4
+
+# Pushdown safety across JOIN
+query IT
+SELECT t.id, i.grp
+FROM orm_tagged t
+INNER JOIN orm_items i ON t.id = i.id
+WHERE t.id = ANY(ARRAY[1, 3])
+ORDER BY t.id
+----
+1	alpha
+3	beta
+
+# Invalid right-hand side & type mismatch errors
+statement error
+SELECT 1 = ANY(42)
+
+statement error
+SELECT 1 = ANY(ARRAY['a', 'b'])
+
+statement ok
+DROP TABLE orm_tagged
+
+# ============================================================================
+# 5. IS [NOT] DISTINCT FROM and IS [NOT] TRUE | FALSE | UNKNOWN
+# ============================================================================
+
+# Exhaustive IS [NOT] DISTINCT FROM matrix (never returns NULL)
+query BBBBBB
+SELECT
+    NULL IS DISTINCT FROM NULL,
+    NULL IS NOT DISTINCT FROM NULL,
+    1 IS DISTINCT FROM NULL,
+    1 IS NOT DISTINCT FROM NULL,
+    NULL IS DISTINCT FROM 1,
+    NULL IS NOT DISTINCT FROM 1
+----
+false	true	true	false	true	false
+
+query BBBB
+SELECT
+    1 IS DISTINCT FROM 1,
+    1 IS NOT DISTINCT FROM 1,
+    1 IS DISTINCT FROM 2,
+    1 IS NOT DISTINCT FROM 2
+----
+false	true	true	false
+
+# Rich types with IS [NOT] DISTINCT FROM
+query BBBB
+SELECT
+    1.0 IS NOT DISTINCT FROM 1.00,
+    '{"a":1,"b":2}'::jsonb IS NOT DISTINCT FROM '{"b":2,"a":1}'::jsonb,
+    ARRAY[1, 2] IS DISTINCT FROM ARRAY[1, 3],
+    DATE '2024-01-01' IS NOT DISTINCT FROM DATE '2024-01-01'
+----
+true	true	true	true
+
+# IS [NOT] DISTINCT FROM in WHERE and JOIN
+query I
+SELECT id FROM orm_items WHERE val IS NOT DISTINCT FROM NULL ORDER BY id
+----
+3
+5
+
+query I
+SELECT id FROM orm_items WHERE val IS DISTINCT FROM 10 ORDER BY id
+----
+2
+3
+5
+6
+
+# Exhaustive IS [NOT] TRUE | FALSE | UNKNOWN truth table (never returns NULL)
+query BBBBBB
+SELECT
+    TRUE IS TRUE,
+    FALSE IS TRUE,
+    NULL IS TRUE,
+    TRUE IS NOT TRUE,
+    FALSE IS NOT TRUE,
+    NULL IS NOT TRUE
+----
+true	false	false	false	true	true
+
+query BBBBBB
+SELECT
+    TRUE IS FALSE,
+    FALSE IS FALSE,
+    NULL IS FALSE,
+    TRUE IS NOT FALSE,
+    FALSE IS NOT FALSE,
+    NULL IS NOT FALSE
+----
+false	true	false	true	false	true
+
+query BBBBBB
+SELECT
+    TRUE IS UNKNOWN,
+    FALSE IS UNKNOWN,
+    NULL IS UNKNOWN,
+    TRUE IS NOT UNKNOWN,
+    FALSE IS NOT UNKNOWN,
+    NULL IS NOT UNKNOWN
+----
+false	false	true	true	true	false
+
+# Table filtering with IS [NOT] TRUE | FALSE | UNKNOWN
+query I
+SELECT id FROM orm_items WHERE active IS TRUE ORDER BY id
+----
+1
+2
+7
+
+query I
+SELECT id FROM orm_items WHERE active IS NOT TRUE ORDER BY id
+----
+3
+4
+5
+6
+
+query I
+SELECT id FROM orm_items WHERE active IS FALSE ORDER BY id
+----
+3
+6
+
+query I
+SELECT id FROM orm_items WHERE active IS UNKNOWN ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM orm_items WHERE (val > 15) IS NOT FALSE ORDER BY id
+----
+2
+3
+5
+6
+
+# Non-boolean operand to IS TRUE/FALSE/UNKNOWN rejected
+statement error
+SELECT 1 IS TRUE
+
+statement error
+SELECT 'yes' IS FALSE
+
+statement error
+SELECT 42 IS UNKNOWN
+
+# Column named unknown remains usable unquoted
+statement ok
+CREATE TABLE orm_kw_unknown (unknown BOOLEAN)
+
+statement ok
+INSERT INTO orm_kw_unknown VALUES (TRUE), (NULL)
+
+query BB
+SELECT unknown IS TRUE, unknown IS UNKNOWN FROM orm_kw_unknown ORDER BY unknown ASC NULLS LAST
+----
+true	false
+false	true
+
+statement ok
+DROP TABLE orm_kw_unknown
+
+# ============================================================================
+# 6. Interoperability with WITH CTEs (#137 + #273)
+# ============================================================================
+
+# SELECT DISTINCT inside a CTE body
+query T
+WITH distinct_groups AS (
+    SELECT DISTINCT grp FROM orm_items
+)
+SELECT grp FROM distinct_groups ORDER BY grp ASC NULLS FIRST
+----
+NULL
+alpha
+beta
+
+# SELECT DISTINCT in the outer query reading from a CTE
+query T
+WITH active_or_null AS (
+    SELECT grp, val FROM orm_items WHERE active IS NOT FALSE
+)
+SELECT DISTINCT grp FROM active_or_null ORDER BY grp DESC NULLS LAST
+----
+beta
+alpha
+NULL
+
+# Chained CTEs combining SELECT DISTINCT, = ANY(array), and IS DISTINCT FROM
+query TI
+WITH filtered AS (
+    SELECT id, grp, val FROM orm_items WHERE id = ANY(ARRAY[1, 2, 4, 5, 7])
+),
+dedup AS (
+    SELECT DISTINCT grp, val FROM filtered WHERE val IS DISTINCT FROM 20
+)
+SELECT grp, val FROM dedup ORDER BY grp ASC NULLS LAST, val ASC NULLS FIRST
+----
+alpha	10
+beta	10
+NULL	NULL
+
+# Cleanup
+statement ok
+DROP TABLE orm_nulls_sort
+
+statement ok
+DROP TABLE orm_items

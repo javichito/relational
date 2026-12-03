@@ -143,11 +143,27 @@ export class LogicalLimit extends LogicalNode {
 export class LogicalSort extends LogicalNode {
     constructor(input, sortExpressions) {
         super('LogicalSort', [input]);
-        this.sortExpressions = sortExpressions; // Array of { expression, direction }
+        this.sortExpressions = sortExpressions; // Array of { expression, direction, nullsOrder }
     }
 
     toString() {
-        return `LogicalSort [${this.sortExpressions.map(s => `${s.expression} ${s.direction}`).join(', ')}]`;
+        return `LogicalSort [${this.sortExpressions.map(s => `${s.expression} ${s.direction}${s.nullsOrder ? ` NULLS ${s.nullsOrder}` : ''}`).join(', ')}]`;
+    }
+}
+
+/**
+ * Logical deduplication operator for `SELECT DISTINCT`.
+ */
+export class LogicalDistinct extends LogicalNode {
+    /**
+     * @param {LogicalNode} input - Child logical plan node
+     */
+    constructor(input) {
+        super('LogicalDistinct', [input]);
+    }
+
+    toString() {
+        return 'LogicalDistinct';
     }
 }
 

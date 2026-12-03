@@ -191,6 +191,18 @@ export class ExpressionBinder {
             return this.bindIsNullExpression(expr, context, aliases);
         }
 
+        if (expr.type === 'IS_DISTINCT_FROM_EXPRESSION') {
+            return this.bindIsDistinctFromExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'IS_BOOLEAN_TEST_EXPRESSION') {
+            return this.bindIsBooleanTestExpression(expr, context, aliases);
+        }
+
+        if (expr.type === 'ARRAY_QUANTIFIED_EXPRESSION') {
+            return this.bindArrayQuantifiedExpression(expr, context, aliases);
+        }
+
         if (expr.type === 'CASE_EXPRESSION') {
             return this.bindCaseExpression(expr, context, aliases, expectedType);
         }
@@ -762,6 +774,200 @@ export class ExpressionBinder {
         };
     }
 
+    /**
+     * Checks whether two concrete SQL types can be directly compared using equality/ordering operators.
+     * @param {string} leftType
+     * @param {string} rightType
+     * @returns {boolean}
+     */
+    _areComparableOperandTypes(leftType, rightType) {
+        if (!leftType || !rightType) return true;
+        const l = leftType.toUpperCase();
+        const r = rightType.toUpperCase();
+        if (l === 'UNKNOWN' || r === 'UNKNOWN' || l === 'NULL' || r === 'NULL' || l === 'ANY' || r === 'ANY') {
+            return true;
+        }
+        if (l === r) return true;
+        if (TypeSystem.isNumeric(l) && TypeSystem.isNumeric(r)) return true;
+        if (TypeSystem.isBoolean(l) && TypeSystem.isBoolean(r)) return true;
+        if (TypeSystem.isText(l) && TypeSystem.isText(r)) return true;
+        if (TypeSystem.isTemporal(l) && TypeSystem.isTemporal(r)) {
+            return TypeSystem.isComparableTemporalPair(l, r);
+        }
+        if (TypeSystem.isJson(l) && TypeSystem.isJson(r)) return true;
+        if (TypeSystem.isArrayType(l) && TypeSystem.isArrayType(r)) {
+            return TypeSystem.isCompatible(l, r) || TypeSystem.isCompatible(r, l);
+        }
+        return false;
+    }
+
+    /**
+     * Binds `left IS [NOT] DISTINCT FROM right`, coercing untyped literals and inferring parameter types.
+     * Always yields non-null `BOOLEAN`.
+     * @param {Object} expr - AST node with type `IS_DISTINCT_FROM_EXPRESSION`
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context
+     * @param {Map|null} [aliases] - Optional select aliases
+     * @returns {Object} BoundIsDistinctFromExpression node
+     */
+    bindIsDistinctFromExpression(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases);
+        const right = this.bindExpression(expr.right, context, aliases);
+
+        const isLiteralCoercibleTarget = (dt) =>
+            TypeSystem.isTemporal(dt) ||
+            TypeSystem.isUuid(dt) ||
+            TypeSystem.isBytea(dt) ||
+            TypeSystem.isJson(dt) ||
+            TypeSystem.isArrayType(dt);
+
+        if (isLiteralCoercibleTarget(left.dataType)) {
+            this._coerceUntypedStringLiteral(right, left.dataType);
+        } else if (isLiteralCoercibleTarget(right.dataType)) {
+            this._coerceUntypedStringLiteral(left, right.dataType);
+        } else if (this._isFixedCharNode(left)) {
+            this._coerceUntypedStringLiteralForChar(right, left);
+        } else if (this._isFixedCharNode(right)) {
+            this._coerceUntypedStringLiteralForChar(left, right);
+        }
+
+        if (left.type === 'BoundParameter' && !this._isConcreteType(left.dataType) && this._isConcreteType(right.dataType)) {
+            this.binder.inferParameterType(left.index, right.dataType);
+        } else if (right.type === 'BoundParameter' && !this._isConcreteType(right.dataType) && this._isConcreteType(left.dataType)) {
+            this.binder.inferParameterType(right.index, left.dataType);
+        }
+
+        if (!this._areComparableOperandTypes(left.dataType, right.dataType)) {
+            throw new ValidationError(
+                `Invalid operand types for IS ${expr.isNot ? 'NOT ' : ''}DISTINCT FROM: ${left.dataType} and ${right.dataType}`,
+                '42804'
+            );
+        }
+
+        return {
+            type: 'BoundIsDistinctFromExpression',
+            left,
+            right,
+            isNot: Boolean(expr.isNot),
+            dataType: 'BOOLEAN'
+        };
+    }
+
+    /**
+     * Binds `expr IS [NOT] TRUE | FALSE | UNKNOWN`, requiring a boolean operand and always yielding `BOOLEAN`.
+     * @param {Object} expr - AST node with type `IS_BOOLEAN_TEST_EXPRESSION`
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context
+     * @param {Map|null} [aliases] - Optional select aliases
+     * @returns {Object} BoundIsBooleanTestExpression node
+     */
+    bindIsBooleanTestExpression(expr, context, aliases) {
+        const left = this.bindExpression(expr.left, context, aliases, 'BOOLEAN');
+        if (!TypeSystem.isBoolean(left.dataType) && left.dataType !== 'NULL' && left.dataType !== 'UNKNOWN') {
+            throw new ValidationError(
+                `argument of IS ${expr.isNot ? 'NOT ' : ''}${expr.target} must be type boolean, not type ${left.dataType}`,
+                '42804'
+            );
+        }
+        return {
+            type: 'BoundIsBooleanTestExpression',
+            left,
+            target: expr.target,
+            isNot: Boolean(expr.isNot),
+            dataType: 'BOOLEAN'
+        };
+    }
+
+    /**
+     * Binds `left <op> ANY|ALL (array_expr)`, validating that the right-hand side is an array
+     * and inferring untyped `$param` as `ARRAY` of the left-hand element type for PgWire `Describe`.
+     * @param {Object} expr - AST node with type `ARRAY_QUANTIFIED_EXPRESSION`
+     * @param {import('./BindingContext.js').BindingContext} context - Scope context
+     * @param {Map|null} [aliases] - Optional select aliases
+     * @returns {Object} BoundArrayQuantifiedExpression node
+     */
+    bindArrayQuantifiedExpression(expr, context, aliases) {
+        const isLikeOp = ['LIKE', 'ILIKE', 'NOT_LIKE', 'NOT_ILIKE'].includes(expr.operator);
+        const leftHint = isLikeOp ? 'TEXT' : null;
+        const left = this.bindExpression(expr.left, context, aliases, leftHint);
+
+        let expectedArrayType = null;
+        if (isLikeOp) {
+            expectedArrayType = 'TEXT[]';
+        } else if (this._isConcreteType(left.dataType)) {
+            const baseElem = left.dataType.toUpperCase() === 'STRING' ? 'TEXT' : left.dataType.toUpperCase();
+            expectedArrayType = TypeSystem.makeArrayType(baseElem);
+        }
+
+        const arrayExpr = this.bindExpression(expr.arrayExpr, context, aliases, expectedArrayType);
+
+        if (expectedArrayType) {
+            this._coerceUntypedStringLiteral(arrayExpr, expectedArrayType);
+        }
+
+        if (
+            arrayExpr.type === 'BoundParameter' &&
+            !this._isConcreteType(arrayExpr.dataType) &&
+            expectedArrayType
+        ) {
+            this.binder.inferParameterType(arrayExpr.index, expectedArrayType);
+        }
+
+        if (
+            left.type === 'BoundParameter' &&
+            !this._isConcreteType(left.dataType) &&
+            TypeSystem.isArrayType(arrayExpr.dataType)
+        ) {
+            const elemType = TypeSystem.getArrayElementType(arrayExpr.dataType);
+            if (this._isConcreteType(elemType)) {
+                this.binder.inferParameterType(left.index, elemType);
+            }
+        }
+
+        const rhsType = arrayExpr.dataType?.toUpperCase() || 'UNKNOWN';
+        if (
+            rhsType !== 'NULL' &&
+            rhsType !== 'UNKNOWN' &&
+            rhsType !== 'ANY' &&
+            !TypeSystem.isArrayType(rhsType)
+        ) {
+            throw new ValidationError(
+                `op ${expr.quantifier} (array) requires array on right side, got ${arrayExpr.dataType}`,
+                '42809'
+            );
+        }
+
+        if (TypeSystem.isArrayType(rhsType)) {
+            const elemType = TypeSystem.getArrayElementType(rhsType);
+            if (isLikeOp) {
+                if (this._isConcreteType(left.dataType) && !TypeSystem.isText(left.dataType)) {
+                    throw new ValidationError(
+                        `Invalid operand types for ${expr.operator} ${expr.quantifier}: ${left.dataType} and ${rhsType}`,
+                        '42804'
+                    );
+                }
+                if (this._isConcreteType(elemType) && !TypeSystem.isText(elemType)) {
+                    throw new ValidationError(
+                        `Invalid operand types for ${expr.operator} ${expr.quantifier}: ${left.dataType} and ${rhsType}`,
+                        '42804'
+                    );
+                }
+            } else if (!this._areComparableOperandTypes(left.dataType, elemType)) {
+                throw new ValidationError(
+                    `Invalid operand types for ${expr.operator} ${expr.quantifier}: ${left.dataType} and ${rhsType}`,
+                    '42804'
+                );
+            }
+        }
+
+        return {
+            type: 'BoundArrayQuantifiedExpression',
+            left,
+            operator: expr.operator,
+            quantifier: expr.quantifier,
+            arrayExpr,
+            dataType: 'BOOLEAN'
+        };
+    }
+
     bindCaseExpression(expr, context, aliases, expectedType = null) {
         const baseExpression = expr.baseExpression ? this.bindExpression(expr.baseExpression, context, aliases) : null;
         const baseHint = baseExpression && this._isConcreteType(baseExpression.dataType) ? baseExpression.dataType : null;
@@ -1199,8 +1405,16 @@ export class ExpressionBinder {
                 this.hasAggregates(expr.upperBound);
         }
 
-        if (expr.type === 'BoundIsNullExpression') {
+        if (expr.type === 'BoundIsNullExpression' || expr.type === 'BoundIsBooleanTestExpression') {
             return this.hasAggregates(expr.left);
+        }
+
+        if (expr.type === 'BoundIsDistinctFromExpression') {
+            return this.hasAggregates(expr.left) || this.hasAggregates(expr.right);
+        }
+
+        if (expr.type === 'BoundArrayQuantifiedExpression') {
+            return this.hasAggregates(expr.left) || this.hasAggregates(expr.arrayExpr);
         }
 
         if (expr.type === 'BoundAtTimeZoneExpression') {
@@ -1302,6 +1516,22 @@ export class ExpressionBinder {
             return Boolean(a.isNot) === Boolean(b.isNot) &&
                 this.areBoundExpressionsEqual(a.left, b.left);
         }
+        if (a.type === 'BoundIsDistinctFromExpression') {
+            return Boolean(a.isNot) === Boolean(b.isNot) &&
+                this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundExpressionsEqual(a.right, b.right);
+        }
+        if (a.type === 'BoundIsBooleanTestExpression') {
+            return a.target === b.target &&
+                Boolean(a.isNot) === Boolean(b.isNot) &&
+                this.areBoundExpressionsEqual(a.left, b.left);
+        }
+        if (a.type === 'BoundArrayQuantifiedExpression') {
+            return a.operator === b.operator &&
+                a.quantifier === b.quantifier &&
+                this.areBoundExpressionsEqual(a.left, b.left) &&
+                this.areBoundExpressionsEqual(a.arrayExpr, b.arrayExpr);
+        }
         if (a.type === 'BoundInListExpression') {
             const aVals = a.values || [];
             const bVals = b.values || [];
@@ -1344,6 +1574,7 @@ export class ExpressionBinder {
     areBoundSelectsEqual(a, b) {
         if (!a || !b) return a === b;
         if (a.type !== b.type || a.type !== 'BoundSelect') return false;
+        if (Boolean(a.distinct) !== Boolean(b.distinct)) return false;
 
         if (!this.areBoundFromsEqual(a.from, b.from)) return false;
         if ((a.selectList?.length || 0) !== (b.selectList?.length || 0)) return false;
@@ -1366,6 +1597,7 @@ export class ExpressionBinder {
         if (Boolean(a.orderBy) !== Boolean(b.orderBy) || aOrder.length !== bOrder.length) return false;
         if (!aOrder.every((o, i) =>
             o.direction === bOrder[i].direction &&
+            (o.nullsOrder ?? null) === (bOrder[i].nullsOrder ?? null) &&
             this.areBoundExpressionsEqual(o.expression, bOrder[i].expression)
         )) {
             return false;

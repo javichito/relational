@@ -148,6 +148,31 @@ export default class Parser {
     }
 
     /**
+     * Non-destructively inspects whether the current token begins a subquery
+     * (either `SELECT` or parenthesized `(SELECT ...)`), allowing `ANY/SOME/ALL (...)`
+     * to distinguish subqueries from general array expressions.
+     * @returns {boolean}
+     */
+    _isSubqueryStart() {
+        const savedPos = this.lexer.position;
+        const savedChar = this.lexer.currentChar;
+        let tok = this.currentToken;
+        try {
+            while (tok && tok.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                tok = this.lexer.getNextToken();
+            }
+            return Boolean(
+                tok &&
+                tok.type === TOKEN_TYPES.KEYWORD &&
+                (tok.value === 'SELECT' || tok.value === 'VALUES' || tok.value === 'WITH')
+            );
+        } finally {
+            this.lexer.position = savedPos;
+            this.lexer.currentChar = savedChar;
+        }
+    }
+
+    /**
      * Parses a SELECT statement.
      * @param {Object} [options] - Parser options.
      * @param {boolean} [options.includeTrailingClauses=true] - Whether to parse ORDER BY, LIMIT/OFFSET, and FOR locking clauses.
@@ -156,11 +181,23 @@ export default class Parser {
     parseSelectStatement({ includeTrailingClauses = true } = {}) {
         this.eat(TOKEN_TYPES.KEYWORD);
 
+        let distinct = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
+            if (this.currentToken.value === 'DISTINCT') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                distinct = true;
+            } else if (this.currentToken.value === 'ALL') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                distinct = false;
+            }
+        }
+
         // Supports selecting no values
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);
             return {
                 type: 'SELECT_STATEMENT',
+                distinct,
                 columns: [], // Structured empty list
                 from: null,
                 where: null,
@@ -216,6 +253,7 @@ export default class Parser {
 
         return {
             type: 'SELECT_STATEMENT',
+            distinct,
             columns,
             from,
             where,
@@ -925,34 +963,37 @@ export default class Parser {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT ORDER
         this.eat(TOKEN_TYPES.KEYWORD); // EAT BY
 
-        const orderByExpressions = [];
-
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
-            throw new Error(`Parser error: expression expected before ${this.currentToken.value}`);
-        }
-        let expression = this.parseExpression();
-        let order = 'ASC';
-
-        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
-            order = this.currentToken.value;
-            this.eat(TOKEN_TYPES.KEYWORD);
-        }
-        orderByExpressions.push({ expression, order });
-
-        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
-            this.eat(TOKEN_TYPES.COMMA);
-
+        const parseOrderByItem = () => {
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
                 throw new Error(`Parser error: expression expected before ${this.currentToken.value}`);
             }
-
-            expression = this.parseExpression();
-            order = 'ASC'; // Default to ASC
+            const expression = this.parseExpression();
+            let order = 'ASC';
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
                 order = this.currentToken.value;
                 this.eat(TOKEN_TYPES.KEYWORD);
             }
-            orderByExpressions.push({ expression, order });
+            let nullsOrder = null;
+            if (this._isContextualWord('NULLS') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                if (this._isContextualWord('FIRST') && !this.currentToken.quoted) {
+                    this.eat(this.currentToken.type);
+                    nullsOrder = 'FIRST';
+                } else if (this._isContextualWord('LAST') && !this.currentToken.quoted) {
+                    this.eat(this.currentToken.type);
+                    nullsOrder = 'LAST';
+                } else {
+                    throw new Error(`Parser error: Expected FIRST or LAST after NULLS, got ${this.currentToken?.value ?? this.currentToken?.type}`);
+                }
+            }
+            return { expression, order, ...(nullsOrder ? { nullsOrder } : {}) };
+        };
+
+        const orderByExpressions = [parseOrderByItem()];
+
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            orderByExpressions.push(parseOrderByItem());
         }
 
         return {
@@ -1075,6 +1116,34 @@ export default class Parser {
         return this.parseComparison();
     }
 
+    /**
+     * Parses a quantified comparison rhs after `operator ANY|SOME|ALL`, distinguishing
+     * a subquery `(SELECT ...)` from a general array expression `(array_expr)`.
+     * @param {Object} leftNode - Left operand AST node
+     * @param {string} operator - Comparison or LIKE/ILIKE operator
+     * @returns {Object} SUBQUERY_ANY, SUBQUERY_ALL, or ARRAY_QUANTIFIED_EXPRESSION AST node
+     */
+    _parseQuantifiedComparison(leftNode, operator) {
+        const quantifier = this.currentToken.value;
+        this.eat(TOKEN_TYPES.KEYWORD);
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        if (this._isSubqueryStart()) {
+            const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+            const nodeType = quantifier === 'ALL' ? 'SUBQUERY_ALL' : 'SUBQUERY_ANY';
+            return { type: nodeType, left: leftNode, operator, subquery };
+        }
+        const arrayExpr = this.parseExpression();
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        return {
+            type: 'ARRAY_QUANTIFIED_EXPRESSION',
+            left: leftNode,
+            operator,
+            quantifier: quantifier === 'ALL' ? 'ALL' : 'ANY',
+            arrayExpr
+        };
+    }
+
     parseComparison() {
         let node = this.parseConcat();
 
@@ -1106,22 +1175,19 @@ export default class Parser {
                     TOKEN_TYPES.QUESTION_AMP
                 ].includes(token.type) ? token.value : token.type;
 
-                // Check for quantified subquery: operator ANY/SOME/ALL (subquery)
                 if (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['ANY', 'SOME', 'ALL'].includes(this.currentToken.value)) {
-                    const quantifier = this.currentToken.value;
-                    this.eat(TOKEN_TYPES.KEYWORD);
-                    this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-                    const subquery = this.parseSelectOrSetOperation({ consumeSemicolon: false });
-                    this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
-                    const nodeType = quantifier === 'ALL' ? 'SUBQUERY_ALL' : 'SUBQUERY_ANY';
-                    node = { type: nodeType, left: node, operator: mappedOperator, subquery };
+                    node = this._parseQuantifiedComparison(node, mappedOperator);
                 } else {
                     node = { type: 'BINARY_EXPRESSION', left: node, operator: mappedOperator, right: this.parseConcat() };
                 }
             } else if (token.type === TOKEN_TYPES.KEYWORD && (token.value === 'LIKE' || token.value === 'ILIKE')) {
                 const op = token.value;
                 this.eat(TOKEN_TYPES.KEYWORD);
-                node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseConcat() };
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['ANY', 'SOME', 'ALL'].includes(this.currentToken.value)) {
+                    node = this._parseQuantifiedComparison(node, op);
+                } else {
+                    node = { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseConcat() };
+                }
             } else if (token.type === TOKEN_TYPES.KEYWORD && token.value === 'IN') {
                 this.eat(TOKEN_TYPES.KEYWORD); // EAT IN
                 this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
@@ -1169,15 +1235,19 @@ export default class Parser {
                         continue;
                     }
 
-                    // NOT LIKE / NOT ILIKE
+                    // NOT LIKE / NOT ILIKE (with optional ANY/SOME/ALL)
                     if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'LIKE' || this.currentToken.value === 'ILIKE')) {
                         const op = this.currentToken.value;
                         this.eat(TOKEN_TYPES.KEYWORD);
-                        node = {
-                            type: 'UNARY_EXPRESSION',
-                            operator: 'NOT',
-                            right: { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseConcat() }
-                        };
+                        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && ['ANY', 'SOME', 'ALL'].includes(this.currentToken.value)) {
+                            node = this._parseQuantifiedComparison(node, `NOT_${op}`);
+                        } else {
+                            node = {
+                                type: 'UNARY_EXPRESSION',
+                                operator: 'NOT',
+                                right: { type: 'BINARY_EXPRESSION', left: node, operator: op, right: this.parseConcat() }
+                            };
+                        }
                         continue;
                     }
 
@@ -1207,8 +1277,23 @@ export default class Parser {
                 if (this.currentToken.type === TOKEN_TYPES.NULL) {
                     this.eat(TOKEN_TYPES.NULL);
                     node = { type: 'IS_NULL_EXPRESSION', left: node, isNot };
+                } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DISTINCT') {
+                    this.eat(TOKEN_TYPES.KEYWORD); // DISTINCT
+                    if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'FROM') {
+                        throw new Error(`Parser error: Expected FROM after IS ${isNot ? 'NOT ' : ''}DISTINCT, got ${this.currentToken?.value ?? this.currentToken?.type}`);
+                    }
+                    this.eat(TOKEN_TYPES.KEYWORD); // FROM
+                    const right = this.parseConcat();
+                    node = { type: 'IS_DISTINCT_FROM_EXPRESSION', left: node, right, isNot };
+                } else if (this.currentToken.type === TOKEN_TYPES.BOOLEAN) {
+                    const target = this.currentToken.value ? 'TRUE' : 'FALSE';
+                    this.eat(TOKEN_TYPES.BOOLEAN);
+                    node = { type: 'IS_BOOLEAN_TEST_EXPRESSION', left: node, target, isNot };
+                } else if (this._isContextualWord('UNKNOWN') && !this.currentToken.quoted) {
+                    this.eat(this.currentToken.type);
+                    node = { type: 'IS_BOOLEAN_TEST_EXPRESSION', left: node, target: 'UNKNOWN', isNot };
                 } else {
-                    throw new Error(`Expected NULL after IS [NOT], got ${this.currentToken.value}`);
+                    throw new Error(`Expected NULL, TRUE, FALSE, UNKNOWN, or DISTINCT FROM after IS [NOT], got ${this.currentToken.value}`);
                 }
             } else {
                 break;
@@ -2131,12 +2216,26 @@ export default class Parser {
 
     /**
      * Parses CREATE [UNIQUE] INDEX statement per PostgreSQL spec.
-     * Syntax: CREATE [UNIQUE] INDEX name ON table (columns) [INCLUDE (columns)]
+     * Syntax: CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table [USING method] (columns) [INCLUDE (columns)]
      * @param {boolean} isUnique - Whether this is a unique index
      * @returns {Object} AST node for CREATE_INDEX_STATEMENT
      */
     parseCreateIndexStatement(isUnique) {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT INDEX
+
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD); // IF
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'NOT') {
+                throw new Error("Parser error: Expected 'NOT' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // NOT
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+            ifNotExists = true;
+        }
 
         const indexName = this.consumeIdentifier().value;
 
@@ -2146,6 +2245,12 @@ export default class Parser {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT ON
 
         const { schemaName, tableName } = this.parseQualifiedTableName();
+
+        let accessMethod = 'btree';
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'USING') {
+            this.eat(TOKEN_TYPES.KEYWORD); // EAT USING
+            accessMethod = this.consumeIdentifier("Parser error: Expected index access method after 'USING'").value.toLowerCase();
+        }
 
         const consumeIndexColumn = () => {
             const colName = this.consumeIdentifier().value;
@@ -2203,6 +2308,8 @@ export default class Parser {
             schemaName,
             tableName,
             unique: isUnique,
+            ifNotExists,
+            accessMethod,
             columns,
             includeColumns
         };
@@ -2609,6 +2716,21 @@ export default class Parser {
 
     parseCreateTableStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // EAT TABLE
+
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD); // IF
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'NOT') {
+                throw new Error("Parser error: Expected 'NOT' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // NOT
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // EXISTS
+            ifNotExists = true;
+        }
+
         const { schemaName, tableName } = this.parseQualifiedTableName();
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
 
@@ -2951,6 +3073,7 @@ export default class Parser {
             expressions,
             schemaName,
             tableName,
+            ifNotExists,
             ...(primaryKeyColumns && {
                 primaryKey: primaryKeyColumns.length === 1 ? primaryKeyColumns[0] : null,
                 primaryKeyColumns

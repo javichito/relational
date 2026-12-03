@@ -81,7 +81,18 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         }
     }
 
-    if (expression.type === 'IN_LIST_EXPRESSION' || expression.type === 'BoundInListExpression') {
+    if (
+        expression.type === 'IN_LIST_EXPRESSION' ||
+        expression.type === 'BoundInListExpression' ||
+        expression.type === 'IS_NULL_EXPRESSION' ||
+        expression.type === 'BoundIsNullExpression' ||
+        expression.type === 'IS_DISTINCT_FROM_EXPRESSION' ||
+        expression.type === 'BoundIsDistinctFromExpression' ||
+        expression.type === 'IS_BOOLEAN_TEST_EXPRESSION' ||
+        expression.type === 'BoundIsBooleanTestExpression' ||
+        expression.type === 'ARRAY_QUANTIFIED_EXPRESSION' ||
+        expression.type === 'BoundArrayQuantifiedExpression'
+    ) {
         return 'BOOLEAN';
     }
 

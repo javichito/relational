@@ -2142,15 +2142,38 @@ export function serializeKeyValue(value) {
     }
 
     if (isDate(value)) return `date:${value.value}`;
-    if (isTime(value)) return `time:${value.value}`;
-    if (isTimestamp(value)) return `timestamp:${value.value}`;
-    if (isTimestampTZ(value)) return `timestamptz:${value.value}`;
+    if (isTime(value)) {
+        const s = value.value;
+        const dotIdx = s.indexOf('.');
+        if (dotIdx === -1) return `time:${s}`;
+        const frac = s.slice(dotIdx + 1).slice(0, 6).replace(/0+$/, '');
+        return frac.length > 0 ? `time:${s.slice(0, dotIdx)}.${frac}` : `time:${s.slice(0, dotIdx)}`;
+    }
+    if (isTimestamp(value)) {
+        const s = value.value;
+        const stripped = s.endsWith('Z') ? s.slice(0, -1) : s;
+        const dotIdx = stripped.indexOf('.');
+        if (dotIdx === -1) return `timestamp:${stripped}`;
+        const frac = stripped.slice(dotIdx + 1).slice(0, 6).replace(/0+$/, '');
+        return frac.length > 0 ? `timestamp:${stripped.slice(0, dotIdx)}.${frac}` : `timestamp:${stripped.slice(0, dotIdx)}`;
+    }
+    if (isTimestampTZ(value)) {
+        const s = value.value;
+        const stripped = s.endsWith('Z') ? s.slice(0, -1) : s;
+        const dotIdx = stripped.indexOf('.');
+        const base = dotIdx === -1 ? stripped : stripped.slice(0, dotIdx);
+        const rawFrac = dotIdx === -1 ? '' : stripped.slice(dotIdx + 1).slice(0, 6);
+        const trimmed = rawFrac.replace(/0+$/, '');
+        // Match ISO-8601 millisecond form (.000Z) when sub-millisecond digits are zero while preserving non-zero microseconds.
+        const frac = trimmed.length <= 3 ? trimmed.padEnd(3, '0') : trimmed;
+        return `timestamptz:${base}.${frac}Z`;
+    }
     if (isInterval(value)) return `interval:${value.value}`;
     if (isUuid(value)) return `uuid:${value.value}`;
     if (isBytea(value)) return `bytea:${value.buffer.toString('hex')}`;
     if (isJson(value)) return `json:${canonicalJsonStringify(value.parsed)}`;
     if (isJsonb(value)) return `jsonb:${value.value}`;
-    if (isArrayValue(value)) return `arr:${value.elementType}:[${value.elements.map(serializeKeyValue).join(',')}]`;
+    if (isArrayValue(value)) return `arr:[${value.elements.map(serializeKeyValue).join(',')}]`;
     if (value instanceof Date) return `jsdate:${value.toISOString()}`;
 
     if (Array.isArray(value)) {

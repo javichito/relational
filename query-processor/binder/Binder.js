@@ -522,6 +522,9 @@ export class Binder {
             case 'ALTER_TABLE_STATEMENT':
             case 'CREATE_INDEX_STATEMENT':
             case 'ANALYZE_STATEMENT': {
+                if (ast.type === 'CREATE_INDEX_STATEMENT' && ast.accessMethod && ast.accessMethod.toLowerCase() !== 'btree') {
+                    throw new ValidationError(`access method "${ast.accessMethod}" is not supported`, '0A000');
+                }
                 const targetSchema = ast.schemaName || null;
                 if (targetSchema === 'pg_catalog' || targetSchema === 'information_schema') {
                     throw new ValidationError(`Cannot modify virtual system table ${targetSchema}.${ast.tableName}`, '42501');
@@ -657,24 +660,19 @@ export class Binder {
 
         this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving);
 
-        let boundOrderBy = null;
-        if (ast.orderBy) {
-            const orderItems = ast.orderBy.type === 'ORDER_BY_CLAUSE' ? ast.orderBy.orderByExpressions : ast.orderBy;
-            boundOrderBy = orderItems.map(item => ({
-                expression: this.expressionBinder.bindExpression(item.expression, context, selectAliases),
-                direction: item.direction || item.order || 'ASC'
-            }));
-        }
+        const isDistinct = Boolean(ast.distinct);
+        const boundOrderBy = this._bindSelectOrderBy(ast.orderBy, context, selectAliases, boundSelectList, isDistinct);
 
         const { boundLimit, boundOffset } = this._bindLimitOffset(ast.limit, ast.offset, context);
         const boundOuterModifiers = this._bindOuterModifiers(ast.outerModifiers, boundSelectList);
         const hasAggregates = boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
             Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving));
 
-        this._validateForLock(ast.forLock, boundGroupBy, boundHaving, hasAggregates, Boolean(ast.distinct));
+        this._validateForLock(ast.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct);
 
         return {
             type: 'BoundSelect',
+            distinct: isDistinct,
             from: boundFrom,
             selectList: boundSelectList,
             where: boundWhere,
@@ -792,15 +790,9 @@ export class Binder {
         // 7. Validate Group By vs Select list / Having
         this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving);
 
-        // 8. Bind ORDER BY (can reference aliases)
-        let boundOrderBy = null;
-        if (node.orderBy) {
-            const orderItems = node.orderBy.type === 'ORDER_BY_CLAUSE' ? node.orderBy.orderByExpressions : node.orderBy;
-            boundOrderBy = orderItems.map(item => ({
-                expression: this.expressionBinder.bindExpression(item.expression, context, selectAliases),
-                direction: item.direction || item.order || 'ASC'
-            }));
-        }
+        // 8. Bind ORDER BY (can reference aliases; SELECT DISTINCT requires expressions in select list)
+        const isDistinct = Boolean(node.distinct);
+        const boundOrderBy = this._bindSelectOrderBy(node.orderBy, context, selectAliases, boundSelectList, isDistinct);
 
         // 9. Bind Limit / Offset
         const { boundLimit, boundOffset } = this._bindLimitOffset(node.limit, node.offset, context);
@@ -809,10 +801,11 @@ export class Binder {
             Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving));
 
         // 10. Validate row-level locking clause against disallowed query features
-        this._validateForLock(node.forLock, boundGroupBy, boundHaving, hasAggregates, Boolean(node.distinct));
+        this._validateForLock(node.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct);
 
         return {
             type: 'BoundSelect',
+            distinct: isDistinct,
             from: boundFrom,
             selectList: boundSelectList,
             where: boundWhere,
@@ -825,6 +818,77 @@ export class Binder {
             ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {}),
             hasAggregates
         };
+    }
+
+    /**
+     * Binds SELECT ORDER BY items, canonicalizing `NULLS FIRST`/`NULLS LAST` defaults
+     * (`ASC` -> `LAST`, `DESC` -> `FIRST`) and enforcing PostgreSQL's rule that
+     * `SELECT DISTINCT` ORDER BY expressions must appear in the select list.
+     * @param {Object|Array|null} orderByNode - Raw ORDER_BY_CLAUSE AST or items array
+     * @param {BindingContext} context - FROM binding scope
+     * @param {Map<string, Object>} selectAliases - Select output alias map
+     * @param {Array<Object>} boundSelectList - Bound SELECT projection items
+     * @param {boolean} isDistinct - Whether SELECT DISTINCT is active
+     * @returns {Array<{ expression: Object, direction: string, nullsOrder: 'FIRST'|'LAST', columnIndex?: number }>|null}
+     */
+    _bindSelectOrderBy(orderByNode, context, selectAliases, boundSelectList, isDistinct) {
+        if (!orderByNode) {
+            return null;
+        }
+        const orderItems = orderByNode.type === 'ORDER_BY_CLAUSE' ? orderByNode.orderByExpressions : orderByNode;
+        return orderItems.map(item => {
+            const direction = (item.direction || item.order || 'ASC').toUpperCase();
+            const nullsOrder = item.nullsOrder
+                ? item.nullsOrder.toUpperCase()
+                : (direction === 'DESC' ? 'FIRST' : 'LAST');
+
+            if (isDistinct) {
+                const rawExpr = item.expression;
+                if (rawExpr?.type === 'LITERAL' && rawExpr.dataType === 'NUMBER') {
+                    const pos = rawExpr.value;
+                    if (!Number.isInteger(pos) || pos < 1 || pos > boundSelectList.length) {
+                        throw new ValidationError(`ORDER BY position ${pos} is not in select list`, '42P10');
+                    }
+                    return {
+                        columnIndex: pos - 1,
+                        expression: { type: 'BoundLiteral', dataType: 'INTEGER', value: pos },
+                        direction,
+                        nullsOrder
+                    };
+                }
+                if (
+                    rawExpr?.type === 'UNARY_EXPRESSION' &&
+                    (rawExpr.operator === 'MINUS' || rawExpr.operator === '-') &&
+                    rawExpr.right?.type === 'LITERAL' &&
+                    rawExpr.right?.dataType === 'NUMBER'
+                ) {
+                    throw new ValidationError(`ORDER BY position -${rawExpr.right.value} is not in select list`, '42P10');
+                }
+            }
+
+            const boundExpr = this.expressionBinder.bindExpression(item.expression, context, selectAliases);
+
+            if (isDistinct) {
+                const matchIdx = boundSelectList.findIndex(se =>
+                    this.expressionBinder.areBoundExpressionsEqual(boundExpr, se.boundExpression)
+                );
+                if (matchIdx === -1) {
+                    throw new ValidationError('for SELECT DISTINCT, ORDER BY expressions must appear in select list', '42P10');
+                }
+                return {
+                    columnIndex: matchIdx,
+                    expression: boundExpr,
+                    direction,
+                    nullsOrder
+                };
+            }
+
+            return {
+                expression: boundExpr,
+                direction,
+                nullsOrder
+            };
+        });
     }
 
     /**
@@ -1608,8 +1672,23 @@ export class Binder {
                 this.isValidGroupByExpression(expr.lowerBound, groupExpressions, outerDepth) &&
                 this.isValidGroupByExpression(expr.upperBound, groupExpressions, outerDepth);
         }
-        if (expr.type === 'BoundIsNullExpression') {
+        if (expr.type === 'BoundIsNullExpression' || expr.type === 'BoundIsBooleanTestExpression') {
             return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundIsDistinctFromExpression') {
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.right, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundArrayQuantifiedExpression') {
+            return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.arrayExpr, groupExpressions, outerDepth);
+        }
+        if (expr.type === 'BoundArrayLiteral') {
+            return (expr.elements || []).every(el => this.isValidGroupByExpression(el, groupExpressions, outerDepth));
+        }
+        if (expr.type === 'BoundSubscriptExpression') {
+            return this.isValidGroupByExpression(expr.target, groupExpressions, outerDepth) &&
+                this.isValidGroupByExpression(expr.index, groupExpressions, outerDepth);
         }
         if (expr.type === 'BoundInListExpression') {
             return this.isValidGroupByExpression(expr.left, groupExpressions, outerDepth) &&
@@ -1862,7 +1941,10 @@ export class Binder {
         const orderItems = orderByNode.type === 'ORDER_BY_CLAUSE' ? orderByNode.orderByExpressions : orderByNode;
         return orderItems.map(item => {
             const expr = item.expression;
-            const direction = item.direction || item.order || 'ASC';
+            const direction = (item.direction || item.order || 'ASC').toUpperCase();
+            const nullsOrder = item.nullsOrder
+                ? item.nullsOrder.toUpperCase()
+                : (direction === 'DESC' ? 'FIRST' : 'LAST');
 
             if (expr.type === 'LITERAL' && expr.dataType === 'NUMBER') {
                 const pos = expr.value;
@@ -1876,7 +1958,8 @@ export class Binder {
                         dataType: 'INTEGER',
                         value: pos
                     },
-                    direction
+                    direction,
+                    nullsOrder
                 };
             }
 
@@ -1913,7 +1996,8 @@ export class Binder {
                         schema: null,
                         dataType: outputColumns[columnIndex].dataType
                     },
-                    direction
+                    direction,
+                    nullsOrder
                 };
             }
 
