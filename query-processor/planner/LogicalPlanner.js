@@ -10,6 +10,7 @@ import {
     LogicalLimit,
     LogicalSort,
     LogicalDistinct,
+    LogicalDistinctOn,
     LogicalAggregate,
     LogicalLockRows,
     LogicalInsert,
@@ -90,6 +91,38 @@ export class LogicalPlanner {
         // 3. Aggregate: GROUP BY / HAVING / implicit aggregates
         if (node.hasAggregates || node.groupBy) {
             root = new LogicalAggregate(root, node.groupBy, node.having, node.hasAggregates);
+        }
+
+        // DISTINCT ON evaluates Sort and streaming Unique before Project so expressions
+        // referencing columns absent from the SELECT list work directly and index/PK sort
+        // elimination applies cleanly without materializing hidden projection columns.
+        if (node.distinctOn && node.distinctOn.length > 0) {
+            if (node.orderBy && node.orderBy.length > 0) {
+                root = new LogicalSort(root, node.orderBy);
+            }
+
+            root = new LogicalDistinctOn(root, node.distinctOn);
+
+            if (node.selectList && node.selectList.length > 0) {
+                root = new LogicalProject(root, node.selectList);
+            }
+
+            if (node.limit !== null || node.offset !== null) {
+                root = new LogicalLimit(root, node.limit, node.offset);
+            }
+
+            if (node.outerModifiers) {
+                for (const mod of node.outerModifiers) {
+                    if (mod.orderBy && mod.orderBy.length > 0) {
+                        root = new LogicalSort(root, mod.orderBy);
+                    }
+                    if (mod.limit !== null || mod.offset !== null) {
+                        root = new LogicalLimit(root, mod.limit, mod.offset);
+                    }
+                }
+            }
+
+            return root;
         }
 
         // 4. Project: SELECT list

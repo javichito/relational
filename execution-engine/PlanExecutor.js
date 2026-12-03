@@ -114,6 +114,7 @@ function hasOuterColumnRefs(boundNode, depth = 0, memo = new WeakMap()) {
         };
 
         result = checkFrom(boundNode.from) ||
+            (boundNode.distinctOn || []).some(d => exprHasOuterColumnRefs(d, depth, memo)) ||
             (boundNode.selectList || []).some(se => exprHasOuterColumnRefs(se.boundExpression || se.expression, depth, memo)) ||
             exprHasOuterColumnRefs(boundNode.where, depth, memo) ||
             (boundNode.groupBy || []).some(g => exprHasOuterColumnRefs(g, depth, memo)) ||
@@ -235,6 +236,7 @@ export function isSubqueryCacheable(boundNode, depth = 0, memo = null) {
         };
 
         result = checkFrom(boundNode.from) &&
+            (boundNode.distinctOn || []).every(d => isExprCacheable(d, depth, activeMemo)) &&
             (boundNode.selectList || []).every(se => isExprCacheable(se.boundExpression || se.expression, depth, activeMemo)) &&
             isExprCacheable(boundNode.where, depth, activeMemo) &&
             (boundNode.groupBy || []).every(g => isExprCacheable(g, depth, activeMemo)) &&

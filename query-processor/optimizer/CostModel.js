@@ -394,6 +394,12 @@ export function annotateCosts(physicalNode, catalog, classifyFn, visited = new W
             ownCost = HASH_BUILD_STARTUP + (inputRows * HASH_BUILD_PER_ROW);
             break;
         }
+        case 'PhysicalDistinctOn': {
+            const inputRows = estimateInputRows(physicalNode.children[0], catalog);
+            // Streaming O(1)-memory deduplication over ordered input incurs per-row key comparison cost.
+            ownCost = inputRows * CPU_OPERATOR_COST * Math.max(1, physicalNode.distinctOnExpressions?.length || 1);
+            break;
+        }
         case 'PhysicalProject':
         case 'PhysicalLimit':
         case 'PhysicalAggregate':
@@ -447,7 +453,7 @@ export function estimateInputRows(node, catalog) {
     if (node.type === 'PhysicalFilter') {
         return estimateInputRows(node.children[0], catalog) * 0.33;
     }
-    if (node.type === 'PhysicalDistinct') {
+    if (node.type === 'PhysicalDistinct' || node.type === 'PhysicalDistinctOn') {
         const inputRows = estimateInputRows(node.children[0], catalog);
         return inputRows > 0 ? Math.max(1, inputRows * 0.5) : 0;
     }

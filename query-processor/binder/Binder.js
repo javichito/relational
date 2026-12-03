@@ -658,21 +658,31 @@ export class Binder {
             }
         }
 
-        this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving);
-
         const isDistinct = Boolean(ast.distinct);
-        const boundOrderBy = this._bindSelectOrderBy(ast.orderBy, context, selectAliases, boundSelectList, isDistinct);
+        const rawBoundDistinctOn = this._bindDistinctOnExpressions(ast.distinctOn, context, selectAliases, boundSelectList);
+        const hasDistinctOn = Boolean(rawBoundDistinctOn && rawBoundDistinctOn.length > 0);
+
+        this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving, rawBoundDistinctOn);
+
+        let boundOrderBy = this._bindSelectOrderBy(ast.orderBy, context, selectAliases, boundSelectList, isDistinct, hasDistinctOn);
+        let boundDistinctOn = null;
+        if (hasDistinctOn) {
+            ({ distinctOn: boundDistinctOn, orderBy: boundOrderBy } =
+                this._reconcileDistinctOnOrderBy(rawBoundDistinctOn, boundOrderBy));
+        }
 
         const { boundLimit, boundOffset } = this._bindLimitOffset(ast.limit, ast.offset, context);
         const boundOuterModifiers = this._bindOuterModifiers(ast.outerModifiers, boundSelectList);
         const hasAggregates = boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
-            Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving));
+            Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving)) ||
+            Boolean(boundDistinctOn && boundDistinctOn.some(d => this.expressionBinder.hasAggregates(d)));
 
-        this._validateForLock(ast.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct);
+        this._validateForLock(ast.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct || hasDistinctOn);
 
         return {
             type: 'BoundSelect',
             distinct: isDistinct,
+            ...(boundDistinctOn ? { distinctOn: boundDistinctOn } : {}),
             from: boundFrom,
             selectList: boundSelectList,
             where: boundWhere,
@@ -787,25 +797,34 @@ export class Binder {
             }
         }
 
-        // 7. Validate Group By vs Select list / Having
-        this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving);
-
-        // 8. Bind ORDER BY (can reference aliases; SELECT DISTINCT requires expressions in select list)
+        // 7. Bind DISTINCT ON expressions and validate Group By vs Select list / Having / DISTINCT ON
         const isDistinct = Boolean(node.distinct);
-        const boundOrderBy = this._bindSelectOrderBy(node.orderBy, context, selectAliases, boundSelectList, isDistinct);
+        const rawBoundDistinctOn = this._bindDistinctOnExpressions(node.distinctOn, context, selectAliases, boundSelectList);
+        const hasDistinctOn = Boolean(rawBoundDistinctOn && rawBoundDistinctOn.length > 0);
+        this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving, rawBoundDistinctOn);
+
+        // 8. Bind ORDER BY (can reference aliases; enforce DISTINCT / DISTINCT ON rules)
+        let boundOrderBy = this._bindSelectOrderBy(node.orderBy, context, selectAliases, boundSelectList, isDistinct, hasDistinctOn);
+        let boundDistinctOn = null;
+        if (hasDistinctOn) {
+            ({ distinctOn: boundDistinctOn, orderBy: boundOrderBy } =
+                this._reconcileDistinctOnOrderBy(rawBoundDistinctOn, boundOrderBy));
+        }
 
         // 9. Bind Limit / Offset
         const { boundLimit, boundOffset } = this._bindLimitOffset(node.limit, node.offset, context);
         const boundOuterModifiers = this._bindOuterModifiers(node.outerModifiers, boundSelectList);
         const hasAggregates = boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
-            Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving));
+            Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving)) ||
+            Boolean(boundDistinctOn && boundDistinctOn.some(d => this.expressionBinder.hasAggregates(d)));
 
         // 10. Validate row-level locking clause against disallowed query features
-        this._validateForLock(node.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct);
+        this._validateForLock(node.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct || hasDistinctOn);
 
         return {
             type: 'BoundSelect',
             distinct: isDistinct,
+            ...(boundDistinctOn ? { distinctOn: boundDistinctOn } : {}),
             from: boundFrom,
             selectList: boundSelectList,
             where: boundWhere,
@@ -821,17 +840,120 @@ export class Binder {
     }
 
     /**
+     * Binds `SELECT DISTINCT ON (expr, ...)` expressions in SELECT scope, resolving
+     * 1-based integer ordinals against `boundSelectList` and supporting SELECT aliases,
+     * column references, and arbitrary expressions.
+     * @param {Array<Object>|null|undefined} rawDistinctOn - Raw DISTINCT ON AST expressions
+     * @param {BindingContext} context - FROM binding scope
+     * @param {Map<string, Object>} selectAliases - Select output alias map
+     * @param {Array<Object>} boundSelectList - Bound SELECT projection items
+     * @returns {Array<Object>|null} Bound DISTINCT ON expressions or null
+     */
+    _bindDistinctOnExpressions(rawDistinctOn, context, selectAliases, boundSelectList) {
+        if (!rawDistinctOn || rawDistinctOn.length === 0) {
+            return null;
+        }
+        return rawDistinctOn.map(rawExpr => {
+            if (
+                rawExpr?.type === 'LITERAL' &&
+                rawExpr.dataType === 'NUMBER' &&
+                typeof rawExpr.value === 'number' &&
+                Number.isInteger(rawExpr.value)
+            ) {
+                const pos = rawExpr.value;
+                if (pos < 1 || pos > boundSelectList.length) {
+                    throw new ValidationError(`DISTINCT ON position ${pos} is not in select list`, '42P10');
+                }
+                return boundSelectList[pos - 1].boundExpression;
+            }
+            if (
+                rawExpr?.type === 'UNARY_EXPRESSION' &&
+                (rawExpr.operator === 'MINUS' || rawExpr.operator === '-') &&
+                rawExpr.right?.type === 'LITERAL' &&
+                rawExpr.right?.dataType === 'NUMBER' &&
+                typeof rawExpr.right.value === 'number' &&
+                Number.isInteger(rawExpr.right.value)
+            ) {
+                throw new ValidationError(`DISTINCT ON position -${rawExpr.right.value} is not in select list`, '42P10');
+            }
+            return this.expressionBinder.bindExpression(rawExpr, context, selectAliases);
+        });
+    }
+
+    /**
+     * Enforces PostgreSQL's rule (`42P10`) that `SELECT DISTINCT ON` expressions must match
+     * the initial `ORDER BY` expressions, and synthesizes trailing `ASC NULLS LAST` sort keys
+     * for any `DISTINCT ON` expressions omitted from `ORDER BY` so equal keys are adjacent.
+     * @param {Array<Object>} boundDistinctOn - Bound DISTINCT ON expressions
+     * @param {Array<Object>|null} boundOrderBy - Bound ORDER BY items or null
+     * @returns {{ distinctOn: Array<Object>, orderBy: Array<Object> }}
+     */
+    _reconcileDistinctOnOrderBy(boundDistinctOn, boundOrderBy) {
+        const uniqueDistinctOn = [];
+        for (const expr of boundDistinctOn) {
+            if (!uniqueDistinctOn.some(u => this.expressionBinder.areBoundExpressionsEqual(u, expr))) {
+                uniqueDistinctOn.push(expr);
+            }
+        }
+
+        const unmatched = [...uniqueDistinctOn];
+        const matched = [];
+        const effectiveOrderBy = boundOrderBy ? [...boundOrderBy] : [];
+
+        for (const orderItem of effectiveOrderBy) {
+            const unmatchedIdx = unmatched.findIndex(d =>
+                this.expressionBinder.areBoundExpressionsEqual(d, orderItem.expression)
+            );
+            if (unmatchedIdx !== -1) {
+                matched.push(unmatched[unmatchedIdx]);
+                unmatched.splice(unmatchedIdx, 1);
+                continue;
+            }
+            const alreadyMatched = matched.some(d =>
+                this.expressionBinder.areBoundExpressionsEqual(d, orderItem.expression)
+            );
+            if (alreadyMatched) {
+                continue;
+            }
+            if (unmatched.length > 0) {
+                throw new ValidationError(
+                    'SELECT DISTINCT ON expressions must match initial ORDER BY expressions',
+                    '42P10'
+                );
+            }
+            // All DISTINCT ON keys were covered by the initial ORDER BY prefix;
+            // remaining ORDER BY items serve as tie-breakers within each group.
+            break;
+        }
+
+        for (const expr of unmatched) {
+            effectiveOrderBy.push({
+                expression: expr,
+                direction: 'ASC',
+                nullsOrder: 'LAST',
+                isResolvedExpression: true
+            });
+        }
+
+        return {
+            distinctOn: uniqueDistinctOn,
+            orderBy: effectiveOrderBy
+        };
+    }
+
+    /**
      * Binds SELECT ORDER BY items, canonicalizing `NULLS FIRST`/`NULLS LAST` defaults
-     * (`ASC` -> `LAST`, `DESC` -> `FIRST`) and enforcing PostgreSQL's rule that
-     * `SELECT DISTINCT` ORDER BY expressions must appear in the select list.
+     * (`ASC` -> `LAST`, `DESC` -> `FIRST`), resolving ordinals for `DISTINCT ON`, and
+     * enforcing PostgreSQL's rule that `SELECT DISTINCT` ORDER BY expressions must appear in the select list.
      * @param {Object|Array|null} orderByNode - Raw ORDER_BY_CLAUSE AST or items array
      * @param {BindingContext} context - FROM binding scope
      * @param {Map<string, Object>} selectAliases - Select output alias map
      * @param {Array<Object>} boundSelectList - Bound SELECT projection items
-     * @param {boolean} isDistinct - Whether SELECT DISTINCT is active
-     * @returns {Array<{ expression: Object, direction: string, nullsOrder: 'FIRST'|'LAST', columnIndex?: number }>|null}
+     * @param {boolean} isDistinct - Whether plain SELECT DISTINCT is active
+     * @param {boolean} [hasDistinctOn=false] - Whether SELECT DISTINCT ON is active
+     * @returns {Array<{ expression: Object, direction: string, nullsOrder: 'FIRST'|'LAST', columnIndex?: number, isResolvedExpression?: boolean }>|null}
      */
-    _bindSelectOrderBy(orderByNode, context, selectAliases, boundSelectList, isDistinct) {
+    _bindSelectOrderBy(orderByNode, context, selectAliases, boundSelectList, isDistinct, hasDistinctOn = false) {
         if (!orderByNode) {
             return null;
         }
@@ -842,25 +964,42 @@ export class Binder {
                 ? item.nullsOrder.toUpperCase()
                 : (direction === 'DESC' ? 'FIRST' : 'LAST');
 
-            if (isDistinct) {
+            if (isDistinct || hasDistinctOn) {
                 const rawExpr = item.expression;
-                if (rawExpr?.type === 'LITERAL' && rawExpr.dataType === 'NUMBER') {
+                if (
+                    rawExpr?.type === 'LITERAL' &&
+                    rawExpr.dataType === 'NUMBER' &&
+                    typeof rawExpr.value === 'number' &&
+                    Number.isInteger(rawExpr.value)
+                ) {
                     const pos = rawExpr.value;
-                    if (!Number.isInteger(pos) || pos < 1 || pos > boundSelectList.length) {
+                    if (pos < 1 || pos > boundSelectList.length) {
                         throw new ValidationError(`ORDER BY position ${pos} is not in select list`, '42P10');
                     }
+                    if (isDistinct) {
+                        return {
+                            columnIndex: pos - 1,
+                            expression: { type: 'BoundLiteral', dataType: 'INTEGER', value: pos },
+                            direction,
+                            nullsOrder
+                        };
+                    }
+                    // Resolve ordinal directly to the bound SELECT expression so DISTINCT ON matching,
+                    // pre-projection sorting, and index sort elimination see the underlying expression.
                     return {
-                        columnIndex: pos - 1,
-                        expression: { type: 'BoundLiteral', dataType: 'INTEGER', value: pos },
+                        expression: boundSelectList[pos - 1].boundExpression,
                         direction,
-                        nullsOrder
+                        nullsOrder,
+                        isResolvedExpression: true
                     };
                 }
                 if (
                     rawExpr?.type === 'UNARY_EXPRESSION' &&
                     (rawExpr.operator === 'MINUS' || rawExpr.operator === '-') &&
                     rawExpr.right?.type === 'LITERAL' &&
-                    rawExpr.right?.dataType === 'NUMBER'
+                    rawExpr.right?.dataType === 'NUMBER' &&
+                    typeof rawExpr.right.value === 'number' &&
+                    Number.isInteger(rawExpr.right.value)
                 ) {
                     throw new ValidationError(`ORDER BY position -${rawExpr.right.value} is not in select list`, '42P10');
                 }
@@ -886,7 +1025,8 @@ export class Binder {
             return {
                 expression: boundExpr,
                 direction,
-                nullsOrder
+                nullsOrder,
+                ...(hasDistinctOn ? { isResolvedExpression: true } : {})
             };
         });
     }
@@ -1607,9 +1747,12 @@ export class Binder {
         return node;
     }
 
-    validateGroupBy(columns, groupBy, having) {
+    validateGroupBy(columns, groupBy, having, distinctOn = null) {
         const expressionsToCheck = columns.map(c => c.boundExpression);
         if (having) expressionsToCheck.push(having);
+        if (Array.isArray(distinctOn)) {
+            expressionsToCheck.push(...distinctOn);
+        }
 
         const groupExpressions = groupBy || [];
         const hasAggs = expressionsToCheck.some(e => this.expressionBinder.hasAggregates(e));
@@ -1729,6 +1872,7 @@ export class Binder {
         }
 
         const exprs = [
+            ...(boundNode.distinctOn || []),
             ...(boundNode.selectList || []).map(s => s.boundExpression),
             boundNode.where,
             ...(boundNode.groupBy || []),

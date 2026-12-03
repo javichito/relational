@@ -182,10 +182,38 @@ export default class Parser {
         this.eat(TOKEN_TYPES.KEYWORD);
 
         let distinct = false;
+        let distinctOn = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
             if (this.currentToken.value === 'DISTINCT') {
                 this.eat(TOKEN_TYPES.KEYWORD);
-                distinct = true;
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ON') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                    if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_OPEN) {
+                        const err = new Error(
+                            `Parser error: Expected '(' after DISTINCT ON, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                        );
+                        err.sqlState = '42601';
+                        throw err;
+                    }
+                    this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                    if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                        const err = new Error('Parser error: DISTINCT ON requires at least one expression');
+                        err.sqlState = '42601';
+                        throw err;
+                    }
+                    distinctOn = [];
+                    while (true) {
+                        distinctOn.push(this.parseExpression());
+                        if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                            this.eat(TOKEN_TYPES.COMMA);
+                        } else {
+                            break;
+                        }
+                    }
+                    this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                } else {
+                    distinct = true;
+                }
             } else if (this.currentToken.value === 'ALL') {
                 this.eat(TOKEN_TYPES.KEYWORD);
                 distinct = false;
@@ -198,6 +226,7 @@ export default class Parser {
             return {
                 type: 'SELECT_STATEMENT',
                 distinct,
+                ...(distinctOn ? { distinctOn } : {}),
                 columns: [], // Structured empty list
                 from: null,
                 where: null,
@@ -254,6 +283,7 @@ export default class Parser {
         return {
             type: 'SELECT_STATEMENT',
             distinct,
+            ...(distinctOn ? { distinctOn } : {}),
             columns,
             from,
             where,
@@ -477,7 +507,7 @@ export default class Parser {
         const hasTrailing = Boolean(orderBy || limit !== null || offset !== null || forLock);
         if (hasTrailing) {
             const hasExisting = Boolean(
-                left.orderBy || left.limit !== null || left.offset !== null
+                left.orderBy || left.limit !== null || left.offset !== null || left.distinctOn
             );
             // Preserve inner ordering/limiting before applying outer clauses when a parenthesized branch already has its own
             if (parenthesized && hasExisting) {
