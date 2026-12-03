@@ -293,15 +293,18 @@ export function estimateJoinRows({
  * @param {Object} catalog - Catalog instance for statistics access
  * @param {Function} classifyFn - Optimizer.classifyPredicate bound method
  */
-export function annotateCosts(physicalNode, catalog, classifyFn) {
-    if (!physicalNode) return;
+export function annotateCosts(physicalNode, catalog, classifyFn, visited = new WeakSet()) {
+    if (!physicalNode || visited.has(physicalNode)) return;
+    visited.add(physicalNode);
 
     for (const child of physicalNode.children || []) {
-        annotateCosts(child, catalog, classifyFn);
+        if (child) {
+            annotateCosts(child, catalog, classifyFn, visited);
+        }
     }
 
     const childCost = (physicalNode.children || []).reduce(
-        (sum, c) => sum + (c.estimatedCost || 0), 0
+        (sum, c) => sum + (c?.estimatedCost || 0), 0
     );
 
     let ownCost = 0;
@@ -320,7 +323,7 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
         }
         case 'PhysicalDerivedScan': {
             if (physicalNode.subqueryPlan) {
-                annotateCosts(physicalNode.subqueryPlan, catalog, classifyFn);
+                annotateCosts(physicalNode.subqueryPlan, catalog, classifyFn, visited);
                 ownCost = (physicalNode.subqueryPlan.estimatedCost || 0) + CPU_TUPLE_COST;
             } else {
                 ownCost = 10 * CPU_TUPLE_COST;
@@ -351,7 +354,7 @@ export function annotateCosts(physicalNode, catalog, classifyFn) {
             const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
             let branchCost = 0;
             for (const branch of physicalNode.branchScans || []) {
-                annotateCosts(branch, catalog, classifyFn);
+                annotateCosts(branch, catalog, classifyFn, visited);
                 branchCost += Math.max(0, branch.estimatedCost || 0);
             }
             const estimatedRows = rowCount * (physicalNode.estimatedSelectivity ?? 0.25);

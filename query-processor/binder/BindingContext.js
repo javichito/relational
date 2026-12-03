@@ -6,13 +6,43 @@ import ValidationError from "../../execution-engine/errors/ValidationError.js";
  * Handles:
  * - Table aliases (e.g., "FROM users u")
  * - Column visibility
- * - CTEs (Common Table Expressions) - valid for future use
+ * - Scoped CTEs (Common Table Expressions)
  */
 export class BindingContext {
     constructor(parent = null) {
         this.parent = parent;
         // Store entries as an array so tables with the same name in different schemas can coexist in scope
         this.tables = [];
+        this.cteMap = new Map();
+    }
+
+    /**
+     * Register a CTE definition in the current scope.
+     * @param {string} name - Unqualified CTE name
+     * @param {Object} cteEntry - Bound CTE descriptor
+     */
+    registerCte(name, cteEntry) {
+        const normalizedName = name.toLowerCase();
+        if (this.cteMap.has(normalizedName)) {
+            throw new ValidationError(`WITH query name "${name}" specified more than once`, '42P07');
+        }
+        this.cteMap.set(normalizedName, cteEntry);
+    }
+
+    /**
+     * Resolve a CTE definition by unqualified name in this scope or an enclosing BindingContext.
+     * @param {string} name - Unqualified CTE name
+     * @returns {Object|null}
+     */
+    resolveCte(name) {
+        const normalizedName = name.toLowerCase();
+        if (this.cteMap.has(normalizedName)) {
+            return this.cteMap.get(normalizedName);
+        }
+        if (this.parent instanceof BindingContext) {
+            return this.parent.resolveCte(name);
+        }
+        return null;
     }
 
     /**

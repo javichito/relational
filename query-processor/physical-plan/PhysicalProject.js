@@ -4,7 +4,7 @@ import { PhysicalFilter } from './PhysicalFilter.js';
 
 export class PhysicalProject extends PhysicalNode {
     constructor(input, projections) {
-        super('PhysicalProject', [input]);
+        super('PhysicalProject', input ? [input] : []);
         this.projections = projections;
     }
 

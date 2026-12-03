@@ -21,7 +21,9 @@ export class LogicalNode {
     explain(indent = '') {
         let result = `${indent}${this.toString()}\n`;
         for (const child of this.children) {
-            result += child.explain(indent + '  ');
+            if (child && typeof child.explain === 'function') {
+                result += child.explain(indent + '  ');
+            }
         }
         return result;
     }
@@ -29,7 +31,7 @@ export class LogicalNode {
 
 export class LogicalProject extends LogicalNode {
     constructor(input, projections) {
-        super('LogicalProject', [input]);
+        super('LogicalProject', input ? [input] : []);
         this.projections = projections; // List of BoundExpressions
     }
 
@@ -77,16 +79,24 @@ export class LogicalVirtualScan extends LogicalNode {
 }
 
 export class LogicalDerivedScan extends LogicalNode {
-    constructor(subqueryPlan, alias, tableDescriptor, boundSubquery) {
+    constructor(subqueryPlan, alias, tableDescriptor, boundSubquery, cteId = null, cteName = null, materialized = null) {
         super('LogicalDerivedScan', []);
         this.subqueryPlan = subqueryPlan;
         this.alias = alias;
         this.tableName = alias;
         this.tableDescriptor = tableDescriptor;
         this.boundSubquery = boundSubquery;
+        this.cteId = cteId;
+        this.cteName = cteName;
+        this.materialized = materialized;
     }
 
     toString() {
+        if (this.cteName) {
+            return this.alias && this.alias !== this.cteName
+                ? `LogicalDerivedScan [CTE ${this.cteName} AS ${this.alias}]`
+                : `LogicalDerivedScan [CTE ${this.cteName}]`;
+        }
         return `LogicalDerivedScan [AS ${this.alias}]`;
     }
 }

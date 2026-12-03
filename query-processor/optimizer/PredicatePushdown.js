@@ -659,14 +659,26 @@ export class PredicatePushdown {
      */
     optimize(logicalNode) {
         if (!logicalNode) return null;
-        return this._pushdownFilters(logicalNode);
+        return this._pushdownFilters(logicalNode, new Map());
     }
 
-    _pushdownFilters(node) {
+    _pushdownFilters(node, cteOptimized = new Map()) {
         if (!node) return null;
 
-        const optimizedChildren = node.children.map(child => this._pushdownFilters(child));
+        const optimizedChildren = node.children.map(child => this._pushdownFilters(child, cteOptimized));
         const newNode = this._cloneNodeWithChildren(node, optimizedChildren);
+
+        if (newNode.type === 'LogicalDerivedScan' && newNode.subqueryPlan) {
+            if (newNode.cteId && cteOptimized.has(newNode.cteId)) {
+                newNode.subqueryPlan = cteOptimized.get(newNode.cteId);
+            } else {
+                const optimizedSub = this._pushdownFilters(newNode.subqueryPlan, cteOptimized);
+                newNode.subqueryPlan = optimizedSub;
+                if (newNode.cteId) {
+                    cteOptimized.set(newNode.cteId, optimizedSub);
+                }
+            }
+        }
 
         if (newNode.type === 'LogicalFilter') {
             return this._tryPushFilterDown(newNode);

@@ -1,0 +1,539 @@
+# ==============================================================================
+# Issue #137: Common Table Expressions (WITH clause / CTEs)
+# ==============================================================================
+
+# Setup base tables
+statement ok
+CREATE TABLE cte_emp (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    dept TEXT NOT NULL,
+    salary INTEGER NOT NULL
+);
+
+statement ok
+INSERT INTO cte_emp VALUES
+    (1, 'Alice', 'eng', 150),
+    (2, 'Bob', 'eng', 120),
+    (3, 'Carol', 'sales', 100),
+    (4, 'Dave', 'sales', 130),
+    (5, 'Eve', 'hr', 90);
+
+statement ok
+CREATE TABLE cte_dept (
+    dept TEXT PRIMARY KEY,
+    budget INTEGER NOT NULL
+);
+
+statement ok
+INSERT INTO cte_dept VALUES
+    ('eng', 500),
+    ('sales', 300),
+    ('hr', 150),
+    ('ops', 200);
+
+# ------------------------------------------------------------------------------
+# 1. Single CTE (FROM-less and table-backed)
+# ------------------------------------------------------------------------------
+
+query IT
+WITH one AS (SELECT 42 AS num, 'hello' AS msg)
+SELECT num, msg FROM one;
+----
+42 hello
+
+query IT rowsort
+WITH eng_team AS (
+    SELECT id, name FROM cte_emp WHERE dept = 'eng'
+)
+SELECT id, name FROM eng_team ORDER BY id;
+----
+1 Alice
+2 Bob
+
+# ------------------------------------------------------------------------------
+# 2. Multiple chained CTEs and multiple references / diamond reuse
+# ------------------------------------------------------------------------------
+
+query TI rowsort
+WITH
+    high_sal AS (
+        SELECT id, dept, salary FROM cte_emp WHERE salary >= 100
+    ),
+    dept_sums AS (
+        SELECT dept, SUM(salary) AS total_sal FROM high_sal GROUP BY dept
+    ),
+    over_200 AS (
+        SELECT dept, total_sal FROM dept_sums WHERE total_sal > 200
+    )
+SELECT dept, total_sal FROM over_200 ORDER BY dept;
+----
+eng 270
+sales 230
+
+# CTE referenced multiple times in a self-join
+query TT rowsort
+WITH eng AS (
+    SELECT id, name, salary FROM cte_emp WHERE dept = 'eng'
+)
+SELECT a.name, b.name
+FROM eng a
+JOIN eng b ON a.salary > b.salary;
+----
+Alice Bob
+
+# Diamond CTE chain: a -> b (refs a twice) -> c (refs b twice) -> main (refs c twice)
+query I
+WITH
+    a AS (SELECT 2 AS v),
+    b AS (SELECT a1.v + a2.v AS v FROM a a1 CROSS JOIN a a2),
+    c AS (SELECT b1.v + b2.v AS v FROM b b1 CROSS JOIN b b2)
+SELECT c1.v + c2.v FROM c c1 CROSS JOIN c c2;
+----
+16
+
+# ------------------------------------------------------------------------------
+# 3. CTEs in JOINs (INNER, LEFT, self-join, base + CTE)
+# ------------------------------------------------------------------------------
+
+query TII rowsort
+WITH dept_avg AS (
+    SELECT dept, AVG(salary) AS avg_sal FROM cte_emp GROUP BY dept
+)
+SELECT d.dept, d.budget, da.avg_sal
+FROM cte_dept d
+LEFT JOIN dept_avg da ON d.dept = da.dept
+ORDER BY d.dept;
+----
+eng 500 135
+hr 150 90
+ops 200 NULL
+sales 300 115
+
+query ITII rowsort
+WITH dept_max AS (
+    SELECT dept, MAX(salary) AS max_sal FROM cte_emp GROUP BY dept
+)
+SELECT e.id, e.name, e.salary, dm.max_sal
+FROM cte_emp e
+INNER JOIN dept_max dm ON e.dept = dm.dept AND e.salary = dm.max_sal
+ORDER BY e.id;
+----
+1 Alice 150 150
+4 Dave 130 130
+5 Eve 90 90
+
+# ------------------------------------------------------------------------------
+# 4. Explicit CTE column aliases and [NOT] MATERIALIZED hints
+# ------------------------------------------------------------------------------
+
+query TI rowsort
+WITH summary (department, headcount, total_pay) AS (
+    SELECT dept, COUNT(*), SUM(salary) FROM cte_emp GROUP BY dept
+)
+SELECT department, total_pay FROM summary WHERE headcount >= 2 ORDER BY department;
+----
+eng 270
+sales 230
+
+# Partial column alias list renames prefix columns and preserves remaining names
+query II
+WITH pair (first_col) AS (
+    SELECT 10 AS a, 20 AS second_col
+)
+SELECT first_col, second_col FROM pair;
+----
+10 20
+
+# Explicit MATERIALIZED and NOT MATERIALIZED syntax
+query II rowsort
+WITH
+    m AS MATERIALIZED (SELECT id, salary FROM cte_emp WHERE dept = 'eng'),
+    nm AS NOT MATERIALIZED (SELECT id, salary FROM cte_emp WHERE dept = 'sales')
+SELECT id, salary FROM m
+UNION ALL
+SELECT id, salary FROM nm
+ORDER BY id;
+----
+1 150
+2 120
+3 100
+4 130
+
+# ------------------------------------------------------------------------------
+# 5. CTEs with set operations (UNION / INTERSECT / EXCEPT)
+# ------------------------------------------------------------------------------
+
+query I rowsort
+WITH
+    s1 AS (SELECT id FROM cte_emp WHERE salary >= 120),
+    s2 AS (SELECT id FROM cte_emp WHERE dept = 'eng')
+SELECT id FROM s1
+INTERSECT
+SELECT id FROM s2
+ORDER BY id;
+----
+1
+2
+
+query I rowsort
+WITH
+    s1 AS (SELECT id FROM cte_emp WHERE salary >= 120),
+    s2 AS (SELECT id FROM cte_emp WHERE dept = 'eng')
+SELECT id FROM s1
+EXCEPT
+SELECT id FROM s2
+ORDER BY id;
+----
+4
+
+# Set operation inside a CTE body
+query I rowsort
+WITH combined (n) AS (
+    SELECT 10
+    UNION
+    SELECT 20
+    UNION
+    SELECT 10
+)
+SELECT n FROM combined ORDER BY n;
+----
+10
+20
+
+# Parenthesized branch with its own scoped WITH clause
+query I rowsort
+(WITH local_a AS (SELECT 100 AS v) SELECT v FROM local_a)
+UNION ALL
+(WITH local_b AS (SELECT 200 AS v) SELECT v FROM local_b)
+ORDER BY v;
+----
+100
+200
+
+# ------------------------------------------------------------------------------
+# 6. CTEs with GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET
+# ------------------------------------------------------------------------------
+
+query TI
+WITH ranked AS (
+    SELECT dept, SUM(salary) AS payroll
+    FROM cte_emp
+    GROUP BY dept
+    HAVING SUM(salary) >= 100
+    ORDER BY payroll DESC
+    LIMIT 2
+)
+SELECT dept, payroll FROM ranked ORDER BY payroll DESC OFFSET 1 LIMIT 1;
+----
+sales 230
+
+# ------------------------------------------------------------------------------
+# 7. CTE shadowing catalog tables vs schema-qualified public.table & views
+# ------------------------------------------------------------------------------
+
+# Unqualified cte_emp inside CTE definition refers to catalog table;
+# in main query, unqualified cte_emp refers to CTE while public.cte_emp refers to catalog table!
+query II
+WITH cte_emp AS (
+    SELECT id, salary * 2 AS doubled FROM cte_emp WHERE id = 1
+)
+SELECT c.doubled, p.salary
+FROM cte_emp c
+JOIN public.cte_emp p ON c.id = p.id;
+----
+300 150
+
+# View expansion must NOT be shadowed by caller's CTE of the same name
+statement ok
+CREATE VIEW cte_emp_count_view AS SELECT COUNT(*) AS cnt FROM cte_emp;
+
+query I
+WITH cte_emp AS (
+    SELECT 999 AS id
+)
+SELECT cnt FROM cte_emp_count_view;
+----
+5
+
+# CREATE VIEW backed by a WITH CTE
+statement ok
+CREATE VIEW cte_backed_view AS
+WITH top_earners AS (
+    SELECT id, name FROM cte_emp WHERE salary >= 130
+)
+SELECT id, name FROM top_earners;
+
+query IT rowsort
+SELECT id, name FROM cte_backed_view ORDER BY id;
+----
+1 Alice
+4 Dave
+
+# ------------------------------------------------------------------------------
+# 8. CTEs inside subqueries and nested WITH clauses
+# ------------------------------------------------------------------------------
+
+# CTE referenced inside WHERE IN, EXISTS, and scalar subquery
+query IT rowsort
+WITH top_depts AS (
+    SELECT dept FROM cte_emp GROUP BY dept HAVING SUM(salary) > 200
+)
+SELECT id, name
+FROM cte_emp e
+WHERE e.dept IN (SELECT dept FROM top_depts)
+  AND EXISTS (SELECT 1 FROM top_depts td WHERE td.dept = e.dept)
+ORDER BY id;
+----
+1 Alice
+2 Bob
+3 Carol
+4 Dave
+
+# Scalar subquery referencing CTE
+query TI
+WITH overall AS (SELECT AVG(salary) AS avg_sal FROM cte_emp)
+SELECT name, (SELECT avg_sal FROM overall) AS company_avg
+FROM cte_emp
+WHERE id = 1;
+----
+Alice 118
+
+# Derived table referencing outer CTE
+query I
+WITH base AS (SELECT salary FROM cte_emp WHERE dept = 'eng')
+SELECT sub.total
+FROM (SELECT SUM(salary) AS total FROM base) AS sub;
+----
+270
+
+# Nested WITH inside a CTE body and inside a derived table
+query I
+WITH outer_cte AS (
+    WITH inner_cte AS (SELECT salary FROM cte_emp WHERE id = 1)
+    SELECT salary + 50 AS adjusted FROM inner_cte
+)
+SELECT adjusted FROM outer_cte;
+----
+200
+
+query I
+SELECT sub.val
+FROM (
+    WITH local_cte AS (SELECT 7 AS x)
+    SELECT x * 3 AS val FROM local_cte
+) AS sub;
+----
+21
+
+# WITH inside IN subquery and scalar subquery
+query I
+SELECT (WITH c AS (SELECT 99 AS n) SELECT n FROM c);
+----
+99
+
+query IT rowsort
+SELECT id, name FROM cte_emp
+WHERE id IN (WITH ids AS (SELECT 1 AS id UNION SELECT 5 AS id) SELECT id FROM ids)
+ORDER BY id;
+----
+1 Alice
+5 Eve
+
+# Inner WITH shadowing outer CTE name
+query I
+WITH x AS (SELECT 10 AS v)
+(WITH x AS (SELECT 20 AS v) SELECT v FROM x);
+----
+20
+
+# Correlated CTE inside correlated scalar subquery
+query II rowsort
+SELECT e.id, (
+    WITH peers AS (SELECT salary FROM cte_emp p WHERE p.dept = e.dept)
+    SELECT MAX(salary) FROM peers
+) AS dept_max
+FROM cte_emp e
+WHERE e.id IN (2, 3)
+ORDER BY e.id;
+----
+2 150
+3 130
+
+# ------------------------------------------------------------------------------
+# 9. DML with CTEs: INSERT, UPDATE ... FROM, DELETE ... USING
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE cte_archive (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    salary INTEGER NOT NULL
+);
+
+# WITH ... INSERT INTO ... SELECT
+statement ok
+WITH high AS (
+    SELECT id, name, salary FROM cte_emp WHERE salary >= 130
+)
+INSERT INTO cte_archive (id, name, salary)
+SELECT id, name, salary FROM high;
+
+query ITI rowsort
+SELECT id, name, salary FROM cte_archive ORDER BY id;
+----
+1 Alice 150
+4 Dave 130
+
+# INSERT INTO ... WITH ... SELECT
+statement ok
+INSERT INTO cte_archive (id, name, salary)
+WITH low AS (
+    SELECT id, name, salary FROM cte_emp WHERE salary <= 90
+)
+SELECT id, name, salary FROM low;
+
+query ITI rowsort
+SELECT id, name, salary FROM cte_archive ORDER BY id;
+----
+1 Alice 150
+4 Dave 130
+5 Eve 90
+
+# WITH ... INSERT INTO ... VALUES ((SELECT ... FROM cte))
+statement ok
+WITH bonus AS (SELECT 111 AS sal)
+INSERT INTO cte_archive (id, name, salary)
+VALUES (99, 'Temp', (SELECT sal FROM bonus));
+
+query ITI
+SELECT id, name, salary FROM cte_archive WHERE id = 99;
+----
+99 Temp 111
+
+# WITH ... UPDATE ... FROM (with shared column name `salary`)
+statement ok
+WITH raises AS (
+    SELECT id, salary + 25 AS salary FROM cte_archive WHERE id IN (1, 4)
+)
+UPDATE cte_archive
+SET salary = raises.salary
+FROM raises
+WHERE cte_archive.id = raises.id;
+
+query ITI rowsort
+SELECT id, name, salary FROM cte_archive ORDER BY id;
+----
+1 Alice 175
+4 Dave 155
+5 Eve 90
+99 Temp 111
+
+# WITH ... DELETE ... USING
+statement ok
+WITH to_remove AS (
+    SELECT id FROM cte_archive WHERE id >= 90 OR salary < 100
+)
+DELETE FROM cte_archive
+USING to_remove
+WHERE cte_archive.id = to_remove.id;
+
+query ITI rowsort
+SELECT id, name, salary FROM cte_archive ORDER BY id;
+----
+1 Alice 175
+4 Dave 155
+
+# WITH ... DELETE with subquery referencing CTE
+statement ok
+WITH target_ids AS (
+    SELECT id FROM cte_archive WHERE name = 'Dave'
+)
+DELETE FROM cte_archive WHERE id IN (SELECT id FROM target_ids);
+
+query ITI
+SELECT id, name, salary FROM cte_archive;
+----
+1 Alice 175
+
+# ------------------------------------------------------------------------------
+# 10. EXPLAIN and EXPLAIN ANALYZE with CTEs
+# ------------------------------------------------------------------------------
+
+statement ok
+EXPLAIN WITH c AS (SELECT id, name FROM cte_emp WHERE id = 1) SELECT id, name FROM c;
+
+statement ok
+EXPLAIN ANALYZE WITH c AS (SELECT id, name FROM cte_emp WHERE dept = 'eng') SELECT id, name FROM c;
+
+# EXPLAIN on FROM-less CTE and set-operation CTE must not crash
+statement ok
+EXPLAIN WITH c AS (SELECT 1 AS x) SELECT x FROM c;
+
+statement ok
+EXPLAIN WITH c AS (SELECT id FROM cte_emp WHERE dept = 'eng')
+SELECT id FROM c UNION SELECT id FROM c;
+
+statement ok
+EXPLAIN WITH c AS (SELECT id FROM cte_emp WHERE dept = 'eng')
+UPDATE cte_archive SET salary = 200 FROM c WHERE cte_archive.id = c.id;
+
+statement ok
+EXPLAIN WITH c AS (SELECT id FROM cte_emp WHERE dept = 'eng')
+DELETE FROM cte_archive USING c WHERE cte_archive.id = c.id;
+
+# ------------------------------------------------------------------------------
+# 11. Error cases
+# ------------------------------------------------------------------------------
+
+# WITH RECURSIVE cleanly rejected with 0A000
+statement error
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r;
+
+# Duplicate CTE name in same WITH clause (42P07)
+statement error
+WITH a AS (SELECT 1 AS x), a AS (SELECT 2 AS x) SELECT x FROM a;
+
+# Duplicate column alias in CTE header (42701)
+statement error
+WITH a(x, x) AS (SELECT 1, 2) SELECT x FROM a;
+
+# Forward reference to later CTE that does not exist in catalog (42P01)
+statement error
+WITH a AS (SELECT * FROM b_later), b_later AS (SELECT 1 AS x) SELECT * FROM a;
+
+# Self-reference to non-existent catalog table (42P01)
+statement error
+WITH self_ref AS (SELECT * FROM self_ref) SELECT * FROM self_ref;
+
+# Too many column aliases for CTE query (42601)
+statement error
+WITH a(c1, c2, c3) AS (SELECT 1, 2) SELECT c1 FROM a;
+
+# CTE scope does not leak to sibling query outside WITH
+statement error
+SELECT * FROM high_sal;
+
+# Cannot INSERT directly into a CTE name that is not a real table
+statement error
+WITH ghost_cte AS (SELECT 1 AS id) INSERT INTO ghost_cte VALUES (2);
+
+# Invalid statement following WITH
+statement error
+WITH a AS (SELECT 1) CREATE TABLE bad_tbl (id INTEGER);
+
+# Cleanup
+statement ok
+DROP VIEW cte_backed_view;
+
+statement ok
+DROP VIEW cte_emp_count_view;
+
+statement ok
+DROP TABLE cte_archive;
+
+statement ok
+DROP TABLE cte_dept;
+
+statement ok
+DROP TABLE cte_emp;
