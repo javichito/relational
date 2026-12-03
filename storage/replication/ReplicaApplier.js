@@ -192,6 +192,12 @@ export class ReplicaApplier {
                     }
                 }
             }
+        } else if (edit.type === 'ALTER_RENAME_TABLE') {
+            const schemaName = edit.schema ?? 'public';
+            ctx.indexManager.renameTable(schemaName, edit.oldName, edit.newName);
+        } else if (edit.type === 'ALTER_RENAME_COLUMN') {
+            const schemaName = edit.schema ?? 'public';
+            ctx.indexManager.renameColumn(schemaName, edit.name, edit.oldColumnName, edit.newColumnName);
         }
 
         await ctx.catalog.applyReplicatedEdit(edit, frame?.lsn ?? null);

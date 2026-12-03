@@ -56,6 +56,25 @@ export class Statistics {
     }
 
     /**
+     * Transfer row counts and column statistics when a table is renamed.
+     * @param {string} oldTableName
+     * @param {string} newTableName
+     */
+    renameTable(oldTableName, newTableName) {
+        const oldKey = getStatsKey(oldTableName);
+        const newKey = getStatsKey(newTableName);
+        if (oldKey === newKey) return;
+        if (this._rowCounts.has(oldKey)) {
+            this._rowCounts.set(newKey, this._rowCounts.get(oldKey));
+            this._rowCounts.delete(oldKey);
+        }
+        if (this._columnStats.has(oldKey)) {
+            this._columnStats.set(newKey, this._columnStats.get(oldKey));
+            this._columnStats.delete(oldKey);
+        }
+    }
+
+    /**
      * Increment row count for a table.
      * @param {string} tableName
      * @param {number} n
