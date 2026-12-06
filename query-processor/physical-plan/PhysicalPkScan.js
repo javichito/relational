@@ -227,6 +227,186 @@ export class PhysicalPkScan extends PhysicalNode {
         const ssiManager = ctx.ssiManager || ctx.txManager?.ssiManager || tx?.ssiManager || null;
         const ssiTxId = (tx && tx.isolationLevel === 'serializable' && ssiManager) ? tx.txId : null;
 
+        // Mode A0: Multi-Point Primary Key IN (...) Lookup (deduplicated & sorted by encoded PK)
+        if (this.scanBounds.isInScan) {
+            const rawPrefixValues = Array.isArray(this.scanBounds.prefixValues) ? this.scanBounds.prefixValues : [];
+            const rawInValues = Array.isArray(this.scanBounds.inValues) ? this.scanBounds.inValues : [];
+            const inFullExact = Boolean(this.scanBounds.inFullExact);
+            const inColIdx = rawPrefixValues.length;
+
+            const coercedPrefix = [];
+            for (let i = 0; i < rawPrefixValues.length; i++) {
+                const resolvedVal = resolveBound(rawPrefixValues[i], ctx.params);
+                if (resolvedVal === null) {
+                    return;
+                }
+                const coerced = coercePkBound(resolvedVal, this.pkColDefs[i], 'EQ', true);
+                if (coerced.impossible) {
+                    return;
+                }
+                coercedPrefix.push(coerced.value);
+            }
+
+            const probeColDef = this.pkColDefs[inColIdx];
+            if (!probeColDef) {
+                return;
+            }
+
+            const probeMap = new Map();
+            for (const rawVal of rawInValues) {
+                const resolvedVal = resolveBound(rawVal, ctx.params);
+                if (resolvedVal === null) {
+                    continue;
+                }
+                const coerced = coercePkBound(resolvedVal, probeColDef, 'EQ', true);
+                if (coerced.impossible) {
+                    continue;
+                }
+                const probeValues = [...coercedPrefix, coerced.value];
+                let encodedKey;
+                try {
+                    encodedKey = inFullExact
+                        ? encodeCompositePrimaryKey(probeValues, this.pkColDefs)
+                        : encodeCompositePrimaryKeyPrefix(probeValues, this.pkColDefs, totalPkCols);
+                } catch {
+                    continue;
+                }
+                if (!probeMap.has(encodedKey)) {
+                    probeMap.set(encodedKey, encodedKey);
+                }
+            }
+
+            const sortedEncodedKeys = [...probeMap.keys()].sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+            let totalYielded = 0;
+
+            if (inFullExact) {
+                for (const encodedPk of sortedEncodedKeys) {
+                    if (maxYields !== null && totalYielded >= maxYields) break;
+                    const rowKey = buildRowKey(this.tableName, encodedPk, schemaName);
+
+                    if (ssiTxId !== null) {
+                        ssiManager.recordReadKey(ssiTxId, rowKey);
+                    }
+
+                    const overlayEntry = writeOverlay?.get(rowKey);
+                    if (overlayEntry !== undefined) {
+                        if (overlayEntry.type === 'put') {
+                            const row = [...overlayEntry.row];
+                            row._meta = { key: rowKey, txId: overlayEntry.baseTxId ?? 0, fromOverlay: true };
+                            yield row;
+                            totalYielded++;
+                        }
+                        continue;
+                    }
+
+                    // eslint-disable-next-line no-await-in-loop
+                    const entry = await ctx.lsm.getVersionedWithMeta(rowKey, readTs);
+                    if (entry !== null) {
+                        const row = fromStorageRow(entry.value);
+                        row._meta = { key: rowKey, txId: entry.txId };
+                        yield row;
+                        totalYielded++;
+                    }
+                }
+                return;
+            }
+
+            // Composite PK prefix IN scan: each probe scans [prefix-, prefix.) in ascending PK order
+            for (const encodedPrefix of sortedEncodedKeys) {
+                if (maxYields !== null && totalYielded >= maxYields) break;
+                const startKey = buildRowKey(this.tableName, `${encodedPrefix}${COMPOSITE_PK_SEP}`, schemaName);
+                const endKey = buildRowKey(this.tableName, `${encodedPrefix}${COMPOSITE_PK_SEP_NEXT}`, schemaName);
+
+                if (ssiTxId !== null && startKey < endKey) {
+                    ssiManager.recordIndexRange(ssiTxId, `pk:${schemaName}.${this.tableName}`, startKey, endKey);
+                }
+                if (startKey >= endKey) {
+                    continue;
+                }
+
+                const overlayEntries = [];
+                if (writeOverlay && writeOverlay.size > 0) {
+                    for (const [key, entry] of writeOverlay.entries()) {
+                        if (key >= startKey && key < endKey) {
+                            overlayEntries.push({ key, entry });
+                        }
+                    }
+                }
+
+                if (overlayEntries.length === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    for await (const entry of ctx.lsm.scanVersioned(startKey, endKey, readTs)) {
+                        if (maxYields !== null && totalYielded >= maxYields) break;
+                        if (ssiTxId !== null) {
+                            ssiManager.recordReadKey(ssiTxId, entry.key);
+                        }
+                        const row = fromStorageRow(entry.value);
+                        row._meta = { key: entry.key, txId: entry.txId };
+                        yield row;
+                        totalYielded++;
+                    }
+                    continue;
+                }
+
+                overlayEntries.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+                const lsmIter = ctx.lsm.scanVersioned(startKey, endKey, readTs);
+                try {
+                    // eslint-disable-next-line no-await-in-loop
+                    let lsmNext = await lsmIter.next();
+                    let lsmCurr = lsmNext.done ? null : lsmNext.value;
+                    let ovIdx = 0;
+
+                    while (lsmCurr !== null || ovIdx < overlayEntries.length) {
+                        if (maxYields !== null && totalYielded >= maxYields) break;
+                        const hasOv = ovIdx < overlayEntries.length;
+                        if (!hasOv || (lsmCurr !== null && lsmCurr.key < overlayEntries[ovIdx].key)) {
+                            if (ssiTxId !== null) {
+                                ssiManager.recordReadKey(ssiTxId, lsmCurr.key);
+                            }
+                            const row = fromStorageRow(lsmCurr.value);
+                            row._meta = { key: lsmCurr.key, txId: lsmCurr.txId };
+                            yield row;
+                            totalYielded++;
+                            // eslint-disable-next-line no-await-in-loop
+                            lsmNext = await lsmIter.next();
+                            lsmCurr = lsmNext.done ? null : lsmNext.value;
+                        } else if (lsmCurr === null || overlayEntries[ovIdx].key < lsmCurr.key) {
+                            const ov = overlayEntries[ovIdx++];
+                            if (ov.entry.type === 'put') {
+                                if (ssiTxId !== null) {
+                                    ssiManager.recordReadKey(ssiTxId, ov.key);
+                                }
+                                const row = [...ov.entry.row];
+                                row._meta = { key: ov.key, txId: ov.entry.baseTxId, fromOverlay: true };
+                                yield row;
+                                totalYielded++;
+                            }
+                        } else {
+                            const ov = overlayEntries[ovIdx++];
+                            // eslint-disable-next-line no-await-in-loop
+                            lsmNext = await lsmIter.next();
+                            lsmCurr = lsmNext.done ? null : lsmNext.value;
+                            if (ov.entry.type === 'put') {
+                                if (ssiTxId !== null) {
+                                    ssiManager.recordReadKey(ssiTxId, ov.key);
+                                }
+                                const row = [...ov.entry.row];
+                                row._meta = { key: ov.key, txId: ov.entry.baseTxId, fromOverlay: true };
+                                yield row;
+                                totalYielded++;
+                            }
+                        }
+                    }
+                } finally {
+                    if (typeof lsmIter.return === 'function') {
+                        // eslint-disable-next-line no-await-in-loop
+                        await lsmIter.return();
+                    }
+                }
+            }
+            return;
+        }
+
         // Mode A: O(1) Full Primary Key Point Lookup (single or composite)
         if (this.scanBounds.exactMatch) {
             let rawValues;

@@ -779,6 +779,9 @@ export class PhysicalUpdate extends PhysicalNode {
                     }
                     ctx.txManager.publishCommitTs(commitResult.commitTs);
                 }
+                if (plannedUpdates.length > 0) {
+                    ctx.catalog?.recordTableMutation?.(`${this.schema}.${this.tableName}`, plannedUpdates.length);
+                }
             }
         } finally {
             // Release ephemeral autocommit locks strictly AFTER commitMutex has published commitTs

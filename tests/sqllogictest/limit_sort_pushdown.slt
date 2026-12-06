@@ -66,10 +66,10 @@ INSERT INTO t1 VALUES (5, 50)
 query T
 EXPLAIN SELECT * FROM t1 WHERE v >= 20 LIMIT 2
 ----
-Limit (cost=2.52)
-  Project (cost=2.52)
-    Filter (cost=2.51)
-      IndexScan [t1 USE INDEX idx_t1_v_2 (v)] (cost=2.50)
+Limit (cost=1.25)
+  Project (cost=1.25)
+    Filter (cost=1.25)
+      Index Only Scan using idx_t1_v_2 on t1 (v) (cost=1.25)
 
 query II rowsort
 SELECT * FROM t1 WHERE v >= 20 LIMIT 2
@@ -111,9 +111,9 @@ INSERT INTO t1 VALUES (5, 50)
 query T
 EXPLAIN SELECT * FROM t1 WHERE v > 10 ORDER BY v ASC
 ----
-Project (cost=2.52)
-  Filter (cost=2.51)
-    IndexScan [t1 USE INDEX idx_t1_v_3 (v)] (cost=2.50)
+Project (cost=1.25)
+  Filter (cost=1.25)
+    Index Only Scan using idx_t1_v_3 on t1 (v) (cost=1.25)
 
 query II
 SELECT * FROM t1 WHERE v > 10 ORDER BY v ASC

@@ -27,7 +27,7 @@ import {
     annotateCosts,
     estimateNLJCost,
     estimateHashJoinCost,
-    estimateMergeJoinCost,
+    estimateSortMergeJoinCost,
     estimateInputRows
 } from './CostModel.js';
 import {
@@ -58,6 +58,337 @@ const RANGE_OPS = new Map([
     ['<', 'LT'], ['LESS_THAN', 'LT'],
     ['<=', 'LTE'], ['LESS_THAN_OR_EQUAL', 'LTE']
 ]);
+const LIKE_PREFIX_TEXT_TYPES = new Set(['TEXT', 'VARCHAR', 'CHARACTER VARYING']);
+
+/**
+ * Extracts a leading literal prefix and its tight exclusive UTF-8 successor `[prefix, nextPrefix)`
+ * from a SQL `LIKE` pattern. Returns `null` when the pattern begins with a wildcard (`%`/`_`),
+ * is empty, or ends with a dangling escape character.
+ *
+ * @param {string} pattern - SQL LIKE pattern
+ * @param {string|null} [escapeChar=null] - Optional single-character ESCAPE character
+ * @returns {{ prefix: string, nextPrefix: string|null, hasWildcard: boolean }|null}
+ */
+export function extractLikePrefixBounds(pattern, escapeChar = null) {
+    if (typeof pattern !== 'string' || pattern.length === 0) {
+        return null;
+    }
+
+    let prefix = '';
+    let hasWildcard = false;
+    for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (escapeChar !== null && ch === escapeChar) {
+            if (i + 1 >= pattern.length) {
+                return null;
+            }
+            prefix += pattern[++i];
+            continue;
+        }
+        if (ch === '%' || ch === '_') {
+            hasWildcard = true;
+            break;
+        }
+        prefix += ch;
+    }
+
+    if (prefix.length === 0) {
+        return null;
+    }
+
+    // Increment the last non-max Unicode code point (skipping UTF-16 surrogates) to obtain
+    // the exact exclusive upper bound in UTF-8 byte order.
+    const codePoints = Array.from(prefix, c => c.codePointAt(0));
+    let nextPrefix = null;
+    for (let i = codePoints.length - 1; i >= 0; i--) {
+        const cp = codePoints[i];
+        if (cp < 0x10FFFF) {
+            const nextCp = cp === 0xD7FF ? 0xE000 : cp + 1;
+            nextPrefix = String.fromCodePoint(...codePoints.slice(0, i), nextCp);
+            break;
+        }
+    }
+
+    return { prefix, nextPrefix, hasWildcard };
+}
+
+/**
+ * Checks whether a bound expression is a constant literal, signed numeric literal,
+ * or bound query parameter suitable for index bound extraction.
+ *
+ * @param {Object|null} n
+ * @returns {boolean}
+ */
+function isIndexConstNode(n) {
+    if (!n) return false;
+    if (n.type === 'BoundLiteral' || n.type === 'BoundParameter') return true;
+    if (
+        n.type === 'BoundUnaryExpression' &&
+        ['-', '+', 'MINUS', 'PLUS'].includes(n.operator) &&
+        n.right?.type === 'BoundLiteral' &&
+        (typeof n.right.value === 'number' || typeof n.right.value === 'bigint')
+    ) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Resolves an index-constant AST node against optional query parameters.
+ * Returns `{ isNull: true }` when the node is a NULL literal or resolves to NULL.
+ *
+ * @param {Object} valueNode
+ * @param {Array<*>|null} params
+ * @returns {{ value: *, isParameter: boolean, isNull: boolean }}
+ */
+function resolveIndexConstNode(valueNode, params) {
+    if (valueNode.type === 'BoundParameter') {
+        if (Array.isArray(params)) {
+            const resolvedValue = resolveParameterValue(valueNode, params);
+            if (resolvedValue === null || resolvedValue === undefined) {
+                return { value: null, isParameter: false, isNull: true };
+            }
+            return { value: resolvedValue, isParameter: false, isNull: false };
+        }
+        return { value: valueNode, isParameter: true, isNull: false };
+    }
+    if (valueNode.type === 'BoundUnaryExpression') {
+        const innerVal = valueNode.right.value;
+        const resolvedValue = (valueNode.operator === '-' || valueNode.operator === 'MINUS')
+            ? -innerVal
+            : innerVal;
+        return { value: resolvedValue, isParameter: false, isNull: false };
+    }
+    if (valueNode.value === null || valueNode.value === undefined) {
+        return { value: null, isParameter: false, isNull: true };
+    }
+    return { value: valueNode.value, isParameter: false, isNull: false };
+}
+
+/**
+ * Collects required column names from a bound expression into `target` (or returns `false`
+ * when an unexpanded star, correlated subquery, or unrecognized node forces full-row fetches).
+ *
+ * @param {Object|null} expr
+ * @param {(colNode: Object) => void} onColumn
+ * @param {boolean} [insideCountAgg=false]
+ * @returns {boolean} True when all column dependencies were captured cleanly
+ */
+export function collectExpressionColumns(expr, onColumn, insideCountAgg = false) {
+    if (!expr || typeof expr !== 'object') return true;
+    switch (expr.type) {
+        case 'BoundLiteral':
+        case 'BoundParameter':
+            return true;
+        case 'BoundStar':
+            return insideCountAgg;
+        case 'BoundColumn':
+            if ((expr.outerLevel || 0) === 0) {
+                onColumn(expr);
+            }
+            return true;
+        case 'BoundBinaryExpression':
+            return collectExpressionColumns(expr.left, onColumn, false) &&
+                collectExpressionColumns(expr.right, onColumn, false);
+        case 'BoundUnaryExpression':
+            return collectExpressionColumns(expr.operand || expr.right, onColumn, false);
+        case 'BoundFunction':
+        case 'BoundFunctionCall': {
+            const fnName = (expr.name || expr.functionName || '').toUpperCase();
+            const args = expr.args || expr.arguments || [];
+            if (fnName === 'COUNT' && args.length === 1 && args[0]?.type === 'BoundStar') {
+                return true;
+            }
+            return args.every(arg => collectExpressionColumns(arg, onColumn, false));
+        }
+        case 'BoundCastExpression':
+            return collectExpressionColumns(expr.expression, onColumn, false);
+        case 'BoundAtTimeZoneExpression':
+            return collectExpressionColumns(expr.expression, onColumn, false) &&
+                collectExpressionColumns(expr.timezone, onColumn, false);
+        case 'BoundCoalesceExpression':
+            return (expr.arguments || []).every(arg => collectExpressionColumns(arg, onColumn, false));
+        case 'BoundNullIfExpression':
+            return collectExpressionColumns(expr.left, onColumn, false) &&
+                collectExpressionColumns(expr.right, onColumn, false);
+        case 'BoundCaseExpression':
+            return collectExpressionColumns(expr.baseExpression, onColumn, false) &&
+                (expr.cases || []).every(c =>
+                    collectExpressionColumns(c.condition, onColumn, false) &&
+                    collectExpressionColumns(c.result, onColumn, false)
+                ) &&
+                collectExpressionColumns(expr.elseResult, onColumn, false);
+        case 'BoundBetweenExpression':
+            return collectExpressionColumns(expr.left, onColumn, false) &&
+                collectExpressionColumns(expr.lowerBound, onColumn, false) &&
+                collectExpressionColumns(expr.upperBound, onColumn, false);
+        case 'BoundIsNullExpression':
+        case 'BoundIsBooleanTestExpression':
+            return collectExpressionColumns(expr.left, onColumn, false);
+        case 'BoundIsDistinctFromExpression':
+            return collectExpressionColumns(expr.left, onColumn, false) &&
+                collectExpressionColumns(expr.right, onColumn, false);
+        case 'BoundInListExpression':
+            return collectExpressionColumns(expr.left, onColumn, false) &&
+                (expr.values || []).every(v => collectExpressionColumns(v, onColumn, false));
+        case 'BoundArrayQuantifiedExpression':
+            return collectExpressionColumns(expr.left, onColumn, false) &&
+                collectExpressionColumns(expr.arrayExpr, onColumn, false);
+        case 'BoundArrayLiteral':
+            return (expr.elements || []).every(el => collectExpressionColumns(el, onColumn, false));
+        case 'BoundSubscriptExpression':
+            return collectExpressionColumns(expr.target, onColumn, false) &&
+                collectExpressionColumns(expr.index, onColumn, false);
+        case 'BoundLikeExpression':
+            return collectExpressionColumns(expr.left || expr.expression, onColumn, false) &&
+                collectExpressionColumns(expr.right || expr.pattern, onColumn, false);
+        default:
+            // Subqueries or unknown nodes conservatively disable Index-Only Scan on enclosing scans.
+            return false;
+    }
+}
+
+/**
+ * Analyzes a logical SELECT query block to compute the exact set of required column names
+ * for each `LogicalScan` leaf, enabling Index-Only Scans when all required columns are covered.
+ * Scans under UPDATE/DELETE/LockRows or without an enclosing projection are mapped to `null`.
+ *
+ * @param {Object} rootNode - Root logical plan node of a query block
+ * @returns {Map<Object, Set<string>|null>}
+ */
+function analyzeRequiredColumnsByScan(rootNode) {
+    const reqMap = new Map();
+    if (!rootNode) return reqMap;
+
+    const scans = [];
+    let hasProject = false;
+    let hasUnsafeRoot = false;
+
+    const discoverScans = (node) => {
+        if (!node) return;
+        if (
+            node.type === 'LogicalUpdate' ||
+            node.type === 'LogicalDelete' ||
+            node.type === 'LogicalLockRows' ||
+            node.type === 'LogicalSetOperation'
+        ) {
+            hasUnsafeRoot = true;
+            return;
+        }
+        if (node.type === 'LogicalProject') {
+            hasProject = true;
+        }
+        if (node.type === 'LogicalScan') {
+            scans.push(node);
+            reqMap.set(node, new Set());
+            return;
+        }
+        // Do not cross into derived subqueries; each subquery optimizes its own block.
+        if (node.type === 'LogicalDerivedScan') {
+            return;
+        }
+        for (const child of node.children || []) {
+            discoverScans(child);
+        }
+    };
+
+    discoverScans(rootNode);
+    if (hasUnsafeRoot || !hasProject || scans.length === 0) {
+        reqMap.clear();
+        return reqMap;
+    }
+
+    const markAllUnsafe = () => {
+        for (const s of scans) {
+            reqMap.set(s, null);
+        }
+    };
+
+    const recordColumn = (colNode) => {
+        if (!colNode?.column) return;
+        const colLower = colNode.column.toLowerCase();
+        const tblLower = colNode.table ? colNode.table.toLowerCase() : null;
+        const schemaLower = colNode.schema ? colNode.schema.toLowerCase() : null;
+
+        for (const scan of scans) {
+            const set = reqMap.get(scan);
+            if (!set) continue;
+            if (tblLower) {
+                const scanSchema = (scan.tableDescriptor?.schema ?? 'public').toLowerCase();
+                if (schemaLower && scanSchema !== schemaLower) continue;
+                const aliasLower = scan.alias?.toLowerCase();
+                const nameLower = scan.tableName?.toLowerCase();
+                if (aliasLower === tblLower || nameLower === tblLower) {
+                    set.add(colLower);
+                }
+            } else {
+                const cols = scan.tableDescriptor?.columns;
+                if (Array.isArray(cols) && cols.some(c => c.name?.toLowerCase() === colLower)) {
+                    set.add(colLower);
+                }
+            }
+        }
+    };
+
+    const collectExpr = (expr) => {
+        if (!expr) return;
+        if (!collectExpressionColumns(expr, recordColumn, false)) {
+            markAllUnsafe();
+        }
+    };
+
+    const walkOps = (node) => {
+        if (!node || node.type === 'LogicalScan' || node.type === 'LogicalDerivedScan') return;
+        switch (node.type) {
+            case 'LogicalProject':
+                for (const proj of node.projections || []) {
+                    collectExpr(proj?.boundExpression || proj?.expression || proj);
+                }
+                break;
+            case 'LogicalAggregate':
+                for (const g of node.groupByExprs || []) {
+                    collectExpr(g);
+                }
+                collectExpr(node.havingExpr);
+                break;
+            case 'LogicalSort':
+                for (const s of node.sortExpressions || []) {
+                    collectExpr(s?.expression || s);
+                }
+                break;
+            case 'LogicalDistinctOn':
+                for (const d of node.distinctOnExpressions || []) {
+                    collectExpr(d);
+                }
+                break;
+            case 'LogicalLimit':
+                collectExpr(node.limit);
+                collectExpr(node.offset);
+                break;
+            case 'LogicalJoin':
+                if (node.condition && NON_FLATTENABLE_COND_TYPES.has(node.condition.type)) {
+                    markAllUnsafe();
+                } else {
+                    collectExpr(node.condition);
+                }
+                break;
+            case 'LogicalFilter':
+                // Filters directly atop a LogicalScan have their residual columns checked in PlanEnumerator.
+                if (node.children?.[0]?.type !== 'LogicalScan') {
+                    collectExpr(node.condition);
+                }
+                break;
+            default:
+                break;
+        }
+        for (const child of node.children || []) {
+            walkOps(child);
+        }
+    };
+
+    walkOps(rootNode);
+    return reqMap;
+}
 
 /**
  * Checks whether two bound expression data types share the same hash-equality
@@ -135,19 +466,32 @@ export class Optimizer {
      * @param {import('../planner/LogicalPlan.js').LogicalNode} logicalNode
      * @param {Array<*>|null} [params=null] - Optional bound query parameters for index bound extraction
      * @param {Map<string, import('../physical-plan/index.js').PhysicalNode>} [ctePhysCache] - Per-query CTE physical plan cache
+     * @param {Map<Object, Set<string>|null>|null} [requiredColsByScan=null] - Internal required-column map for Index-Only Scan detection
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    optimize(logicalNode, params = null, ctePhysCache = new Map()) {
+    optimize(logicalNode, params = null, ctePhysCache = new Map(), requiredColsByScan = null) {
         if (!logicalNode) return null;
+
+        const effectiveReqCols = requiredColsByScan !== null
+            ? requiredColsByScan
+            : analyzeRequiredColumnsByScan(logicalNode);
 
         if (logicalNode.type === 'LogicalJoin') {
             const flattened = this._flattenFlattenableJoinTree(logicalNode);
             if (flattened && flattened.leaves.length >= 3) {
-                return this._optimizeMultiWayJoin(flattened.leaves, flattened.joinPreds, params, ctePhysCache);
+                return this._optimizeMultiWayJoin(flattened.leaves, flattened.joinPreds, params, ctePhysCache, effectiveReqCols);
             }
         }
 
-        const optimizedChildren = (logicalNode.children || []).map(child => this.optimize(child, params, ctePhysCache));
+        const optimizedChildren = (logicalNode.children || []).map(child =>
+            this.optimize(
+                child,
+                params,
+                ctePhysCache,
+                // Reset required-column analysis per SetOperation operand so each branch analyzes independently
+                logicalNode.type === 'LogicalSetOperation' ? null : effectiveReqCols
+            )
+        );
 
         switch (logicalNode.type) {
             case 'LogicalUpdate':
@@ -186,7 +530,7 @@ export class Optimizer {
                     if (logicalNode.cteId && ctePhysCache.has(logicalNode.cteId)) {
                         subPhysPlan = ctePhysCache.get(logicalNode.cteId);
                     } else {
-                        subPhysPlan = this.optimize(logicalNode.subqueryPlan, params, ctePhysCache);
+                        subPhysPlan = this.optimize(logicalNode.subqueryPlan, params, ctePhysCache, null);
                         if (logicalNode.cteId) {
                             ctePhysCache.set(logicalNode.cteId, subPhysPlan);
                         }
@@ -214,7 +558,8 @@ export class Optimizer {
             case 'LogicalFilter': {
                 const child = logicalNode.children[0];
                 if (child.type === 'LogicalScan') {
-                    return this._costBasedFilterScan(logicalNode.condition, child, params);
+                    const reqCols = effectiveReqCols.has(child) ? effectiveReqCols.get(child) : null;
+                    return this._costBasedFilterScan(logicalNode.condition, child, params, reqCols);
                 }
                 if (child.type === 'LogicalVirtualScan') {
                     return this._optimizeVirtualFilterScan(logicalNode.condition, child, params);
@@ -596,7 +941,7 @@ export class Optimizer {
      * @param {Array<*>|null} params - Optional bound query parameters
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    _optimizeMultiWayJoin(leaves, joinPreds, params = null, ctePhysCache = new Map()) {
+    _optimizeMultiWayJoin(leaves, joinPreds, params = null, ctePhysCache = new Map(), requiredColsByScan = null) {
         const leafCount = leaves.length;
         const leafInfos = leaves.map(leaf => collectSubtreeTableInfo(leaf));
         const leafSinglePreds = Array.from({ length: leafCount }, () => []);
@@ -653,7 +998,7 @@ export class Optimizer {
                 }
             }
 
-            const physLeaf = this.optimize(logicalLeaf, params, ctePhysCache);
+            const physLeaf = this.optimize(logicalLeaf, params, ctePhysCache, requiredColsByScan);
             this.annotatePlanCosts(physLeaf);
             const rows = this._estimateLeafRows(physLeaf, params);
 
@@ -708,18 +1053,25 @@ export class Optimizer {
                 const nlCost = estimateNLJCost(leftRows, rightRows);
                 const hashCost = estimateHashJoinCost(leftRows, rightRows, swapBuildSide);
 
-                if (this.isNodeOrderedByKeys(leftChild, leftKeys) && this.isNodeOrderedByKeys(rightChild, rightKeys)) {
-                    const mergeCost = estimateMergeJoinCost(leftRows, rightRows);
-                    if (mergeCost < nlCost && mergeCost <= hashCost) {
-                        return new PhysicalMergeJoin(
-                            leftChild,
-                            rightChild,
-                            leftKeys,
-                            rightKeys,
-                            normalizedJoinType,
-                            residualCondition
-                        );
-                    }
+                const leftOrdered = this.isNodeOrderedByKeys(leftChild, leftKeys);
+                const rightOrdered = this.isNodeOrderedByKeys(rightChild, rightKeys);
+                const sortMergeCost = estimateSortMergeJoinCost(leftRows, rightRows, leftOrdered, rightOrdered);
+
+                if (sortMergeCost < nlCost && sortMergeCost <= hashCost) {
+                    const mergeLeft = leftOrdered
+                        ? leftChild
+                        : new PhysicalSort(leftChild, leftKeys.map(k => ({ expression: k, order: 'ASC' })));
+                    const mergeRight = rightOrdered
+                        ? rightChild
+                        : new PhysicalSort(rightChild, rightKeys.map(k => ({ expression: k, order: 'ASC' })));
+                    return new PhysicalMergeJoin(
+                        mergeLeft,
+                        mergeRight,
+                        leftKeys,
+                        rightKeys,
+                        normalizedJoinType,
+                        residualCondition
+                    );
                 }
 
                 if (hashCost < nlCost) {
@@ -776,14 +1128,16 @@ export class Optimizer {
      * @param {Array<*>|null} [params=null] - Optional bound query parameters
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    _costBasedFilterScan(condition, scanNode, params = null) {
+    _costBasedFilterScan(condition, scanNode, params = null, requiredColumns = null) {
         const candidates = enumerateFilterScanPlans(
             condition, scanNode, this.catalog,
             this.matchIndexToPredicates.bind(this),
             (cond) => this.extractPredicates(cond, params),
             this.buildResidualCondition.bind(this),
             this.hasTopLevelOr.bind(this),
-            (expr) => this.classifyPredicate(expr, params)
+            (expr) => this.classifyPredicate(expr, params),
+            0,
+            requiredColumns
         );
 
         // First candidate is the lowest cost (array is pre-sorted)
@@ -900,10 +1254,12 @@ export class Optimizer {
         }
 
         const scanBounds = currentNode.scanBounds || {};
-        const boundColCount = Math.max(
-            scanBounds.startValues?.length || 0,
-            scanBounds.endValues?.length || 0
-        );
+        const boundColCount = scanBounds.isInScan
+            ? ((scanBounds.eqCount ?? 0) + 1)
+            : Math.max(
+                scanBounds.startValues?.length || 0,
+                scanBounds.endValues?.length || 0
+            );
         const tableCols = currentNode.tableDescriptor?.columns || [];
 
         for (let i = 0; i < sortExpressions.length; i++) {
@@ -983,48 +1339,145 @@ export class Optimizer {
             return;
         }
 
-        if (expr.type === 'BoundBinaryExpression') {
-            const pred = this.classifyPredicate(expr, params);
-            if (pred) {
-                results.push(pred);
-            }
+        const pred = this.classifyPredicate(expr, params);
+        if (pred) {
+            results.push(pred);
         }
     }
 
     /**
-     * Classifies a binary expression as an indexable predicate.
-     * Normalizes col-op-val ordering so the column is always on the left.
+     * Classifies a bound predicate expression into an indexable predicate descriptor.
+     * Supports equality (`=`), range (`<`, `<=`, `>`, `>=`), `BETWEEN`, `IN (...)`,
+     * prefix `LIKE 'abc%'`, and `IS NULL`.
      *
      * @param {Object} expr
      * @param {Array<*>|null} [params=null] - Optional bound query parameters
      * @returns {Object|null}
      */
     classifyPredicate(expr, params = null) {
+        if (!expr) return null;
+
+        if (expr.type === 'BoundIsNullExpression') {
+            if (expr.isNot || expr.left?.type !== 'BoundColumn') {
+                return null;
+            }
+            return {
+                column: expr.left.column,
+                table: expr.left.table,
+                operator: 'IS_NULL',
+                value: null,
+                valueNode: null,
+                isParameter: false,
+                original: expr
+            };
+        }
+
+        if (expr.type === 'BoundBetweenExpression') {
+            if (expr.negated || expr.left?.type !== 'BoundColumn') {
+                return null;
+            }
+            if (!isIndexConstNode(expr.lowerBound) || !isIndexConstNode(expr.upperBound)) {
+                return null;
+            }
+            const low = resolveIndexConstNode(expr.lowerBound, params);
+            const high = resolveIndexConstNode(expr.upperBound, params);
+            if (low.isNull || high.isNull) {
+                return null;
+            }
+            return {
+                column: expr.left.column,
+                table: expr.left.table,
+                operator: 'BETWEEN',
+                lowerValue: low.value,
+                upperValue: high.value,
+                lowerNode: expr.lowerBound,
+                upperNode: expr.upperBound,
+                isParameter: low.isParameter || high.isParameter,
+                original: expr
+            };
+        }
+
+        if (expr.type === 'BoundInListExpression') {
+            if (expr.negated || expr.left?.type !== 'BoundColumn') {
+                return null;
+            }
+            if (!Array.isArray(expr.values) || expr.values.length === 0) {
+                return null;
+            }
+            const resolvedValues = [];
+            const valueNodes = [];
+            let hasParam = false;
+            for (const item of expr.values) {
+                if (!isIndexConstNode(item)) {
+                    return null;
+                }
+                const res = resolveIndexConstNode(item, params);
+                // SQL NULL items inside IN (...) can never evaluate to TRUE and are safely skipped.
+                if (res.isNull) {
+                    continue;
+                }
+                resolvedValues.push(res.value);
+                valueNodes.push(item);
+                if (res.isParameter) {
+                    hasParam = true;
+                }
+            }
+            if (resolvedValues.length === 0) {
+                return null;
+            }
+            return {
+                column: expr.left.column,
+                table: expr.left.table,
+                operator: 'IN',
+                values: resolvedValues,
+                valueNodes,
+                isParameter: hasParam,
+                original: expr
+            };
+        }
+
+        if (expr.type !== 'BoundBinaryExpression') {
+            return null;
+        }
+
         const { left, right, operator } = expr;
+
+        // Prefix LIKE 'abc%' (escape-safe, case-sensitive binary order only; ILIKE/NOT_LIKE excluded)
+        if (operator === 'LIKE') {
+            if (expr.escape || left?.type !== 'BoundColumn' || !isIndexConstNode(right)) {
+                return null;
+            }
+            const resolved = resolveIndexConstNode(right, params);
+            if (resolved.isNull || resolved.isParameter || typeof resolved.value !== 'string') {
+                return null;
+            }
+            const bounds = extractLikePrefixBounds(resolved.value, null);
+            if (!bounds) {
+                return null;
+            }
+            return {
+                column: left.column,
+                table: left.table,
+                operator: 'LIKE_PREFIX',
+                prefix: bounds.prefix,
+                nextPrefix: bounds.nextPrefix,
+                hasWildcard: bounds.hasWildcard,
+                value: resolved.value,
+                valueNode: right,
+                isParameter: false,
+                original: expr
+            };
+        }
 
         let column = null;
         let valueNode = null;
         let normalizedOp = operator;
         let flipped = false;
 
-        const isConstNode = (n) => {
-            if (!n) return false;
-            if (n.type === 'BoundLiteral' || n.type === 'BoundParameter') return true;
-            if (
-                n.type === 'BoundUnaryExpression' &&
-                ['-', '+', 'MINUS', 'PLUS'].includes(n.operator) &&
-                n.right?.type === 'BoundLiteral' &&
-                (typeof n.right.value === 'number' || typeof n.right.value === 'bigint')
-            ) {
-                return true;
-            }
-            return false;
-        };
-
-        if (left.type === 'BoundColumn' && isConstNode(right)) {
+        if (left.type === 'BoundColumn' && isIndexConstNode(right)) {
             column = left;
             valueNode = right;
-        } else if (isConstNode(left) && right.type === 'BoundColumn') {
+        } else if (isIndexConstNode(left) && right.type === 'BoundColumn') {
             column = right;
             valueNode = left;
             flipped = true;
@@ -1032,31 +1485,10 @@ export class Optimizer {
             return null;
         }
 
-        let resolvedValue;
-        let isParameter = false;
-        if (valueNode.type === 'BoundParameter') {
-            if (Array.isArray(params)) {
-                resolvedValue = resolveParameterValue(valueNode, params);
-                // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
-                if (resolvedValue === null || resolvedValue === undefined) {
-                    return null;
-                }
-            } else {
-                // Parameter value not supplied (e.g., standalone EXPLAIN); preserve node for late binding.
-                resolvedValue = valueNode;
-                isParameter = true;
-            }
-        } else if (valueNode.type === 'BoundUnaryExpression') {
-            const innerVal = valueNode.right.value;
-            resolvedValue = (valueNode.operator === '-' || valueNode.operator === 'MINUS')
-                ? -innerVal
-                : innerVal;
-        } else {
-            // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
-            if (valueNode.value === null || valueNode.value === undefined) {
-                return null;
-            }
-            resolvedValue = valueNode.value;
+        const resolved = resolveIndexConstNode(valueNode, params);
+        // SQL comparisons with NULL always yield UNKNOWN, so they must not become index scan bounds.
+        if (resolved.isNull) {
+            return null;
         }
 
         if (EQUALITY_OPS.has(operator)) {
@@ -1077,9 +1509,9 @@ export class Optimizer {
             column: column.column,
             table: column.table,
             operator: normalizedOp,
-            value: resolvedValue,
+            value: resolved.value,
             valueNode,
-            isParameter,
+            isParameter: resolved.isParameter,
             original: expr
         };
     }
@@ -1158,8 +1590,10 @@ export class Optimizer {
      */
     matchIndexToPredicates(indexDesc, predicates, tableDescriptor) {
         const indexColumns = indexDesc.columns;
+        const isPk = indexDesc.name === '__pk__';
         const coveredPredicates = [];
         const exactPredicates = [];
+        const pkExactPredicates = [];
         const startValues = [];
         const endValues = [];
         const startColumnDefs = [];
@@ -1169,6 +1603,7 @@ export class Optimizer {
         let startInclusive = true;
         let endInclusive = true;
         let excludeNulls = false;
+        let hasIsNull = false;
 
         for (let i = 0; i < indexColumns.length; i++) {
             const idxCol = indexColumns[i].toLowerCase();
@@ -1189,8 +1624,79 @@ export class Optimizer {
                 endColumnDefs.push(colDef);
                 coveredPredicates.push(eqPred);
                 exactPredicates.push(eqPred);
+                pkExactPredicates.push(eqPred);
                 eqCount++;
                 continue;
+            }
+
+            // Secondary indexes encode NULL with NULL_TAG ('!'), enabling exact IS NULL probes.
+            if (!isPk) {
+                const isNullPred = matching.find(p => p.operator === 'IS_NULL');
+                if (isNullPred) {
+                    startValues.push(null);
+                    endValues.push(null);
+                    startColumnDefs.push(colDef);
+                    endColumnDefs.push(colDef);
+                    coveredPredicates.push(isNullPred);
+                    exactPredicates.push(isNullPred);
+                    hasIsNull = true;
+                    eqCount++;
+                    continue;
+                }
+            }
+
+            // Multi-point IN (...) probe on the next index column
+            const inPred = matching.find(p =>
+                p.operator === 'IN' &&
+                Array.isArray(p.values) &&
+                p.values.length > 0 &&
+                p.values.every((v, idx) => this._isValueIndexableForColumn(v, colDef, p.valueNodes?.[idx]))
+            );
+            if (inPred) {
+                coveredPredicates.push(inPred);
+                pkExactPredicates.push(inPred);
+                if (!inPred.isParameter) {
+                    exactPredicates.push(inPred);
+                }
+                const inFullExact = (eqCount + 1) === indexColumns.length;
+                return {
+                    indexDescriptor: indexDesc,
+                    score: coveredPredicates.length,
+                    isUnique: false,
+                    coveredPredicates,
+                    exactPredicates,
+                    pkExactPredicates,
+                    scanBounds: {
+                        isInScan: true,
+                        prefixValues: startValues,
+                        prefixColumnDefs: startColumnDefs,
+                        inValues: inPred.values,
+                        inColumnDef: colDef,
+                        inFullExact,
+                        exactMatch: false,
+                        eqCount,
+                        hasIsNull
+                    }
+                };
+            }
+
+            // BETWEEN low AND high -> [low, high] inclusive range bounds
+            const betweenPred = matching.find(p =>
+                p.operator === 'BETWEEN' &&
+                this._isValueIndexableForColumn(p.lowerValue, colDef, p.lowerNode) &&
+                this._isValueIndexableForColumn(p.upperValue, colDef, p.upperNode)
+            );
+            if (betweenPred) {
+                exactMatch = false;
+                startValues.push(betweenPred.lowerValue);
+                startColumnDefs.push(colDef);
+                startInclusive = true;
+                endValues.push(betweenPred.upperValue);
+                endColumnDefs.push(colDef);
+                endInclusive = true;
+                coveredPredicates.push(betweenPred);
+                pkExactPredicates.push(betweenPred);
+                break;
             }
 
             const gtPred = matching.find(p => (p.operator === 'GT' || p.operator === 'GTE') && this._isValueIndexableForColumn(p.value, colDef, p.valueNode));
@@ -1203,6 +1709,7 @@ export class Optimizer {
                     startColumnDefs.push(colDef);
                     startInclusive = gtPred.operator === 'GTE';
                     coveredPredicates.push(gtPred);
+                    pkExactPredicates.push(gtPred);
                 } else {
                     // Upper-only range (< or <=) has no lower bound; skip NULL entries since NULL < x is UNKNOWN.
                     excludeNulls = true;
@@ -1212,8 +1719,28 @@ export class Optimizer {
                     endColumnDefs.push(colDef);
                     endInclusive = ltPred.operator === 'LTE';
                     coveredPredicates.push(ltPred);
+                    pkExactPredicates.push(ltPred);
                 }
                 break;
+            }
+
+            // Prefix LIKE 'abc%' -> [prefix, nextPrefix) range bounds (residual LIKE always kept)
+            const colTypeUpper = (colDef.dataType || 'TEXT').toUpperCase();
+            if (LIKE_PREFIX_TEXT_TYPES.has(colTypeUpper)) {
+                const likePred = matching.find(p => p.operator === 'LIKE_PREFIX');
+                if (likePred) {
+                    exactMatch = false;
+                    startValues.push(likePred.prefix);
+                    startColumnDefs.push(colDef);
+                    startInclusive = true;
+                    if (likePred.nextPrefix !== null) {
+                        endValues.push(likePred.nextPrefix);
+                        endColumnDefs.push(colDef);
+                        endInclusive = false;
+                    }
+                    coveredPredicates.push(likePred);
+                    break;
+                }
             }
 
             break;
@@ -1221,15 +1748,16 @@ export class Optimizer {
 
         if (coveredPredicates.length === 0) return null;
 
-        // A match is exact/unique only when every column in the key has an equality predicate
+        // A match is exact/unique only when every column in the key has a non-NULL equality predicate
         const isFullExactMatch = exactMatch && eqCount === indexColumns.length;
 
         return {
             indexDescriptor: indexDesc,
             score: coveredPredicates.length,
-            isUnique: indexDesc.unique && isFullExactMatch,
+            isUnique: Boolean(indexDesc.unique && isFullExactMatch && !hasIsNull),
             coveredPredicates,
             exactPredicates,
+            pkExactPredicates,
             scanBounds: {
                 startValues,
                 endValues,
@@ -1239,7 +1767,8 @@ export class Optimizer {
                 eqCount,
                 startInclusive,
                 endInclusive,
-                excludeNulls
+                excludeNulls,
+                hasIsNull
             }
         };
     }

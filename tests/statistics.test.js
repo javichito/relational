@@ -57,10 +57,11 @@ describe('Table Statistics', () => {
         await runQuery('ANALYZE stats_col;');
 
         const before = JSON.parse(await runQuery('SHOW COLUMN STATS stats_col;'));
-        expect(before.rows.length).toBe(1);
-        expect(before.rows[0][0]).toBe('val');
-        expect(before.rows[0][1]).toBe(0);
-        expect(before.rows[0][2]).toBe(3);
+        expect(before.rows.length).toBe(2);
+        expect(before.rows[0][0]).toBe('id');
+        expect(before.rows[1][0]).toBe('val');
+        expect(before.rows[1][1]).toBe(0);
+        expect(before.rows[1][2]).toBe(3);
 
         await runQuery('CHECKPOINT;');
 
@@ -71,10 +72,11 @@ describe('Table Statistics', () => {
         server = await startServer(false);
 
         const after = JSON.parse(await runQuery('SHOW COLUMN STATS stats_col;'));
-        expect(after.rows.length).toBe(1);
-        expect(after.rows[0][0]).toBe('val');
-        expect(after.rows[0][1]).toBe(0);
-        expect(after.rows[0][2]).toBe(3);
+        expect(after.rows.length).toBe(2);
+        expect(after.rows[0][0]).toBe('id');
+        expect(after.rows[1][0]).toBe('val');
+        expect(after.rows[1][1]).toBe(0);
+        expect(after.rows[1][2]).toBe(3);
     }, 20000);
 });
 

@@ -1,13 +1,15 @@
 import {
     PhysicalNestedLoopJoin,
     PhysicalHashJoin,
-    PhysicalMergeJoin
+    PhysicalMergeJoin,
+    PhysicalSort
 } from '../physical-plan/index.js';
 import {
     CPU_TUPLE_COST,
     estimateNLJCost,
     estimateHashJoinCost,
     estimateMergeJoinCost,
+    estimateSortMergeJoinCost,
     estimateJoinRows
 } from './CostModel.js';
 import {
@@ -16,7 +18,7 @@ import {
     combineConjuncts
 } from './PredicatePushdown.js';
 
-export const DP_MAX_RELATIONS = 6;
+export const DP_MAX_RELATIONS = 8;
 const MAX_INTERESTING_ORDERS_PER_SUBSET = 4;
 
 /**
@@ -131,10 +133,10 @@ function buildJoinCandidates(leftEntry, rightEntry, bridgingPreds, optimizer, ca
         const hashOwnCost = estimateHashJoinCost(leftEntry.rows, rightEntry.rows, swapBuildSide);
         const hashCost = baseCost + hashOwnCost;
 
-        if (
-            optimizer.isNodeOrderedByKeys(leftEntry.node, leftKeys) &&
-            optimizer.isNodeOrderedByKeys(rightEntry.node, rightKeys)
-        ) {
+        const leftOrdered = optimizer.isNodeOrderedByKeys(leftEntry.node, leftKeys);
+        const rightOrdered = optimizer.isNodeOrderedByKeys(rightEntry.node, rightKeys);
+
+        if (leftOrdered && rightOrdered) {
             const mergeOwnCost = estimateMergeJoinCost(leftEntry.rows, rightEntry.rows);
             const mergeCost = baseCost + mergeOwnCost;
             const mergeNode = new PhysicalMergeJoin(
@@ -169,6 +171,42 @@ function buildJoinCandidates(leftEntry, rightEntry, bridgingPreds, optimizer, ca
                     rows: outRows,
                     cost: mergeCost,
                     orderSig,
+                    tieKey
+                };
+            }
+        } else {
+            const sortMergeOwnCost = estimateSortMergeJoinCost(
+                leftEntry.rows,
+                rightEntry.rows,
+                leftOrdered,
+                rightOrdered
+            );
+            if (sortMergeOwnCost < nlOwnCost && sortMergeOwnCost <= hashOwnCost) {
+                const mergeLeft = leftOrdered
+                    ? leftEntry.node
+                    : new PhysicalSort(leftEntry.node, leftKeys.map(k => ({ expression: k, order: 'ASC' })));
+                const mergeRight = rightOrdered
+                    ? rightEntry.node
+                    : new PhysicalSort(rightEntry.node, rightKeys.map(k => ({ expression: k, order: 'ASC' })));
+                const mergeCost = baseCost + sortMergeOwnCost;
+                const mergeNode = new PhysicalMergeJoin(
+                    mergeLeft,
+                    mergeRight,
+                    leftKeys,
+                    rightKeys,
+                    'INNER',
+                    residualCondition
+                );
+                mergeNode.estimatedRows = outRows;
+                mergeNode.estimatedCost = mergeCost;
+                bestNode = mergeNode;
+                bestCost = mergeCost;
+                mergeAlternative = {
+                    node: mergeNode,
+                    tableInfo: combinedInfo,
+                    rows: outRows,
+                    cost: mergeCost,
+                    orderSig: formatOrderSignature(leftKeys, rightKeys),
                     tieKey
                 };
             }

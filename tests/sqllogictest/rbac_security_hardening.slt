@@ -283,6 +283,7 @@ query TNIT
 SHOW COLUMN STATS sec_ns.secret_tbl
 ----
 code	0	2	["alpha","beta"]
+id	0	2	[1,2]
 
 query TTTTT
 DESCRIBE sec_ns.secret_tbl

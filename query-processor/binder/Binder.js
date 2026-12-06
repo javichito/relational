@@ -522,6 +522,9 @@ export class Binder {
             case 'ALTER_TABLE_STATEMENT':
             case 'CREATE_INDEX_STATEMENT':
             case 'ANALYZE_STATEMENT': {
+                if (ast.type === 'ANALYZE_STATEMENT' && !ast.tableName) {
+                    return ast;
+                }
                 if (ast.type === 'CREATE_INDEX_STATEMENT' && ast.accessMethod && ast.accessMethod.toLowerCase() !== 'btree') {
                     throw new ValidationError(`access method "${ast.accessMethod}" is not supported`, '0A000');
                 }

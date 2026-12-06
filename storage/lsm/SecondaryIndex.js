@@ -7,11 +7,15 @@ import {
     fromStorageValue,
     toStorageValue,
     encodeTemporalKeyString,
+    parseDate,
     parseUuid,
     parseBytea,
     parseJson,
     parseJsonb,
     JsonbValue,
+    UuidValue,
+    ByteaValue,
+    COMPOSITE_PK_SEP,
     isArrayTypeName,
     getArrayBaseType,
     isArrayValue,
@@ -28,6 +32,194 @@ const PK_SEP = '$';
 const PK_SEP_NEXT = '%';
 const DECIMAL_EXP_BIAS = 500000;
 const DECIMAL_EXP_MAX = 999999;
+
+const LOSSLESS_KEY_DECODE_TYPES = new Set([
+    'SMALLINT', 'INTEGER', 'INT', 'BIGINT',
+    'NUMERIC', 'DECIMAL',
+    'REAL', 'FLOAT4',
+    'DOUBLE PRECISION', 'DOUBLE', 'FLOAT', 'FLOAT8',
+    'BOOLEAN', 'BOOL',
+    'TEXT', 'VARCHAR', 'CHAR', 'CHARACTER', 'CHARACTER VARYING',
+    'UUID', 'BYTEA', 'DATE'
+]);
+
+/**
+ * Checks whether values of `dataType` can be losslessly reconstructed directly from
+ * their encoded secondary-index or primary-key string representation for Index-Only Scans.
+ *
+ * @param {string|null|undefined} dataType
+ * @returns {boolean}
+ */
+export function isKeyTypeLosslesslyDecodable(dataType) {
+    if (!dataType) return false;
+    return LOSSLESS_KEY_DECODE_TYPES.has(String(dataType).toUpperCase());
+}
+
+/**
+ * Decodes a single order-preserving encoded index/PK component back into its runtime SQL value.
+ *
+ * @param {string} encoded - Encoded component string (e.g. `'l80000001'`, `'s6162'`, `'!'`)
+ * @param {string} dataType - Column SQL data type
+ * @returns {*} Decoded runtime value
+ */
+export function decodeEncodedKeyValue(encoded, dataType) {
+    if (encoded === NULL_TAG) {
+        return null;
+    }
+    const normalizedType = String(dataType || 'TEXT').toUpperCase();
+    const tag = encoded[0];
+    const payload = encoded.slice(1);
+
+    switch (normalizedType) {
+        case 'SMALLINT': {
+            if (tag !== 'h') throw new Error(`Invalid SMALLINT key encoding: ${encoded}`);
+            const buf = Buffer.from(payload, 'hex');
+            const unsigned = buf.readUInt16BE(0) ^ 0x8000;
+            return (unsigned << 16) >> 16;
+        }
+        case 'INTEGER':
+        case 'INT': {
+            if (tag !== 'l') throw new Error(`Invalid INTEGER key encoding: ${encoded}`);
+            const buf = Buffer.from(payload, 'hex');
+            return (buf.readUInt32BE(0) ^ 0x80000000) | 0;
+        }
+        case 'BIGINT': {
+            if (tag !== 'q') throw new Error(`Invalid BIGINT key encoding: ${encoded}`);
+            const buf = Buffer.from(payload, 'hex');
+            const unsigned = buf.readBigUInt64BE(0) ^ 0x8000000000000000n;
+            return BigInt.asIntN(64, unsigned);
+        }
+        case 'NUMERIC':
+        case 'DECIMAL': {
+            if (tag !== 'm') throw new Error(`Invalid NUMERIC key encoding: ${encoded}`);
+            if (encoded === 'm1') {
+                return new Decimal(0);
+            }
+            if (encoded.startsWith('m2')) {
+                const biased = parseInt(encoded.slice(2, 8), 10);
+                const exp = biased - DECIMAL_EXP_BIAS;
+                const digits = encoded.slice(8, -1);
+                const mantissa = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits;
+                return new Decimal(`${mantissa}e${exp}`);
+            }
+            if (encoded.startsWith('m0')) {
+                const invExp = parseInt(encoded.slice(2, 8), 10);
+                const exp = (DECIMAL_EXP_MAX - invExp) - DECIMAL_EXP_BIAS;
+                const compDigits = encoded.slice(8, -1);
+                let digits = '';
+                for (let i = 0; i < compDigits.length; i++) {
+                    digits += String(9 - (compDigits.charCodeAt(i) - 48));
+                }
+                const mantissa = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits;
+                return new Decimal(`-${mantissa}e${exp}`);
+            }
+            throw new Error(`Invalid NUMERIC key encoding: ${encoded}`);
+        }
+        case 'REAL':
+        case 'FLOAT4': {
+            if (tag !== 'f') throw new Error(`Invalid REAL key encoding: ${encoded}`);
+            const buf = Buffer.from(payload, 'hex');
+            let bits = buf.readUInt32BE(0);
+            bits = (bits & 0x80000000) ? ((bits ^ 0x80000000) >>> 0) : ((~bits) >>> 0);
+            buf.writeUInt32BE(bits, 0);
+            return buf.readFloatBE(0);
+        }
+        case 'DOUBLE PRECISION':
+        case 'DOUBLE':
+        case 'FLOAT':
+        case 'FLOAT8': {
+            if (tag !== 'd') throw new Error(`Invalid DOUBLE key encoding: ${encoded}`);
+            const buf = Buffer.from(payload, 'hex');
+            let bits = buf.readBigUInt64BE(0);
+            bits = (bits & 0x8000000000000000n)
+                ? (bits ^ 0x8000000000000000n)
+                : ((~bits) & 0xFFFFFFFFFFFFFFFFn);
+            buf.writeBigUInt64BE(bits, 0);
+            return buf.readDoubleBE(0);
+        }
+        case 'BOOLEAN':
+        case 'BOOL': {
+            if (tag !== 'b') throw new Error(`Invalid BOOLEAN key encoding: ${encoded}`);
+            return payload === '1';
+        }
+        case 'DATE': {
+            if (tag !== 't') throw new Error(`Invalid DATE key encoding: ${encoded}`);
+            return parseDate(Buffer.from(payload, 'hex').toString('utf8'));
+        }
+        case 'UUID': {
+            if (tag !== 'u' || payload.length !== 32) throw new Error(`Invalid UUID key encoding: ${encoded}`);
+            const formatted = `${payload.slice(0, 8)}-${payload.slice(8, 12)}-${payload.slice(12, 16)}-${payload.slice(16, 20)}-${payload.slice(20)}`;
+            return new UuidValue(formatted);
+        }
+        case 'BYTEA': {
+            if (tag !== 'x') throw new Error(`Invalid BYTEA key encoding: ${encoded}`);
+            return new ByteaValue(Buffer.from(payload, 'hex'));
+        }
+        default: {
+            if (tag !== 's') throw new Error(`Invalid TEXT key encoding: ${encoded}`);
+            return Buffer.from(payload, 'hex').toString('utf8');
+        }
+    }
+}
+
+/**
+ * Checks whether an index descriptor can satisfy an Index-Only Scan for all
+ * `requiredColumns` on `tableDescriptor` without primary LSM heap fetches.
+ *
+ * @param {Object} indexDesc - Catalog IndexDescriptor
+ * @param {Object} tableDescriptor - Catalog TableDescriptor
+ * @param {Iterable<string>} requiredColumns - Required column names (lowercased or original)
+ * @returns {boolean}
+ */
+export function canIndexServeOnly(indexDesc, tableDescriptor, requiredColumns) {
+    if (!indexDesc || !tableDescriptor || !Array.isArray(tableDescriptor.columns)) {
+        return false;
+    }
+
+    const colDefByLower = new Map();
+    for (const col of tableDescriptor.columns) {
+        colDefByLower.set(col.name.toLowerCase(), col);
+    }
+
+    const covered = new Set();
+
+    // INCLUDE columns are stored verbatim via toStorageValue so every SQL type is lossless.
+    for (const incCol of indexDesc.includeColumns || []) {
+        covered.add(incCol.toLowerCase());
+    }
+
+    // Indexed key columns are decoded from the index key string.
+    for (const keyCol of indexDesc.columns || []) {
+        const lower = keyCol.toLowerCase();
+        if (covered.has(lower)) continue;
+        const colDef = colDefByLower.get(lower);
+        if (colDef && isKeyTypeLosslesslyDecodable(colDef.dataType)) {
+            covered.add(lower);
+        }
+    }
+
+    // Primary key columns are embedded in the index key suffix when the table has a committed PK.
+    if (!tableDescriptor.hasUncommittedPk) {
+        const pkCols = typeof tableDescriptor.getPrimaryKeyColumns === 'function'
+            ? tableDescriptor.getPrimaryKeyColumns()
+            : (tableDescriptor.primaryKey ? [tableDescriptor.primaryKey] : []);
+        for (const pkCol of pkCols) {
+            const lower = pkCol.toLowerCase();
+            if (covered.has(lower)) continue;
+            const colDef = colDefByLower.get(lower);
+            if (colDef && isKeyTypeLosslesslyDecodable(colDef.dataType)) {
+                covered.add(lower);
+            }
+        }
+    }
+
+    for (const reqCol of requiredColumns) {
+        if (!covered.has(String(reqCol).toLowerCase())) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /**
  * SecondaryIndex wraps an LSMTree for storing secondary index entries.
@@ -531,6 +723,97 @@ export class SecondaryIndex {
             throw new Error(`Invalid index key format: ${indexKey}`);
         }
         return indexKey.substring(sepIndex + 1);
+    }
+
+    /**
+     * Reconstructs a sparse table row directly from a secondary-index key and INCLUDE payload
+     * without fetching the full row from the primary LSM-tree.
+     * Returns `null` if any required INCLUDE or key field cannot be decoded safely, allowing
+     * callers to fall back to a heap fetch.
+     *
+     * @param {string} indexKey - Logical secondary-index key
+     * @param {Object|null|undefined} indexValue - Stored INCLUDE column payload map
+     * @param {Object} table - TableDescriptor
+     * @returns {{ row: Array<*>, encodedPK: string }|null}
+     */
+    reconstructRowFromIndexEntry(indexKey, indexValue, table) {
+        if (!table || !Array.isArray(table.columns)) return null;
+        const prefix = `idx:${this.indexDef.name}|`;
+        if (!indexKey.startsWith(prefix)) return null;
+
+        const body = indexKey.slice(prefix.length);
+        const pkSepIdx = body.lastIndexOf(PK_SEP);
+        if (pkSepIdx === -1) return null;
+
+        const encodedColsPart = body.slice(0, pkSepIdx);
+        const encodedPK = body.slice(pkSepIdx + 1);
+        const encodedKeyParts = encodedColsPart.split(COL_SEP);
+        if (encodedKeyParts.length !== this.indexDef.columns.length) {
+            return null;
+        }
+
+        const row = new Array(table.columns.length).fill(null);
+        const populated = new Set();
+
+        // 1. Hydrate INCLUDE columns verbatim from the index value payload.
+        const includeCols = this.indexDef.includeColumns || [];
+        if (includeCols.length > 0) {
+            if (!indexValue || typeof indexValue !== 'object') {
+                return null;
+            }
+            for (const incCol of includeCols) {
+                if (!(incCol in indexValue)) {
+                    return null;
+                }
+                const colIdx = table.columns.findIndex(c => c.name === incCol);
+                if (colIdx >= 0) {
+                    row[colIdx] = fromStorageValue(indexValue[incCol]);
+                    populated.add(colIdx);
+                }
+            }
+        }
+
+        // 2. Decode indexed key columns from the key prefix.
+        for (let i = 0; i < this.indexDef.columns.length; i++) {
+            const colName = this.indexDef.columns[i];
+            const colIdx = table.columns.findIndex(c => c.name === colName);
+            if (colIdx < 0 || populated.has(colIdx)) continue;
+            const colDef = table.columns[colIdx];
+            if (!isKeyTypeLosslesslyDecodable(colDef.dataType)) continue;
+            try {
+                row[colIdx] = decodeEncodedKeyValue(encodedKeyParts[i], colDef.dataType);
+                populated.add(colIdx);
+            } catch {
+                return null;
+            }
+        }
+
+        // 3. Decode primary key columns from the key suffix when the table has a committed PK.
+        if (!table.hasUncommittedPk) {
+            const pkCols = typeof table.getPrimaryKeyColumns === 'function'
+                ? table.getPrimaryKeyColumns()
+                : (table.primaryKey ? [table.primaryKey] : []);
+            if (pkCols.length > 0) {
+                const pkParts = pkCols.length === 1 ? [encodedPK] : encodedPK.split(COMPOSITE_PK_SEP);
+                if (pkParts.length !== pkCols.length) {
+                    return null;
+                }
+                for (let i = 0; i < pkCols.length; i++) {
+                    const colIdx = table.columns.findIndex(c => c.name === pkCols[i]);
+                    if (colIdx < 0 || populated.has(colIdx)) continue;
+                    const colDef = table.columns[colIdx];
+                    if (!isKeyTypeLosslesslyDecodable(colDef.dataType)) continue;
+                    try {
+                        row[colIdx] = decodeEncodedKeyValue(pkParts[i], colDef.dataType);
+                        populated.add(colIdx);
+                    } catch {
+                        return null;
+                    }
+                }
+            }
+        }
+
+        return { row, encodedPK };
     }
 
     /**

@@ -13,6 +13,12 @@ import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { BlockCache } from '../storage/lsm/BlockCache.js';
 import { normalizeCompressionConfig } from '../storage/lsm/BlockCompression.js';
 import { Catalog } from '../catalog/Catalog.js';
+import {
+    reservoirSample,
+    computeColumnStats,
+    MAX_SAMPLE_SIZE,
+    DEFAULT_NUM_BUCKETS
+} from '../catalog/Statistics.js';
 import { POSTGRES_ROLE_OID, ROLE_OID_BASE } from '../catalog/oid.js';
 import { IndexManager } from '../storage/lsm/IndexManager.js';
 import { UnifiedWal } from '../storage/lsm/UnifiedWal.js';
@@ -904,6 +910,97 @@ export class DatabaseManager {
                 catalog, tables, lsm, indexManager, unifiedWal, commitMutex, txManager, lockManager, ssiManager
             );
 
+            // Non-blocking deferred auto-ANALYZE scheduler: coalesces per table and never blocks commits.
+            const autoAnalyzeState = {
+                closed: false,
+                scheduled: new Map(),
+                inFlight: new Map()
+            };
+
+            const runAutoAnalyzeForTable = async (statsKey) => {
+                if (autoAnalyzeState.closed || catalog.state !== Catalog.State.OPEN) {
+                    return;
+                }
+                const dotIdx = statsKey.indexOf('.');
+                const schemaName = dotIdx >= 0 ? statsKey.slice(0, dotIdx) : 'public';
+                const tableName = dotIdx >= 0 ? statsKey.slice(dotIdx + 1) : statsKey;
+                const table = catalog.resolveTable(schemaName, tableName);
+                if (!table || table.isVirtual) return;
+
+                const snapshot = txManager ? txManager.acquireSnapshot() : null;
+                try {
+                    const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
+                    const readTs = snapshot ? snapshot.readTs : Infinity;
+                    const scanStream = lsm.scanVersioned(startKey, endKey, readTs);
+                    const { sample, totalCount } = await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
+
+                    if (autoAnalyzeState.closed || catalog.state !== Catalog.State.OPEN) {
+                        return;
+                    }
+                    // Table may have been dropped concurrently while sampling
+                    if (!catalog.resolveTable(schemaName, tableName)) {
+                        return;
+                    }
+
+                    const currentCount = catalog.getRowCount(statsKey);
+                    catalog.updateStats(statsKey, totalCount - currentCount, { fromAnalyze: true });
+                    catalog.stats.resetMutationCount(statsKey, totalCount);
+                    catalog.stats.clearColumnStats(statsKey);
+                    for (let colIndex = 0; colIndex < table.columns.length; colIndex++) {
+                        const colName = table.columns[colIndex].name;
+                        const colStats = computeColumnStats(sample, colIndex, totalCount, {
+                            numBuckets: DEFAULT_NUM_BUCKETS
+                        });
+                        catalog.stats.setColumnStats(statsKey, colName, colStats);
+                    }
+                    planExecutor.planCache?.invalidateTable(statsKey);
+                } catch {
+                    // Best-effort background refresh must never crash the server on concurrent drop/close
+                } finally {
+                    txManager?.releaseSnapshot(snapshot);
+                }
+            };
+
+            catalog.setAutoAnalyzeHook((statsKey) => {
+                if (autoAnalyzeState.closed) return;
+                if (autoAnalyzeState.scheduled.has(statsKey) || autoAnalyzeState.inFlight.has(statsKey)) {
+                    return;
+                }
+                const handle = setImmediate(() => {
+                    autoAnalyzeState.scheduled.delete(statsKey);
+                    if (autoAnalyzeState.closed) return;
+                    const task = runAutoAnalyzeForTable(statsKey).finally(() => {
+                        autoAnalyzeState.inFlight.delete(statsKey);
+                    });
+                    autoAnalyzeState.inFlight.set(statsKey, task);
+                });
+                if (typeof handle.unref === 'function') {
+                    handle.unref();
+                }
+                autoAnalyzeState.scheduled.set(statsKey, handle);
+            });
+
+            const closeAutoAnalyze = async () => {
+                autoAnalyzeState.closed = true;
+                for (const handle of autoAnalyzeState.scheduled.values()) {
+                    clearImmediate(handle);
+                }
+                autoAnalyzeState.scheduled.clear();
+                if (autoAnalyzeState.inFlight.size > 0) {
+                    await Promise.allSettled([...autoAnalyzeState.inFlight.values()]);
+                }
+            };
+
+            const waitForAutoAnalyze = async () => {
+                // Allow any queued setImmediate callbacks to start before awaiting in-flight scans
+                if (autoAnalyzeState.scheduled.size > 0) {
+                    await new Promise(resolve => setImmediate(resolve));
+                }
+                if (autoAnalyzeState.inFlight.size > 0) {
+                    await Promise.allSettled([...autoAnalyzeState.inFlight.values()]);
+                }
+            };
+
             return {
                 name,
                 dataDir: dbDir,
@@ -919,7 +1016,9 @@ export class DatabaseManager {
                 ssiManager,
                 planExecutor,
                 planCache: planExecutor.planCache,
-                deleteLsmKeysByRange
+                deleteLsmKeysByRange,
+                closeAutoAnalyze,
+                waitForAutoAnalyze
             };
         } catch (err) {
             // Release any partially opened handles so failed database creation can delete dbDir cleanly
@@ -1142,7 +1241,10 @@ export class DatabaseManager {
                 this.persistedDatabases.delete(name);
                 this.databaseMeta.delete(name);
 
-                // Close unifiedWal while LSMs are still open so its flush/truncate succeeds cleanly
+                // Close auto-ANALYZE and unifiedWal while LSMs are still open so flush/truncate succeeds cleanly
+                if (ctx.closeAutoAnalyze) {
+                    await ctx.closeAutoAnalyze();
+                }
                 ctx.lockManager?.close();
                 ctx.ssiManager?.close();
                 ctx.txManager?.close();
@@ -1657,6 +1759,10 @@ export class DatabaseManager {
     async reloadFromStagingDir(stagingDir) {
         return this._ddlMutex.runExclusive(async () => {
             for (const ctx of this.databases.values()) {
+                if (ctx.closeAutoAnalyze) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.closeAutoAnalyze();
+                }
                 ctx.lockManager?.close();
                 ctx.ssiManager?.close();
                 ctx.txManager?.close();
@@ -1810,6 +1916,10 @@ export class DatabaseManager {
                 await this.replicationManager.close();
             }
             for (const ctx of this.databases.values()) {
+                if (ctx.closeAutoAnalyze) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await ctx.closeAutoAnalyze();
+                }
                 ctx.lockManager?.close();
                 ctx.ssiManager?.close();
                 ctx.txManager?.close();

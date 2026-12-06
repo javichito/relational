@@ -868,12 +868,353 @@ export class PredicatePushdown {
             return this._cloneNodeWithChildren(node, [newChild]);
         }
 
+        if (node.type === 'LogicalDerivedScan') {
+            return this._tryPushIntoDerivedScan(predicates, node);
+        }
+
         if (node.type === 'LogicalFilter') {
             const combinedPreds = [...predicates, ...this._splitConjunctivePredicates(node.condition)];
             return this._pushPredicatesDown(combinedPreds, node.children[0]);
         }
 
         return new LogicalFilter(node, combineConjuncts(predicates));
+    }
+
+    /**
+     * Checks whether an inner projection expression contains aggregates, window clauses,
+     * subqueries, outer references, volatile functions, or unknown AST nodes that prohibit
+     * rewriting outer predicates into the derived query.
+     *
+     * @param {Object|null} expr
+     * @returns {boolean}
+     */
+    _isPushableDerivedProjectionExpr(expr) {
+        if (!expr || typeof expr !== 'object') return false;
+        if (expr.type === 'BoundStar') return false;
+        if (containsVolatileFunction(expr)) return false;
+
+        const hasForbidden = (e) => {
+            if (!e || typeof e !== 'object') return false;
+            if (e.isAggregate || e.isWindow || e.over || e.windowSpec) return true;
+            if (typeof e.type === 'string' && e.type.includes('Window')) return true;
+            switch (e.type) {
+                case 'BoundColumn':
+                case 'BoundLiteral':
+                case 'BoundParameter':
+                    return false;
+                case 'BoundBinaryExpression':
+                    return hasForbidden(e.left) || hasForbidden(e.right);
+                case 'BoundUnaryExpression':
+                    return hasForbidden(e.operand || e.right);
+                case 'BoundFunction':
+                case 'BoundFunctionCall':
+                    return (e.args || e.arguments || []).some(hasForbidden);
+                case 'BoundCastExpression':
+                    return hasForbidden(e.expression);
+                case 'BoundAtTimeZoneExpression':
+                    return hasForbidden(e.expression) || hasForbidden(e.timezone);
+                case 'BoundCoalesceExpression':
+                    return (e.arguments || []).some(hasForbidden);
+                case 'BoundNullIfExpression':
+                    return hasForbidden(e.left) || hasForbidden(e.right);
+                case 'BoundCaseExpression':
+                    return hasForbidden(e.baseExpression) ||
+                        (e.cases || []).some(c => hasForbidden(c.condition) || hasForbidden(c.result)) ||
+                        hasForbidden(e.elseResult);
+                case 'BoundBetweenExpression':
+                    return hasForbidden(e.left) || hasForbidden(e.lowerBound) || hasForbidden(e.upperBound);
+                case 'BoundIsNullExpression':
+                case 'BoundIsBooleanTestExpression':
+                    return hasForbidden(e.left);
+                case 'BoundIsDistinctFromExpression':
+                    return hasForbidden(e.left) || hasForbidden(e.right);
+                case 'BoundInListExpression':
+                    return hasForbidden(e.left) || (e.values || []).some(hasForbidden);
+                case 'BoundArrayQuantifiedExpression':
+                    return hasForbidden(e.left) || hasForbidden(e.arrayExpr);
+                case 'BoundArrayLiteral':
+                    return (e.elements || []).some(hasForbidden);
+                case 'BoundSubscriptExpression':
+                    return hasForbidden(e.target) || hasForbidden(e.index);
+                case 'BoundLikeExpression':
+                    return hasForbidden(e.left || e.expression) || hasForbidden(e.right || e.pattern);
+                default:
+                    return true;
+            }
+        };
+
+        if (hasForbidden(expr)) return false;
+        const analysis = analyzeBoundExpression(expr);
+        return !analysis.hasSubquery && !analysis.hasOuterRef && !analysis.unpushable;
+    }
+
+    /**
+     * Rewrites an outer predicate targeting `derivedAliasLower` by substituting each
+     * outer `BoundColumn` with its corresponding inner projection expression.
+     * Returns `null` if any column cannot be safely mapped.
+     *
+     * @param {Object} expr
+     * @param {string} derivedAliasLower
+     * @param {Map<string, Object|null>} colExprMap
+     * @returns {Object|null}
+     */
+    _rewritePredicateForDerived(expr, derivedAliasLower, colExprMap) {
+        if (!expr || typeof expr !== 'object') return expr;
+
+        const cloneExpr = (node) => {
+            if (!node || typeof node !== 'object') return node;
+            if (Array.isArray(node)) return node.map(cloneExpr);
+            // Preserve runtime wrapper values (Decimal, DateValue, UuidValue, etc.) by reference
+            if (Object.getPrototypeOf(node) !== Object.prototype) return node;
+            const copy = {};
+            for (const key of Object.keys(node)) {
+                copy[key] = cloneExpr(node[key]);
+            }
+            return copy;
+        };
+
+        const rewrite = (node) => {
+            if (!node || typeof node !== 'object') return node;
+            switch (node.type) {
+                case 'BoundLiteral':
+                case 'BoundParameter':
+                    return node;
+                case 'BoundColumn': {
+                    if ((node.outerLevel || 0) > 0) return null;
+                    if (node.table && node.table.toLowerCase() !== derivedAliasLower) return null;
+                    const mapped = colExprMap.get(node.column?.toLowerCase());
+                    if (!mapped) return null;
+                    return cloneExpr(mapped);
+                }
+                case 'BoundBinaryExpression': {
+                    const left = rewrite(node.left);
+                    const right = rewrite(node.right);
+                    if (!left || !right) return null;
+                    return { ...node, left, right };
+                }
+                case 'BoundUnaryExpression': {
+                    const key = node.operand !== undefined ? 'operand' : 'right';
+                    const inner = rewrite(node[key]);
+                    if (!inner) return null;
+                    return { ...node, [key]: inner };
+                }
+                case 'BoundFunction':
+                case 'BoundFunctionCall': {
+                    const key = node.args !== undefined ? 'args' : 'arguments';
+                    const args = (node[key] || []).map(rewrite);
+                    if (args.some(a => a === null)) return null;
+                    return { ...node, [key]: args };
+                }
+                case 'BoundCastExpression': {
+                    const expression = rewrite(node.expression);
+                    if (!expression) return null;
+                    return { ...node, expression };
+                }
+                case 'BoundAtTimeZoneExpression': {
+                    const expression = rewrite(node.expression);
+                    const timezone = rewrite(node.timezone);
+                    if (!expression || !timezone) return null;
+                    return { ...node, expression, timezone };
+                }
+                case 'BoundCoalesceExpression': {
+                    const args = (node.arguments || []).map(rewrite);
+                    if (args.some(a => a === null)) return null;
+                    return { ...node, arguments: args };
+                }
+                case 'BoundNullIfExpression': {
+                    const left = rewrite(node.left);
+                    const right = rewrite(node.right);
+                    if (!left || !right) return null;
+                    return { ...node, left, right };
+                }
+                case 'BoundCaseExpression': {
+                    const baseExpression = node.baseExpression ? rewrite(node.baseExpression) : null;
+                    if (node.baseExpression && !baseExpression) return null;
+                    const cases = [];
+                    for (const c of node.cases || []) {
+                        const condition = rewrite(c.condition);
+                        const result = rewrite(c.result);
+                        if (!condition || !result) return null;
+                        cases.push({ ...c, condition, result });
+                    }
+                    const elseResult = node.elseResult ? rewrite(node.elseResult) : null;
+                    if (node.elseResult && !elseResult) return null;
+                    return { ...node, baseExpression, cases, elseResult };
+                }
+                case 'BoundBetweenExpression': {
+                    const left = rewrite(node.left);
+                    const lowerBound = rewrite(node.lowerBound);
+                    const upperBound = rewrite(node.upperBound);
+                    if (!left || !lowerBound || !upperBound) return null;
+                    return { ...node, left, lowerBound, upperBound };
+                }
+                case 'BoundIsNullExpression':
+                case 'BoundIsBooleanTestExpression': {
+                    const left = rewrite(node.left);
+                    if (!left) return null;
+                    return { ...node, left };
+                }
+                case 'BoundIsDistinctFromExpression': {
+                    const left = rewrite(node.left);
+                    const right = rewrite(node.right);
+                    if (!left || !right) return null;
+                    return { ...node, left, right };
+                }
+                case 'BoundInListExpression': {
+                    const left = rewrite(node.left);
+                    const values = (node.values || []).map(rewrite);
+                    if (!left || values.some(v => v === null)) return null;
+                    return { ...node, left, values };
+                }
+                case 'BoundArrayQuantifiedExpression': {
+                    const left = rewrite(node.left);
+                    const arrayExpr = rewrite(node.arrayExpr);
+                    if (!left || !arrayExpr) return null;
+                    return { ...node, left, arrayExpr };
+                }
+                case 'BoundArrayLiteral': {
+                    const elements = (node.elements || []).map(rewrite);
+                    if (elements.some(el => el === null)) return null;
+                    return { ...node, elements };
+                }
+                case 'BoundSubscriptExpression': {
+                    const target = rewrite(node.target);
+                    const index = rewrite(node.index);
+                    if (!target || !index) return null;
+                    return { ...node, target, index };
+                }
+                case 'BoundLikeExpression': {
+                    const leftKey = node.left !== undefined ? 'left' : 'expression';
+                    const rightKey = node.right !== undefined ? 'right' : 'pattern';
+                    const left = rewrite(node[leftKey]);
+                    const right = rewrite(node[rightKey]);
+                    if (!left || !right) return null;
+                    return { ...node, [leftKey]: left, [rightKey]: right };
+                }
+                default:
+                    return null;
+            }
+        };
+
+        return rewrite(expr);
+    }
+
+    /**
+     * Pushes safe outer WHERE predicates down into a view or derived-table subquery
+     * (`LogicalDerivedScan`), updating both `subqueryPlan` (for EXPLAIN/Optimizer) and
+     * `boundSubquery` (for runtime execution) so inner base scans can use indexes.
+     *
+     * @param {Array<Object>} predicates
+     * @param {Object} derivedNode - LogicalDerivedScan node
+     * @returns {import('../planner/LogicalPlan.js').LogicalNode}
+     */
+    _tryPushIntoDerivedScan(predicates, derivedNode) {
+        const sub = derivedNode.boundSubquery;
+        // Skip CTEs (which may be materialized or shared across references) and non-SELECT subqueries.
+        if (
+            derivedNode.cteId ||
+            !derivedNode.subqueryPlan ||
+            !sub ||
+            sub.type !== 'BoundSelect' ||
+            !sub.from
+        ) {
+            return new LogicalFilter(derivedNode, combineConjuncts(predicates));
+        }
+
+        // Do not push filters past clauses whose semantics change when rows are filtered early.
+        if (
+            (sub.limit !== null && sub.limit !== undefined) ||
+            (sub.offset !== null && sub.offset !== undefined) ||
+            sub.distinct ||
+            (Array.isArray(sub.distinctOn) && sub.distinctOn.length > 0) ||
+            sub.hasAggregates ||
+            (Array.isArray(sub.groupBy) && sub.groupBy.length > 0) ||
+            sub.having ||
+            sub.forLock ||
+            (Array.isArray(sub.outerModifiers) && sub.outerModifiers.length > 0)
+        ) {
+            return new LogicalFilter(derivedNode, combineConjuncts(predicates));
+        }
+
+        const selectList = sub.selectList || [];
+        const outputCols = derivedNode.tableDescriptor?.columns || [];
+        if (selectList.length === 0 || selectList.length !== outputCols.length) {
+            return new LogicalFilter(derivedNode, combineConjuncts(predicates));
+        }
+
+        const colExprMap = new Map();
+        for (let i = 0; i < outputCols.length; i++) {
+            const colLower = outputCols[i].name.toLowerCase();
+            if (colExprMap.has(colLower)) {
+                // Ambiguous duplicate column name in derived output; refuse to map it.
+                colExprMap.set(colLower, null);
+                continue;
+            }
+            const innerExpr = selectList[i].boundExpression || selectList[i].expression;
+            colExprMap.set(
+                colLower,
+                this._isPushableDerivedProjectionExpr(innerExpr) ? innerExpr : null
+            );
+        }
+
+        const derivedAliasLower = (derivedNode.alias || derivedNode.tableName || '').toLowerCase();
+        const pushedInnerPreds = [];
+        const abovePreds = [];
+
+        for (const cond of predicates) {
+            const { tableRefs, hasSubquery, hasOuterRef, unpushable } = this._analyzeCondition(cond);
+            if (
+                hasSubquery ||
+                hasOuterRef ||
+                unpushable ||
+                containsVolatileFunction(cond) ||
+                tableRefs.length === 0 ||
+                !tableRefs.every(ref => ref.table === derivedAliasLower)
+            ) {
+                abovePreds.push(cond);
+                continue;
+            }
+
+            const rewritten = this._rewritePredicateForDerived(cond, derivedAliasLower, colExprMap);
+            if (rewritten) {
+                pushedInnerPreds.push(rewritten);
+            } else {
+                abovePreds.push(cond);
+            }
+        }
+
+        if (pushedInnerPreds.length === 0) {
+            return new LogicalFilter(derivedNode, combineConjuncts(predicates));
+        }
+
+        const pushedCond = combineConjuncts(pushedInnerPreds);
+        const newBoundSubquery = {
+            ...sub,
+            where: sub.where ? combineConjuncts([sub.where, pushedCond]) : pushedCond
+        };
+
+        const injectBelowProject = (subNode) => {
+            if (!subNode) return subNode;
+            if (subNode.type === 'LogicalSort') {
+                return this._cloneNodeWithChildren(subNode, [injectBelowProject(subNode.children[0])]);
+            }
+            if (subNode.type === 'LogicalProject') {
+                return this._cloneNodeWithChildren(subNode, [new LogicalFilter(subNode.children[0], pushedCond)]);
+            }
+            return new LogicalFilter(subNode, pushedCond);
+        };
+
+        const injectedSubPlan = injectBelowProject(derivedNode.subqueryPlan);
+        const optimizedSubPlan = this._pushdownFilters(injectedSubPlan);
+
+        const newDerived = this._cloneNodeWithChildren(derivedNode, []);
+        newDerived.subqueryPlan = optimizedSubPlan;
+        newDerived.boundSubquery = newBoundSubquery;
+
+        if (abovePreds.length > 0) {
+            return new LogicalFilter(newDerived, combineConjuncts(abovePreds));
+        }
+        return newDerived;
     }
 
     /**

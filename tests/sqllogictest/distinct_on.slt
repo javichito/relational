@@ -457,10 +457,10 @@ Project (cost=6.18)
 query T
 EXPLAIN SELECT DISTINCT ON (grp) grp, score FROM don_indexed WHERE grp >= 'a' ORDER BY grp ASC, score ASC
 ----
-Project (cost=3.02)
-  Unique (cost=3.02)
-    Filter (cost=3.01)
-      IndexScan [don_indexed USE INDEX idx_don_grp_score (grp, score)] (cost=3.00)
+Project (cost=1.50)
+  Unique (cost=1.50)
+    Filter (cost=1.50)
+      Index Only Scan using idx_don_grp_score on don_indexed (grp, score) (cost=1.49)
 
 query TI
 SELECT DISTINCT ON (grp) grp, score FROM don_indexed WHERE grp >= 'a' ORDER BY grp ASC, score ASC
@@ -473,10 +473,10 @@ c	40
 query T
 EXPLAIN SELECT DISTINCT ON (grp) grp FROM don_indexed WHERE grp >= 'b'
 ----
-Project (cost=3.02)
-  Unique (cost=3.02)
-    Filter (cost=3.01)
-      IndexScan [don_indexed USE INDEX idx_don_grp_score (grp, score)] (cost=3.00)
+Project (cost=1.50)
+  Unique (cost=1.50)
+    Filter (cost=1.50)
+      Index Only Scan using idx_don_grp_score on don_indexed (grp, score) (cost=1.49)
 
 query T
 SELECT DISTINCT ON (grp) grp FROM don_indexed WHERE grp >= 'b'

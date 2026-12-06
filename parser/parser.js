@@ -3916,6 +3916,12 @@ export default class Parser {
 
     parseAnalyzeStatement() {
         this.eat(TOKEN_TYPES.KEYWORD); // ANALYZE
+        if (this.currentToken.type === TOKEN_TYPES.EOF || this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+                this.eat(TOKEN_TYPES.SEMICOLON);
+            }
+            return { type: 'ANALYZE_STATEMENT', schemaName: null, tableName: null };
+        }
         const { schemaName, tableName } = this.parseQualifiedTableName();
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
             this.eat(TOKEN_TYPES.SEMICOLON);

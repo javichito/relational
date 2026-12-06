@@ -28,7 +28,7 @@ CREATE INDEX idx_cat1 ON t1 (category)
 query T
 EXPLAIN SELECT name FROM t1 WHERE category = 'Electronics'
 ----
-Project (cost=0.77)
+Project (cost=0.76)
   IndexScan [t1 USE INDEX idx_cat1 (category)] (cost=0.76)
 
 # no index falls back to SeqScan
@@ -110,9 +110,9 @@ CREATE INDEX idx_price1 ON t1 (price)
 query T
 EXPLAIN SELECT id FROM t1 WHERE price > 200
 ----
-Project (cost=2.01)
-  Filter (cost=2.01)
-    IndexScan [t1 USE INDEX idx_price1 (price)] (cost=2.00)
+Project (cost=1.00)
+  Filter (cost=1.00)
+    Index Only Scan using idx_price1 on t1 (price) (cost=1.00)
 
 # range scan returns correct results
 statement ok
@@ -173,8 +173,8 @@ CREATE INDEX idx_abc1 ON t1 (a, b, c)
 query T
 EXPLAIN SELECT id FROM t1 WHERE (a = 'x') AND (b = 'y')
 ----
-Project (cost=0.07)
-  IndexScan [t1 USE INDEX idx_abc1 (a, b, c)] (cost=0.06)
+Project (cost=0.03)
+  Index Only Scan using idx_abc1 on t1 (a, b, c) (cost=0.03)
 
 # composite index prefix match returns correct results
 statement ok
@@ -232,8 +232,8 @@ CREATE INDEX idx_ab1 ON t1 (a, b)
 query T
 EXPLAIN SELECT id FROM t1 WHERE a = 'x'
 ----
-Project (cost=0.46)
-  IndexScan [t1 USE INDEX idx_ab1 (a, b)] (cost=0.45)
+Project (cost=0.23)
+  Index Only Scan using idx_ab1 on t1 (a, b) (cost=0.23)
 
 # non-prefix column cannot use index
 statement ok
@@ -308,10 +308,10 @@ CREATE INDEX idx_b ON t1 (b)
 query T
 EXPLAIN SELECT id FROM t1 WHERE (a = 'x') OR (b = 'y')
 ----
-Project (cost=0.30)
-  BitmapOrScan [t1] (cost=0.30)
-    IndexScan [t1 USE INDEX idx_a (a)] (cost=0.15)
-    IndexScan [t1 USE INDEX idx_b (b)] (cost=0.15)
+Project (cost=0.15)
+  BitmapOrScan [t1] (cost=0.15)
+    Index Only Scan using idx_a on t1 (a) (cost=0.08)
+    Index Only Scan using idx_b on t1 (b) (cost=0.08)
 
 # results with and without index are identical
 statement ok
