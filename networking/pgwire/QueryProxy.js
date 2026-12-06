@@ -38,6 +38,10 @@ const SQLSTATE_PATTERNS = [
     { pattern: /Column reference .+ is ambiguous|ORDER BY .+ is ambiguous/i, code: '42702' },
     { pattern: /Database .+ (?:doesn't|does not) exist/i, code: '3D000' },
     { pattern: /Database .+ already exists/i, code: '42P04' },
+    { pattern: /prepared statement .+ already exists/i, code: '42P05' },
+    { pattern: /prepared statement .+ does not exist/i, code: '26000' },
+    { pattern: /cursor .+ already exists/i, code: '42P03' },
+    { pattern: /too many (?:prepared statements|portals)/i, code: '53200' },
     { pattern: /there is no parameter \$\d+/i, code: '42P02' },
     { pattern: /Invalid input syntax for type/i, code: '22P02' },
     { pattern: /invalid value for parameter|precision for type float must be between 1 and 53/i, code: '22023' },
@@ -279,14 +283,22 @@ export class QueryProxy {
             const params = options?.params ?? null;
             const paramOids = Array.isArray(options?.paramOids) ? options.paramOids : [];
             const paramTypes = paramOids.map(oid => oidToInternalType(oid));
+            const usePortalCursor = Boolean(
+                options?.portalMaxRows > 0 &&
+                (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION')
+            );
             const execOptions = {
                 returnObject: true,
                 rawSql: query,
+                ...(usePortalCursor ? { portalCursor: true } : {}),
                 ...(options?.streamCallbacks ? { streamCallbacks: options.streamCallbacks } : {}),
                 ...(options?.copyCallbacks ? { copyCallbacks: options.copyCallbacks } : {})
             };
 
             let result = await executeSql(ast, session, params, paramTypes, execOptions);
+            if (result?.portalCursor) {
+                return callback(null, result);
+            }
 
             // executeSql returns a null-terminated JSON string (e.g. `{"status":"ok"}\0`)
             if (typeof result === 'string' && result.endsWith('\0')) {
@@ -346,7 +358,8 @@ export class QueryProxy {
                     'SHOW_STATEMENT': 'SHOW',
                     'SHOW_COLUMN_STATS_STATEMENT': 'SHOW',
                     'SHOW_TABLE_STATS_STATEMENT': 'SHOW',
-                    'DESCRIBE_STATEMENT': 'DESCRIBE'
+                    'DESCRIBE_STATEMENT': 'DESCRIBE',
+                    'PREPARE_STATEMENT': 'PREPARE'
                 };
                 if (!result.command && ast && ast.type) {
                     if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION') {
@@ -359,6 +372,8 @@ export class QueryProxy {
                         result.command = `DELETE ${result.rowCount ?? 0}`;
                     } else if (ast.type === 'DISCARD_STATEMENT') {
                         result.command = `DISCARD ${ast.target}`;
+                    } else if (ast.type === 'DEALLOCATE_STATEMENT') {
+                        result.command = ast.all ? 'DEALLOCATE ALL' : 'DEALLOCATE';
                     } else {
                         result.command = COMMAND_TAGS[ast.type] || ast.type;
                     }
@@ -384,5 +399,34 @@ export class QueryProxy {
             }
             callback(e, null);
         }
+    }
+
+    /**
+     * Opens a streaming portal cursor for a `SELECT` or set-operation query without
+     * materializing the full result set.
+     * @param {string} rawQuery - SQL query string
+     * @param {Object} session - Client session state
+     * @param {{ params?: Array<*>|null, paramOids?: number[] }} [options={}]
+     * @returns {Promise<Object|null>} Portal cursor object, or null if the statement is not cursor-streamable
+     */
+    static async createPortalCursor(rawQuery, session, options = {}) {
+        ensureSessionDefaults(session);
+        const query = rawQuery.replace(/\0$/, '').trim();
+        if (!query || IntrospectionHandler.matches(query) || /^\s*SELECT\s+version\s*\(\s*\)\s*;?\s*$/i.test(query)) {
+            return null;
+        }
+        const ast = parseSql(query);
+        if (!ast || (ast.type !== 'SELECT_STATEMENT' && ast.type !== 'SET_OPERATION')) {
+            return null;
+        }
+        const params = options?.params ?? null;
+        const paramOids = Array.isArray(options?.paramOids) ? options.paramOids : [];
+        const paramTypes = paramOids.map(oid => oidToInternalType(oid));
+        const res = await executeSql(ast, session, params, paramTypes, {
+            returnObject: true,
+            rawSql: query,
+            portalCursor: true
+        });
+        return res?.portalCursor || null;
     }
 }

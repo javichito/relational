@@ -716,7 +716,8 @@ export async function checkOverlayUniqueConstraints(params) {
     if (result.violated) {
         throw new ValidationError(
             `Duplicate key value violates unique constraint on index ${result.indexName}`,
-            '23505'
+            '23505',
+            { schemaName: params.schemaName, tableName: params.tableName, constraintName: result.indexName }
         );
     }
 }

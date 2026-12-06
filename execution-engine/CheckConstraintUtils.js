@@ -124,7 +124,8 @@ export function enforceCheckConstraints(table, row, tables, session = null, cata
         if (result === false) {
             throw new ValidationError(
                 `new row for relation "${table.name}" violates check constraint "${check.name}"`,
-                '23514'
+                '23514',
+                { schemaName, tableName: table.name, constraintName: check.name }
             );
         }
     }

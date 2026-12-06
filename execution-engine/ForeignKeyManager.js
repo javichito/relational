@@ -390,7 +390,8 @@ export class ForeignKeyManager {
             if (!parentTable) {
                 throw new ValidationError(
                     `insert or update on table "${childTable.name}" violates foreign key constraint "${fk.name}"`,
-                    '23503'
+                    '23503',
+                    { schemaName: childSchema, tableName: childTable.name, constraintName: fk.name }
                 );
             }
 
@@ -411,7 +412,13 @@ export class ForeignKeyManager {
             if (!exists) {
                 throw new ValidationError(
                     `insert or update on table "${childTable.name}" violates foreign key constraint "${fk.name}": key (${fk.columns.join(', ')})=(${fkValues.join(', ')}) is not present in table "${parentTable.name}"`,
-                    '23503'
+                    '23503',
+                    {
+                        schemaName: childSchema,
+                        tableName: childTable.name,
+                        constraintName: fk.name,
+                        detail: `Key (${fk.columns.join(', ')})=(${fkValues.join(', ')}) is not present in table "${parentTable.name}".`
+                    }
                 );
             }
         }
@@ -880,7 +887,8 @@ export class ForeignKeyManager {
                 if (action === 'NO ACTION' || action === 'RESTRICT') {
                     throw new ValidationError(
                         `update or delete on table "${parentTable.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
-                        '23503'
+                        '23503',
+                        { schemaName: childSchema, tableName: childTable.name, constraintName: fk.name }
                     );
                 }
 
@@ -1046,7 +1054,8 @@ export class ForeignKeyManager {
                     if (!oldStillExists) {
                         throw new ValidationError(
                             `update or delete on table "${parentTable.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
-                            '23503'
+                            '23503',
+                            { schemaName: childSchema, tableName: childTable.name, constraintName: fk.name }
                         );
                     }
                     continue;
@@ -1153,10 +1162,11 @@ export class ForeignKeyManager {
                 if ((rawVal === null || rawVal === undefined) && (colDef.notNull || colDef.primaryKey)) {
                     throw new ValidationError(
                         `null value in column "${colDef.name}" of relation "${childTable.name}" violates not-null constraint`,
-                        '23502'
+                        '23502',
+                        { schemaName: childSchema, tableName: childTable.name, columnName: colDef.name }
                     );
                 }
-                const casted = validateAndCastValue(rawVal, colDef);
+                const casted = validateAndCastValue(rawVal, colDef, null, { schemaName: childSchema, tableName: childTable.name });
                 if (pkColIndexSet.has(colIdx) && compareValues(newRow[colIdx], casted) !== 0) {
                     pkWasUpdated = true;
                 }
@@ -1205,8 +1215,13 @@ export class ForeignKeyManager {
 
                 // Place updated child row at newKey
                 const targetOv = stagedOverlay.get(newKey);
+                const pkConstraintName = childTable.primaryKeyConstraintName || `${childTable.name}_pkey`;
                 if (targetOv && targetOv.type === 'put') {
-                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                    throw new ValidationError(
+                        `Duplicate key value violates unique constraint on ${pkLabel}`,
+                        '23505',
+                        { schemaName: childSchema, tableName: childTable.name, constraintName: pkConstraintName }
+                    );
                 }
                 if (targetOv && targetOv.type === 'del') {
                     stagedOverlay.set(newKey, {
@@ -1223,7 +1238,11 @@ export class ForeignKeyManager {
                     // eslint-disable-next-line no-await-in-loop
                     const existing = await lsm.getVersionedWithMeta(newKey, readTs);
                     if (existing !== null) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                        throw new ValidationError(
+                            `Duplicate key value violates unique constraint on ${pkLabel}`,
+                            '23505',
+                            { schemaName: childSchema, tableName: childTable.name, constraintName: pkConstraintName }
+                        );
                     }
                     stagedOverlay.set(newKey, {
                         type: 'put',
@@ -1288,7 +1307,8 @@ export class ForeignKeyManager {
                 if (uniqueViolation.violated) {
                     throw new ValidationError(
                         `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                        '23505'
+                        '23505',
+                        { schemaName: childSchema, tableName: childTable.name, constraintName: uniqueViolation.indexName }
                     );
                 }
             }
@@ -1417,7 +1437,8 @@ export class ForeignKeyManager {
                         if (referencingChildren.length > 0) {
                             throw new ValidationError(
                                 `update or delete on table "${table.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
-                                '23503'
+                                '23503',
+                                { schemaName: childSchema, tableName: childTable.name, constraintName: fk.name }
                             );
                         }
                     }
@@ -1464,7 +1485,8 @@ export class ForeignKeyManager {
                     if (referencingChildren.length > 0) {
                         throw new ValidationError(
                             `update or delete on table "${table.name}" violates foreign key constraint "${fk.name}" on table "${childTable.name}"`,
-                            '23503'
+                            '23503',
+                            { schemaName: childSchema, tableName: childTable.name, constraintName: fk.name }
                         );
                     }
                 }

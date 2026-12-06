@@ -415,13 +415,21 @@ describe('PR 8: Foreign Keys, Table-Level CONSTRAINTs, FLOAT Aliases, SQL Commen
                 throw new Error('Timed out waiting for ReadyForQuery (Z)');
             };
 
+            const preparedStatements = new Set();
             const execExtended = async (stmtName, sql, params = [], paramOids = []) => {
-                const batch = Buffer.concat([
-                    buildParseMsg(stmtName, sql, paramOids),
+                const framesToSend = [];
+                if (stmtName === '' || !preparedStatements.has(stmtName)) {
+                    framesToSend.push(buildParseMsg(stmtName, sql, paramOids));
+                    if (stmtName !== '') {
+                        preparedStatements.add(stmtName);
+                    }
+                }
+                framesToSend.push(
                     buildBindMsg('', stmtName, params),
                     buildExecuteMsg('', 0),
                     buildSyncMsg()
-                ]);
+                );
+                const batch = Buffer.concat(framesToSend);
                 handler.handleData(batch);
                 const frames = await waitForReady();
                 const errFrame = frames.find(f => f.type === 'E');

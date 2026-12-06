@@ -5188,6 +5188,150 @@ export default class Parser {
     }
 
     /**
+     * Parses `PREPARE name [ ( data_type [, ...] ) ] AS statement [;]`.
+     * Preserves exact case for double-quoted statement names and captures the inner
+     * SQL body so SQL-prepared statements interoperate with PgWire Describe/Bind.
+     * @returns {{ type: 'PREPARE_STATEMENT', name: string, paramTypes: string[], statement: Object, sql: string }}
+     */
+    parsePrepareStatement() {
+        this.eat(this.currentToken.type); // EAT PREPARE
+
+        const nameTok = this.consumeIdentifier(
+            `Parse error: Expected prepared statement name after PREPARE, got ${this.currentToken.value}`
+        );
+        const name = nameTok.quoted ? nameTok.rawValue : nameTok.value;
+
+        const paramTypes = [];
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                while (true) {
+                    const typeInfo = this.parseColumnType();
+                    paramTypes.push(typeInfo.dataType);
+                    if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                        this.eat(TOKEN_TYPES.COMMA);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        }
+
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'AS') {
+            throw new Error(`Parse error: Expected AS in PREPARE statement, got ${this.currentToken.value}`);
+        }
+        const bodyStartPos = this.lexer.position;
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT AS
+
+        let statement;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+            statement = this.parseWithStatement();
+        } else if (
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'SELECT') ||
+            this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN
+        ) {
+            statement = this.parseSelectOrSetOperation();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'INSERT') {
+            statement = this.parseInsertStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'UPDATE') {
+            statement = this.parseUpdateStatement();
+        } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DELETE') {
+            statement = this.parseDeleteStatement();
+        } else {
+            throw new Error(
+                `Parse error: Expected SELECT, INSERT, UPDATE, or DELETE after PREPARE ... AS, got ${this.currentToken.value}`
+            );
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        const sql = this.lexer.input.slice(bodyStartPos).replace(/;\s*$/, '').trim();
+        return {
+            type: 'PREPARE_STATEMENT',
+            name,
+            paramTypes,
+            statement,
+            sql
+        };
+    }
+
+    /**
+     * Parses `EXECUTE name [ ( param_expr [, ...] ) ] [;]`.
+     * @returns {{ type: 'EXECUTE_STATEMENT', name: string, arguments: Object[] }}
+     */
+    parseExecuteStatement() {
+        this.eat(this.currentToken.type); // EAT EXECUTE
+
+        const nameTok = this.consumeIdentifier(
+            `Parse error: Expected prepared statement name after EXECUTE, got ${this.currentToken.value}`
+        );
+        const name = nameTok.quoted ? nameTok.rawValue : nameTok.value;
+
+        const args = [];
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+                while (true) {
+                    args.push(this.parseExpression());
+                    if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                        this.eat(TOKEN_TYPES.COMMA);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'EXECUTE_STATEMENT',
+            name,
+            arguments: args
+        };
+    }
+
+    /**
+     * Parses `DEALLOCATE [ PREPARE ] ( name | ALL ) [;]`.
+     * @returns {{ type: 'DEALLOCATE_STATEMENT', all: boolean, name: string|null }}
+     */
+    parseDeallocateStatement() {
+        this.eat(this.currentToken.type); // EAT DEALLOCATE
+
+        if (this._isContextualWord('PREPARE')) {
+            this.eat(this.currentToken.type);
+        }
+
+        let all = false;
+        let name = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ALL') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            all = true;
+        } else {
+            const nameTok = this.consumeIdentifier(
+                `Parse error: Expected prepared statement name or ALL after DEALLOCATE, got ${this.currentToken.value}`
+            );
+            name = nameTok.quoted ? nameTok.rawValue : nameTok.value;
+        }
+
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+
+        return {
+            type: 'DEALLOCATE_STATEMENT',
+            all,
+            name
+        };
+    }
+
+    /**
      * Parses USE database statement.
      * Syntax: USE database_name [;]
      * @returns {Object} AST node for USE_DATABASE_STATEMENT
@@ -5282,6 +5426,12 @@ export default class Parser {
             ast = this.parseResetStatement();
         } else if (this._isContextualWord('DISCARD')) {
             ast = this.parseDiscardStatement();
+        } else if (this._isContextualWord('PREPARE')) {
+            ast = this.parsePrepareStatement();
+        } else if (this._isContextualWord('EXECUTE')) {
+            ast = this.parseExecuteStatement();
+        } else if (this._isContextualWord('DEALLOCATE')) {
+            ast = this.parseDeallocateStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
             ast = this.parseUseStatement();
         } else {

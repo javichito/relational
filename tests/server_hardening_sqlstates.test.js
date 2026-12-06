@@ -244,6 +244,7 @@ describe('3. PgWireServer Defaults, Startup 3D000 Validation, SQLSTATEs, and Ses
         expect(trustUnknownMsgs[0].type).toBe('E');
         expect(trustUnknownMsgs[0].errorFields).toEqual({
             S: 'FATAL',
+            V: 'FATAL',
             C: '3D000',
             M: 'database "ghost_db" does not exist'
         });

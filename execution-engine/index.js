@@ -56,6 +56,8 @@ import { randomUUID } from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Binder } from '../query-processor/binder/Binder.js';
+import { BindingContext } from '../query-processor/binder/BindingContext.js';
+import parseSql from '../parser/index.js';
 import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 import { parseLockTimeoutMs } from './LockManager.js';
 import { checkCancellation, createStatementTimeoutError, createUserCancelError } from './QueryCancellation.js';
@@ -1503,6 +1505,7 @@ function rollbackTransactionState(session, gucs) {
         }
     }
     session.transaction = null;
+    session.closeNonHoldablePortals?.();
     getSessionRegistry().markTransactionEnd(session);
 }
 
@@ -1526,6 +1529,7 @@ function finalizeCommittedSessionState(tx, session, gucs) {
     session.searchPath = gucs.getSearchPathArray();
     syncSessionRoleState(session, gucs, databaseManager);
     session.transaction = null;
+    session.closeNonHoldablePortals?.();
     getSessionRegistry().markTransactionEnd(session);
     getMetricsRegistry().recordTransaction('commit');
 }
@@ -1540,6 +1544,7 @@ export function cleanupSession(session) {
     if (session.activeQueryController && !session.activeQueryController.signal.aborted) {
         session.activeQueryController.abort(createUserCancelError());
     }
+    session.closeNonHoldablePortals?.();
     const gucs = session.gucs instanceof GucRegistry ? session.gucs : null;
     rollbackTransactionState(session, gucs);
     if (session._advisorySessionId && session._advisoryLockManagers instanceof Set) {
@@ -1768,6 +1773,233 @@ async function withStatementSnapshot(txManager, session, fn) {
     }
 }
 
+export const MAX_PREPARED_STATEMENTS = 1024;
+
+/**
+ * Ensures the session carries a shared per-connection prepared-statement map used by
+ * both SQL `PREPARE`/`EXECUTE`/`DEALLOCATE` and PgWire Extended Query `Parse`/`Bind`/`Close`.
+ * @param {Object|null} session - Active client session
+ * @returns {Map<string, Object>}
+ */
+function ensureSessionPreparedStatements(session) {
+    if (!session) {
+        return new Map();
+    }
+    if (!(session.preparedStatements instanceof Map)) {
+        session.preparedStatements = new Map();
+    }
+    return session.preparedStatements;
+}
+
+/**
+ * Computes the standard PostgreSQL CommandComplete tag for an inner prepared statement result.
+ * @param {Object} innerAst - Parsed AST of the prepared statement
+ * @param {Object} resObj - Parsed result object returned by execution
+ * @returns {string}
+ */
+function resolvePreparedCommandTag(innerAst, resObj) {
+    if (resObj?.command) {
+        return resObj.command;
+    }
+    if (!innerAst?.type) {
+        return 'SELECT 0';
+    }
+    if (innerAst.type === 'SELECT_STATEMENT' || innerAst.type === 'SET_OPERATION') {
+        const count = Array.isArray(resObj?.rows) ? resObj.rows.length : (resObj?.rowCount ?? 0);
+        return `SELECT ${count}`;
+    }
+    if (innerAst.type === 'INSERT_INTO_EXPRESSION') {
+        return `INSERT 0 ${resObj?.rowCount ?? 0}`;
+    }
+    if (innerAst.type === 'UPDATE_STATEMENT') {
+        return `UPDATE ${resObj?.rowCount ?? 0}`;
+    }
+    if (innerAst.type === 'DELETE_STATEMENT') {
+        return `DELETE ${resObj?.rowCount ?? 0}`;
+    }
+    return innerAst.type;
+}
+
+/**
+ * Creates a streaming portal cursor for a bound SELECT or SET_OPERATION statement,
+ * holding table locks (ephemeral for autocommit, transaction-scoped inside transactions)
+ * and an MVCC snapshot until the cursor naturally exhausts or `close()` is invoked.
+ *
+ * @param {Object} opts
+ * @returns {Promise<{ status: 'ok', portalCursor: Object }>}
+ */
+async function createBoundSelectPortalCursor({
+    boundNode,
+    rebindAst,
+    planExecutor,
+    lockManager,
+    txManager,
+    gucs,
+    session,
+    params
+}) {
+    const lockRequests = mergeTableLockRequests(collectBoundTableLocks(boundNode));
+    const tx = session?.transaction || null;
+    const timeoutMs = parseLockTimeoutMs(gucs.getOrNull('lock_timeout'));
+    const signal = session?.activeQueryController?.signal ?? null;
+
+    let ownedEphemeralTxId = null;
+    let ownedSnapshot = null;
+    let cursorIterator = null;
+    let closed = false;
+
+    const releaseResources = async () => {
+        if (closed) return;
+        closed = true;
+        // Release MVCC snapshot and ephemeral table locks synchronously first so
+        // synchronous transaction-end/disconnect cleanup never leaves pinned resources.
+        if (ownedSnapshot) {
+            const snap = ownedSnapshot;
+            ownedSnapshot = null;
+            txManager.releaseSnapshot(snap);
+        }
+        if (ownedEphemeralTxId !== null) {
+            const txId = ownedEphemeralTxId;
+            ownedEphemeralTxId = null;
+            lockManager?.releaseAll(txId);
+        }
+        const iter = cursorIterator;
+        cursorIterator = null;
+        if (iter && typeof iter.return === 'function') {
+            try {
+                await iter.return();
+            } catch {
+                // Best-effort iterator unwind during portal cleanup
+            }
+        }
+    };
+
+    try {
+        let anyWaited = false;
+        if (lockManager && lockRequests.length > 0) {
+            const lockTxId = tx ? tx.txId : txManager.allocateEphemeralTxId();
+            if (!tx) {
+                ownedEphemeralTxId = lockTxId;
+            }
+            for (const req of lockRequests) {
+                // eslint-disable-next-line no-await-in-loop
+                const res = await lockManager.acquireTableLock(lockTxId, req.schemaName, req.tableName, req.mode, {
+                    timeoutMs,
+                    signal
+                });
+                if (res.waited) {
+                    anyWaited = true;
+                }
+            }
+        }
+
+        const curBound = anyWaited ? rebindAst() : boundNode;
+
+        let readTs;
+        if (tx) {
+            tx.hasExecutedStatement = true;
+            if (tx.isolationLevel === 'repeatable read' || tx.isolationLevel === 'serializable') {
+                if (!tx.snapshot) {
+                    tx.snapshot = txManager.acquireSnapshot();
+                }
+                if (tx.isolationLevel === 'serializable' && tx.ssiManager && !tx.ssiRegistered) {
+                    tx.ssiManager.registerTransaction(tx.txId, tx.snapshot.readTs);
+                    tx.ssiRegistered = true;
+                }
+                readTs = tx.snapshot.readTs;
+            } else {
+                ownedSnapshot = txManager.acquireSnapshot();
+                readTs = ownedSnapshot.readTs;
+            }
+        } else {
+            ownedSnapshot = txManager.acquireSnapshot();
+            readTs = ownedSnapshot.readTs;
+        }
+
+        const { meta, iterator } = await planExecutor.createSelectCursor(curBound, session, readTs, params);
+        cursorIterator = iterator;
+
+        const lookahead = { hasRow: false, row: null };
+        let totalRowsEmitted = 0;
+
+        const pullNext = async () => {
+            if (closed || !cursorIterator) {
+                return { done: true, value: undefined };
+            }
+            try {
+                const step = await cursorIterator.next();
+                if (step.done) {
+                    await releaseResources();
+                }
+                return step;
+            } catch (err) {
+                await releaseResources();
+                throw err;
+            }
+        };
+
+        return {
+            status: 'ok',
+            portalCursor: {
+                meta,
+                commandPrefix: 'SELECT',
+                get totalRowsEmitted() {
+                    return totalRowsEmitted;
+                },
+                get isClosed() {
+                    return closed;
+                },
+                /**
+                 * Streams up to `maxRows` rows (0 = unlimited) to `onRow` without materializing
+                 * the result set, peeking at most one lookahead row to detect exact EOF vs suspension.
+                 * @param {number} maxRows
+                 * @param {(row: Array<*>) => Promise<void>} onRow
+                 * @returns {Promise<{ suspended: boolean, commandTag: string }>}
+                 */
+                async fetch(maxRows, onRow) {
+                    let emittedThisCall = 0;
+                    const unlimited = !maxRows || maxRows <= 0;
+
+                    while (unlimited || emittedThisCall < maxRows) {
+                        let row;
+                        if (lookahead.hasRow) {
+                            row = lookahead.row;
+                            lookahead.hasRow = false;
+                            lookahead.row = null;
+                        } else {
+                            // eslint-disable-next-line no-await-in-loop
+                            const step = await pullNext();
+                            if (step.done) {
+                                return { suspended: false, commandTag: `SELECT ${totalRowsEmitted}` };
+                            }
+                            row = step.value;
+                        }
+                        emittedThisCall++;
+                        totalRowsEmitted++;
+                        // eslint-disable-next-line no-await-in-loop
+                        await onRow(row);
+                    }
+
+                    // Peek 1 row ahead so exact-count fetches emit CommandComplete instead of PortalSuspended
+                    if (!lookahead.hasRow) {
+                        const peek = await pullNext();
+                        if (peek.done) {
+                            return { suspended: false, commandTag: `SELECT ${totalRowsEmitted}` };
+                        }
+                        lookahead.hasRow = true;
+                        lookahead.row = peek.value;
+                    }
+                    return { suspended: true, commandTag: `SELECT ${totalRowsEmitted}` };
+                },
+                close: releaseResources
+            }
+        };
+    } catch (err) {
+        await releaseResources();
+        throw err;
+    }
+}
+
 /**
  * Evaluate the DEFAULT expression (or SERIAL sequence nextval) for an omitted/DEFAULT INSERT or COPY column.
  * @param {Object} table - Target TableDescriptor
@@ -1924,7 +2156,11 @@ async function insertValidatedRows({
                     for (let i = 0; i < pkColIndices.length; i++) {
                         const pkValue = row[pkColIndices[i]];
                         if (pkValue === null || pkValue === undefined) {
-                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                            throw new ValidationError(
+                                `NULL value not allowed for primary key column ${pkColNames[i]}`,
+                                '23502',
+                                { schemaName, tableName, columnName: pkColNames[i] }
+                            );
                         }
                         pkValues.push(pkValue);
                     }
@@ -1945,23 +2181,36 @@ async function insertValidatedRows({
                 await lockManager.acquire(tx.txId, lockKey, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
             }
 
+            const pkConstraintName = table.primaryKeyConstraintName || `${tableName}_pkey`;
             for (const { row, encodedPk, storageKey } of prepared) {
                 if (hasPk) {
                     if (uncommittedPkSet) {
                         if (uncommittedPkSet.has(encodedPk)) {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                            throw new ValidationError(
+                                `Duplicate key value violates unique constraint on ${pkLabel}`,
+                                '23505',
+                                { schemaName, tableName, constraintName: pkConstraintName }
+                            );
                         }
                         uncommittedPkSet.add(encodedPk);
                     } else {
                         const existingOv = stagedOverlay.get(storageKey);
                         if (existingOv && existingOv.type === 'put') {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                            throw new ValidationError(
+                                `Duplicate key value violates unique constraint on ${pkLabel}`,
+                                '23505',
+                                { schemaName, tableName, constraintName: pkConstraintName }
+                            );
                         }
                         if (!existingOv) {
                             // eslint-disable-next-line no-await-in-loop
                             const existing = await lsm.getVersionedWithMeta(storageKey, Infinity);
                             if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                                throw new ValidationError(
+                                    `Duplicate key value violates unique constraint on ${pkLabel}`,
+                                    '23505',
+                                    { schemaName, tableName, constraintName: pkConstraintName }
+                                );
                             }
                         }
                     }
@@ -1979,7 +2228,8 @@ async function insertValidatedRows({
                 if (uniqueViolation.violated) {
                     throw new ValidationError(
                         `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                        '23505'
+                        '23505',
+                        { schemaName, tableName, constraintName: uniqueViolation.indexName }
                     );
                 }
                 if (hasOverlayDdl) {
@@ -2051,6 +2301,7 @@ async function insertValidatedRows({
     const batchPkSet = hasPk ? new Set() : null;
     const preparedRows = [];
 
+    const pkConstraintName = table.primaryKeyConstraintName || `${tableName}_pkey`;
     for (const row of rows) {
         let key;
         let encodedPk;
@@ -2059,7 +2310,11 @@ async function insertValidatedRows({
             for (let i = 0; i < pkColIndices.length; i++) {
                 const pkValue = row[pkColIndices[i]];
                 if (pkValue === null || pkValue === undefined) {
-                    throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                    throw new ValidationError(
+                        `NULL value not allowed for primary key column ${pkColNames[i]}`,
+                        '23502',
+                        { schemaName, tableName, columnName: pkColNames[i] }
+                    );
                 }
                 pkValues.push(pkValue);
             }
@@ -2067,7 +2322,11 @@ async function insertValidatedRows({
             key = buildRowKey(tableName, encodedPk, schemaName);
 
             if (batchPkSet.has(encodedPk)) {
-                throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                throw new ValidationError(
+                    `Duplicate key value violates unique constraint on ${pkLabel}`,
+                    '23505',
+                    { schemaName, tableName, constraintName: pkConstraintName }
+                );
             }
             batchPkSet.add(encodedPk);
         } else {
@@ -2100,7 +2359,11 @@ async function insertValidatedRows({
                     // eslint-disable-next-line no-await-in-loop
                     const existing = await lsm.getVersionedWithMeta(key, Infinity);
                     if (existing !== null) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                        throw new ValidationError(
+                            `Duplicate key value violates unique constraint on ${pkLabel}`,
+                            '23505',
+                            { schemaName, tableName, constraintName: pkConstraintName }
+                        );
                     }
                 }
 
@@ -2112,7 +2375,8 @@ async function insertValidatedRows({
                 if (uniqueViolation.violated) {
                     throw new ValidationError(
                         `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                        '23505'
+                        '23505',
+                        { schemaName, tableName, constraintName: uniqueViolation.indexName }
                     );
                 }
 
@@ -2267,7 +2531,11 @@ async function upsertValidatedRows({
         for (let i = 0; i < pkColIndices.length; i++) {
             const pkValue = row[pkColIndices[i]];
             if (pkValue === null || pkValue === undefined) {
-                throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                throw new ValidationError(
+                    `NULL value not allowed for primary key column ${pkColNames[i]}`,
+                    '23502',
+                    { schemaName, tableName, columnName: pkColNames[i] }
+                );
             }
             pkValues.push(pkValue);
         }
@@ -2392,7 +2660,12 @@ async function upsertValidatedRows({
                         ssiManager.recordReadKey(tx.txId, proposedStorageKey);
                     }
                     if (pkConflict) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                        const pkConstraintName = table.primaryKeyConstraintName || `${tableName}_pkey`;
+                        throw new ValidationError(
+                            `Duplicate key value violates unique constraint on ${pkLabel}`,
+                            '23505',
+                            { schemaName, tableName, constraintName: pkConstraintName }
+                        );
                     }
                 }
 
@@ -2405,7 +2678,8 @@ async function upsertValidatedRows({
                 if (otherUniqueViolation.violated) {
                     throw new ValidationError(
                         `Duplicate key value violates unique constraint on index ${otherUniqueViolation.indexName}`,
-                        '23505'
+                        '23505',
+                        { schemaName, tableName, constraintName: otherUniqueViolation.indexName }
                     );
                 }
                 if (hasOverlayDdl) {
@@ -2548,9 +2822,9 @@ async function upsertValidatedRows({
 
                 let castValue;
                 try {
-                    castValue = validateAndCastValue(rawValue, table.columns[upd.columnIndex], session);
+                    castValue = validateAndCastValue(rawValue, table.columns[upd.columnIndex], session, { schemaName, tableName });
                 } catch (err) {
-                    throw new ValidationError(err.message, err.sqlState);
+                    throw new ValidationError(err.message, err.sqlState, err);
                 }
                 updatedRow[upd.columnIndex] = castValue;
                 if (pkColIndexSet.has(upd.columnIndex) && compareValues(existingRow[upd.columnIndex], castValue) !== 0) {
@@ -2561,7 +2835,11 @@ async function upsertValidatedRows({
             for (let i = 0; i < table.columns.length; i++) {
                 const colDef = table.columns[i];
                 if ((colDef.notNull || colDef.primaryKey) && (updatedRow[i] === null || updatedRow[i] === undefined)) {
-                    throw new ValidationError(`NULL value not allowed for column ${colDef.name}`, '23502');
+                    throw new ValidationError(
+                        `NULL value not allowed for column ${colDef.name}`,
+                        '23502',
+                        { schemaName, tableName, columnName: colDef.name }
+                    );
                 }
             }
 
@@ -2574,7 +2852,11 @@ async function upsertValidatedRows({
                 for (let i = 0; i < pkColIndices.length; i++) {
                     const pkValue = updatedRow[pkColIndices[i]];
                     if (pkValue === null || pkValue === undefined) {
-                        throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                        throw new ValidationError(
+                            `NULL value not allowed for primary key column ${pkColNames[i]}`,
+                            '23502',
+                            { schemaName, tableName, columnName: pkColNames[i] }
+                        );
                     }
                     newPkValues.push(pkValue);
                 }
@@ -2588,15 +2870,24 @@ async function upsertValidatedRows({
                     await lockManager.acquire(lockTxId, newStorageKey, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
                 }
 
+                const pkConstraintName = table.primaryKeyConstraintName || `${tableName}_pkey`;
                 const targetOv = stagedOverlay.get(newStorageKey);
                 if (targetOv && targetOv.type === 'put') {
-                    throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                    throw new ValidationError(
+                        `Duplicate key value violates unique constraint on ${pkLabel}`,
+                        '23505',
+                        { schemaName, tableName, constraintName: pkConstraintName }
+                    );
                 }
                 if (!targetOv) {
                     // eslint-disable-next-line no-await-in-loop
                     const existingDest = await lsm.getVersionedWithMeta(newStorageKey, constraintReadTs);
                     if (existingDest !== null) {
-                        throw new ValidationError(`Duplicate key value violates unique constraint on ${pkLabel}`, '23505');
+                        throw new ValidationError(
+                            `Duplicate key value violates unique constraint on ${pkLabel}`,
+                            '23505',
+                            { schemaName, tableName, constraintName: pkConstraintName }
+                        );
                     }
                 }
 
@@ -2682,7 +2973,8 @@ async function upsertValidatedRows({
             if (postUniqueViolation.violated) {
                 throw new ValidationError(
                     `Duplicate key value violates unique constraint on index ${postUniqueViolation.indexName}`,
-                    '23505'
+                    '23505',
+                    { schemaName, tableName, constraintName: postUniqueViolation.indexName }
                 );
             }
             if (hasOverlayDdl) {
@@ -3095,6 +3387,8 @@ export function describeSql(ast, session = null, paramTypes = []) {
         'RESET_SESSION_AUTHORIZATION_STATEMENT',
         'RESET_STATEMENT',
         'DISCARD_STATEMENT',
+        'PREPARE_STATEMENT',
+        'DEALLOCATE_STATEMENT',
         'USE_DATABASE_STATEMENT',
         'CHECKPOINT_STATEMENT',
         'BACKUP_STATEMENT',
@@ -3104,6 +3398,20 @@ export function describeSql(ast, session = null, paramTypes = []) {
         'LOCK_TABLE_STATEMENT'
     ].includes(ast.type)) {
         return { inferredParamTypes: [], resultColumns: null };
+    }
+
+    if (ast.type === 'EXECUTE_STATEMENT') {
+        const entry = session?.preparedStatements?.get(ast.name);
+        if (!entry) {
+            throw new ValidationError(`prepared statement "${ast.name}" does not exist`, '26000');
+        }
+        const innerAst = entry.ast || (entry.sql ? parseSql(entry.sql) : null);
+        if (!innerAst) {
+            return { inferredParamTypes: [], resultColumns: null };
+        }
+        const innerTypes = entry.clientParamTypes || entry.inferredParamTypes || [];
+        const innerDesc = describeSql(innerAst, session, innerTypes);
+        return { inferredParamTypes: [], resultColumns: innerDesc.resultColumns };
     }
 
     const currentDbName = session?.currentDatabase || DEFAULT_DATABASE;
@@ -3445,6 +3753,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             'SET_STATEMENT',
             'RESET_STATEMENT',
             'DISCARD_STATEMENT',
+            'PREPARE_STATEMENT',
+            'DEALLOCATE_STATEMENT',
+            'EXECUTE_STATEMENT',
             'SET_ROLE_STATEMENT',
             'RESET_ROLE_STATEMENT',
             'SET_SESSION_AUTHORIZATION_STATEMENT',
@@ -3580,6 +3891,131 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         txManager, lockManager, ssiManager, planExecutor, deleteLsmKeysByRange
     } = db;
     const { effectiveCatalog, effectiveTables, effectiveLsm } = getEffectiveExecutionContext(db, session);
+
+    if (ast.type === 'PREPARE_STATEMENT') {
+        const preparedMap = ensureSessionPreparedStatements(session);
+        if (preparedMap.has(ast.name)) {
+            throw new ValidationError(`prepared statement "${ast.name}" already exists`, '42P05');
+        }
+        if (preparedMap.size >= MAX_PREPARED_STATEMENTS) {
+            throw new ValidationError(`too many prepared statements (limit: ${MAX_PREPARED_STATEMENTS})`, '53200');
+        }
+        const desc = describeSql(ast.statement, session, ast.paramTypes || []);
+        preparedMap.set(ast.name, {
+            sql: ast.sql,
+            ast: ast.statement,
+            clientParamTypes: [...(ast.paramTypes || [])],
+            inferredParamTypes: desc.inferredParamTypes,
+            resultColumns: desc.resultColumns,
+            isEmpty: false
+        });
+        return execOptions?.returnObject
+            ? { status: 'ok', command: 'PREPARE' }
+            : `{"status":"ok","command":"PREPARE"}\0`;
+    }
+
+    if (ast.type === 'DEALLOCATE_STATEMENT') {
+        const preparedMap = ensureSessionPreparedStatements(session);
+        if (ast.all) {
+            preparedMap.clear();
+            return execOptions?.returnObject
+                ? { status: 'ok', command: 'DEALLOCATE ALL' }
+                : `{"status":"ok","command":"DEALLOCATE ALL"}\0`;
+        }
+        if (!preparedMap.has(ast.name)) {
+            throw new ValidationError(`prepared statement "${ast.name}" does not exist`, '26000');
+        }
+        preparedMap.delete(ast.name);
+        return execOptions?.returnObject
+            ? { status: 'ok', command: 'DEALLOCATE' }
+            : `{"status":"ok","command":"DEALLOCATE"}\0`;
+    }
+
+    if (ast.type === 'EXECUTE_STATEMENT') {
+        const preparedMap = ensureSessionPreparedStatements(session);
+        const entry = preparedMap.get(ast.name);
+        if (!entry) {
+            throw new ValidationError(`prepared statement "${ast.name}" does not exist`, '26000');
+        }
+        const innerAst = entry.ast || (entry.sql ? parseSql(entry.sql) : null);
+        if (!innerAst) {
+            return execOptions?.returnObject ? [] : `{"status":"ok"}\0`;
+        }
+
+        const clientTypes = Array.isArray(entry.clientParamTypes) ? entry.clientParamTypes : [];
+        const inferredTypes = Array.isArray(entry.inferredParamTypes) ? entry.inferredParamTypes : [];
+        const expectedCount = Math.max(
+            clientTypes.length,
+            inferredTypes.length,
+            Array.isArray(entry.paramOids) ? entry.paramOids.length : 0
+        );
+        const argExprs = Array.isArray(ast.arguments) ? ast.arguments : [];
+        if (argExprs.length !== expectedCount) {
+            throw new ValidationError(
+                `wrong number of parameters for prepared statement "${ast.name}": expected ${expectedCount}, got ${argExprs.length}`,
+                '42601'
+            );
+        }
+
+        const argBinder = new Binder(
+            effectiveCatalog,
+            searchPath,
+            [],
+            session?.transaction?.viewOverlay || null,
+            { databaseManager, activeRole: currentUser }
+        );
+        const emptyCtx = new BindingContext(effectiveCatalog);
+        const evalParams = [];
+        const innerParamTypes = [];
+        for (let i = 0; i < argExprs.length; i++) {
+            const declaredType = clientTypes[i] || null;
+            const inferredType = inferredTypes[i] || null;
+            const targetType = declaredType || inferredType;
+            const boundArg = argBinder.expressionBinder.bindExpression(argExprs[i], emptyCtx, null, targetType);
+            // eslint-disable-next-line no-await-in-loop
+            let val = await evaluateExpressionAsync(
+                effectiveTables,
+                boundArg,
+                {},
+                [],
+                [],
+                null,
+                null,
+                false,
+                session,
+                null
+            );
+            if (val !== null && val !== undefined && declaredType) {
+                val = validateAndCastValue(val, { name: `$${i + 1}`, dataType: declaredType, notNull: false }, session);
+            }
+            const resolvedType = declaredType || (boundArg?.dataType && boundArg.dataType !== 'UNKNOWN' ? boundArg.dataType : inferredType);
+            innerParamTypes.push(resolvedType || null);
+            evalParams.push({
+                value: val === undefined ? null : val,
+                dataType: resolvedType || null,
+                format: (val === null || val === undefined || typeof val === 'string') ? 0 : 1
+            });
+        }
+
+        const innerExecOptions = execOptions
+            ? { ...execOptions, rawSql: entry.sql || execOptions.rawSql }
+            : null;
+        const innerRes = await executeStatement(innerAst, session, gucs, searchPath, evalParams, innerParamTypes, innerExecOptions);
+        if (innerRes && typeof innerRes === 'object' && !Array.isArray(innerRes) && !innerRes.command) {
+            innerRes.command = resolvePreparedCommandTag(innerAst, innerRes);
+        } else if (typeof innerRes === 'string' && innerRes.endsWith('\0')) {
+            try {
+                const parsed = JSON.parse(innerRes.slice(0, -1));
+                if (parsed && typeof parsed === 'object' && !parsed.command) {
+                    parsed.command = resolvePreparedCommandTag(innerAst, parsed);
+                    return `${JSON.stringify(parsed)}\0`;
+                }
+            } catch {
+                // Return raw response if non-JSON
+            }
+        }
+        return innerRes;
+    }
 
     // Phase 1: Semantic Analysis (Binding)
     const effectiveParamTypes = paramTypes.length > 0
@@ -4159,11 +4595,15 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         const defaultVal = await evaluateInsertDefault(table, colDef, schemaName, effectiveCatalog, effectiveTables, searchPath, session);
                         if (defaultVal === undefined) {
                             if (colDef.notNull || colDef.primaryKey) {
-                                throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
+                                throw new ValidationError(
+                                    `Missing value for NOT NULL column ${colDef.name}`,
+                                    '23502',
+                                    { schemaName, tableName: table.name, columnName: colDef.name }
+                                );
                             }
                             fullRow[colIdx] = null;
                         } else {
-                            fullRow[colIdx] = validateAndCastValue(defaultVal, colDef, session);
+                            fullRow[colIdx] = validateAndCastValue(defaultVal, colDef, session, { schemaName, tableName: table.name });
                         }
                     }
                 }
@@ -4338,9 +4778,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                                 if (latest !== null) {
                                     const pkCols = table.getPrimaryKeyColumns();
                                     const pkLabel = pkCols.length > 0 ? pkCols.join(', ') : 'primary key';
+                                    const pkConstraintName = table.primaryKeyConstraintName || `${entry.tableName}_pkey`;
                                     throw new ValidationError(
                                         `Duplicate key value violates unique constraint on ${pkLabel}`,
-                                        '23505'
+                                        '23505',
+                                        { schemaName: entry.schemaName, tableName: entry.tableName, constraintName: pkConstraintName }
                                     );
                                 }
                             }
@@ -4382,7 +4824,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                                 if (uniqueViolation.violated) {
                                     throw new ValidationError(
                                         `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                                        '23505'
+                                        '23505',
+                                        { schemaName: entry.schemaName, tableName: entry.tableName, constraintName: uniqueViolation.indexName }
                                     );
                                 }
                             }
@@ -6920,9 +7363,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     const colDef = table.columns[i];
 
                     try {
-                        row[i] = validateAndCastValue(row[i], colDef, session);
+                        row[i] = validateAndCastValue(row[i], colDef, session, { schemaName, tableName });
                     } catch (err) {
-                        throw new ValidationError(err.message, err.sqlState);
+                        throw new ValidationError(err.message, err.sqlState, err);
                     }
                 }
 
@@ -6930,7 +7373,11 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 for (let i = row.length; i < table.columns.length; i++) {
                     const colDef = table.columns[i];
                     if (colDef.notNull || colDef.primaryKey) {
-                        throw new ValidationError(`Missing value for NOT NULL column ${colDef.name}`, '23502');
+                        throw new ValidationError(
+                            `Missing value for NOT NULL column ${colDef.name}`,
+                            '23502',
+                            { schemaName, tableName, columnName: colDef.name }
+                        );
                     }
                 }
 
@@ -7574,6 +8021,21 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     throw new ValidationError('DISCARD ALL cannot run inside a transaction block', '25001');
                 }
                 planExecutor?.planCache?.clear();
+                if (typeof session?.clearPreparedStatements === 'function') {
+                    session.clearPreparedStatements();
+                } else {
+                    session?.closeNonHoldablePortals?.();
+                    session?.preparedStatements?.clear();
+                }
+                if (session?._advisorySessionId && session._advisoryLockManagers instanceof Set) {
+                    for (const lm of session._advisoryLockManagers) {
+                        lm.releaseAllSessionAdvisoryLocks(session._advisorySessionId, true);
+                    }
+                    session._advisoryLockManagers.clear();
+                }
+                if (session?.authenticatedUser) {
+                    session.user = session.authenticatedUser;
+                }
                 resetAllSessionSettings();
             } else if (ast.target === 'PLANS') {
                 planExecutor?.planCache?.clear();
@@ -7665,6 +8127,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 let value = gucs.get(ast.variable);
                 if (def.name === 'default_transaction_read_only' && databaseManager.isStandby()) {
                     value = 'on';
+                } else if (def.name === 'in_hot_standby') {
+                    value = databaseManager.isStandby() ? 'on' : 'off';
                 }
                 result = {
                     rows: [[value]],
@@ -7680,7 +8144,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 result = {
                     rows: all.map(item => [
                         item.name,
-                        item.name === 'default_transaction_read_only' && inRecovery ? 'on' : item.setting,
+                        (item.name === 'default_transaction_read_only' || item.name === 'in_hot_standby') && inRecovery
+                            ? 'on'
+                            : item.setting,
                         item.description
                     ]),
                     columnNames: ['name', 'setting', 'description'],
@@ -7910,6 +8376,18 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
     } else if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION' || (boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation'))) {
         const isBound = boundNode && (boundNode.type === 'BoundSelect' || boundNode.type === 'BoundSetOperation');
         if (isBound) {
+            if (execOptions?.portalCursor) {
+                return await createBoundSelectPortalCursor({
+                    boundNode,
+                    rebindAst,
+                    planExecutor,
+                    lockManager,
+                    txManager,
+                    gucs,
+                    session,
+                    params
+                });
+            }
             const lockRequests = collectBoundTableLocks(boundNode);
             return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
                 const curBound = waited ? rebindAst() : boundNode;

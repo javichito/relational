@@ -184,21 +184,46 @@ export class MessageBuilder {
     }
 
     /**
-     * Builds an ErrorResponse message.
-     * Format: 'E' (int32 length) (byte fieldType) (string message) \0 ... \0
-     * @param {string} severity 
-     * @param {string} code 
-     * @param {string} message 
+     * Builds an ErrorResponse message with mandatory severity (`S`), non-localized severity (`V`),
+     * SQLSTATE (`C`), primary message (`M`), and optional structured diagnostic fields.
+     * Format: 'E' (int32 length) (byte fieldType) (string value) \0 ... \0
+     * @param {string} severity
+     * @param {string} code
+     * @param {string} message
+     * @param {{ detail?: string, hint?: string, position?: number|string, schemaName?: string, tableName?: string, columnName?: string, constraintName?: string }|null} [details=null]
      * @returns {Buffer}
      */
-    static errorResponse(severity, code, message) {
-        // Construct the payload fields: 'S' severity \0 'C' code \0 'M' message \0 \0
+    static errorResponse(severity, code, message, details = null) {
         const parts = [
             Buffer.from('S' + severity + '\0', 'utf8'),
+            Buffer.from('V' + severity + '\0', 'utf8'),
             Buffer.from('C' + code + '\0', 'utf8'),
-            Buffer.from('M' + message + '\0', 'utf8'),
-            Buffer.from('\0') // Terminator
+            Buffer.from('M' + message + '\0', 'utf8')
         ];
+        if (details && typeof details === 'object') {
+            if (details.detail !== undefined && details.detail !== null && details.detail !== '') {
+                parts.push(Buffer.from('D' + String(details.detail) + '\0', 'utf8'));
+            }
+            if (details.hint !== undefined && details.hint !== null && details.hint !== '') {
+                parts.push(Buffer.from('H' + String(details.hint) + '\0', 'utf8'));
+            }
+            if (details.position !== undefined && details.position !== null && details.position !== '') {
+                parts.push(Buffer.from('P' + String(details.position) + '\0', 'utf8'));
+            }
+            if (details.schemaName !== undefined && details.schemaName !== null && details.schemaName !== '') {
+                parts.push(Buffer.from('s' + String(details.schemaName) + '\0', 'utf8'));
+            }
+            if (details.tableName !== undefined && details.tableName !== null && details.tableName !== '') {
+                parts.push(Buffer.from('t' + String(details.tableName) + '\0', 'utf8'));
+            }
+            if (details.columnName !== undefined && details.columnName !== null && details.columnName !== '') {
+                parts.push(Buffer.from('c' + String(details.columnName) + '\0', 'utf8'));
+            }
+            if (details.constraintName !== undefined && details.constraintName !== null && details.constraintName !== '') {
+                parts.push(Buffer.from('n' + String(details.constraintName) + '\0', 'utf8'));
+            }
+        }
+        parts.push(Buffer.from('\0')); // Terminator
         const payload = Buffer.concat(parts);
         const length = 4 + payload.length;
 
