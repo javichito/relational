@@ -614,6 +614,13 @@ export const GUC_DEFINITIONS = Object.freeze({
         readOnly: false,
         description: 'Sets the default read-only status of new transactions.',
         validate: (raw) => validateBoolean(raw, 'default_transaction_read_only')
+    },
+    in_hot_standby: {
+        name: 'in_hot_standby',
+        type: 'boolean',
+        defaultValue: 'off',
+        readOnly: true,
+        description: 'Shows whether hot standby mode is currently active.'
     }
 });
 

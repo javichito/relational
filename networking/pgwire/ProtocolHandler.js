@@ -9,7 +9,7 @@ import { ReplicationHandler } from './ReplicationHandler.js';
 import { ScramSha256Session } from './Authenticator.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
-import { getDatabaseManager, runWithDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
+import executeSql, { getDatabaseManager, runWithDatabaseManager, cleanupSession, markTransactionAborted } from '../../execution-engine/index.js';
 import {
     hasDatabasePrivilege,
     syncSessionRoleState
@@ -23,6 +23,99 @@ export const COPY_IN_HIGH_WATER_FRAMES = 256;
 export const COPY_IN_HIGH_WATER_BYTES = 4 * 1024 * 1024;
 export const COPY_IN_LOW_WATER_FRAMES = 64;
 export const COPY_IN_LOW_WATER_BYTES = 1 * 1024 * 1024;
+export const MAX_PREPARED_STATEMENTS = 1024;
+export const MAX_PORTALS = 1024;
+
+const TRACKED_PARAMETER_STATUS = Object.freeze([
+    { wireName: 'client_encoding', gucName: 'client_encoding' },
+    { wireName: 'DateStyle', gucName: 'DateStyle' },
+    { wireName: 'TimeZone', gucName: 'TimeZone' },
+    { wireName: 'IntervalStyle', gucName: 'intervalstyle' },
+    { wireName: 'application_name', gucName: 'application_name' },
+    { wireName: 'session_authorization', gucName: 'session_authorization' },
+    { wireName: 'is_superuser', gucName: 'is_superuser' },
+    { wireName: 'default_transaction_read_only', gucName: 'default_transaction_read_only' },
+    { wireName: 'standard_conforming_strings', gucName: 'standard_conforming_strings' },
+    { wireName: 'in_hot_standby', gucName: null }
+]);
+
+/**
+ * Extracts optional PostgreSQL ErrorResponse diagnostic fields from a thrown Error.
+ * @param {Error|Object|null|undefined} err
+ * @returns {Object|null}
+ */
+function extractErrorDetails(err) {
+    if (!err || typeof err !== 'object') {
+        return null;
+    }
+    const details = {};
+    let hasAny = false;
+    for (const key of ['detail', 'hint', 'position', 'schemaName', 'tableName', 'columnName', 'constraintName']) {
+        if (err[key] !== undefined && err[key] !== null && err[key] !== '') {
+            details[key] = err[key];
+            hasAny = true;
+        }
+    }
+    return hasAny ? details : null;
+}
+
+/**
+ * Normalizes a completed portal's CommandComplete tag for subsequent zero-row re-executions.
+ * @param {string|null|undefined} tag - Original CommandComplete tag from portal completion
+ * @returns {string}
+ */
+function toExhaustedPortalTag(tag) {
+    if (!tag) return 'SELECT 0';
+    if (/^SELECT \d+$/i.test(tag)) return 'SELECT 0';
+    if (/^INSERT \d+ \d+$/i.test(tag)) return 'INSERT 0 0';
+    if (/^UPDATE \d+$/i.test(tag)) return 'UPDATE 0';
+    if (/^DELETE \d+$/i.test(tag)) return 'DELETE 0';
+    if (/^FETCH \d+$/i.test(tag)) return 'FETCH 0';
+    if (/^MOVE \d+$/i.test(tag)) return 'MOVE 0';
+    if (/^COPY \d+$/i.test(tag)) return 'COPY 0';
+    return tag;
+}
+
+/**
+ * Returns true if a SQL statement begins with an explicit transaction start (`BEGIN` or
+ * `START TRANSACTION`), ignoring leading whitespace and SQL comments.
+ * @param {string} sql
+ * @returns {boolean}
+ */
+function startsWithExplicitTxStart(sql) {
+    if (!sql || typeof sql !== 'string') return false;
+    let i = 0;
+    const len = sql.length;
+    while (i < len) {
+        if (/\s/.test(sql[i])) {
+            i++;
+            continue;
+        }
+        if (sql[i] === '-' && sql[i + 1] === '-') {
+            i += 2;
+            while (i < len && sql[i] !== '\n') i++;
+            continue;
+        }
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+            i += 2;
+            let depth = 1;
+            while (i < len && depth > 0) {
+                if (sql[i] === '/' && sql[i + 1] === '*') {
+                    depth++;
+                    i += 2;
+                } else if (sql[i] === '*' && sql[i + 1] === '/') {
+                    depth--;
+                    i += 2;
+                } else {
+                    i++;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    return /^(?:BEGIN|START\s+TRANSACTION)\b/i.test(sql.slice(i));
+}
 
 const pgwireLogger = getLogger().child({ component: 'pgwire' });
 
@@ -279,10 +372,29 @@ export class ProtocolHandler {
         this._handshakeTimer = null;
         this._idleInTxTimer = null;
 
-        /** @type {Map<string, { sql: string, clientParamOids: number[], paramOids: number[], inferredParamTypes: (string|null)[], resultFields: Array<Object>|null, isEmpty: boolean }>} */
-        this.preparedStatements = new Map();
-        /** @type {Map<string, { sql: string, stmtName: string, params: Array<Object>, clientParamOids: number[], resultFormatCodes: number[], resultFields: Array<Object>|null, isEmpty: boolean, pendingRows: Array<Array>|null, pendingTag: string|null, pendingFields: Array<Object>|null }>} */
+        this.maxPreparedStatements = options.maxPreparedStatements ?? MAX_PREPARED_STATEMENTS;
+        this.maxPortals = options.maxPortals ?? MAX_PORTALS;
+        if (this.session) {
+            if (!(this.session.preparedStatements instanceof Map)) {
+                this.session.preparedStatements = new Map();
+            }
+            /** @type {Map<string, Object>} */
+            this.preparedStatements = this.session.preparedStatements;
+            this.session.clearPreparedStatements = () => {
+                this._closeAllPortals();
+                this.preparedStatements.clear();
+            };
+            this.session.closeNonHoldablePortals = () => {
+                this._closeAllPortals();
+            };
+        } else {
+            /** @type {Map<string, Object>} */
+            this.preparedStatements = new Map();
+        }
+        /** @type {Map<string, Object>} */
         this.portals = new Map();
+        /** @type {Map<string, string>} */
+        this._reportedParams = new Map();
         this.discardUntilSync = false;
         this.pendingExecute = false;
         this._activeCopyIn = null;
@@ -325,6 +437,7 @@ export class ProtocolHandler {
         this.socket.on('data', this._onSocketData);
         this.socket.on('close', () => {
             this._socketPaused = false;
+            this._closeAllPortals();
             this.replicationHandler?.stop();
             this._abortActiveCopyIn(new Error('Client socket closed during COPY IN'));
             this._clearHandshakeTimer();
@@ -333,6 +446,7 @@ export class ProtocolHandler {
         });
         this.socket.on('error', (err) => {
             this._socketPaused = false;
+            this._closeAllPortals();
             this.replicationHandler?.stop();
             this._abortActiveCopyIn(err);
             this._clearHandshakeTimer();
@@ -340,6 +454,133 @@ export class ProtocolHandler {
             this._resolveIdleWaiters();
             this.logger.error('Socket error from pgwire handler', { error: err.message });
         });
+    }
+
+    /**
+     * Releases any active streaming cursor held by `portal` without removing the portal entry.
+     * @param {Object|null|undefined} portal
+     * @private
+     */
+    _closePortalCursor(portal) {
+        if (!portal?.cursor) return;
+        const cursor = portal.cursor;
+        portal.cursor = null;
+        portal.cursorFields = null;
+        if (typeof cursor.close === 'function') {
+            Promise.resolve(cursor.close()).catch(() => {});
+        }
+    }
+
+    /**
+     * Closes a single portal by name, unwinding its streaming cursor and releasing
+     * any pinned MVCC snapshot or ephemeral table locks.
+     * @param {string} name
+     * @private
+     */
+    _closePortal(name) {
+        const portal = this.portals.get(name);
+        if (!portal) return;
+        this.portals.delete(name);
+        this._closePortalCursor(portal);
+        portal.pendingRows = null;
+        portal.pendingTag = null;
+        portal.pendingFields = null;
+    }
+
+    /**
+     * Closes all open portals on this connection (invoked on COMMIT, ROLLBACK,
+     * DISCARD ALL, Terminate, shutdown, and socket close/error).
+     * @private
+     */
+    _closeAllPortals() {
+        for (const portal of this.portals.values()) {
+            this._closePortalCursor(portal);
+            portal.pendingRows = null;
+            portal.pendingTag = null;
+            portal.pendingFields = null;
+        }
+        this.portals.clear();
+    }
+
+    /**
+     * Computes the current wire value of a tracked runtime `ParameterStatus` entry.
+     * @param {{ wireName: string, gucName: string|null }} entry
+     * @param {GucRegistry} gucs
+     * @param {boolean} isStandby
+     * @returns {string}
+     * @private
+     */
+    _resolveTrackedParamValue(entry, gucs, isStandby) {
+        if (entry.wireName === 'in_hot_standby') {
+            return isStandby ? 'on' : 'off';
+        }
+        if (entry.wireName === 'default_transaction_read_only' && isStandby) {
+            return 'on';
+        }
+        return gucs.get(entry.gucName);
+    }
+
+    /**
+     * Collects `ParameterStatus` (`'S'`) buffers for any tracked session parameters whose
+     * values changed since the last wire report (startup or previous statement).
+     * @returns {Buffer[]}
+     * @private
+     */
+    _collectChangedParameterStatusBuffers() {
+        if (!this.session || this._reportedParams.size === 0) {
+            return [];
+        }
+        const gucs = GucRegistry.ensureSession(this.session);
+        const dbManager = this.databaseManager || getDatabaseManager();
+        const isStandby = Boolean(dbManager?.isStandby?.());
+        const frames = [];
+        for (const entry of TRACKED_PARAMETER_STATUS) {
+            const currentVal = this._resolveTrackedParamValue(entry, gucs, isStandby);
+            if (this._reportedParams.get(entry.wireName) !== currentVal) {
+                this._reportedParams.set(entry.wireName, currentVal);
+                frames.push(MessageBuilder.parameterStatus(entry.wireName, currentVal));
+            }
+        }
+        return frames;
+    }
+
+    /**
+     * Emits `ParameterStatus` (`'S'`) messages for any tracked parameters that changed.
+     * @param {AbortSignal|null} signal
+     * @returns {Promise<void>}
+     * @private
+     */
+    async _emitChangedParameterStatuses(signal) {
+        if (!this.socket || this.socket.destroyed || this._terminatedForShutdown) {
+            return;
+        }
+        const frames = this._collectChangedParameterStatusBuffers();
+        for (const frame of frames) {
+            // eslint-disable-next-line no-await-in-loop
+            await writeWithBackpressure(this.socket, frame, signal);
+        }
+    }
+
+    /**
+     * Ensures a prepared statement entry (which may have been created via SQL `PREPARE`)
+     * has PgWire OIDs and field descriptors populated before `Bind` or `Describe`.
+     * @param {Object} stmt
+     * @returns {Object}
+     * @private
+     */
+    _ensureWireStmtMetadata(stmt) {
+        if (!Array.isArray(stmt.clientParamOids)) {
+            const declared = Array.isArray(stmt.clientParamTypes) ? stmt.clientParamTypes : [];
+            stmt.clientParamOids = declared.map(t => (t ? resolveFieldDescriptor(t).typeOid : 0));
+        }
+        if (!Array.isArray(stmt.paramOids) || stmt.resultFields === undefined) {
+            const metadata = QueryProxy.describeStatement(stmt.sql || '', this.session, stmt.clientParamOids);
+            stmt.paramOids = metadata.paramOids;
+            stmt.inferredParamTypes = metadata.inferredParamTypes;
+            stmt.resultFields = metadata.resultFields;
+            stmt.isEmpty = metadata.isEmpty;
+        }
+        return stmt;
     }
 
     /**
@@ -514,6 +755,7 @@ export class ProtocolHandler {
         this.beginShutdown();
         this._terminatedForShutdown = true;
         this._clearIdleInTxTimer();
+        this._closeAllPortals();
         this.replicationHandler?.stop();
         const shutdownErr = new Error('terminating connection due to administrator command');
         shutdownErr.sqlState = '57P01';
@@ -556,6 +798,7 @@ export class ProtocolHandler {
         this.beginShutdown();
         this._terminatedForShutdown = true;
         this._clearIdleInTxTimer();
+        this._closeAllPortals();
         this.replicationHandler?.stop();
         const termErr = new Error('terminating connection due to administrator command');
         termErr.sqlState = '57P01';
@@ -686,6 +929,14 @@ export class ProtocolHandler {
                         this.buffer = this.buffer.subarray(length);
 
                         const protocolVersion = payload.readUInt32BE(4);
+
+                        // GSSENCRequest (1234 in high 16 bits, 5680 in low 16 bits -> 80877104)
+                        if (protocolVersion === 80877104) {
+                            debugLog('PGWire: GSSAPI encryption requested, denying.');
+                            this.socket.write(Buffer.from('N'));
+                            // Stay in startup state so client proceeds with SSLRequest or StartupMessage
+                            continue;
+                        }
 
                         // SSL Request (1234 in high 16 bits, 5679 in low 16 bits -> 80877103)
                         if (protocolVersion === 80877103) {
@@ -1040,6 +1291,7 @@ export class ProtocolHandler {
 
         tlsSocket.on('error', (err) => {
             this._socketPaused = false;
+            this._closeAllPortals();
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             cleanupSession(this.session);
@@ -1052,6 +1304,7 @@ export class ProtocolHandler {
 
         tlsSocket.on('close', () => {
             this._socketPaused = false;
+            this._closeAllPortals();
             this._clearHandshakeTimer();
             this._clearIdleInTxTimer();
             cleanupSession(this.session);
@@ -1185,34 +1438,45 @@ export class ProtocolHandler {
             this.session.currentDatabase = 'relational';
         }
         const gucs = GucRegistry.ensureSession(this.session);
-        syncSessionRoleState(this.session, gucs, getDatabaseManager());
-        if (this.startupParams.application_name) {
-            try {
-                gucs.set('application_name', this.startupParams.application_name);
-            } catch {
-                // Ignore invalid startup application_name
-            }
-        }
-        if (this.startupParams.client_encoding) {
-            try {
-                gucs.set('client_encoding', this.startupParams.client_encoding);
-            } catch {
-                // Ignore unsupported startup client_encoding to preserve connection handshake
+        const dbManager = this.databaseManager || getDatabaseManager();
+        syncSessionRoleState(this.session, gucs, dbManager);
+
+        const startupGucKeys = [
+            ['application_name', 'application_name'],
+            ['client_encoding', 'client_encoding'],
+            ['TimeZone', 'TimeZone'],
+            ['timezone', 'TimeZone'],
+            ['DateStyle', 'DateStyle'],
+            ['datestyle', 'DateStyle'],
+            ['IntervalStyle', 'intervalstyle'],
+            ['intervalstyle', 'intervalstyle'],
+            ['standard_conforming_strings', 'standard_conforming_strings'],
+            ['default_transaction_read_only', 'default_transaction_read_only']
+        ];
+        for (const [startupKey, gucKey] of startupGucKeys) {
+            if (this.startupParams[startupKey] !== undefined && this.startupParams[startupKey] !== '') {
+                try {
+                    gucs.set(gucKey, this.startupParams[startupKey]);
+                } catch {
+                    // Ignore invalid startup GUC overrides to preserve connection handshake
+                }
             }
         }
 
+        const isStandby = Boolean(dbManager?.isStandby?.());
         const ps = (name, value) => this.socket.write(MessageBuilder.parameterStatus(name, value));
 
-        // PG version 9.0: lowest baseline all modern clients handle without
-        // attempting features this server doesn't implement
         ps('server_version', gucs.get('server_version'));
         ps('server_encoding', gucs.get('server_encoding'));
-        ps('client_encoding', gucs.get('client_encoding'));
         ps('integer_datetimes', gucs.get('integer_datetimes'));
-        ps('standard_conforming_strings', gucs.get('standard_conforming_strings'));
-        ps('is_superuser', gucs.get('is_superuser'));
-        ps('session_authorization', gucs.get('session_authorization'));
-        ps('application_name', gucs.get('application_name'));
+
+        this._reportedParams.clear();
+        for (const entry of TRACKED_PARAMETER_STATUS) {
+            const val = this._resolveTrackedParamValue(entry, gucs, isStandby);
+            this._reportedParams.set(entry.wireName, val);
+            ps(entry.wireName, val);
+        }
+
         ps('relational_version', RELATIONAL_VERSION);
 
         this.onRegisterBackend?.(this.backendPid, this.secretKey);
@@ -1282,7 +1546,11 @@ export class ProtocolHandler {
                                 const signal = this._getWriteSignal();
                                 if (error) {
                                     const errCode = error.code || classifySqlState(error);
-                                    await writeWithBackpressure(this.socket, MessageBuilder.errorResponse('ERROR', errCode, error.message), signal);
+                                    await writeWithBackpressure(
+                                        this.socket,
+                                        MessageBuilder.errorResponse('ERROR', errCode, error.message, extractErrorDetails(error)),
+                                        signal
+                                    );
                                     await writeWithBackpressure(this.socket, MessageBuilder.readyForQuery(this.getTransactionStatus()), signal);
                                 } else {
                                     await this.sendResult(result);
@@ -1354,6 +1622,7 @@ export class ProtocolHandler {
                 break;
             }
             case 'X': {
+                this._closeAllPortals();
                 this.replicationHandler?.stop();
                 cleanupSession(this.session);
                 debugLog('PGWire: Terminate requested');
@@ -1396,6 +1665,17 @@ export class ProtocolHandler {
             const stmtName = this.readCString(payload, offset);
             offset = stmtName.nextOffset;
 
+            if (stmtName.value !== '' && this.preparedStatements.has(stmtName.value)) {
+                const err = new Error(`prepared statement "${stmtName.value}" already exists`);
+                err.code = '42P05';
+                throw err;
+            }
+            if (!this.preparedStatements.has(stmtName.value) && this.preparedStatements.size >= this.maxPreparedStatements) {
+                const err = new Error(`too many prepared statements (limit: ${this.maxPreparedStatements})`);
+                err.code = '53200';
+                throw err;
+            }
+
             const sql = this.readCString(payload, offset);
             offset = sql.nextOffset;
 
@@ -1420,6 +1700,7 @@ export class ProtocolHandler {
             this.preparedStatements.set(stmtName.value, {
                 sql: sql.value,
                 clientParamOids,
+                clientParamTypes: clientParamOids.map(oid => oidToInternalType(oid)),
                 paramOids: metadata.paramOids,
                 inferredParamTypes: metadata.inferredParamTypes,
                 resultFields: metadata.resultFields,
@@ -1434,7 +1715,7 @@ export class ProtocolHandler {
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message, extractErrorDetails(err)));
         }
     }
 
@@ -1454,15 +1735,27 @@ export class ProtocolHandler {
             const portalName = this.readCString(payload, offset);
             offset = portalName.nextOffset;
 
+            if (portalName.value !== '' && this.portals.has(portalName.value)) {
+                const err = new Error(`cursor "${portalName.value}" already exists`);
+                err.code = '42P03';
+                throw err;
+            }
+            if (!this.portals.has(portalName.value) && this.portals.size >= this.maxPortals) {
+                const err = new Error(`too many portals (limit: ${this.maxPortals})`);
+                err.code = '53200';
+                throw err;
+            }
+
             const stmtName = this.readCString(payload, offset);
             offset = stmtName.nextOffset;
 
-            const stmt = this.preparedStatements.get(stmtName.value);
-            if (!stmt) {
+            const rawStmt = this.preparedStatements.get(stmtName.value);
+            if (!rawStmt) {
                 const err = new Error(`Prepared statement "${stmtName.value}" does not exist`);
                 err.code = '26000';
                 throw err;
             }
+            const stmt = this._ensureWireStmtMetadata(rawStmt);
 
             let numFormatCodes = 0;
             if (offset + 2 <= payload.length) {
@@ -1605,6 +1898,10 @@ export class ProtocolHandler {
                 }));
             }
 
+            if (portalName.value === '' && this.portals.has('')) {
+                this._closePortal('');
+            }
+
             this.portals.set(portalName.value, {
                 sql: stmt.sql,
                 stmtName: stmtName.value,
@@ -1614,6 +1911,9 @@ export class ProtocolHandler {
                 resultFields: portalResultFields,
                 isEmpty: stmt.isEmpty,
                 completed: false,
+                commandTag: null,
+                cursor: null,
+                cursorFields: null,
                 pendingRows: null,
                 pendingTag: null,
                 pendingFields: null
@@ -1627,7 +1927,7 @@ export class ProtocolHandler {
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message, extractErrorDetails(err)));
         }
     }
 
@@ -1643,12 +1943,13 @@ export class ProtocolHandler {
             const name = this.readCString(payload, 1);
 
             if (descType === 'S') {
-                const stmt = this.preparedStatements.get(name.value);
-                if (!stmt) {
+                const rawStmt = this.preparedStatements.get(name.value);
+                if (!rawStmt) {
                     const err = new Error(`Prepared statement "${name.value}" does not exist`);
                     err.code = '26000';
                     throw err;
                 }
+                const stmt = this._ensureWireStmtMetadata(rawStmt);
 
                 // Re-describe against live catalog so schema/search_path changes since Parse are reflected
                 const metadata = QueryProxy.describeStatement(stmt.sql, this.session, stmt.clientParamOids);
@@ -1698,7 +1999,7 @@ export class ProtocolHandler {
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message, extractErrorDetails(err)));
         }
     }
 
@@ -1726,8 +2027,32 @@ export class ProtocolHandler {
                 if (portal.isEmpty) {
                     this.socket.write(MessageBuilder.emptyQueryResponse());
                 } else {
-                    this.socket.write(MessageBuilder.commandComplete('SELECT 0'));
+                    this.socket.write(MessageBuilder.commandComplete(toExhaustedPortalTag(portal.commandTag)));
                 }
+                return;
+            }
+
+            if (portal.cursor) {
+                this.pendingExecute = true;
+                this._pauseSocketForFlowControl();
+                this._emitPortalCursorBatch(portal, maxRows)
+                    .catch((err) => {
+                        this._closePortalCursor(portal);
+                        this.markTransactionFailed();
+                        if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                            const errCode = err.code || classifySqlState(err);
+                            this.discardUntilSync = true;
+                            this.socket.write(
+                                MessageBuilder.errorResponse('ERROR', errCode, err.message, extractErrorDetails(err))
+                            );
+                        }
+                    })
+                    .finally(() => {
+                        this.pendingExecute = false;
+                        this._resumeSocketIfNeeded();
+                        this._resolveIdleWaiters();
+                        this.handleData(Buffer.alloc(0));
+                    });
                 return;
             }
 
@@ -1739,7 +2064,9 @@ export class ProtocolHandler {
                         if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
                             const errCode = err.code || classifySqlState(err);
                             this.discardUntilSync = true;
-                            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
+                            this.socket.write(
+                                MessageBuilder.errorResponse('ERROR', errCode, err.message, extractErrorDetails(err))
+                            );
                         }
                     })
                     .finally(() => {
@@ -1757,7 +2084,9 @@ export class ProtocolHandler {
                 params: portal.params,
                 paramOids: portal.clientParamOids,
                 copyCallbacks: this._createCopyCallbacks(),
-                ...(maxRows === 0 ? { streamCallbacks: this._createExtendedQueryStreamCallbacks(portal) } : {})
+                ...(maxRows === 0
+                    ? { streamCallbacks: this._createExtendedQueryStreamCallbacks(portal) }
+                    : { portalMaxRows: maxRows })
             };
 
             const onComplete = async (error, result) => {
@@ -1767,13 +2096,31 @@ export class ProtocolHandler {
                         if (error) {
                             const errCode = error.code || classifySqlState(error);
                             this.discardUntilSync = true;
-                            await writeWithBackpressure(this.socket, MessageBuilder.errorResponse('ERROR', errCode, error.message), signal);
+                            await writeWithBackpressure(
+                                this.socket,
+                                MessageBuilder.errorResponse('ERROR', errCode, error.message, extractErrorDetails(error)),
+                                signal
+                            );
                         } else {
                             await this.sendExecuteResult(result, portal, maxRows);
                         }
+                    } else if (result?.portalCursor) {
+                        result.portalCursor.close?.().catch?.(() => {});
                     }
-                } catch {
-                    // Socket closed or aborted during result delivery; close/error handler cleans up
+                } catch (err) {
+                    this._closePortalCursor(portal);
+                    if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                        const errCode = err?.code || classifySqlState(err);
+                        this.markTransactionFailed();
+                        this.discardUntilSync = true;
+                        try {
+                            this.socket.write(
+                                MessageBuilder.errorResponse('ERROR', errCode, err?.message || 'Internal server error', extractErrorDetails(err))
+                            );
+                        } catch {
+                            // Socket closed during error delivery
+                        }
+                    }
                 } finally {
                     this.pendingExecute = false;
                     this._resumeSocketIfNeeded();
@@ -1802,9 +2149,35 @@ export class ProtocolHandler {
             this.markTransactionFailed();
             this.discardUntilSync = true;
             if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
-                this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, e.message || 'Internal server error'));
+                this.socket.write(
+                    MessageBuilder.errorResponse('ERROR', errCode, e.message || 'Internal server error', extractErrorDetails(e))
+                );
             }
             this._resolveIdleWaiters();
+        }
+    }
+
+    /**
+     * Streams up to `maxRows` rows directly from a portal's suspended async cursor
+     * under TCP backpressure, emitting `PortalSuspended` if more rows remain or
+     * `CommandComplete` once exhausted.
+     * @param {Object} portal
+     * @param {number} maxRows - 0 for all remaining rows
+     */
+    async _emitPortalCursorBatch(portal, maxRows) {
+        const signal = this._getWriteSignal();
+        const fields = portal.cursorFields;
+        const { suspended, commandTag } = await portal.cursor.fetch(maxRows, (row) =>
+            writeWithBackpressure(this.socket, MessageBuilder.dataRow(row, fields), signal)
+        );
+        if (suspended) {
+            await writeWithBackpressure(this.socket, MessageBuilder.portalSuspended(), signal);
+        } else {
+            this._closePortalCursor(portal);
+            portal.completed = true;
+            portal.commandTag = commandTag;
+            await this._emitChangedParameterStatuses(signal);
+            await writeWithBackpressure(this.socket, MessageBuilder.commandComplete(commandTag), signal);
         }
     }
 
@@ -1833,6 +2206,8 @@ export class ProtocolHandler {
             portal.pendingTag = null;
             portal.pendingFields = null;
             portal.completed = true;
+            portal.commandTag = tag;
+            await this._emitChangedParameterStatuses(signal);
             await writeWithBackpressure(this.socket, MessageBuilder.commandComplete(tag), signal);
         }
     }
@@ -1860,7 +2235,7 @@ export class ProtocolHandler {
             if (closeType === 'S') {
                 this.preparedStatements.delete(name.value);
             } else if (closeType === 'P') {
-                this.portals.delete(name.value);
+                this._closePortal(name.value);
             } else {
                 const err = new Error(`Invalid Close target type: ${closeType}`);
                 err.code = '08P01';
@@ -1875,7 +2250,7 @@ export class ProtocolHandler {
             }
             this.markTransactionFailed();
             this.discardUntilSync = true;
-            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message));
+            this.socket.write(MessageBuilder.errorResponse('ERROR', errCode, err.message, extractErrorDetails(err)));
         }
     }
 
@@ -1935,20 +2310,42 @@ export class ProtocolHandler {
 
     async sendExecuteResult(result, portal = null, maxRows = 0) {
         const signal = this._getWriteSignal();
+        if (result?.portalCursor && portal) {
+            const meta = result.portalCursor.meta;
+            const baseFields = (portal.resultFields && portal.resultFields.length === meta.column_names.length)
+                ? portal.resultFields
+                : this.buildFields(meta);
+            const formatCodes = portal.resultFormatCodes || [];
+            portal.cursor = result.portalCursor;
+            portal.cursorFields = baseFields.map((field, i) => ({
+                ...field,
+                formatCode: resolveFormatCode(formatCodes, i)
+            }));
+            await this._emitPortalCursorBatch(portal, maxRows);
+            return;
+        }
         if (result?.streamed || result?.copyCompleted) {
-            if (portal) portal.completed = true;
+            const tag = result.command || 'SELECT 0';
+            if (portal) {
+                portal.completed = true;
+                portal.commandTag = tag;
+            }
             this._writeResultNotice(result);
+            await this._emitChangedParameterStatuses(signal);
             if (this.socket && !this.socket.destroyed) {
                 await writeWithBackpressure(
                     this.socket,
-                    MessageBuilder.commandComplete(result.command || 'SELECT 0'),
+                    MessageBuilder.commandComplete(tag),
                     signal
                 );
             }
             return;
         }
         if (Array.isArray(result) && result.length === 0) {
-            if (portal) portal.completed = true;
+            if (portal) {
+                portal.completed = true;
+                portal.commandTag = null;
+            }
             await writeWithBackpressure(this.socket, MessageBuilder.emptyQueryResponse(), signal);
             return;
         }
@@ -1989,8 +2386,12 @@ export class ProtocolHandler {
             tag = result.command || 'SUCCESS';
         }
 
-        if (portal) portal.completed = true;
+        if (portal) {
+            portal.completed = true;
+            portal.commandTag = tag;
+        }
         this._writeResultNotice(result);
+        await this._emitChangedParameterStatuses(signal);
         await writeWithBackpressure(this.socket, MessageBuilder.commandComplete(tag), signal);
     }
 
@@ -1998,17 +2399,69 @@ export class ProtocolHandler {
      * Executes a sequence of Simple Query statements one by one, emitting
      * RowDescription/DataRow/CommandComplete for each and a single ReadyForQuery
      * at the end (stopping immediately on the first error per PostgreSQL v3 protocol).
+     * When not already inside a transaction and the first statement is not an explicit
+     * `BEGIN` / `START TRANSACTION`, wraps the batch in an implicit transaction block so
+     * a mid-batch failure atomically rolls back earlier statements in the string.
      * @param {string[]} statements - Non-empty SQL statements
      */
     executeMultiStatementSimpleQuery(statements) {
         let index = 0;
+        let implicitTx = null;
+
+        const finishBatch = () => {
+            this.pendingExecute = false;
+            if (!this._terminatedForShutdown && this.socket && !this.socket.destroyed) {
+                this._armIdleInTxTimer();
+            }
+            this._resumeSocketIfNeeded();
+            this._resolveIdleWaiters();
+            this.handleData(Buffer.alloc(0));
+        };
+
+        const rollbackImplicitIfActive = async () => {
+            if (implicitTx && this.session?.transaction === implicitTx) {
+                implicitTx = null;
+                try {
+                    await runWithDatabaseManager(this.databaseManager, () =>
+                        executeSql({ type: 'ROLLBACK_TRANSACTION' }, this.session)
+                    );
+                } catch {
+                    // Best-effort rollback of implicit multi-statement transaction
+                }
+            }
+        };
 
         const runNext = () => {
             if (index >= statements.length) {
                 const signal = this._getWriteSignal();
                 Promise.resolve()
                     .then(async () => {
+                        if (implicitTx && this.session?.transaction === implicitTx) {
+                            implicitTx = null;
+                            try {
+                                await runWithDatabaseManager(this.databaseManager, () =>
+                                    executeSql({ type: 'COMMIT_TRANSACTION' }, this.session)
+                                );
+                            } catch (commitErr) {
+                                if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                                    const errCode = commitErr.code || classifySqlState(commitErr);
+                                    await this._emitChangedParameterStatuses(signal);
+                                    await writeWithBackpressure(
+                                        this.socket,
+                                        MessageBuilder.errorResponse('ERROR', errCode, commitErr.message, extractErrorDetails(commitErr)),
+                                        signal
+                                    );
+                                    await writeWithBackpressure(
+                                        this.socket,
+                                        MessageBuilder.readyForQuery(this.getTransactionStatus()),
+                                        signal
+                                    );
+                                }
+                                return;
+                            }
+                        }
                         if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                            await this._emitChangedParameterStatuses(signal);
                             await writeWithBackpressure(
                                 this.socket,
                                 MessageBuilder.readyForQuery(this.getTransactionStatus()),
@@ -2017,15 +2470,7 @@ export class ProtocolHandler {
                         }
                     })
                     .catch(() => {})
-                    .finally(() => {
-                        this.pendingExecute = false;
-                        if (!this._terminatedForShutdown && this.socket && !this.socket.destroyed) {
-                            this._armIdleInTxTimer();
-                        }
-                        this._resumeSocketIfNeeded();
-                        this._resolveIdleWaiters();
-                        this.handleData(Buffer.alloc(0));
-                    });
+                    .finally(finishBatch);
                 return;
             }
 
@@ -2040,28 +2485,29 @@ export class ProtocolHandler {
                 const cb = async (error, result) => {
                     if (error) {
                         try {
+                            await rollbackImplicitIfActive();
                             if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
                                 const signal = this._getWriteSignal();
                                 const errCode = error.code || classifySqlState(error);
-                                await writeWithBackpressure(this.socket, MessageBuilder.errorResponse('ERROR', errCode, error.message), signal);
+                                await this._emitChangedParameterStatuses(signal);
+                                await writeWithBackpressure(
+                                    this.socket,
+                                    MessageBuilder.errorResponse('ERROR', errCode, error.message, extractErrorDetails(error)),
+                                    signal
+                                );
                                 await writeWithBackpressure(this.socket, MessageBuilder.readyForQuery(this.getTransactionStatus()), signal);
                             }
                         } catch {
                             // Socket closed or aborted during error delivery
                         } finally {
-                            this.pendingExecute = false;
-                            if (!this._terminatedForShutdown && this.socket && !this.socket.destroyed) {
-                                this._armIdleInTxTimer();
-                            }
-                            this._resumeSocketIfNeeded();
-                            this._resolveIdleWaiters();
-                            this.handleData(Buffer.alloc(0));
+                            finishBatch();
                         }
                         return;
                     }
                     try {
                         await this.sendSingleStatementResult(result);
                     } catch {
+                        await rollbackImplicitIfActive();
                         this.pendingExecute = false;
                         this._resumeSocketIfNeeded();
                         this._resolveIdleWaiters();
@@ -2075,21 +2521,50 @@ export class ProtocolHandler {
                     this.onQueryHandler(stmt, cb);
                 }
             } catch (e) {
-                this.pendingExecute = false;
-                this._resumeSocketIfNeeded();
-                this.logger.error('Unhandled query error', { error: e.message });
-                this.markTransactionFailed();
-                if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
-                    this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
-                    this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
-                    this._armIdleInTxTimer();
-                }
-                this._resolveIdleWaiters();
-                this.handleData(Buffer.alloc(0));
+                Promise.resolve(rollbackImplicitIfActive()).finally(() => {
+                    this.pendingExecute = false;
+                    this._resumeSocketIfNeeded();
+                    this.logger.error('Unhandled query error', { error: e.message });
+                    this.markTransactionFailed();
+                    if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                        this.socket.write(
+                            MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error', extractErrorDetails(e))
+                        );
+                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                        this._armIdleInTxTimer();
+                    }
+                    this._resolveIdleWaiters();
+                    this.handleData(Buffer.alloc(0));
+                });
             }
         };
 
-        runNext();
+        const needsImplicitTx = Boolean(
+            this.session &&
+            !this.session.transaction &&
+            !startsWithExplicitTxStart(statements[0])
+        );
+        if (needsImplicitTx) {
+            runWithDatabaseManager(this.databaseManager, () =>
+                executeSql({ type: 'BEGIN_TRANSACTION' }, this.session)
+            )
+                .then(() => {
+                    implicitTx = this.session.transaction;
+                    runNext();
+                })
+                .catch((err) => {
+                    if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
+                        const errCode = err.code || classifySqlState(err);
+                        this.socket.write(
+                            MessageBuilder.errorResponse('ERROR', errCode, err.message, extractErrorDetails(err))
+                        );
+                        this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
+                    }
+                    finishBatch();
+                });
+        } else {
+            runNext();
+        }
     }
 
     /**
@@ -2295,6 +2770,7 @@ export class ProtocolHandler {
         const signal = this._getWriteSignal();
         if (result?.streamed || result?.copyCompleted) {
             this._writeResultNotice(result);
+            await this._emitChangedParameterStatuses(signal);
             if (this.socket && !this.socket.destroyed) {
                 await writeWithBackpressure(
                     this.socket,
@@ -2323,6 +2799,7 @@ export class ProtocolHandler {
         }
 
         this._writeResultNotice(result);
+        await this._emitChangedParameterStatuses(signal);
         await writeWithBackpressure(this.socket, MessageBuilder.commandComplete(tag), signal);
     }
 

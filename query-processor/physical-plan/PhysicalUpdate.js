@@ -273,10 +273,13 @@ export class PhysicalUpdate extends PhysicalNode {
                     }
 
                     try {
-                        newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex], ctx.session);
+                        newRow[colIndex] = validateAndCastValue(newValue, table.columns[colIndex], ctx.session, {
+                            schemaName: this.schema,
+                            tableName: this.tableName
+                        });
                     } catch (err) {
                         handleUpdateTransactionError(ctx.session);
-                        throw new ValidationError(err.message, err.sqlState);
+                        throw new ValidationError(err.message, err.sqlState, err);
                     }
 
                     if (pkColIndexSet.has(colIndex) && compareValues(effectiveRow[colIndex], newRow[colIndex]) !== 0) {
@@ -288,7 +291,11 @@ export class PhysicalUpdate extends PhysicalNode {
                     const colDef = table.columns[i];
                     if ((colDef.notNull || colDef.primaryKey) && (newRow[i] === null || newRow[i] === undefined)) {
                         handleUpdateTransactionError(ctx.session);
-                        throw new ValidationError(`NULL value not allowed for column ${colDef.name}`, '23502');
+                        throw new ValidationError(
+                            `NULL value not allowed for column ${colDef.name}`,
+                            '23502',
+                            { schemaName: this.schema, tableName: this.tableName, columnName: colDef.name }
+                        );
                     }
                 }
 
@@ -309,7 +316,11 @@ export class PhysicalUpdate extends PhysicalNode {
                         const pkValue = newRow[pkColIndices[i]];
                         if (pkValue === null || pkValue === undefined) {
                             handleUpdateTransactionError(ctx.session);
-                            throw new ValidationError(`NULL value not allowed for primary key column ${pkColNames[i]}`, '23502');
+                            throw new ValidationError(
+                                `NULL value not allowed for primary key column ${pkColNames[i]}`,
+                                '23502',
+                                { schemaName: this.schema, tableName: this.tableName, columnName: pkColNames[i] }
+                            );
                         }
                         pkValues.push(pkValue);
                     }
@@ -406,8 +417,13 @@ export class PhysicalUpdate extends PhysicalNode {
                             }
                         } else {
                             const target = stagedOverlay.get(u.newKey);
+                            const pkConstraintName = table.primaryKeyConstraintName || `${this.tableName}_pkey`;
                             if (target && target.type === 'put') {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
+                                throw new ValidationError(
+                                    `Duplicate key value violates unique constraint on ${u.pkColName}`,
+                                    '23505',
+                                    { schemaName: this.schema, tableName: this.tableName, constraintName: pkConstraintName }
+                                );
                             }
                             if (target && target.type === 'del') {
                                 // Reusing a key deleted earlier in this transaction preserves the original
@@ -426,7 +442,11 @@ export class PhysicalUpdate extends PhysicalNode {
                                 // eslint-disable-next-line no-await-in-loop
                                 const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, constraintReadTs);
                                 if (existing !== null) {
-                                    throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
+                                    throw new ValidationError(
+                                        `Duplicate key value violates unique constraint on ${u.pkColName}`,
+                                        '23505',
+                                        { schemaName: this.schema, tableName: this.tableName, constraintName: pkConstraintName }
+                                    );
                                 }
                                 stagedOverlay.set(u.newKey, {
                                     type: 'put',
@@ -471,7 +491,8 @@ export class PhysicalUpdate extends PhysicalNode {
                         if (uniqueViolation.violated) {
                             throw new ValidationError(
                                 `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                                '23505'
+                                '23505',
+                                { schemaName: this.schema, tableName: this.tableName, constraintName: uniqueViolation.indexName }
                             );
                         }
                         if (hasCatalogOverlay(tx)) {
@@ -558,15 +579,24 @@ export class PhysicalUpdate extends PhysicalNode {
                         }
                     }
 
+                    const pkConstraintName = table.primaryKeyConstraintName || `${this.tableName}_pkey`;
                     for (const u of plannedUpdates) {
                         if (usedNewKeys.has(u.newKey)) {
-                            throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
+                            throw new ValidationError(
+                                `Duplicate key value violates unique constraint on ${u.pkColName}`,
+                                '23505',
+                                { schemaName: this.schema, tableName: this.tableName, constraintName: pkConstraintName }
+                            );
                         }
                         if (u.newKey !== u.key && !vacatedOldKeys.has(u.newKey)) {
                             // eslint-disable-next-line no-await-in-loop
                             const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, Infinity);
                             if (existing !== null) {
-                                throw new ValidationError(`Duplicate key value violates unique constraint on ${u.pkColName}`, '23505');
+                                throw new ValidationError(
+                                    `Duplicate key value violates unique constraint on ${u.pkColName}`,
+                                    '23505',
+                                    { schemaName: this.schema, tableName: this.tableName, constraintName: pkConstraintName }
+                                );
                             }
                         }
                         usedNewKeys.add(u.newKey);
@@ -587,7 +617,8 @@ export class PhysicalUpdate extends PhysicalNode {
                         if (uniqueViolation.violated) {
                             throw new ValidationError(
                                 `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                                '23505'
+                                '23505',
+                                { schemaName: this.schema, tableName: this.tableName, constraintName: uniqueViolation.indexName }
                             );
                         }
                     }

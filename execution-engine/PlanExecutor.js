@@ -649,6 +649,113 @@ export class PlanExecutor {
     }
 
     /**
+     * Creates an incremental, demand-driven async row cursor for PgWire portal pagination
+     * (`Execute` with `maxRows > 0`). Rows are pulled lazily from the physical plan iterator
+     * instead of materializing the full result set in memory.
+     *
+     * @param {Object} boundNode - A `BoundSelect` or `BoundSetOperation` node
+     * @param {Object|null} [session=null] - Active session state
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp
+     * @param {Array<*>|null} [params=null] - Bound query parameter values
+     * @returns {Promise<{ meta: Object, iterator: AsyncGenerator<Array<*>, void, unknown> }>}
+     */
+    async createSelectCursor(boundNode, session = null, readTs = Infinity, params = null) {
+        if (boundNode.type === 'BoundSetOperation') {
+            const leftSelectList = this._getLeftmostSelectList(boundNode);
+            const meta = this.buildSelectColumnMetadata(leftSelectList, [], null, true, false);
+            const self = this;
+            async function* streamSetOpRows() {
+                const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
+                const resultRows = await self._collectSetOperationRows(
+                    boundNode, session, null, [], readTs, params, subqueryCache
+                );
+                let count = 0;
+                for (const row of resultRows) {
+                    if ((++count & 0xff) === 0) {
+                        checkCancellation(session);
+                    }
+                    yield row.map(v => (v === null || v === undefined) ? null : toOutputValue(v, session));
+                }
+            }
+            return { meta, iterator: streamSetOpRows() };
+        }
+
+        const fromClause = boundNode.from;
+        if (!fromClause) {
+            const effectiveCtx = this._resolveEffectiveContext(session);
+            const meta = this.buildSelectColumnMetadata(boundNode.selectList, [], null, false, false, effectiveCtx);
+            const self = this;
+            async function* streamNoFromRow() {
+                const res = await self.executeSelectNoFrom(boundNode, session, readTs, params, { returnObject: true });
+                for (const row of res.rows) {
+                    yield row;
+                }
+            }
+            return { meta, iterator: streamNoFromRow() };
+        }
+
+        const effectiveContext = this._resolveEffectiveContext(session);
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm
+        } = effectiveContext;
+
+        const { columns } = await processFromClause(fromClause, effectiveTables, effectiveLsm, null, readTs);
+        const selectExpressions = boundNode.selectList;
+        const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveContext, params);
+
+        const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
+        const ctx = {
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
+            indexManager: this.indexManager,
+            txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
+            readTs,
+            columns,
+            selectExpressions,
+            fromClause: boundNode,
+            session,
+            params,
+            subqueryExecutor: (boundSelect, outerRow, outerColumns, opt) =>
+                this.executeSubquery(boundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache),
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, null, [], readTs, params, subqueryCache)
+        };
+
+        if (fromClause.type === 'BoundJoin') {
+            this.setupJoinContext(ctx, fromClause);
+        }
+
+        const meta = this.buildSelectColumnMetadata(selectExpressions, columns, fromClause, true, true, effectiveContext);
+        const self = this;
+
+        async function* streamPlanRows() {
+            const planIter = physicalPlan.execute(ctx);
+            let count = 0;
+            try {
+                checkCancellation(session);
+                for await (const row of planIter) {
+                    if ((++count & 0xff) === 0) {
+                        checkCancellation(session);
+                    }
+                    yield self.projectRowValues(row, selectExpressions, columns, fromClause, session, params, effectiveTables);
+                }
+            } finally {
+                if (typeof planIter.return === 'function') {
+                    await planIter.return().catch(() => {});
+                }
+            }
+        }
+
+        return { meta, iterator: streamPlanRows() };
+    }
+
+    /**
      * Execute a BoundSetOperation (UNION, INTERSECT, EXCEPT) and format results.
      * Each operand is executed independently via recursive calls, then results are
      * combined using the correct set algebra and optional ORDER BY / LIMIT / OFFSET.

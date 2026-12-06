@@ -922,11 +922,19 @@ function normalizeMicrosFraction(fraction) {
  * Creates an error carrying a PostgreSQL SQLSTATE code for value parsing and constraint failures.
  * @param {string} message - Human-readable error message
  * @param {string} sqlState - 5-character PostgreSQL SQLSTATE code
+ * @param {Object|null} [details=null] - Optional structured ErrorResponse metadata
  * @returns {Error}
  */
-function valueError(message, sqlState) {
+function valueError(message, sqlState, details = null) {
     const err = new Error(message);
     err.sqlState = sqlState;
+    if (details && typeof details === 'object') {
+        if (details.schemaName) err.schemaName = String(details.schemaName);
+        if (details.tableName) err.tableName = String(details.tableName);
+        if (details.columnName) err.columnName = String(details.columnName);
+        if (details.constraintName) err.constraintName = String(details.constraintName);
+        if (details.detail) err.detail = String(details.detail);
+    }
     return err;
 }
 
@@ -2285,17 +2293,22 @@ function coerceIntegerAssignment(value, valueType, colDef, targetType) {
  * @param {*} value - The input value to validate
  * @param {object} colDef - The column definition (notNull, dataType, name, length, precision, scale)
  * @param {object|null} [session=null] - Active session for timezone-aware temporal conversions
+ * @param {{ schemaName?: string, tableName?: string }|null} [context=null] - Optional table context for structured 23502 metadata
  * @throws {ValidationError} - If the value violates constraints
  * @returns {*} - The validated and properly typed value
  */
-export function validateAndCastValue(value, colDef, session = null) {
+export function validateAndCastValue(value, colDef, session = null, context = null) {
     const columnType = colDef.dataType;
     const valueType = getValueType(value);
     const timeZone = getSessionTimeZone(session);
 
     // NOT NULL constraint check
     if (colDef.notNull && (value === null || value === undefined)) {
-        throw valueError(`NULL value not allowed for column ${colDef.name}`, '23502');
+        throw valueError(`NULL value not allowed for column ${colDef.name}`, '23502', {
+            schemaName: context?.schemaName ?? colDef.schemaName ?? null,
+            tableName: context?.tableName ?? colDef.tableName ?? null,
+            columnName: colDef.name
+        });
     }
 
     // Allow NULL for nullable columns

@@ -1,0 +1,229 @@
+# ==============================================================================
+# SQL Prepared Statements: PREPARE, EXECUTE, DEALLOCATE, and DISCARD ALL (#275)
+# ==============================================================================
+
+statement ok
+CREATE TABLE prep_items (
+    id INT PRIMARY KEY,
+    name TEXT NOT NULL,
+    price NUMERIC(10, 2)
+);
+
+statement ok
+INSERT INTO prep_items VALUES (1, 'alpha', 10.50), (2, 'beta', 20.00), (3, 'gamma', 30.75);
+
+# 1. Basic parameterless PREPARE / EXECUTE
+statement ok
+PREPARE all_items AS SELECT id, name FROM prep_items ORDER BY id;
+
+query IT
+EXECUTE all_items;
+----
+1 alpha
+2 beta
+3 gamma
+
+# 2. Typed parameters (INT, TEXT, NUMERIC) and repeated executions
+statement ok
+PREPARE find_item (INT) AS SELECT name, price FROM prep_items WHERE id = $1;
+
+query TR
+EXECUTE find_item(1);
+----
+alpha 10.5
+
+query TR
+EXECUTE find_item(3);
+----
+gamma 30.75
+
+# Expression arguments in EXECUTE (arithmetic, casts, functions, NULL)
+query TR
+EXECUTE find_item(1 + 1);
+----
+beta 20
+
+statement ok
+PREPARE calc_expr (INT, TEXT) AS SELECT $1 * 2 AS doubled, UPPER($2) AS loud;
+
+query IT
+EXECUTE calc_expr(5 + 3, 'hello');
+----
+16 HELLO
+
+query IT
+EXECUTE calc_expr(-4, 'world');
+----
+-8 WORLD
+
+query IT
+EXECUTE calc_expr(NULL, NULL);
+----
+NULL NULL
+
+# 3. Untyped PREPARE with parameter types inferred from table schema
+statement ok
+PREPARE insert_item AS INSERT INTO prep_items VALUES ($1, $2, $3);
+
+statement ok
+EXECUTE insert_item(4, 'delta', 40.25);
+
+statement ok
+PREPARE insert_returning (INT, TEXT, NUMERIC) AS INSERT INTO prep_items VALUES ($1, $2, $3) RETURNING id, name;
+
+query IT
+EXECUTE insert_returning(5, 'epsilon', 50.00);
+----
+5 epsilon
+
+statement ok
+PREPARE update_price (NUMERIC, INT) AS UPDATE prep_items SET price = $1 WHERE id = $2;
+
+statement ok
+EXECUTE update_price(99.99, 4);
+
+query R
+SELECT price FROM prep_items WHERE id = 4;
+----
+99.99
+
+statement ok
+PREPARE delete_item (INT) AS DELETE FROM prep_items WHERE id = $1;
+
+statement ok
+EXECUTE delete_item(5);
+
+query I
+SELECT COUNT(*) FROM prep_items;
+----
+4
+
+# 4. CTEs and UNION inside PREPARE
+statement ok
+PREPARE cte_plan (INT) AS WITH filtered AS (SELECT id, name FROM prep_items WHERE id >= $1) SELECT id, name FROM filtered ORDER BY id;
+
+query IT
+EXECUTE cte_plan(3);
+----
+3 gamma
+4 delta
+
+statement ok
+PREPARE union_plan (INT, INT) AS SELECT id FROM prep_items WHERE id = $1 UNION SELECT id FROM prep_items WHERE id = $2 ORDER BY id;
+
+query I
+EXECUTE union_plan(1, 4);
+----
+1
+4
+
+# 5. Quoted mixed-case prepared statement name
+statement ok
+PREPARE "MixedCasePlan" (INT) AS SELECT $1 + 100;
+
+query I
+EXECUTE "MixedCasePlan"(23);
+----
+123
+
+# Unquoted name is case-insensitive (folded to lowercase)
+statement ok
+PREPARE CaseFoldPlan AS SELECT 7;
+
+query I
+EXECUTE casefoldplan;
+----
+7
+
+# 6. Error handling: duplicate name (42P05), missing name (26000), wrong arg count, invalid type
+statement error
+PREPARE find_item (INT) AS SELECT $1;
+
+statement error
+EXECUTE no_such_plan;
+
+statement error
+EXECUTE find_item;
+
+statement error
+EXECUTE find_item(1, 2);
+
+statement error
+EXECUTE find_item('not_an_integer');
+
+statement error
+DEALLOCATE no_such_plan;
+
+# 7. DEALLOCATE single statement (with and without optional PREPARE keyword)
+statement ok
+DEALLOCATE find_item;
+
+statement error
+EXECUTE find_item(1);
+
+# Re-preparing the same name after DEALLOCATE succeeds
+statement ok
+PREPARE find_item (INT) AS SELECT name FROM prep_items WHERE id = $1;
+
+query T
+EXECUTE find_item(2);
+----
+beta
+
+statement ok
+DEALLOCATE PREPARE "MixedCasePlan";
+
+statement error
+EXECUTE "MixedCasePlan"(1);
+
+# 8. DEALLOCATE ALL clears all remaining prepared statements
+statement ok
+DEALLOCATE ALL;
+
+statement error
+EXECUTE all_items;
+
+statement error
+EXECUTE find_item(1);
+
+statement error
+EXECUTE casefoldplan;
+
+# 9. DISCARD ALL also clears SQL prepared statements
+statement ok
+PREPARE discard_test AS SELECT 42;
+
+query I
+EXECUTE discard_test;
+----
+42
+
+statement ok
+DISCARD ALL;
+
+statement error
+EXECUTE discard_test;
+
+# 10. PREPARE / EXECUTE / DEALLOCATE remain unreserved as table/column identifiers
+statement ok
+CREATE TABLE prepare (execute INT, deallocate TEXT);
+
+statement ok
+INSERT INTO prepare VALUES (1, 'ok');
+
+query IT
+SELECT execute, deallocate FROM prepare;
+----
+1 ok
+
+# 11. in_hot_standby reports 'off' on primary
+query T
+SHOW in_hot_standby;
+----
+off
+
+statement ok
+DROP TABLE prepare;
+
+statement ok
+DROP TABLE prep_items;
