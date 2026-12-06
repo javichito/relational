@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { isAsyncScalarFunction } from '../../execution-engine/ScalarFunctions.js';
 import { compareValues, toStorageValue, fromStorageValue } from '../../execution-engine/ValueUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
@@ -11,6 +11,7 @@ import { PhysicalNode } from './PhysicalNode.js';
 import { PhysicalFilter } from './PhysicalFilter.js';
 import {
     createSpillDir,
+    createSpillBudget,
     estimateValueBytes,
     serializeSpillValue,
     deserializeSpillValue,
@@ -253,7 +254,8 @@ export class PhysicalSort extends PhysicalNode {
 
             while (heap.size > 0) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(session);
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(session, iterCount);
                 }
                 const top = heap.pop();
                 yield { rowPayload: top.rowPayload, sortKeys: top.sortKeys };
@@ -275,6 +277,7 @@ export class PhysicalSort extends PhysicalNode {
 
     async *execute(ctx) {
         const workMemBytes = parseWorkMemBytes(ctx.workMem ?? ctx.gucs?.getOrNull('work_mem'));
+        const spillBudget = createSpillBudget(ctx);
 
         // Pre-resolve positional ORDER BY expressions (e.g., ORDER BY 1) before streaming input
         const resolvedSortExpressions = this.sortExpressions.map(order => {
@@ -304,6 +307,7 @@ export class PhysicalSort extends PhysicalNode {
         let spillDir = null;
         let runSeq = 0;
         let activeRunPaths = [];
+        const runFileBytes = new Map();
         let activeWriter = null;
 
         const sortInMemoryRun = (items) => {
@@ -322,7 +326,7 @@ export class PhysicalSort extends PhysicalNode {
             }
             sortInMemoryRun(runBuffer);
             const runPath = path.join(spillDir, `run-${runSeq++}.ndjson`);
-            activeWriter = new SpillFileWriter(runPath);
+            activeWriter = new SpillFileWriter(runPath, { budget: spillBudget });
             for (const item of runBuffer) {
                 // eslint-disable-next-line no-await-in-loop -- sequential buffered NDJSON run write
                 await activeWriter.writeRecord({
@@ -330,8 +334,10 @@ export class PhysicalSort extends PhysicalNode {
                     r: serializeSpillValue(item.row)
                 });
             }
+            const writtenBytes = activeWriter.bytesWritten;
             await activeWriter.close();
             activeWriter = null;
+            runFileBytes.set(runPath, writtenBytes);
             activeRunPaths.push(runPath);
             runBuffer = [];
             runMemBytes = 0;
@@ -342,7 +348,7 @@ export class PhysicalSort extends PhysicalNode {
 
             for await (const row of this.children[0].execute(ctx)) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 inputRows += 1;
 
@@ -364,7 +370,8 @@ export class PhysicalSort extends PhysicalNode {
                 this.lastExecutionStats = { spilled: false, spillDir: null, runCount: 0, inputRows };
                 for (const item of runBuffer) {
                     if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(ctx.session, iterCount);
                     }
                     yield item.row;
                 }
@@ -388,7 +395,7 @@ export class PhysicalSort extends PhysicalNode {
                         continue;
                     }
                     const mergedPath = path.join(spillDir, `run-${runSeq++}.ndjson`);
-                    activeWriter = new SpillFileWriter(mergedPath);
+                    activeWriter = new SpillFileWriter(mergedPath, { budget: spillBudget });
                     // eslint-disable-next-line no-await-in-loop -- sequential multi-pass merge reduction
                     for await (const mergedItem of this._mergeSortedRuns(batch, resolvedSortExpressions, ctx.session)) {
                         await activeWriter.writeRecord({
@@ -396,12 +403,18 @@ export class PhysicalSort extends PhysicalNode {
                             r: mergedItem.rowPayload
                         });
                     }
+                    const mergedBytes = activeWriter.bytesWritten;
                     // eslint-disable-next-line no-await-in-loop
                     await activeWriter.close();
                     activeWriter = null;
+                    runFileBytes.set(mergedPath, mergedBytes);
                     nextRuns.push(mergedPath);
                     // eslint-disable-next-line no-await-in-loop
                     await Promise.allSettled(batch.map(p => fs.promises.unlink(p)));
+                    for (const oldPath of batch) {
+                        spillBudget.release(runFileBytes.get(oldPath) || 0);
+                        runFileBytes.delete(oldPath);
+                    }
                 }
                 activeRunPaths = nextRuns;
             }

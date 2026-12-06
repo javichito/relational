@@ -1,6 +1,7 @@
 import { SecondaryIndex } from './SecondaryIndex.js';
 import { buildRowKey, buildRowScanRange, resolveSchemaAndName } from './keyUtils.js';
 import { encodeCompositePrimaryKey, fromStorageRow, serializeKeyValue } from '../../execution-engine/ValueUtils.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { mkdir, rm } from 'node:fs/promises';
 import path from 'path';
 
@@ -25,10 +26,11 @@ export class IndexManager {
      * @param {((txId: number) => boolean)|null} [options.isCommitAborted=null] - Aborted MVCC commit predicate wired into each index LSM
      * @param {(() => number[])|null} [options.getAbortedCommitTs=null] - Aborted MVCC commit snapshot provider wired into each index LSM
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
+     * @param {import('./FdCache.js').FdCache|null} [options.fdCache=null] - Optional shared LRU file-descriptor cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
      * @param {Object|null} [options.writeController=null] - Write stall/backpressure configuration
-     * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter configuration
+     * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter instance or configuration
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
@@ -45,6 +47,8 @@ export class IndexManager {
         this.getAbortedCommitTs = typeof options.getAbortedCommitTs === 'function' ? options.getAbortedCommitTs : null;
         /** @type {import('./BlockCache.js').BlockCache|null} */
         this.blockCache = options.blockCache ?? null;
+        /** @type {import('./FdCache.js').FdCache|null|undefined} */
+        this.fdCache = options.fdCache;
         this.sstableCompression = options.sstableCompression ?? null;
         this.tombstoneRetentionMs = options.tombstoneRetentionMs ?? 0;
         this.writeController = options.writeController ?? null;
@@ -119,6 +123,7 @@ export class IndexManager {
             isCommitAborted: this.isCommitAborted,
             getAbortedCommitTs: this.getAbortedCommitTs,
             blockCache: this.blockCache,
+            ...(this.fdCache !== undefined ? { fdCache: this.fdCache } : {}),
             sstableCompression: this.sstableCompression,
             tombstoneRetentionMs: this.tombstoneRetentionMs,
             writeController: this.writeController,
@@ -155,7 +160,8 @@ export class IndexManager {
             commitTs = null,
             writeOverlay = null,
             skipDiskScan = false,
-            usePkForDiskRows = false
+            usePkForDiskRows = false,
+            session = null
         } = options;
 
         // Validate columns exist
@@ -194,6 +200,7 @@ export class IndexManager {
             isCommitAborted: this.isCommitAborted,
             getAbortedCommitTs: this.getAbortedCommitTs,
             blockCache: this.blockCache,
+            ...(this.fdCache !== undefined ? { fdCache: this.fdCache } : {}),
             sstableCompression: this.sstableCompression,
             tombstoneRetentionMs: this.tombstoneRetentionMs,
             writeController: this.writeController,
@@ -252,6 +259,9 @@ export class IndexManager {
                 }
             }
 
+            let iterCount = 0;
+            checkCancellation(session);
+
             if (!skipDiskScan) {
                 const pkCols = usePkForDiskRows && typeof table.getPrimaryKeyColumns === 'function'
                     ? table.getPrimaryKeyColumns()
@@ -261,6 +271,9 @@ export class IndexManager {
 
                 const { startKey, endKey } = buildRowScanRange(rawTableName, schemaName);
                 for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        await checkCancellationAndYield(session, iterCount);
+                    }
                     if (supersededKeys.has(entry.key)) {
                         continue;
                     }
@@ -280,6 +293,10 @@ export class IndexManager {
             }
 
             for (const ovEntry of overlayPuts) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(session, iterCount);
+                }
                 // eslint-disable-next-line no-await-in-loop
                 await appendRowToIndex(ovEntry.row, ovEntry.encodedPk);
             }

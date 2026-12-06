@@ -1,5 +1,5 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalNestedLoopJoin extends PhysicalNode {
@@ -22,7 +22,7 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
         const rightRows = [];
         for await (const r of rightChild.execute(ctx)) {
             if ((++iterCount & 0xff) === 0) {
-                checkCancellation(ctx.session);
+                await checkCancellationAndYield(ctx.session, iterCount);
             }
             rightRows.push(r);
         }
@@ -48,7 +48,8 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
 
             for (let i = 0; i < rightRows.length; i++) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 const rightRow = rightRows[i];
                 const combinedRow = {
@@ -107,7 +108,8 @@ export class PhysicalNestedLoopJoin extends PhysicalNode {
         if (this.joinType === 'RIGHT' || this.joinType === 'FULL') {
             for (let i = 0; i < rightRows.length; i++) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 if (!matchedRightIndices.has(i)) {
                     const nullLeftRow = new Array(ctx.leftColumnCount || 0).fill(null);

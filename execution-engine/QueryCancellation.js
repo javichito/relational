@@ -39,3 +39,22 @@ export function checkCancellation(session) {
         throw err;
     }
 }
+
+export const EVENT_LOOP_YIELD_INTERVAL = 2048;
+
+/**
+ * Cooperatively checks query cancellation / `statement_timeout` and periodically yields
+ * control back to the Node.js event loop (`setImmediate`) every `EVENT_LOOP_YIELD_INTERVAL`
+ * iterations so CPU-bound loops never starve socket I/O, timers, or PgWire `CancelRequest` frames.
+ * When `counter` is omitted, yields unconditionally before re-checking cancellation.
+ * @param {Object|null|undefined} session - Active client session
+ * @param {number} [counter] - Monotonic loop iteration counter
+ * @returns {Promise<void>}
+ */
+export async function checkCancellationAndYield(session, counter) {
+    checkCancellation(session);
+    if (counter === undefined || (counter > 0 && (counter & (EVENT_LOOP_YIELD_INTERVAL - 1)) === 0)) {
+        await new Promise((resolve) => setImmediate(resolve));
+        checkCancellation(session);
+    }
+}

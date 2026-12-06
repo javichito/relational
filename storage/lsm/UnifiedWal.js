@@ -480,6 +480,26 @@ export class UnifiedWal {
     }
 
     /**
+     * Wait for LSM write-controller backpressure outside `commitMutex` so write stalls on one
+     * LSM tree do not freeze unrelated commits or DDL operations.
+     * @param {Iterable<string>|null} [lsmNames=null] - Registered LSM names to check (defaults to all registered LSMs)
+     * @returns {Promise<void>}
+     */
+    async waitForWriteCapacity(lsmNames = null) {
+        if (this.#state !== 'OPEN') {
+            return;
+        }
+        const names = lsmNames ? lsmNames : this.lsmRegistry.keys();
+        for (const lsmName of names) {
+            const lsm = this.lsmRegistry.get(lsmName);
+            if (lsm && typeof lsm.waitForWriteCapacity === 'function') {
+                // eslint-disable-next-line no-await-in-loop
+                await lsm.waitForWriteCapacity();
+            }
+        }
+    }
+
+    /**
      * Stages an atomic multi-LSM batch into the WAL group-commit queue and applies
      * entries to memtables under `_writeMutex` WITHOUT awaiting `fsync()`, returning a
      * `durabilityPromise` that resolves once the coalesced batch is synced to disk.
@@ -491,6 +511,7 @@ export class UnifiedWal {
      * @param {Object} [options={}]
      * @param {boolean} [options.skipReplication=false] - Skip recording into primary replication stream (used on standby replay)
      * @param {string|null} [options.syncCommitMode=null] - Per-statement `synchronous_commit` level override
+     * @param {boolean} [options.skipBackpressureWait=false] - Skip LSM backpressure wait when caller already waited outside `commitMutex`
      * @returns {Promise<{ durabilityPromise: Promise<void>, replicationLsn: bigint }>}
      */
     async stageMultiLSMBatch(lsmBatches, options = {}) {
@@ -508,7 +529,7 @@ export class UnifiedWal {
             if (!lsm) {
                 throw new Error(`Cannot write to unregistered LSM '${lsmName}'`);
             }
-            if (typeof lsm.waitForWriteCapacity === 'function') {
+            if (!options.skipBackpressureWait && typeof lsm.waitForWriteCapacity === 'function') {
                 // eslint-disable-next-line no-await-in-loop
                 await lsm.waitForWriteCapacity();
             }

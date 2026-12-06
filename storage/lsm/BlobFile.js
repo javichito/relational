@@ -183,12 +183,17 @@ export class BlobFile {
     /**
      * @param {string} filePath - Path to the `.blob` file
      * @param {number|null} [id=null] - Numeric blob ID (inferred from filename if omitted)
+     * @param {import('./FdCache.js').FdCache|null} [fdCache=null] - Optional shared LRU file-descriptor cache
      */
-    constructor(filePath, id = null) {
+    constructor(filePath, id = null, fdCache = null) {
         this.filePath = filePath;
         this.id = id ?? parseBlobId(path.basename(filePath));
+        this.fdCache = fdCache;
+        this._fdCacheKey = `blob:${path.resolve(filePath)}`;
         /** @type {fs.FileHandle|null} */
         this.fd = null;
+        this._isOpen = false;
+        this._closed = false;
         this.fileSize = 0;
         this.refCount = 0;
         this.markedForDeletion = false;
@@ -204,15 +209,13 @@ export class BlobFile {
      * Open the `.blob` file and validate its header magic and format version.
      */
     async open() {
-        this.fd = await fs.open(this.filePath, 'r');
-
-        try {
-            const stats = await this.fd.stat();
+        const validateHeader = async (handle) => {
+            const stats = await handle.stat();
             if (stats.size < BLOB_HEADER_SIZE) {
                 throw new Error(`BlobFile too small/corrupt: ${this.filePath}`);
             }
 
-            const headerBuf = await this._readExact(BLOB_HEADER_SIZE, 0);
+            const headerBuf = await this._readExactWithHandle(handle, BLOB_HEADER_SIZE, 0);
             const magic = headerBuf.readBigUInt64BE(0);
             const version = headerBuf.readUInt32BE(8);
 
@@ -224,7 +227,28 @@ export class BlobFile {
             }
 
             this.fileSize = stats.size;
+        };
+
+        if (this.fdCache) {
+            try {
+                await this.fdCache.withHandle(this._fdCacheKey, this.filePath, validateHeader);
+                this._isOpen = true;
+                this._closed = false;
+            } catch (err) {
+                this._isOpen = false;
+                await this.fdCache.evict(this._fdCacheKey).catch(() => {});
+                throw err;
+            }
+            return;
+        }
+
+        this.fd = await fs.open(this.filePath, 'r');
+        try {
+            await validateHeader(this.fd);
+            this._isOpen = true;
+            this._closed = false;
         } catch (err) {
+            this._isOpen = false;
             if (this.fd) {
                 await this.fd.close().catch(() => {});
                 this.fd = null;
@@ -234,20 +258,19 @@ export class BlobFile {
     }
 
     /**
-     * Read exactly `length` bytes starting at `position`, looping across POSIX short reads.
+     * Read exactly `length` bytes from an already-open handle, looping across POSIX short reads.
+     * @param {fs.FileHandle} handle
      * @param {number} length
      * @param {number} position
      * @returns {Promise<Buffer>}
+     * @private
      */
-    async _readExact(length, position) {
+    async _readExactWithHandle(handle, length, position) {
         const buffer = Buffer.alloc(length);
         let totalRead = 0;
         while (totalRead < length) {
-            if (!this.fd) {
-                throw new Error(`BlobFile is closed: ${this.filePath}`);
-            }
             // eslint-disable-next-line no-await-in-loop
-            const { bytesRead } = await this.fd.read(
+            const { bytesRead } = await handle.read(
                 buffer,
                 totalRead,
                 length - totalRead,
@@ -261,6 +284,30 @@ export class BlobFile {
             totalRead += bytesRead;
         }
         return buffer;
+    }
+
+    /**
+     * Read exactly `length` bytes starting at `position`, looping across POSIX short reads
+     * and transparently acquiring/re-opening a pinned descriptor when backed by `FdCache`.
+     * @param {number} length
+     * @param {number} position
+     * @returns {Promise<Buffer>}
+     */
+    async _readExact(length, position) {
+        if (this.fdCache) {
+            if (this._closed || !this._isOpen) {
+                throw new Error(`BlobFile is closed: ${this.filePath}`);
+            }
+            return this.fdCache.withHandle(
+                this._fdCacheKey,
+                this.filePath,
+                (handle) => this._readExactWithHandle(handle, length, position)
+            );
+        }
+        if (!this.fd) {
+            throw new Error(`BlobFile is closed: ${this.filePath}`);
+        }
+        return this._readExactWithHandle(this.fd, length, position);
     }
 
     /**
@@ -412,7 +459,15 @@ export class BlobFile {
      * Close the underlying file descriptor (idempotent across concurrent callers).
      */
     async close() {
+        this._closed = true;
+        this._isOpen = false;
         if (this._closePromise) {
+            return this._closePromise;
+        }
+        if (this.fdCache) {
+            this._closePromise = this.fdCache.evict(this._fdCacheKey).finally(() => {
+                this._closePromise = null;
+            });
             return this._closePromise;
         }
         if (!this.fd) {
@@ -431,7 +486,13 @@ export class BlobFile {
  * Coordinates open `.blob` handles and ref-counted retirement for a single LSM tree.
  */
 export class BlobStore {
-    constructor() {
+    /**
+     * @param {Object} [options={}]
+     * @param {import('./FdCache.js').FdCache|null} [options.fdCache=null] - Optional shared LRU file-descriptor cache
+     */
+    constructor(options = {}) {
+        /** @type {import('./FdCache.js').FdCache|null} */
+        this.fdCache = options.fdCache ?? null;
         /** @type {Map<number, BlobFile>} */
         this._blobs = new Map();
         /** @type {Map<number, { blob: BlobFile, promise: Promise<void> }>} */
@@ -453,7 +514,7 @@ export class BlobStore {
      * @returns {Promise<BlobFile>}
      */
     async openBlob(filePath, id) {
-        const blob = new BlobFile(filePath, id);
+        const blob = new BlobFile(filePath, id, this.fdCache);
         await blob.open();
         this.register(blob);
         return blob;

@@ -1,7 +1,7 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { coerceLimitOffsetValue } from '../../execution-engine/ParameterUtils.js';
 import { fromStorageRow } from '../../execution-engine/ValueUtils.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { buildRowScanRange } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
@@ -65,7 +65,7 @@ export class PhysicalSeqScan extends PhysicalNode {
             checkCancellation(ctx.session);
             for await (const entry of ctx.lsm.scanVersioned(startKey, endKey, readTs)) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 if (maxYields !== null && yielded >= maxYields) break;
 
@@ -94,7 +94,8 @@ export class PhysicalSeqScan extends PhysicalNode {
 
             while (lsmCurr !== null || ovIdx < overlayEntries.length) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 if (maxYields !== null && yielded >= maxYields) break;
 

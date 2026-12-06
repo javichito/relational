@@ -3,11 +3,12 @@ import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { compareValues } from '../../execution-engine/ValueUtils.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import {
     createSpillDir,
+    createSpillBudget,
     estimateValueBytes,
     serializeSpillValue,
     deserializeSpillValue,
@@ -131,6 +132,7 @@ export class PhysicalMergeJoin extends PhysicalNode {
 
         const rawWorkMem = ctx.workMem ?? ctx.gucs?.getOrNull('work_mem');
         const workMemBytes = parseWorkMemBytes(rawWorkMem);
+        const spillBudget = createSpillBudget(ctx);
 
         const leftKeysHaveSubquery = Boolean(ctx.subqueryExecutor) &&
             this.leftKeys.some(k => analyzeBoundExpression(k).hasSubquery);
@@ -208,7 +210,7 @@ export class PhysicalMergeJoin extends PhysicalNode {
         let activeWriter = null;
 
         const pullLeft = async () => {
-            if ((++iterCount & 0xff) === 0) checkCancellation(ctx.session);
+            if ((++iterCount & 0xff) === 0) await checkCancellationAndYield(ctx.session, iterCount);
             const res = await leftIter.next();
             if (res.done) return null;
             leftRowCount++;
@@ -216,7 +218,7 @@ export class PhysicalMergeJoin extends PhysicalNode {
         };
 
         const pullRight = async () => {
-            if ((++iterCount & 0xff) === 0) checkCancellation(ctx.session);
+            if ((++iterCount & 0xff) === 0) await checkCancellationAndYield(ctx.session, iterCount);
             const res = await rightIter.next();
             if (res.done) return null;
             rightRowCount++;
@@ -295,7 +297,7 @@ export class PhysicalMergeJoin extends PhysicalNode {
                                 }
                                 spillFile = path.join(spillDir, `group-${spilledGroups}.ndjson`);
                                 spilledGroups++;
-                                activeWriter = new SpillFileWriter(spillFile);
+                                activeWriter = new SpillFileWriter(spillFile, { budget: spillBudget });
                                 for (const bufferedRow of rightGroup) {
                                     // eslint-disable-next-line no-await-in-loop -- sequential buffered spill
                                     await activeWriter.writeRecord(serializeSpillValue(bufferedRow));
@@ -311,7 +313,9 @@ export class PhysicalMergeJoin extends PhysicalNode {
                         rightItem = await pullRight();
                     }
 
+                    let spilledGroupBytes = 0;
                     if (activeWriter) {
+                        spilledGroupBytes = activeWriter.bytesWritten;
                         // eslint-disable-next-line no-await-in-loop -- finalize spill file before scanning
                         await activeWriter.close();
                         activeWriter = null;
@@ -329,7 +333,10 @@ export class PhysicalMergeJoin extends PhysicalNode {
 
                         if (!groupSpilled) {
                             for (let idx = 0; idx < rightGroup.length; idx++) {
-                                if ((++iterCount & 0xff) === 0) checkCancellation(ctx.session);
+                                if ((++iterCount & 0xff) === 0) {
+                                    // eslint-disable-next-line no-await-in-loop
+                                    await checkCancellationAndYield(ctx.session, iterCount);
+                                }
                                 const combinedRow = combineRows(leftRow, rightGroup[idx]);
                                 // eslint-disable-next-line no-await-in-loop -- residual check may evaluate async subqueries
                                 if (await passesResidual(combinedRow)) {
@@ -342,7 +349,9 @@ export class PhysicalMergeJoin extends PhysicalNode {
                             let idx = 0;
                             // eslint-disable-next-line no-await-in-loop -- streaming spilled duplicate run
                             for await (const rec of readSpillRecords(spillFile)) {
-                                if ((++iterCount & 0xff) === 0) checkCancellation(ctx.session);
+                                if ((++iterCount & 0xff) === 0) {
+                                    await checkCancellationAndYield(ctx.session, iterCount);
+                                }
                                 const combinedRow = combineRows(leftRow, deserializeSpillValue(rec));
                                 if (await passesResidual(combinedRow)) {
                                     yield combinedRow;
@@ -382,6 +391,7 @@ export class PhysicalMergeJoin extends PhysicalNode {
                     if (spillFile) {
                         // eslint-disable-next-line no-await-in-loop -- clean up spilled group file once consumed
                         await fs.promises.unlink(spillFile).catch(() => {});
+                        spillBudget.release(spilledGroupBytes);
                     }
                 }
             }

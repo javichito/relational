@@ -1,4 +1,5 @@
 import ValidationError from './errors/ValidationError.js';
+import { checkCancellation, checkCancellationAndYield } from './QueryCancellation.js';
 import {
     ForeignKeyManager,
     areForeignKeyTypesCompatible,
@@ -87,7 +88,8 @@ export async function migrateTablePrimaryKey({
     constraintName = null,
     skipValidation = false,
     deferCatalogCommit = false,
-    allocatedCommitTs = null
+    allocatedCommitTs = null,
+    session = null
 }) {
     if (!Array.isArray(pkColumns) || pkColumns.length === 0) {
         throw new ValidationError('Primary key must specify at least one column', '42601');
@@ -126,9 +128,14 @@ export async function migrateTablePrimaryKey({
 
     // Pre-flight validation scans live committed rows BEFORE recording BEGIN_ALTER_PK
     // so any NULL or duplicate key error leaves catalog and storage completely untouched.
+    let iterCount = 0;
+    checkCancellation(session);
     if (!skipValidation) {
         const seenEncodedPks = new Set();
         for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkCancellationAndYield(session, iterCount);
+            }
             const row = fromStorageRow(entry.value);
             const pkValues = [];
             for (let i = 0; i < pkColIndices.length; i++) {
@@ -171,6 +178,9 @@ export async function migrateTablePrimaryKey({
         // active memtable iterator stays open across memtable mutations.
         // eslint-disable-next-line no-await-in-loop
         for await (const entry of lsm.scanVersioned(cursorKey, endKey, readTs)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkCancellationAndYield(session, iterCount);
+            }
             lastVisitedKey = entry.key;
             const runtimeRow = fromStorageRow(entry.value);
             const pkValues = pkColIndices.map(idx => runtimeRow[idx]);
@@ -295,7 +305,8 @@ export async function validateExistingForeignKeyRows({
     childSchema,
     childTable,
     fk,
-    readTs = Infinity
+    readTs = Infinity,
+    session = null
 }) {
     const parentSchema = fk.refSchema ?? childSchema;
     const parentTable = catalog.resolveTable(parentSchema, fk.refTable);
@@ -306,8 +317,13 @@ export async function validateExistingForeignKeyRows({
     const fkColIndices = fk.columns.map(colName => childTable.columns.findIndex(c => c.name === colName));
     const verifiedKeys = new Set();
     const { startKey, endKey } = buildRowScanRange(childTable.name, childSchema);
+    let iterCount = 0;
+    checkCancellation(session);
 
     for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+        if ((++iterCount & 0xff) === 0) {
+            await checkCancellationAndYield(session, iterCount);
+        }
         const row = fromStorageRow(entry.value);
         const fkValues = fkColIndices.map(idx => row[idx]);
         if (fkValues.some(v => v === null || v === undefined)) {
@@ -669,7 +685,8 @@ export async function collectVisibleRowsFromOverlayAndLsm({
     tableName,
     readTs,
     writeOverlay,
-    catalogOverlay
+    catalogOverlay,
+    session = null
 }) {
     const hiddenTables = getHiddenCommittedTables(catalogOverlay);
     const effectiveLsm = hiddenTables.size > 0 ? createOverlayFilteredLsm(lsm, hiddenTables) : lsm;
@@ -685,8 +702,13 @@ export async function collectVisibleRowsFromOverlayAndLsm({
 
     const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
     const rows = [];
+    let iterCount = 0;
+    checkCancellation(session);
 
     for await (const entry of effectiveLsm.scanVersioned(startKey, endKey, readTs)) {
+        if ((++iterCount & 0xff) === 0) {
+            await checkCancellationAndYield(session, iterCount);
+        }
         if (overlayForTable.has(entry.key)) {
             continue;
         }
@@ -805,6 +827,8 @@ export async function applyAlterTableActionsToOverlay({
     let currentTableName = tableName;
     const startOpsLen = catalogOverlay.ops.length;
 
+    const collectVisibleRows = (params) => collectVisibleRowsFromOverlayAndLsm({ ...params, session });
+
     const getEffectiveCatalog = () => createTransactionalCatalogView(baseCatalog, catalogOverlay, viewOverlay);
 
     /**
@@ -846,7 +870,7 @@ export async function applyAlterTableActionsToOverlay({
      */
     const materializeRowsForRewrite = async (effCatalog, tblName, { rebuildIndexes = true } = {}) => {
         const qKey = `${schemaName}.${tblName}`;
-        const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+        const visibleRows = await collectVisibleRows({
             lsm,
             schemaName,
             tableName: tblName,
@@ -952,7 +976,7 @@ export async function applyAlterTableActionsToOverlay({
                     throw new ValidationError(`Data type ${colDef.dataType} cannot be used as a primary key`, '42804');
                 }
             }
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: currentTableName,
@@ -1036,7 +1060,7 @@ export async function applyAlterTableActionsToOverlay({
             tempTable.foreignKeys = [...(tempTable.foreignKeys || []), resolvedFk];
             const hiddenTables = getHiddenCommittedTables(catalogOverlay);
             const effectiveLsm = hiddenTables.size > 0 ? createOverlayFilteredLsm(lsm, hiddenTables) : lsm;
-            const visibleChildRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleChildRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: table.name,
@@ -1094,7 +1118,7 @@ export async function applyAlterTableActionsToOverlay({
                 throw new ValidationError(`relation "${constraintName}" already exists`, '42P07');
             }
 
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: table.name,
@@ -1155,7 +1179,7 @@ export async function applyAlterTableActionsToOverlay({
                 false,
                 { checkConstraints: [checkObj] }
             );
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: table.name,
@@ -1381,7 +1405,7 @@ export async function applyAlterTableActionsToOverlay({
                 }
             }
 
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: table.name,
@@ -1707,7 +1731,7 @@ export async function applyAlterTableActionsToOverlay({
                 }
             }
 
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: currentTableName,
@@ -1870,7 +1894,7 @@ export async function applyAlterTableActionsToOverlay({
                 validateCheckConstraints(newTableCandidate.checkConstraints, table.name, schemaName, candidateCols, effCatalog);
             }
 
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: table.name,
@@ -2083,7 +2107,7 @@ export async function applyAlterTableActionsToOverlay({
                     '42703'
                 );
             }
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: table.name,
@@ -2274,7 +2298,7 @@ export async function applyAlterTableActionsToOverlay({
             }
 
             // Collect all visible rows of oldName and move them under newName keys in writeOverlay
-            const visibleRows = await collectVisibleRowsFromOverlayAndLsm({
+            const visibleRows = await collectVisibleRows({
                 lsm,
                 schemaName,
                 tableName: oldName,
@@ -2405,13 +2429,19 @@ export async function applyAlterTableActionsToOverlay({
     };
 
     for (const action of actions) {
+        checkCancellation(session);
         // Sequential execution required because later subcommands observe earlier column/table mutations
         // eslint-disable-next-line no-await-in-loop
         await applySingleAction(action);
     }
 
+    const opsAdded = catalogOverlay.ops.length - startOpsLen;
+    if (opsAdded > 0) {
+        catalogOverlay.version = (catalogOverlay.version ?? 0) + 1;
+    }
+
     return {
         finalTableName: currentTableName,
-        opsAdded: catalogOverlay.ops.length - startOpsLen
+        opsAdded
     };
 }

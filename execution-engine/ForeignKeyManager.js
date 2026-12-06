@@ -1,5 +1,10 @@
 import ValidationError from './errors/ValidationError.js';
 import {
+    checkCancellation,
+    checkCancellationAndYield,
+    createUserCancelError
+} from './QueryCancellation.js';
+import {
     COMPOSITE_PK_SEP,
     COMPOSITE_PK_SEP_NEXT,
     compareValues,
@@ -14,6 +19,23 @@ import * as TypeSystem from '../query-processor/binder/TypeSystem.js';
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
 import { evaluateColumnDefault } from './DefaultUtils.js';
+
+/**
+ * Cooperatively checks either session cancellation/timeout or a standalone AbortSignal,
+ * yielding periodically to the event loop on long FK scans.
+ * @param {Object|null|undefined} session
+ * @param {AbortSignal|null|undefined} signal
+ * @param {number} [counter]
+ */
+async function checkFkCancellation(session, signal, counter) {
+    if (session) {
+        await checkCancellationAndYield(session, counter);
+        return;
+    }
+    if (signal?.aborted) {
+        throw signal.reason || createUserCancelError();
+    }
+}
 
 /**
  * Check whether two column-name lists contain the exact same set of distinct columns
@@ -361,11 +383,15 @@ export class ForeignKeyManager {
         ssiManager = null,
         ssiTxId = null,
         tx = null,
-        constraintFilter = null
+        constraintFilter = null,
+        session = null,
+        signal = null
     }) {
         if (!Array.isArray(childTable.foreignKeys) || childTable.foreignKeys.length === 0) {
             return;
         }
+        if (session) checkCancellation(session);
+        else if (signal?.aborted) throw signal.reason || createUserCancelError();
 
         for (const fk of childTable.foreignKeys) {
             if (constraintFilter) {
@@ -406,7 +432,9 @@ export class ForeignKeyManager {
                 readTs,
                 overlay,
                 ssiManager,
-                ssiTxId
+                ssiTxId,
+                session,
+                signal
             });
 
             if (!exists) {
@@ -439,7 +467,9 @@ export class ForeignKeyManager {
         readTs,
         overlay,
         ssiManager,
-        ssiTxId
+        ssiTxId,
+        session = null,
+        signal = null
     }) {
         const parentColIndices = refColumns.map(colName =>
             parentTable.columns.findIndex(c => c.name === colName)
@@ -504,12 +534,16 @@ export class ForeignKeyManager {
         }
 
         // Fast path 2: Secondary index lookup when an index on parentTable covers refColumns (exact or permuted leading columns)
+        let iterCount = 0;
         const matchingIndex = this._findMatchingIndex(indexManager, parentTable.name, parentSchema, refColumns);
         if (matchingIndex) {
             const idxPrefixCols = matchingIndex.indexDef.columns.slice(0, refColumns.length);
             const orderedIdxTargets = idxPrefixCols.map(c => coercedTargets[refColumns.indexOf(c)]);
             const orderedIdxColDefs = idxPrefixCols.map(c => parentTable.columns.find(col => col.name === c));
             for await (const entry of matchingIndex.scanVersioned(orderedIdxTargets, orderedIdxTargets, orderedIdxColDefs, { readTs })) {
+                if ((++iterCount & 0xff) === 0) {
+                    await checkFkCancellation(session, signal, iterCount);
+                }
                 const encodedPk = matchingIndex.extractPKFromKey(entry.key);
                 const parentRowKey = buildRowKey(parentTable.name, encodedPk, parentSchema);
                 if (touchedParentKeys.has(parentRowKey)) {
@@ -529,6 +563,9 @@ export class ForeignKeyManager {
         // Fallback: versioned table scan
         const { startKey, endKey } = buildRowScanRange(parentTable.name, parentSchema);
         for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkFkCancellation(session, signal, iterCount);
+            }
             if (touchedParentKeys.has(entry.key)) {
                 continue;
             }
@@ -596,8 +633,13 @@ export class ForeignKeyManager {
         lsm,
         indexManager,
         readTs,
-        overlay
+        overlay,
+        session = null,
+        signal = null
     }) {
+        if (session) checkCancellation(session);
+        else if (signal?.aborted) throw signal.reason || createUserCancelError();
+        let iterCount = 0;
         const childColIndices = fk.columns.map(colName =>
             childTable.columns.findIndex(c => c.name === colName)
         );
@@ -697,6 +739,9 @@ export class ForeignKeyManager {
                 }
 
                 for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        await checkFkCancellation(session, signal, iterCount);
+                    }
                     if (touchedChildKeys.has(entry.key)) {
                         continue;
                     }
@@ -748,6 +793,9 @@ export class ForeignKeyManager {
             const orderedIdxTargets = idxPrefixCols.map(c => coercedTargets[fk.columns.indexOf(c)]);
             const orderedIdxColDefs = idxPrefixCols.map(c => childTable.columns.find(col => col.name === c));
             for await (const entry of matchingIndex.scanVersioned(orderedIdxTargets, orderedIdxTargets, orderedIdxColDefs, { readTs })) {
+                if ((++iterCount & 0xff) === 0) {
+                    await checkFkCancellation(session, signal, iterCount);
+                }
                 const encodedPk = matchingIndex.extractPKFromKey(entry.key);
                 const childRowKey = buildRowKey(childTable.name, encodedPk, childSchema);
                 if (touchedChildKeys.has(childRowKey)) {
@@ -772,6 +820,9 @@ export class ForeignKeyManager {
         // Fallback: versioned range scan of child table
         const { startKey, endKey } = buildRowScanRange(childTable.name, childSchema);
         for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkFkCancellation(session, signal, iterCount);
+            }
             if (touchedChildKeys.has(entry.key)) {
                 continue;
             }
@@ -828,12 +879,14 @@ export class ForeignKeyManager {
         timeoutMs = 0,
         readTs = Infinity,
         tx = null,
-        signal = null
+        signal = null,
+        session = null
     }) {
         const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
         if (referencing.length === 0 || deletedParentRows.length === 0) {
             return;
         }
+        let iterCount = 0;
 
         for (const { childSchema, childTable, fk } of referencing) {
             const action = (fk.onDelete || 'NO ACTION').toUpperCase();
@@ -846,6 +899,10 @@ export class ForeignKeyManager {
             );
 
             for (const parentDel of deletedParentRows) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkFkCancellation(session, signal, iterCount);
+                }
                 const parentKeyValues = parentColIndices.map(idx => parentDel.row[idx]);
                 if (parentKeyValues.some(v => v === null || v === undefined)) {
                     continue;
@@ -861,7 +918,9 @@ export class ForeignKeyManager {
                     lsm,
                     indexManager,
                     readTs,
-                    overlay: stagedOverlay
+                    overlay: stagedOverlay,
+                    session,
+                    signal
                 });
                 if (stillPresent) {
                     continue;
@@ -876,7 +935,9 @@ export class ForeignKeyManager {
                     lsm,
                     indexManager,
                     readTs,
-                    overlay: stagedOverlay
+                    overlay: stagedOverlay,
+                    session,
+                    signal
                 });
 
                 if (childRows.length === 0) {
@@ -931,7 +992,8 @@ export class ForeignKeyManager {
                         timeoutMs,
                         readTs,
                         tx,
-                        signal
+                        signal,
+                        session
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
                     const newChildValues = fk.columns.map(colName => {
@@ -957,7 +1019,8 @@ export class ForeignKeyManager {
                         timeoutMs,
                         readTs,
                         tx,
-                        signal
+                        signal,
+                        session
                     });
                 }
             }
@@ -995,12 +1058,14 @@ export class ForeignKeyManager {
         timeoutMs = 0,
         readTs = Infinity,
         tx = null,
-        signal = null
+        signal = null,
+        session = null
     }) {
         const referencing = this.findReferencingForeignKeys(catalog, parentSchema, parentTable.name);
         if (referencing.length === 0 || updatedParentRows.length === 0) {
             return;
         }
+        let iterCount = 0;
 
         for (const { childSchema, childTable, fk } of referencing) {
             const action = (fk.onUpdate || 'NO ACTION').toUpperCase();
@@ -1012,6 +1077,10 @@ export class ForeignKeyManager {
             );
 
             for (const parentUpd of updatedParentRows) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkFkCancellation(session, signal, iterCount);
+                }
                 const oldValues = parentColIndices.map(idx => parentUpd.row[idx]);
                 const newValues = parentColIndices.map(idx => parentUpd.newRow[idx]);
 
@@ -1030,7 +1099,9 @@ export class ForeignKeyManager {
                     lsm,
                     indexManager,
                     readTs,
-                    overlay: stagedOverlay
+                    overlay: stagedOverlay,
+                    session,
+                    signal
                 });
 
                 if (childRows.length === 0) {
@@ -1049,7 +1120,9 @@ export class ForeignKeyManager {
                         lsm,
                         indexManager,
                         readTs,
-                        overlay: stagedOverlay
+                        overlay: stagedOverlay,
+                        session,
+                        signal
                     });
                     if (!oldStillExists) {
                         throw new ValidationError(
@@ -1078,7 +1151,8 @@ export class ForeignKeyManager {
                         timeoutMs,
                         readTs,
                         tx,
-                        signal
+                        signal,
+                        session
                     });
                 } else if (action === 'SET NULL' || action === 'SET DEFAULT') {
                     const nullValues = fk.columns.map(colName => {
@@ -1104,7 +1178,8 @@ export class ForeignKeyManager {
                         timeoutMs,
                         readTs,
                         tx,
-                        signal
+                        signal,
+                        session
                     });
                 }
             }
@@ -1132,7 +1207,8 @@ export class ForeignKeyManager {
         timeoutMs,
         readTs,
         tx = null,
-        signal = null
+        signal = null,
+        session = null
     }) {
         const childColIndices = fk.columns.map(colName =>
             childTable.columns.findIndex(c => c.name === colName)
@@ -1268,7 +1344,9 @@ export class ForeignKeyManager {
                 indexManager,
                 readTs,
                 overlay: stagedOverlay,
-                tx
+                tx,
+                session,
+                signal
             });
 
             cascadedUpdates.push({
@@ -1328,7 +1406,8 @@ export class ForeignKeyManager {
             timeoutMs,
             readTs,
             tx,
-            signal
+            signal,
+            session
         });
     }
 
@@ -1496,8 +1575,10 @@ export class ForeignKeyManager {
 
     /**
      * Flushes a staged overlay (including any cascaded foreign key child deletes or updates)
-     * atomically to `unifiedWal.multiLSMBatch`, publishes `commitTs`, and updates `catalog` row stats.
-     * Used by autocommit `UPDATE` and `DELETE` when foreign key cascades touch multiple tables.
+     * atomically via `unifiedWal`. When `deferDurability` is true and `stageMultiLSMBatch`
+     * is available, stages the batch under `commitMutex` without awaiting `fsync()` and returns
+     * `{ deferred: true, durabilityPromise, commitTs, statDeltas }` so the caller finishes
+     * durability wait and `publishCommitTs` outside `commitMutex`.
      *
      * @param {Object} params
      * @param {Map<string, Object>} params.overlay
@@ -1505,10 +1586,23 @@ export class ForeignKeyManager {
      * @param {import('../storage/lsm/IndexManager.js').IndexManager} params.indexManager
      * @param {import('../storage/lsm/UnifiedWal.js').UnifiedWal} params.unifiedWal
      * @param {import('./TransactionManager.js').TransactionManager|null} params.txManager
+     * @param {string|null} [params.syncCommitMode=null] - Per-statement `synchronous_commit` override
+     * @param {boolean} [params.skipBackpressureWait=false] - Skip LSM backpressure wait if caller waited outside `commitMutex`
+     * @param {boolean} [params.deferDurability=false] - Return `{ deferred: true, durabilityPromise, commitTs, statDeltas }` without awaiting fsync
+     * @returns {Promise<{ deferred: boolean, durabilityPromise?: Promise<void>, commitTs?: number|null, statDeltas?: Map<string, number> }>}
      */
-    static async commitAutocommitOverlay({ overlay, catalog, indexManager, unifiedWal, txManager }) {
+    static async commitAutocommitOverlay({
+        overlay,
+        catalog,
+        indexManager,
+        unifiedWal,
+        txManager,
+        syncCommitMode = null,
+        skipBackpressureWait = false,
+        deferDurability = false
+    }) {
         if (!overlay || overlay.size === 0) {
-            return;
+            return { deferred: false };
         }
 
         const commitTs = txManager ? await txManager.allocateCommitTs() : null;
@@ -1581,11 +1675,29 @@ export class ForeignKeyManager {
         }
 
         if (lsmBatches.size > 0) {
+            if (deferDurability && txManager && commitTs !== null && typeof unifiedWal.stageMultiLSMBatch === 'function') {
+                txManager.registerPendingCommit(commitTs);
+                try {
+                    const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                        syncCommitMode,
+                        skipBackpressureWait
+                    });
+                    return { deferred: true, durabilityPromise, commitTs, statDeltas };
+                } catch (err) {
+                    txManager.abortPendingCommit(commitTs);
+                    await txManager.persistAbortedCommits().catch(() => {});
+                    throw err;
+                }
+            }
+
             if (txManager && commitTs !== null) {
                 txManager.registerPendingCommit(commitTs);
             }
             try {
-                await unifiedWal.multiLSMBatch(lsmBatches);
+                await unifiedWal.multiLSMBatch(lsmBatches, {
+                    syncCommitMode,
+                    skipBackpressureWait
+                });
             } catch (err) {
                 if (txManager && commitTs !== null) {
                     txManager.abortPendingCommit(commitTs);
@@ -1602,5 +1714,6 @@ export class ForeignKeyManager {
                 catalog.updateStats(qualifiedName, delta);
             }
         }
+        return { deferred: false };
     }
 }

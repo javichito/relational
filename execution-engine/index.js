@@ -34,6 +34,7 @@ import {
 import { deserializeDefaultExpr } from '../catalog/ColumnDescriptor.js';
 import { renameColumnInExpr, renameTableInExpr } from '../catalog/ExprAstUtils.js';
 import {
+    bumpCatalogOverlayVersion,
     checkOverlayUniqueConstraints,
     cloneCatalogOverlay,
     cloneSchemaDescriptor,
@@ -42,6 +43,7 @@ import {
     createOverlayFilteredLsm,
     createTransactionalCatalogView,
     findOverlayUniqueViolation,
+    getCachedTransactionalCatalogView,
     getHiddenCommittedTables,
     getSupersededIndexNames,
     hasCatalogOverlay,
@@ -60,8 +62,18 @@ import { BindingContext } from '../query-processor/binder/BindingContext.js';
 import parseSql from '../parser/index.js';
 import { DatabaseManager, DEFAULT_DATABASE } from './DatabaseManager.js';
 import { parseLockTimeoutMs } from './LockManager.js';
-import { checkCancellation, createStatementTimeoutError, createUserCancelError } from './QueryCancellation.js';
-import { SpillFileWriter, readSpillRecords, createSpillDir } from '../query-processor/physical-plan/SpillUtils.js';
+import {
+    checkCancellation,
+    checkCancellationAndYield,
+    createStatementTimeoutError,
+    createUserCancelError
+} from './QueryCancellation.js';
+import {
+    SpillFileWriter,
+    readSpillRecords,
+    createSpillDir,
+    createSpillBudget
+} from '../query-processor/physical-plan/SpillUtils.js';
 import { createEmptyWriteSummary } from './SsiManager.js';
 import { ForeignKeyManager, validateAndResolveForeignKeys } from './ForeignKeyManager.js';
 import {
@@ -479,6 +491,11 @@ function rollbackToSavepoint(session, gucs, name) {
     tx.writeOverlay = cloneWriteOverlay(sp.writeOverlay);
     tx.viewOverlay = cloneViewOverlay(sp.viewOverlay);
     tx.catalogOverlay = cloneCatalogOverlay(sp.catalogOverlay);
+    if (tx.catalogOverlay) {
+        bumpCatalogOverlayVersion(tx.catalogOverlay);
+    }
+    tx.viewOverlayVersion = (tx.viewOverlayVersion ?? 0) + 1;
+    tx._cachedCatalogView = null;
     tx.localGucs = new Map(sp.localGucs);
     tx.localSessionUser = sp.localSessionUser;
     tx.deferredConstraints = new Map(sp.deferredConstraints || []);
@@ -674,8 +691,9 @@ function getEffectiveExecutionContext(db, session) {
     const { catalog, tables, lsm } = db;
     const tx = session?.transaction;
     if (tx && (hasCatalogOverlay(tx) || (tx.viewOverlay && tx.viewOverlay.size > 0))) {
-        const effectiveCatalog = createTransactionalCatalogView(catalog, tx.catalogOverlay, tx.viewOverlay);
-        const effectiveTables = effectiveCatalog.getTablesView();
+        const cached = getCachedTransactionalCatalogView(catalog, tx);
+        const effectiveCatalog = cached.view;
+        const effectiveTables = cached.tablesView;
         const hiddenTables = getHiddenCommittedTables(tx.catalogOverlay);
         const effectiveLsm = hiddenTables.size > 0
             ? createOverlayFilteredLsm(lsm, hiddenTables)
@@ -683,6 +701,29 @@ function getEffectiveExecutionContext(db, session) {
         return { effectiveCatalog, effectiveTables, effectiveLsm };
     }
     return { effectiveCatalog: catalog, effectiveTables: tables, effectiveLsm: lsm };
+}
+
+/**
+ * Collects the UnifiedWal LSM names (`primary` plus any secondary indexes on the target tables)
+ * so callers can wait for LSM write capacity outside `commitMutex`.
+ * @param {import('../catalog/Catalog.js').Catalog} catalog
+ * @param {Array<{ schemaName: string, tableName: string }>} tableRefs
+ * @returns {Array<string>}
+ */
+function collectTargetLsmNames(catalog, tableRefs) {
+    const names = new Set(['primary']);
+    if (!catalog || !Array.isArray(tableRefs)) {
+        return [...names];
+    }
+    for (const ref of tableRefs) {
+        if (!ref?.tableName) continue;
+        const schemaName = ref.schemaName ?? 'public';
+        const indexes = catalog.getIndexesForTable?.(ref.tableName, schemaName) || [];
+        for (const idx of indexes) {
+            names.add(`idx:${idx.schema ?? schemaName}.${idx.name}`);
+        }
+    }
+    return [...names];
 }
 
 /**
@@ -2032,7 +2073,7 @@ async function evaluateInsertDefault(table, colDef, schemaName, catalog, tables,
  * @param {Object} params
  * @returns {Promise<Array<{ key: string, encodedPk: string, row: Array<*>, txId: number|null }>>}
  */
-async function collectVisibleTableRows({ lsm, schemaName, tableName, readTs, overlay }) {
+async function collectVisibleTableRows({ lsm, schemaName, tableName, readTs, overlay, session = null }) {
     const overlayForTable = new Map();
     if (overlay && overlay.size > 0) {
         for (const [storageKey, entry] of overlay.entries()) {
@@ -2045,8 +2086,12 @@ async function collectVisibleTableRows({ lsm, schemaName, tableName, readTs, ove
     const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
     const seenKeys = new Set();
     const rows = [];
+    let iter = 0;
 
     for await (const entry of lsm.scanVersioned(startKey, endKey, readTs)) {
+        if ((++iter & 0xff) === 0) {
+            await checkCancellationAndYield(session, iter);
+        }
         const keyParts = entry.key.split(':');
         const encodedPk = keyParts.slice(2).join(':');
         if (overlayForTable.has(entry.key)) {
@@ -2122,7 +2167,8 @@ async function insertValidatedRows({
                     schemaName,
                     tableName,
                     readTs,
-                    overlay: stagedOverlay
+                    overlay: stagedOverlay,
+                    session
                 });
                 for (const vr of visibleRows) {
                     const pkVals = pkColIndices.map(i => vr.row[i]);
@@ -2182,7 +2228,12 @@ async function insertValidatedRows({
             }
 
             const pkConstraintName = table.primaryKeyConstraintName || `${tableName}_pkey`;
+            let txInsertIter = 0;
             for (const { row, encodedPk, storageKey } of prepared) {
+                if ((++txInsertIter & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(session, txInsertIter);
+                }
                 if (hasPk) {
                     if (uncommittedPkSet) {
                         if (uncommittedPkSet.has(encodedPk)) {
@@ -2288,7 +2339,8 @@ async function insertValidatedRows({
                         overlay: stagedOverlay,
                         ssiManager,
                         ssiTxId,
-                        tx
+                        tx,
+                        session
                     });
                 }
             }
@@ -2348,13 +2400,23 @@ async function insertValidatedRows({
             }
         }
 
+        // Wait for LSM write capacity outside commitMutex so write stalls do not freeze unrelated commits
+        if (typeof unifiedWal.waitForWriteCapacity === 'function') {
+            await unifiedWal.waitForWriteCapacity(collectTargetLsmNames(catalog, [{ schemaName, tableName }]));
+        }
+
         const commitResult = await commitMutex.runExclusive(async () => {
             const batchAddedRows = [];
             const batchOverlay = (Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0)
                 ? new Map()
                 : null;
 
+            let autoInsertIter = 0;
             for (const { key, encodedPk, row } of preparedRows) {
+                if ((++autoInsertIter & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(session, autoInsertIter);
+                }
                 if (hasPk) {
                     // eslint-disable-next-line no-await-in-loop
                     const existing = await lsm.getVersionedWithMeta(key, Infinity);
@@ -2401,7 +2463,8 @@ async function insertValidatedRows({
                         lsm,
                         indexManager,
                         readTs: Infinity,
-                        overlay: batchOverlay
+                        overlay: batchOverlay,
+                        session
                     });
                 }
             }
@@ -2436,7 +2499,8 @@ async function insertValidatedRows({
             txManager.registerPendingCommit(commitTs);
             try {
                 const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                    syncCommitMode: gucs.getOrNull('synchronous_commit')
+                    syncCommitMode: gucs.getOrNull('synchronous_commit'),
+                    skipBackpressureWait: true
                 });
                 return { durabilityPromise, commitTs };
             } catch (err) {
@@ -3124,6 +3188,10 @@ async function upsertValidatedRows({
             await lockManager.acquire(ephemeralTxId, lockKey, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
         }
 
+        if (typeof unifiedWal.waitForWriteCapacity === 'function') {
+            await unifiedWal.waitForWriteCapacity(collectTargetLsmNames(catalog, [{ schemaName, tableName }]));
+        }
+
         const commitResult = await commitMutex.runExclusive(async () => {
             const stagedOverlay = new Map();
             const batchOutcome = await processUpsertBatch({
@@ -3211,7 +3279,8 @@ async function upsertValidatedRows({
             txManager.registerPendingCommit(commitTs);
             try {
                 const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                    syncCommitMode: gucs.getOrNull('synchronous_commit')
+                    syncCommitMode: gucs.getOrNull('synchronous_commit'),
+                    skipBackpressureWait: true
                 });
 
                 return { empty: false, durabilityPromise, commitTs, statDeltas, ...batchOutcome };
@@ -4186,13 +4255,15 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     const toDelete = [];
 
                     for (const { schemaName, tableName } of targets) {
+                        checkCancellation(session);
                         // eslint-disable-next-line no-await-in-loop
                         const rows = await collectVisibleTableRows({
                             lsm: effectiveLsm,
                             schemaName,
                             tableName,
                             readTs,
-                            overlay: stagedOverlay
+                            overlay: stagedOverlay,
+                            session
                         });
                         for (const item of rows) {
                             toDelete.push({ ...item, schemaName, tableName });
@@ -4200,7 +4271,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     }
 
                     toDelete.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+                    let truncateIter = 0;
                     for (const item of toDelete) {
+                        if ((++truncateIter & 0xff) === 0) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await checkCancellationAndYield(session, truncateIter);
+                        }
                         // eslint-disable-next-line no-await-in-loop
                         await lockManager.acquire(tx.txId, item.key, 'EXCLUSIVE', { timeoutMs: lockTimeoutMs, signal });
                         const prev = stagedOverlay.get(item.key);
@@ -4234,18 +4310,23 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     tx.writeOverlay = stagedOverlay;
                 });
             } else {
-                await commitMutex.runExclusive(async () => {
+                if (typeof unifiedWal.waitForWriteCapacity === 'function') {
+                    await unifiedWal.waitForWriteCapacity(collectTargetLsmNames(catalog, targets));
+                }
+                const truncateCommit = await commitMutex.runExclusive(async () => {
                     const tableDeletes = [];
                     let totalRows = 0;
 
                     for (const { schemaName, tableName, table } of targets) {
+                        checkCancellation(session);
                         // eslint-disable-next-line no-await-in-loop
                         const rows = await collectVisibleTableRows({
                             lsm,
                             schemaName,
                             tableName,
                             readTs: Infinity,
-                            overlay: null
+                            overlay: null,
+                            session
                         });
                         if (rows.length > 0) {
                             totalRows += rows.length;
@@ -4258,8 +4339,13 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         const primaryEntries = [];
                         const allIndexEntries = new Map();
 
+                        let autoTruncIter = 0;
                         for (const { schemaName, tableName, table, rows } of tableDeletes) {
                             for (const item of rows) {
+                                if ((++autoTruncIter & 0xff) === 0) {
+                                    // eslint-disable-next-line no-await-in-loop
+                                    await checkCancellationAndYield(session, autoTruncIter);
+                                }
                                 primaryEntries.push({
                                     type: 'put',
                                     key: encodeVersionedKey(item.key, commitTs),
@@ -4289,20 +4375,33 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         }
                         txManager.registerPendingCommit(commitTs);
                         try {
-                            await unifiedWal.multiLSMBatch(lsmBatches, {
-                                syncCommitMode: gucs.getOrNull('synchronous_commit')
+                            const { durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                                syncCommitMode: gucs.getOrNull('synchronous_commit'),
+                                skipBackpressureWait: true
                             });
-                            txManager.publishCommitTs(commitTs);
-                            for (const { schemaName, tableName, rows } of tableDeletes) {
-                                catalog.updateStats(`${schemaName}.${tableName}`, -rows.length);
-                            }
+                            return { durabilityPromise, commitTs, tableDeletes };
                         } catch (err) {
                             txManager.abortPendingCommit(commitTs);
                             await txManager.persistAbortedCommits().catch(() => {});
                             throw err;
                         }
                     }
+                    return null;
                 });
+
+                if (truncateCommit) {
+                    try {
+                        await truncateCommit.durabilityPromise;
+                    } catch (err) {
+                        txManager.abortPendingCommit(truncateCommit.commitTs);
+                        await txManager.persistAbortedCommits().catch(() => {});
+                        throw err;
+                    }
+                    txManager.publishCommitTs(truncateCommit.commitTs);
+                    for (const { schemaName, tableName, rows } of truncateCommit.tableDeletes) {
+                        catalog.updateStats(`${schemaName}.${tableName}`, -rows.length);
+                    }
+                }
             }
             return targets;
         });
@@ -4564,7 +4663,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 if (!spillWriter) {
                     spillDir = await createSpillDir('copy');
                     spillFilePath = path.join(spillDir, 'rows.ndjson');
-                    spillWriter = new SpillFileWriter(spillFilePath);
+                    spillWriter = new SpillFileWriter(spillFilePath, {
+                        budget: createSpillBudget({ gucs })
+                    });
                 }
                 for (const r of batchRows) {
                     // eslint-disable-next-line no-await-in-loop
@@ -4700,6 +4801,18 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
         let txOutcome = null;
         try {
+            if (typeof unifiedWal.waitForWriteCapacity === 'function' && session.transaction.writeOverlay?.size > 0) {
+                const touchedTables = [];
+                const seenTables = new Set();
+                for (const entry of session.transaction.writeOverlay.values()) {
+                    const qName = `${entry.schemaName}.${entry.tableName}`;
+                    if (!seenTables.has(qName)) {
+                        seenTables.add(qName);
+                        touchedTables.push({ schemaName: entry.schemaName, tableName: entry.tableName });
+                    }
+                }
+                await unifiedWal.waitForWriteCapacity(collectTargetLsmNames(catalog, touchedTables));
+            }
             txOutcome = await commitMutex.runExclusive(async () => {
                 const tx = session.transaction;
                 const overlay = tx.writeOverlay;
@@ -5027,7 +5140,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             let durabilityPromise;
                             try {
                                 ({ durabilityPromise } = await unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                                    syncCommitMode: gucs.getOrNull('synchronous_commit')
+                                    syncCommitMode: gucs.getOrNull('synchronous_commit'),
+                                    skipBackpressureWait: true
                                 }));
                             } catch (err) {
                                 txManager.abortPendingCommit(commitTs);
@@ -5866,6 +5980,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 owner,
                 ifNotExists: Boolean(ast.ifNotExists)
             });
+            bumpCatalogOverlayVersion(ov);
             return `{"status":"ok"}\0`;
         }
         return await commitMutex.runExclusive(async () => {
@@ -5909,6 +6024,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 descriptor: cloned
             });
             ov.ops.push({ type: 'ALTER_SCHEMA_OWNER', schemaName: ast.schemaName, owner: ast.owner });
+            bumpCatalogOverlayVersion(ov);
             return `{"status":"ok"}\0`;
         }
         return await commitMutex.runExclusive(async () => {
@@ -5988,6 +6104,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     cascade: Boolean(ast.cascade),
                     ifExists: Boolean(ast.ifExists)
                 });
+                bumpCatalogOverlayVersion(ov);
+                tx.viewOverlayVersion = (tx.viewOverlayVersion ?? 0) + 1;
                 return `{"status":"ok"}\0`;
             });
         }
@@ -6151,6 +6269,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 searchPath: [...searchPath],
                 owner: currentUser
             });
+            bumpCatalogOverlayVersion(ov);
             return `{"status":"ok"}\0`;
         }
 
@@ -6185,7 +6304,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 // eslint-disable-next-line no-await-in-loop
                 const commitTs = await txManager.allocateCommitTs();
                 // eslint-disable-next-line no-await-in-loop
-                const index = await indexManager.createIndex(indexDef, createdTable, lsm, { readTs, commitTs });
+                const index = await indexManager.createIndex(indexDef, createdTable, lsm, { readTs, commitTs, session });
                 unifiedWal.register(`idx:${targetSchema}.${indexDef.name}`, index.lsm);
                 // eslint-disable-next-line no-await-in-loop
                 await catalog.createIndex(indexDef, { commitTs });
@@ -6274,6 +6393,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 replacesDrop,
                 dropIfExists
             });
+            tx.viewOverlayVersion = (tx.viewOverlayVersion ?? 0) + 1;
             return `{"status":"ok"}\0`;
         }
 
@@ -6393,6 +6513,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     ifExists: Boolean(ast.ifExists)
                 });
             }
+            tx.viewOverlayVersion = (tx.viewOverlayVersion ?? 0) + 1;
             return `{"status":"ok"}\0`;
         }
 
@@ -6558,12 +6679,14 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             accessControl: alterAccessControl
                         });
                     });
+                    tx.viewOverlayVersion = (tx.viewOverlayVersion ?? 0) + 1;
                     return `{"status":"ok"}\0`;
                 } catch (err) {
                     // Multi-action ALTER TABLE must remain statement-atomic inside a transaction
                     tx.writeOverlay = prevWriteOverlay;
                     tx.catalogOverlay = prevCatalogOverlay;
                     tx.viewOverlay = prevViewOverlay;
+                    tx._cachedCatalogView = null;
                     throw err;
                 }
             });
@@ -6610,7 +6733,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         schemaName,
                         table,
                         pkColumns: pkAction.columns,
-                        constraintName: pkAction.constraintName
+                        constraintName: pkAction.constraintName,
+                        session
                     });
                     return `{"status":"ok"}\0`;
                 }
@@ -6813,7 +6937,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             commitTs: idxCommitTs,
                             writeOverlay: hasRowWrites ? scratchWriteOverlay : null,
                             skipDiskScan,
-                            usePkForDiskRows
+                            usePkForDiskRows,
+                            session
                         });
                         stagedCreatedIndexes.push({ indexDef, index, commitTs: idxCommitTs });
                     }
@@ -7181,6 +7306,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         cascade: Boolean(ast.cascade),
                         ifExists
                     });
+                    bumpCatalogOverlayVersion(ov);
                 } else if (!ifExists) {
                     throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
                 }
@@ -7301,7 +7427,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 });
 
                 rows = [];
+                let insertSelectIter = 0;
                 for (const srcRow of sourceRows) {
+                    if ((++insertSelectIter & 0xff) === 0) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(session, insertSelectIter);
+                    }
                     const evaluatedRow = [];
                     for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
                         if (targetIndexToSrcPos.has(colIdx)) {
@@ -7319,7 +7450,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     const subqueryExecutor = (innerBoundSelect, outerRow, outerColumns, opt) =>
                         planExecutor.executeSubquery(innerBoundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache);
                     const evaluatedRows = [];
+                    let boundInsertIter = 0;
                     for (const rowExprs of curBound.values) {
+                        if ((++boundInsertIter & 0xff) === 0) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await checkCancellationAndYield(session, boundInsertIter);
+                        }
                         const evaluatedRow = [];
                         for (let colIdx = 0; colIdx < rowExprs.length; colIdx++) {
                             const expr = rowExprs[colIdx];
@@ -7338,7 +7474,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             } else {
                 rows = [];
                 const rowDefs = ast.expressions.filter(exp => exp.type === 'ROW_DEFINITION');
+                let astInsertIter = 0;
                 for (const exp of rowDefs) {
+                    if ((++astInsertIter & 0xff) === 0) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(session, astInsertIter);
+                    }
                     const evaluatedRow = [];
                     for (let colIdx = 0; colIdx < exp.expressions.length; colIdx++) {
                         const columnExpression = exp.expressions[colIdx];
@@ -7354,7 +7495,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
             }
 
-            rows.forEach(row => {
+            for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+                if (((rowIdx + 1) & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(session, rowIdx + 1);
+                }
+                const row = rows[rowIdx];
                 if (row.length > table.columns.length) {
                     throw new ValidationError(`Number of values is bigger than the number of columns in the table ${ast.tableName}`, '42601');
                 }
@@ -7382,7 +7528,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
 
                 enforceCheckConstraints(table, row, effectiveTables, session, effectiveCatalog);
-            });
+            }
 
             let affectedRows = rows;
             if (rows.length > 0) {
@@ -7437,7 +7583,12 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }));
                 const fromClause = { type: 'BoundTable', schema: schemaName, table: tableName, alias: retAlias };
                 const projectedRows = [];
+                let returningIter = 0;
                 for (const row of affectedRows) {
+                    if ((++returningIter & 0xff) === 0) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(session, returningIter);
+                    }
                     const projected = [];
                     for (const se of curBound.returning) {
                         // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect order
@@ -7525,7 +7676,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         schemaName,
                         tableName: table.name,
                         readTs,
-                        overlay: tx.writeOverlay
+                        overlay: tx.writeOverlay,
+                        session
                     })
                 );
                 validateUniqueIndexColumnsAndRows({ indexDef, table, rows: visibleRows });
@@ -7545,6 +7697,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     indexName: ast.indexName,
                     indexDef
                 });
+                bumpCatalogOverlayVersion(ov);
                 return `{"status":"ok"}\0`;
             });
         }
@@ -7587,7 +7740,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     // Backfill live rows at current committed timestamp and write index entries at a new commitTs
                     const readTs = txManager.lastCommittedTs;
                     const commitTs = await txManager.allocateCommitTs();
-                    const index = await indexManager.createIndex(indexDef, table, lsm, { readTs, commitTs });
+                    const index = await indexManager.createIndex(indexDef, table, lsm, { readTs, commitTs, session });
 
                     // Register with UnifiedWal for atomic writes
                     unifiedWal.register(`idx:${schemaName}.${indexDef.name}`, index.lsm);
@@ -7665,6 +7818,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     ov.indexes.set(idxKey, { op: 'drop', schemaName, indexName, descriptor: null });
                 }
                 ov.ops.push({ type: 'DROP_INDEX', schemaName, indexName, ifExists });
+                bumpCatalogOverlayVersion(ov);
                 return `{"status":"ok"}\0`;
             });
         }

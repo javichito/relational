@@ -38,13 +38,16 @@ export class SSTable {
      * @param {BlockCache|null} [blockCache=null] - Optional shared LRU block cache
      * @param {Object|null} [meta=null] - Optional persisted level/key-range metadata from VersionSet
      * @param {import('./Metrics.js').LSMMetrics|null} [metrics=null] - Optional metrics collector
+     * @param {import('./FdCache.js').FdCache|null} [fdCache=null] - Optional shared LRU file-descriptor cache
      */
-    constructor(filePath, id = null, blobStore = null, blockCache = null, meta = null, metrics = null) {
+    constructor(filePath, id = null, blobStore = null, blockCache = null, meta = null, metrics = null, fdCache = null) {
         this.filePath = filePath;
         this.id = id ?? parseSstId(path.basename(filePath));
         this.blobStore = blobStore;
         this.blockCache = blockCache;
         this.metrics = metrics;
+        this.fdCache = fdCache;
+        this._fdCacheKey = `sst:${path.resolve(filePath)}`;
         this.level = Number.isInteger(meta?.level) && meta.level >= 0 ? meta.level : 0;
         this.minKey = typeof meta?.minKey === 'string' ? meta.minKey : null;
         this.maxKey = typeof meta?.maxKey === 'string' ? meta.maxKey : null;
@@ -55,6 +58,8 @@ export class SSTable {
         this.mtimeMs = null;
         /** @type {fs.FileHandle|null} */
         this.fd = null;
+        this._isOpen = false;
+        this._closed = false;
         this.index = [];
         this.bloom = null;
         /** @type {number|null} */
@@ -74,10 +79,8 @@ export class SSTable {
      * Open the SSTable file and load its footer, sparse block index, and bloom filter.
      */
     async open() {
-        this.fd = await fs.open(this.filePath, 'r');
-
-        try {
-            const stats = await this.fd.stat();
+        const loadMetadata = async (handle) => {
+            const stats = await handle.stat();
             const fileSize = stats.size;
             this.mtimeMs = stats.mtimeMs;
             if (fileSize < SSTABLE_LEGACY_FOOTER_SIZE) {
@@ -86,7 +89,7 @@ export class SSTable {
 
             // Read enough trailing bytes to cover either legacy v1 (24B) or versioned v2 (32B) footers.
             const tailLen = Math.min(fileSize, SSTABLE_VERSIONED_FOOTER_SIZE);
-            const tailBuf = await this._readExact(tailLen, fileSize - tailLen);
+            const tailBuf = await this._readExactWithHandle(handle, tailLen, fileSize - tailLen);
             const {
                 version,
                 flags,
@@ -107,14 +110,14 @@ export class SSTable {
             }
 
             const indexLen = bloomOffset - indexOffset;
-            const rawIndexBuf = await this._readExact(indexLen, indexOffset);
+            const rawIndexBuf = await this._readExactWithHandle(handle, indexLen, indexOffset);
             const indexBuf = version >= SSTABLE_FORMAT_V3
                 ? verifySectionChecksum(rawIndexBuf, this.filePath, indexOffset, 'index block')
                 : rawIndexBuf;
             this.index = SSTable._decodeIndexForVersion(version, indexBuf, this.filePath);
 
             const bloomLen = fileSize - footerSize - bloomOffset;
-            const rawBloomBuf = await this._readExact(bloomLen, bloomOffset);
+            const rawBloomBuf = await this._readExactWithHandle(handle, bloomLen, bloomOffset);
             const bloomBuf = version >= SSTABLE_FORMAT_V3
                 ? verifySectionChecksum(rawBloomBuf, this.filePath, bloomOffset, 'bloom filter')
                 : rawBloomBuf;
@@ -128,14 +131,39 @@ export class SSTable {
                 }
                 if (this.minKey === null) {
                     try {
-                        const firstBlock = await this._readBlockFromDisk(this.index[0].offset, this.index[0].length);
+                        const firstBlock = await this._readBlockFromDisk(
+                            this.index[0].offset,
+                            this.index[0].length,
+                            handle
+                        );
                         this.minKey = firstBlock.length > 0 ? firstBlock[0].key : null;
                     } catch {
                         // Defer data-block corruption reporting to explicit readBlock()/verifyChecksums() calls.
                     }
                 }
             }
+        };
+
+        if (this.fdCache) {
+            try {
+                await this.fdCache.withHandle(this._fdCacheKey, this.filePath, loadMetadata);
+                this._isOpen = true;
+                this._closed = false;
+            } catch (err) {
+                this._isOpen = false;
+                await this.fdCache.evict(this._fdCacheKey).catch(() => {});
+                throw err;
+            }
+            return;
+        }
+
+        this.fd = await fs.open(this.filePath, 'r');
+        try {
+            await loadMetadata(this.fd);
+            this._isOpen = true;
+            this._closed = false;
         } catch (err) {
+            this._isOpen = false;
             if (this.fd) {
                 await this.fd.close().catch(() => {});
                 this.fd = null;
@@ -145,20 +173,19 @@ export class SSTable {
     }
 
     /**
-     * Read exactly `length` bytes starting at `position`, looping across POSIX short reads.
+     * Read exactly `length` bytes from an already-open file handle, looping across POSIX short reads.
+     * @param {fs.FileHandle} handle
      * @param {number} length
      * @param {number} position
      * @returns {Promise<Buffer>}
+     * @private
      */
-    async _readExact(length, position) {
+    async _readExactWithHandle(handle, length, position) {
         const buffer = Buffer.alloc(length);
         let totalRead = 0;
         while (totalRead < length) {
-            if (!this.fd) {
-                throw new Error(`SSTable is closed: ${this.filePath}`);
-            }
             // eslint-disable-next-line no-await-in-loop
-            const { bytesRead } = await this.fd.read(
+            const { bytesRead } = await handle.read(
                 buffer,
                 totalRead,
                 length - totalRead,
@@ -172,6 +199,34 @@ export class SSTable {
             totalRead += bytesRead;
         }
         return buffer;
+    }
+
+    /**
+     * Read exactly `length` bytes starting at `position`, looping across POSIX short reads
+     * and transparently acquiring/re-opening a pinned descriptor when backed by `FdCache`.
+     * @param {number} length
+     * @param {number} position
+     * @param {fs.FileHandle|null} [handleOverride=null]
+     * @returns {Promise<Buffer>}
+     */
+    async _readExact(length, position, handleOverride = null) {
+        if (handleOverride) {
+            return this._readExactWithHandle(handleOverride, length, position);
+        }
+        if (this.fdCache) {
+            if (this._closed || !this._isOpen) {
+                throw new Error(`SSTable is closed: ${this.filePath}`);
+            }
+            return this.fdCache.withHandle(
+                this._fdCacheKey,
+                this.filePath,
+                (handle) => this._readExactWithHandle(handle, length, position)
+            );
+        }
+        if (!this.fd) {
+            throw new Error(`SSTable is closed: ${this.filePath}`);
+        }
+        return this._readExactWithHandle(this.fd, length, position);
     }
 
     /**
@@ -446,7 +501,7 @@ export class SSTable {
         const entries = await this._readBlockFromDisk(offset, length);
 
         // Guard against populating the cache after close() or retirement began during disk I/O.
-        if (this.blockCache && !skipCache && this.fd !== null && !this.markedForDeletion) {
+        if (this.blockCache && !skipCache && this._isOpen && !this._closed && !this.markedForDeletion) {
             const uncompressedBytes = entries[UNCOMPRESSED_BYTES_SYM] ?? length;
             const sizeBytes = BlockCache.estimateBlockSize(entries, uncompressedBytes);
             this.blockCache.put(this.filePath, offset, entries, sizeBytes);
@@ -459,13 +514,14 @@ export class SSTable {
      * Read, verify (for v3+), and decode a data block directly from disk.
      * @param {number} offset
      * @param {number} length
+     * @param {fs.FileHandle|null} [handleOverride=null]
      * @returns {Promise<ReadonlyArray<{ key: string, value: any }>>}
      */
-    async _readBlockFromDisk(offset, length) {
+    async _readBlockFromDisk(offset, length, handleOverride = null) {
         if (length < 4) {
             throw new Error(`Corrupt SSTable block length ${length} in ${this.filePath}`);
         }
-        const buffer = await this._readExact(length, offset);
+        const buffer = await this._readExact(length, offset, handleOverride);
         const version = this.formatVersion ?? SSTABLE_FORMAT_V1;
         const entries = SSTable._decodeBlockForVersion(version, buffer, this.filePath, offset);
         return Object.freeze(entries);
@@ -547,10 +603,18 @@ export class SSTable {
      * Evict cached blocks and close the underlying file descriptor (idempotent across concurrent callers).
      */
     async close() {
+        this._closed = true;
+        this._isOpen = false;
         if (this.blockCache) {
             this.blockCache.evict(this.filePath);
         }
         if (this._closePromise) {
+            return this._closePromise;
+        }
+        if (this.fdCache) {
+            this._closePromise = this.fdCache.evict(this._fdCacheKey).finally(() => {
+                this._closePromise = null;
+            });
             return this._closePromise;
         }
         if (!this.fd) {

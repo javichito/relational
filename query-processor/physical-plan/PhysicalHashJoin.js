@@ -3,11 +3,12 @@ import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import {
     createSpillDir,
+    createSpillBudget,
     estimateValueBytes,
     hashPartitionIndex,
     serializeSpillValue as serializeSpillRow,
@@ -21,6 +22,7 @@ export { parseWorkMemBytes };
 
 const GRACE_HASH_PARTITIONS = 16;
 const ENTRY_OVERHEAD_BYTES = 96;
+const MAX_SPILL_DEPTH = 4;
 
 /**
  * Collects row-key and column-count metadata for every leaf scan under a physical subtree.
@@ -142,6 +144,7 @@ export class PhysicalHashJoin extends PhysicalNode {
 
         const rawWorkMem = ctx.workMem ?? ctx.gucs?.getOrNull('work_mem');
         const workMemBytes = parseWorkMemBytes(rawWorkMem);
+        const spillBudget = createSpillBudget(ctx);
 
         const buildKeysHaveSubquery = Boolean(ctx.subqueryExecutor) && buildKeys.some(k => analyzeBoundExpression(k).hasSubquery);
         const probeKeysHaveSubquery = Boolean(ctx.subqueryExecutor) && probeKeys.some(k => analyzeBoundExpression(k).hasSubquery);
@@ -229,16 +232,18 @@ export class PhysicalHashJoin extends PhysicalNode {
         let buildWriters = null;
         let probeWriters = null;
         let unmatchedBuildWriter = null;
+        let subPartSeq = 0;
+        let repartitions = 0;
 
         const transitionToSpill = async () => {
             spilled = true;
             spillDir = await createSpillDir('hashjoin');
             buildWriters = Array.from(
                 { length: GRACE_HASH_PARTITIONS },
-                (_, idx) => new SpillFileWriter(path.join(spillDir, `build-${idx}.ndjson`))
+                (_, idx) => new SpillFileWriter(path.join(spillDir, `build-${idx}.ndjson`), { budget: spillBudget })
             );
             if (emitUnmatchedBuild) {
-                unmatchedBuildWriter = new SpillFileWriter(path.join(spillDir, 'build-null.ndjson'));
+                unmatchedBuildWriter = new SpillFileWriter(path.join(spillDir, 'build-null.ndjson'), { budget: spillBudget });
             }
 
             // Flush all buffered in-memory build rows to their target hash partitions before freeing the map.
@@ -265,11 +270,178 @@ export class PhysicalHashJoin extends PhysicalNode {
         let iterCount = 0;
         checkCancellation(ctx.session);
 
+        const joinPartitionPair = async function* joinPartitionPair(buildFile, probeFile, depth) {
+            const partMap = new Map();
+            let partMemBytes = 0;
+            let subBuildWriters = null;
+            let subProbeWriters = null;
+            let subBuildPaths = null;
+            let subProbePaths = null;
+            const seed = depth + 1;
+
+            try {
+                for await (const rec of readSpillRecords(buildFile)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        await checkCancellationAndYield(ctx.session, iterCount);
+                    }
+                    if (subBuildWriters) {
+                        const subIdx = hashPartitionIndex(rec.k, GRACE_HASH_PARTITIONS, seed);
+                        await subBuildWriters[subIdx].writeRecord(rec);
+                        continue;
+                    }
+
+                    const row = deserializeSpillRow(rec.r);
+                    partMemBytes += estimateBuildEntryBytes(row, rec.k);
+                    let bucket = partMap.get(rec.k);
+                    if (!bucket) {
+                        bucket = [];
+                        partMap.set(rec.k, bucket);
+                    }
+                    bucket.push({ row, matched: false });
+
+                    // Recursively re-partition skewed build partitions when multiple distinct keys exist;
+                    // pure single-key skew (partMap.size <= 1) cannot be split by hashing and falls back cleanly.
+                    if (depth < MAX_SPILL_DEPTH && partMemBytes > workMemBytes && partMap.size > 1) {
+                        const seqId = subPartSeq++;
+                        subBuildPaths = Array.from(
+                            { length: GRACE_HASH_PARTITIONS },
+                            (_, idx) => path.join(spillDir, `build-d${depth + 1}-${seqId}-${idx}.ndjson`)
+                        );
+                        subBuildWriters = subBuildPaths.map(p => new SpillFileWriter(p, { budget: spillBudget }));
+                        repartitions += 1;
+                        if (this.lastExecutionStats) {
+                            this.lastExecutionStats.repartitions = repartitions;
+                        }
+                        for (const [k, b] of partMap.entries()) {
+                            const subIdx = hashPartitionIndex(k, GRACE_HASH_PARTITIONS, seed);
+                            const writer = subBuildWriters[subIdx];
+                            for (const entry of b) {
+                                // eslint-disable-next-line no-await-in-loop
+                                await writer.writeRecord({ k, r: serializeSpillRow(entry.row) });
+                            }
+                        }
+                        partMap.clear();
+                        partMemBytes = 0;
+                    }
+                }
+
+                if (subBuildWriters) {
+                    const subBuildHasData = subBuildWriters.map(w => w.hasData);
+                    const subBuildBytes = subBuildWriters.map(w => w.bytesWritten);
+                    await closeAllWriters(subBuildWriters);
+                    subBuildWriters = null;
+
+                    const seqId = subPartSeq++;
+                    subProbePaths = Array.from(
+                        { length: GRACE_HASH_PARTITIONS },
+                        (_, idx) => path.join(spillDir, `probe-d${depth + 1}-${seqId}-${idx}.ndjson`)
+                    );
+                    subProbeWriters = subProbePaths.map(p => new SpillFileWriter(p, { budget: spillBudget }));
+                    for await (const rec of readSpillRecords(probeFile)) {
+                        if ((++iterCount & 0xff) === 0) {
+                            await checkCancellationAndYield(ctx.session, iterCount);
+                        }
+                        const subIdx = hashPartitionIndex(rec.k, GRACE_HASH_PARTITIONS, seed);
+                        await subProbeWriters[subIdx].writeRecord(rec);
+                    }
+                    const subProbeHasData = subProbeWriters.map(w => w.hasData);
+                    const subProbeBytes = subProbeWriters.map(w => w.bytesWritten);
+                    await closeAllWriters(subProbeWriters);
+                    subProbeWriters = null;
+
+                    for (let s = 0; s < GRACE_HASH_PARTITIONS; s++) {
+                        const sHasBuild = subBuildHasData[s];
+                        const sHasProbe = subProbeHasData[s];
+                        if (sHasBuild || sHasProbe) {
+                            if (!sHasBuild) {
+                                if (emitUnmatchedProbe) {
+                                    // eslint-disable-next-line no-await-in-loop
+                                    for await (const rec of readSpillRecords(subProbePaths[s])) {
+                                        if ((++iterCount & 0xff) === 0) {
+                                            await checkCancellationAndYield(ctx.session, iterCount);
+                                        }
+                                        yield buildUnmatchedProbeRow(deserializeSpillRow(rec.r));
+                                    }
+                                }
+                            } else if (!sHasProbe) {
+                                if (emitUnmatchedBuild) {
+                                    // eslint-disable-next-line no-await-in-loop
+                                    for await (const rec of readSpillRecords(subBuildPaths[s])) {
+                                        if ((++iterCount & 0xff) === 0) {
+                                            await checkCancellationAndYield(ctx.session, iterCount);
+                                        }
+                                        yield buildUnmatchedBuildRow(deserializeSpillRow(rec.r));
+                                    }
+                                }
+                            } else {
+                                yield* joinPartitionPair.call(this, subBuildPaths[s], subProbePaths[s], depth + 1);
+                            }
+                        }
+                        if (sHasBuild) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await fs.promises.unlink(subBuildPaths[s]).catch(() => {});
+                            spillBudget.release(subBuildBytes[s]);
+                        }
+                        if (sHasProbe) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await fs.promises.unlink(subProbePaths[s]).catch(() => {});
+                            spillBudget.release(subProbeBytes[s]);
+                        }
+                    }
+                    return;
+                }
+
+                for await (const rec of readSpillRecords(probeFile)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        await checkCancellationAndYield(ctx.session, iterCount);
+                    }
+                    const probeRow = deserializeSpillRow(rec.r);
+                    let probeMatched = false;
+                    const bucket = partMap.get(rec.k);
+                    if (bucket) {
+                        for (const entry of bucket) {
+                            if ((++iterCount & 0xff) === 0) {
+                                // eslint-disable-next-line no-await-in-loop
+                                await checkCancellationAndYield(ctx.session, iterCount);
+                            }
+                            const combinedRow = combineRows(entry.row, probeRow);
+                            // eslint-disable-next-line no-await-in-loop -- residual check may evaluate async subqueries
+                            if (await passesResidual(combinedRow)) {
+                                yield combinedRow;
+                                probeMatched = true;
+                                entry.matched = true;
+                            }
+                        }
+                    }
+                    if (!probeMatched && emitUnmatchedProbe) {
+                        yield buildUnmatchedProbeRow(probeRow);
+                    }
+                }
+
+                if (emitUnmatchedBuild) {
+                    for (const bucket of partMap.values()) {
+                        for (const entry of bucket) {
+                            if (!entry.matched) {
+                                yield buildUnmatchedBuildRow(entry.row);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (subBuildWriters) {
+                    await closeAllWriters(subBuildWriters);
+                }
+                if (subProbeWriters) {
+                    await closeAllWriters(subProbeWriters);
+                }
+            }
+        };
+
         try {
             // Phase 1: Build (in-memory up to work_mem, spilling to disk partitions if exceeded)
             for await (const buildRow of buildChild.execute(ctx)) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 buildRowCount++;
                 const hashKey = await computeHashKey(buildRow, buildKeys, buildRowKey, buildKeysHaveSubquery);
@@ -312,14 +484,15 @@ export class PhysicalHashJoin extends PhysicalNode {
                 spillDir,
                 buildRows: buildRowCount,
                 probeRows: 0,
-                partitions: spilled ? GRACE_HASH_PARTITIONS : 0
+                partitions: spilled ? GRACE_HASH_PARTITIONS : 0,
+                repartitions: 0
             };
 
             if (!spilled) {
                 // Phase 2a: Fast in-memory probe
                 for await (const probeRow of probeChild.execute(ctx)) {
                     if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
+                        await checkCancellationAndYield(ctx.session, iterCount);
                     }
                     probeRowCount++;
                     const hashKey = await computeHashKey(probeRow, probeKeys, probeRowKey, probeKeysHaveSubquery);
@@ -330,7 +503,8 @@ export class PhysicalHashJoin extends PhysicalNode {
                         if (bucket) {
                             for (const entry of bucket) {
                                 if ((++iterCount & 0xff) === 0) {
-                                    checkCancellation(ctx.session);
+                                    // eslint-disable-next-line no-await-in-loop
+                                    await checkCancellationAndYield(ctx.session, iterCount);
                                 }
                                 const combinedRow = combineRows(entry.row, probeRow);
                                 // eslint-disable-next-line no-await-in-loop -- residual check may evaluate async subqueries
@@ -366,6 +540,7 @@ export class PhysicalHashJoin extends PhysicalNode {
 
             // Phase 2b: Grace Hash Join spill-to-disk path
             const buildPartitionHasData = buildWriters.map(w => w.hasData);
+            const buildPartitionBytes = buildWriters.map(w => w.bytesWritten);
             const hasUnmatchedBuildFile = Boolean(unmatchedBuildWriter?.hasData);
             await closeAllWriters(buildWriters);
             buildWriters = null;
@@ -376,12 +551,12 @@ export class PhysicalHashJoin extends PhysicalNode {
 
             probeWriters = Array.from(
                 { length: GRACE_HASH_PARTITIONS },
-                (_, idx) => new SpillFileWriter(path.join(spillDir, `probe-${idx}.ndjson`))
+                (_, idx) => new SpillFileWriter(path.join(spillDir, `probe-${idx}.ndjson`), { budget: spillBudget })
             );
 
             for await (const probeRow of probeChild.execute(ctx)) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 probeRowCount++;
                 const hashKey = await computeHashKey(probeRow, probeKeys, probeRowKey, probeKeysHaveSubquery);
@@ -398,6 +573,7 @@ export class PhysicalHashJoin extends PhysicalNode {
             this.lastExecutionStats.probeRows = probeRowCount;
 
             const probePartitionHasData = probeWriters.map(w => w.hasData);
+            const probePartitionBytes = probeWriters.map(w => w.bytesWritten);
             await closeAllWriters(probeWriters);
             probeWriters = null;
 
@@ -414,75 +590,44 @@ export class PhysicalHashJoin extends PhysicalNode {
                     if (emitUnmatchedProbe) {
                         // eslint-disable-next-line no-await-in-loop -- Grace hash join processes one partition at a time to bound memory
                         for await (const rec of readSpillRecords(probeFile)) {
+                            if ((++iterCount & 0xff) === 0) {
+                                await checkCancellationAndYield(ctx.session, iterCount);
+                            }
                             yield buildUnmatchedProbeRow(deserializeSpillRow(rec.r));
                         }
                     }
-                    continue;
-                }
-
-                if (!hasProbe) {
+                } else if (!hasProbe) {
                     if (emitUnmatchedBuild) {
                         // eslint-disable-next-line no-await-in-loop -- Grace hash join processes one partition at a time to bound memory
                         for await (const rec of readSpillRecords(buildFile)) {
+                            if ((++iterCount & 0xff) === 0) {
+                                await checkCancellationAndYield(ctx.session, iterCount);
+                            }
                             yield buildUnmatchedBuildRow(deserializeSpillRow(rec.r));
                         }
                     }
-                    continue;
+                } else {
+                    yield* joinPartitionPair.call(this, buildFile, probeFile, 0);
                 }
 
-                const partMap = new Map();
-                // eslint-disable-next-line no-await-in-loop -- Grace hash join loads one partition build table at a time to bound memory
-                for await (const rec of readSpillRecords(buildFile)) {
-                    if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
-                    }
-                    const row = deserializeSpillRow(rec.r);
-                    let bucket = partMap.get(rec.k);
-                    if (!bucket) {
-                        bucket = [];
-                        partMap.set(rec.k, bucket);
-                    }
-                    bucket.push({ row, matched: false });
+                if (hasBuild) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await fs.promises.unlink(buildFile).catch(() => {});
+                    spillBudget.release(buildPartitionBytes[p]);
                 }
-
-                // eslint-disable-next-line no-await-in-loop -- Grace hash join streams one partition probe file at a time
-                for await (const rec of readSpillRecords(probeFile)) {
-                    if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
-                    }
-                    const probeRow = deserializeSpillRow(rec.r);
-                    let probeMatched = false;
-                    const bucket = partMap.get(rec.k);
-                    if (bucket) {
-                        for (const entry of bucket) {
-                            const combinedRow = combineRows(entry.row, probeRow);
-                            // eslint-disable-next-line no-await-in-loop -- residual check may evaluate async subqueries
-                            if (await passesResidual(combinedRow)) {
-                                yield combinedRow;
-                                probeMatched = true;
-                                entry.matched = true;
-                            }
-                        }
-                    }
-                    if (!probeMatched && emitUnmatchedProbe) {
-                        yield buildUnmatchedProbeRow(probeRow);
-                    }
-                }
-
-                if (emitUnmatchedBuild) {
-                    for (const bucket of partMap.values()) {
-                        for (const entry of bucket) {
-                            if (!entry.matched) {
-                                yield buildUnmatchedBuildRow(entry.row);
-                            }
-                        }
-                    }
+                if (hasProbe) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await fs.promises.unlink(probeFile).catch(() => {});
+                    spillBudget.release(probePartitionBytes[p]);
                 }
             }
 
             if (emitUnmatchedBuild && hasUnmatchedBuildFile) {
                 const unmatchedFile = path.join(spillDir, 'build-null.ndjson');
                 for await (const rec of readSpillRecords(unmatchedFile)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        await checkCancellationAndYield(ctx.session, iterCount);
+                    }
                     yield buildUnmatchedBuildRow(deserializeSpillRow(rec));
                 }
             }

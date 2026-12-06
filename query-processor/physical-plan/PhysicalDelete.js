@@ -3,6 +3,7 @@ import { fromStorageRow, toStorageRow } from '../../execution-engine/ValueUtils.
 import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
 import { GucRegistry } from '../../execution-engine/GucRegistry.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
@@ -75,8 +76,13 @@ export class PhysicalDelete extends PhysicalNode {
         // deterministically to prevent deadlocks across concurrent multi-row deletes.
         const candidates = [];
         const seenKeys = new Set();
+        let iterCount = 0;
+        checkCancellation(ctx.session);
 
         for await (const rowData of this.children[0].execute(ctx)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkCancellationAndYield(ctx.session, iterCount);
+            }
             const row = rowData[qualifiedKey] || rowData[this.tableName] || (targetAlias ? rowData[targetAlias] : null) || rowData;
             const key = row._meta.key;
             if (seenKeys.has(key)) {
@@ -114,6 +120,10 @@ export class PhysicalDelete extends PhysicalNode {
 
         try {
             for (const candidate of candidates) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
+                }
                 const { key, row, rowData, encodedPk, scannedTxId } = candidate;
                 const alreadyHeld = (ctx.lockManager && lockTxId !== null)
                     ? ctx.lockManager.hasLock(lockTxId, key)
@@ -227,7 +237,8 @@ export class PhysicalDelete extends PhysicalNode {
                         timeoutMs,
                         readTs: constraintReadTs,
                         tx,
-                        signal
+                        signal,
+                        session: ctx.session
                     });
 
                     tx.writeOverlay = stagedOverlay;
@@ -272,130 +283,217 @@ export class PhysicalDelete extends PhysicalNode {
                     throw err;
                 }
             } else {
-                // Autocommit mode: validate OCC, enforce ON DELETE actions, allocate commitTs, write MVCC tombstones, publish commitTs
-                const commitResult = await ctx.commitMutex.runExclusive(async () => {
+                const hasParentRefs = ctx.catalog
+                    ? ForeignKeyManager.findReferencingForeignKeys(ctx.catalog, this.schema, this.tableName).length > 0
+                    : false;
+
+                const buildAutocommitDeleteOverlay = () => {
+                    const autoOverlay = new Map();
                     for (const del of plannedDeletes) {
-                        // eslint-disable-next-line no-await-in-loop
-                        const latest = await ctx.lsm.getVersionedWithMeta(del.key, Infinity);
-                        if (
-                            latest === null ||
-                            latest.txId !== del.baseTxId ||
-                            (del.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(del.row)))
-                        ) {
-                            throw new ValidationError(
-                                'Serialization Error: could not serialize access due to concurrent update',
-                                '40001'
-                            );
+                        autoOverlay.set(del.key, {
+                            type: 'del',
+                            schemaName: this.schema,
+                            tableName: this.tableName,
+                            encodedPk: del.encodedPk,
+                            row: null,
+                            baseRow: del.row,
+                            baseTxId: del.baseTxId,
+                            isNew: false
+                        });
+                    }
+                    return autoOverlay;
+                };
+
+                // Pre-acquire child row locks for FK cascades OUTSIDE commitMutex so waiting on a
+                // child lock held by a committing transaction can never deadlock on commitMutex.
+                if (hasParentRefs && ctx.lockManager && lockTxId !== null) {
+                    const preLockOverlay = buildAutocommitDeleteOverlay();
+                    await ForeignKeyManager.applyParentDeletes({
+                        parentTable: table,
+                        parentSchema: this.schema,
+                        deletedParentRows: plannedDeletes,
+                        stagedOverlay: preLockOverlay,
+                        catalog: ctx.catalog,
+                        lsm: ctx.lsm,
+                        indexManager: ctx.indexManager,
+                        lockManager: ctx.lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs: Infinity,
+                        signal,
+                        session: ctx.session
+                    });
+                }
+
+                // Wait for LSM backpressure OUTSIDE commitMutex so write stalls do not freeze unrelated commits/DDL.
+                if (typeof ctx.unifiedWal?.waitForWriteCapacity === 'function') {
+                    const targetLsmNames = hasParentRefs
+                        ? null
+                        : ['primary', ...(ctx.indexManager?.getIndexesForTable(this.tableName, this.schema) || [])
+                            .map(idx => `idx:${idx.indexDef.schema ?? this.schema}.${idx.indexDef.name}`)];
+                    await ctx.unifiedWal.waitForWriteCapacity(targetLsmNames);
+                }
+
+                const syncCommitMode = ctx.gucs?.getOrNull?.('synchronous_commit') ?? null;
+
+                const createNonBlockingLockAdapter = (onContendedKey) => (ctx.lockManager && lockTxId !== null
+                    ? {
+                        acquire: async (reqTxId, reqKey, reqMode, opts = {}) => {
+                            if (ctx.lockManager.hasLock(reqTxId, reqKey)) {
+                                return { acquired: true, skipped: false };
+                            }
+                            try {
+                                return await ctx.lockManager.acquire(reqTxId, reqKey, reqMode, { ...opts, option: 'NOWAIT' });
+                            } catch (lockErr) {
+                                if (lockErr?.sqlState === '55P03') {
+                                    onContendedKey(reqKey);
+                                    const retryErr = new Error('FK_CASCADE_LOCK_CONTENDED');
+                                    retryErr._fkNeedLockKey = reqKey;
+                                    throw retryErr;
+                                }
+                                throw lockErr;
+                            }
                         }
                     }
+                    : null);
 
-                    const hasParentRefs = ctx.catalog
-                        ? ForeignKeyManager.findReferencingForeignKeys(ctx.catalog, this.schema, this.tableName).length > 0
-                        : false;
-
-                    if (hasParentRefs) {
-                        const autoOverlay = new Map();
+                // Autocommit mode: validate OCC, enforce ON DELETE actions, allocate commitTs, stage MVCC tombstones, publish commitTs outside mutex
+                let commitResult = null;
+                while (true) {
+                    let contendedChildKey = null;
+                    const nonBlockingLockManager = createNonBlockingLockAdapter((k) => {
+                        contendedChildKey = k;
+                    });
+                    // eslint-disable-next-line no-await-in-loop
+                    commitResult = await ctx.commitMutex.runExclusive(async () => {
                         for (const del of plannedDeletes) {
-                            autoOverlay.set(del.key, {
-                                type: 'del',
-                                schemaName: this.schema,
-                                tableName: this.tableName,
-                                encodedPk: del.encodedPk,
-                                row: null,
-                                baseRow: del.row,
-                                baseTxId: del.baseTxId,
-                                isNew: false
+                            // eslint-disable-next-line no-await-in-loop
+                            const latest = await ctx.lsm.getVersionedWithMeta(del.key, Infinity);
+                            if (
+                                latest === null ||
+                                latest.txId !== del.baseTxId ||
+                                (del.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(del.row)))
+                            ) {
+                                throw new ValidationError(
+                                    'Serialization Error: could not serialize access due to concurrent update',
+                                    '40001'
+                                );
+                            }
+                        }
+
+                        if (hasParentRefs) {
+                            const autoOverlay = buildAutocommitDeleteOverlay();
+
+                            try {
+                                await ForeignKeyManager.applyParentDeletes({
+                                    parentTable: table,
+                                    parentSchema: this.schema,
+                                    deletedParentRows: plannedDeletes,
+                                    stagedOverlay: autoOverlay,
+                                    catalog: ctx.catalog,
+                                    lsm: ctx.lsm,
+                                    indexManager: ctx.indexManager,
+                                    lockManager: nonBlockingLockManager,
+                                    lockTxId,
+                                    timeoutMs,
+                                    readTs: Infinity,
+                                    signal,
+                                    session: ctx.session
+                                });
+                            } catch (fkErr) {
+                                if (fkErr?._fkNeedLockKey) {
+                                    return { needLockKey: fkErr._fkNeedLockKey };
+                                }
+                                throw fkErr;
+                            }
+
+                            return await ForeignKeyManager.commitAutocommitOverlay({
+                                overlay: autoOverlay,
+                                catalog: ctx.catalog,
+                                indexManager: ctx.indexManager,
+                                unifiedWal: ctx.unifiedWal,
+                                txManager: ctx.txManager,
+                                syncCommitMode,
+                                skipBackpressureWait: true,
+                                deferDurability: true
                             });
                         }
 
-                        await ForeignKeyManager.applyParentDeletes({
-                            parentTable: table,
-                            parentSchema: this.schema,
-                            deletedParentRows: plannedDeletes,
-                            stagedOverlay: autoOverlay,
-                            catalog: ctx.catalog,
-                            lsm: ctx.lsm,
-                            indexManager: ctx.indexManager,
-                            lockManager: null,
-                            lockTxId: null,
-                            timeoutMs,
-                            readTs: Infinity
-                        });
+                        const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
+                        const primaryEntries = [];
+                        const allIndexEntries = new Map();
 
-                        await ForeignKeyManager.commitAutocommitOverlay({
-                            overlay: autoOverlay,
-                            catalog: ctx.catalog,
-                            indexManager: ctx.indexManager,
-                            unifiedWal: ctx.unifiedWal,
-                            txManager: ctx.txManager
-                        });
-                        return { deferred: false };
-                    }
+                        for (const del of plannedDeletes) {
+                            const indexEntries = ctx.indexManager.buildDeleteEntriesGrouped(
+                                del.row, del.encodedPk, table, this.tableName, this.schema, commitTs
+                            );
+                            for (const [indexName, entries] of indexEntries) {
+                                if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
+                                allIndexEntries.get(indexName).push(...entries);
+                            }
 
-                    const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
-                    const primaryEntries = [];
-                    const allIndexEntries = new Map();
-
-                    for (const del of plannedDeletes) {
-                        const indexEntries = ctx.indexManager.buildDeleteEntriesGrouped(
-                            del.row, del.encodedPk, table, this.tableName, this.schema, commitTs
-                        );
-                        for (const [indexName, entries] of indexEntries) {
-                            if (!allIndexEntries.has(indexName)) allIndexEntries.set(indexName, []);
-                            allIndexEntries.get(indexName).push(...entries);
+                            if (commitTs !== null) {
+                                primaryEntries.push({
+                                    type: 'put',
+                                    key: encodeVersionedKey(del.key, commitTs),
+                                    value: MVCC_TOMBSTONE
+                                });
+                            } else {
+                                primaryEntries.push({ type: 'del', key: del.key });
+                            }
                         }
 
-                        if (commitTs !== null) {
-                            primaryEntries.push({
-                                type: 'put',
-                                key: encodeVersionedKey(del.key, commitTs),
-                                value: MVCC_TOMBSTONE
-                            });
-                        } else {
-                            primaryEntries.push({ type: 'del', key: del.key });
+                        const lsmBatches = new Map();
+                        lsmBatches.set('primary', primaryEntries);
+                        for (const [indexName, entries] of allIndexEntries) {
+                            lsmBatches.set(indexName, entries);
                         }
-                    }
 
-                    const lsmBatches = new Map();
-                    lsmBatches.set('primary', primaryEntries);
-                    for (const [indexName, entries] of allIndexEntries) {
-                        lsmBatches.set(indexName, entries);
-                    }
+                        if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
+                            ctx.txManager.registerPendingCommit(commitTs);
+                            try {
+                                const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                                    syncCommitMode,
+                                    skipBackpressureWait: true
+                                });
+                                return { deferred: true, durabilityPromise, commitTs };
+                            } catch (err) {
+                                ctx.txManager.abortPendingCommit(commitTs);
+                                await ctx.txManager.persistAbortedCommits().catch(() => {});
+                                throw err;
+                            }
+                        }
 
-                    if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
-                        ctx.txManager.registerPendingCommit(commitTs);
+                        if (ctx.txManager && commitTs !== null) {
+                            ctx.txManager.registerPendingCommit(commitTs);
+                        }
                         try {
-                            const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                                syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
+                            await ctx.unifiedWal.multiLSMBatch(lsmBatches, {
+                                syncCommitMode,
+                                skipBackpressureWait: true
                             });
-                            return { deferred: true, durabilityPromise, commitTs };
                         } catch (err) {
-                            ctx.txManager.abortPendingCommit(commitTs);
-                            await ctx.txManager.persistAbortedCommits().catch(() => {});
+                            if (ctx.txManager && commitTs !== null) {
+                                ctx.txManager.abortPendingCommit(commitTs);
+                                await ctx.txManager.persistAbortedCommits().catch(() => {});
+                            }
                             throw err;
                         }
-                    }
-
-                    if (ctx.txManager && commitTs !== null) {
-                        ctx.txManager.registerPendingCommit(commitTs);
-                    }
-                    try {
-                        await ctx.unifiedWal.multiLSMBatch(lsmBatches, {
-                            syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
-                        });
-                    } catch (err) {
                         if (ctx.txManager && commitTs !== null) {
-                            ctx.txManager.abortPendingCommit(commitTs);
-                            await ctx.txManager.persistAbortedCommits().catch(() => {});
+                            ctx.txManager.publishCommitTs(commitTs);
                         }
-                        throw err;
+                        ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
+                        return { deferred: false };
+                    });
+
+                    const lockKeyToWait = commitResult?.needLockKey || contendedChildKey;
+                    if (lockKeyToWait) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await ctx.lockManager.acquire(lockTxId, lockKeyToWait, 'EXCLUSIVE', { timeoutMs, signal });
+                        continue;
                     }
-                    if (ctx.txManager && commitTs !== null) {
-                        ctx.txManager.publishCommitTs(commitTs);
-                    }
-                    ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
-                    return { deferred: false };
-                });
+                    break;
+                }
 
                 if (commitResult?.deferred) {
                     try {
@@ -406,7 +504,15 @@ export class PhysicalDelete extends PhysicalNode {
                         throw err;
                     }
                     ctx.txManager.publishCommitTs(commitResult.commitTs);
-                    ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
+                    if (commitResult.statDeltas) {
+                        for (const [qualifiedName, delta] of commitResult.statDeltas) {
+                            if (delta !== 0) {
+                                ctx.catalog.updateStats(qualifiedName, delta);
+                            }
+                        }
+                    } else {
+                        ctx.catalog.updateStats(`${this.schema}.${this.tableName}`, -plannedDeletes.length);
+                    }
                 }
             }
         } finally {

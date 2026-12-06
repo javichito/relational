@@ -1,4 +1,5 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import { PhysicalFilter } from './PhysicalFilter.js';
 
@@ -9,7 +10,12 @@ export class PhysicalProject extends PhysicalNode {
     }
 
     async *execute(ctx) {
+        let iterCount = 0;
+        checkCancellation(ctx.session);
         for await (const row of this.children[0].execute(ctx)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkCancellationAndYield(ctx.session, iterCount);
+            }
             const evalRow = PhysicalFilter.prototype._mergeOuterRow.call(this, row, ctx);
             let projected;
             if (ctx.subqueryExecutor) {
