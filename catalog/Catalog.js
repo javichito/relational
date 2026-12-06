@@ -79,6 +79,7 @@ export class Catalog {
         this._editsSinceCompaction = 0;
         this.lastReplicatedLsn = 0n;
         this._onManifestEdit = null;
+        this._onAutoAnalyzeNeeded = null;
         /** @type {Set<(event: { type: string, tableKey: string|null }) => void>} */
         this._changeListeners = new Set();
     }
@@ -1428,17 +1429,45 @@ export class Catalog {
     // ==================== Statistics ====================
 
     /**
-     * Update row count in memory. No disk I/O — stats are flushed to manifest
-     * only on CHECKPOINT or clean shutdown, like PostgreSQL's approach.
+     * Register a non-blocking callback invoked when a table's committed mutation counter
+     * exceeds the auto-ANALYZE threshold.
+     * @param {((tableKey: string) => void)|null} hook
+     */
+    setAutoAnalyzeHook(hook) {
+        this._onAutoAnalyzeNeeded = typeof hook === 'function' ? hook : null;
+    }
+
+    /**
+     * Update row count in memory and track table mutations for deferred auto-ANALYZE.
+     * No disk I/O — stats are flushed to manifest only on CHECKPOINT or clean shutdown.
      * @param {string} tableName
      * @param {number} delta - positive for inserts, negative for deletes
+     * @param {{ fromAnalyze?: boolean }} [options={}]
      */
-    updateStats(tableName, delta) {
+    updateStats(tableName, delta, options = {}) {
         if (delta === 0) return;
         if (delta > 0) {
             this.stats.increment(tableName, delta);
         } else {
             this.stats.decrement(tableName, -delta);
+        }
+        if (!options.fromAnalyze) {
+            this.recordTableMutation(tableName, Math.abs(delta));
+        }
+    }
+
+    /**
+     * Record committed row mutations (such as UPDATEs that do not alter row count)
+     * and schedule a deferred background ANALYZE when the threshold is exceeded.
+     * @param {string} tableName
+     * @param {number} count
+     */
+    recordTableMutation(tableName, count) {
+        if (!count || count <= 0) return;
+        this.stats.recordMutation(tableName, count);
+        if (this._onAutoAnalyzeNeeded && this._state === Catalog.State.OPEN && this.stats.needsAutoAnalyze(tableName)) {
+            const key = tableName.includes('.') ? tableName : `public.${tableName}`;
+            this._onAutoAnalyzeNeeded(key);
         }
     }
 

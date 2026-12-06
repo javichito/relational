@@ -9,11 +9,28 @@
  * mirrors how PostgreSQL flushes stats periodically rather than per-DML.
  */
 
+import {
+    compareValues as compareRuntimeValues,
+    fromStorageValue,
+    serializeKeyValue,
+    toStorageValue
+} from '../execution-engine/ValueUtils.js';
+
 const DEFAULT_NUM_BUCKETS = 100;
 const MAX_SAMPLE_SIZE = 30_000;
 const MAX_STRING_BOUNDARY_LENGTH = 64;
+const DEFAULT_MAX_MCVS = 10;
+const AUTO_ANALYZE_MIN_MUTATIONS = 50;
+const AUTO_ANALYZE_SCALE_FACTOR = 0.2;
 
-export { DEFAULT_NUM_BUCKETS, MAX_SAMPLE_SIZE, MAX_STRING_BOUNDARY_LENGTH };
+export {
+    DEFAULT_NUM_BUCKETS,
+    MAX_SAMPLE_SIZE,
+    MAX_STRING_BOUNDARY_LENGTH,
+    DEFAULT_MAX_MCVS,
+    AUTO_ANALYZE_MIN_MUTATIONS,
+    AUTO_ANALYZE_SCALE_FACTOR
+};
 
 /**
  * Format stats key to be schema-qualified. If tableName lacks a dot,
@@ -30,6 +47,10 @@ export class Statistics {
         this._rowCounts = new Map();
         /** @type {Map<string, Map<string, ColumnStats>>} tableName → (columnName → stats) */
         this._columnStats = new Map();
+        /** @type {Map<string, number>} Mutations since last ANALYZE per table */
+        this._mutationCounts = new Map();
+        /** @type {Map<string, number>} Row count at last ANALYZE per table */
+        this._lastAnalyzedRowCounts = new Map();
     }
 
     // ==================== Row Counts ====================
@@ -53,6 +74,8 @@ export class Statistics {
         const key = getStatsKey(tableName);
         this._rowCounts.delete(key);
         this._columnStats.delete(key);
+        this._mutationCounts.delete(key);
+        this._lastAnalyzedRowCounts.delete(key);
     }
 
     /**
@@ -72,6 +95,65 @@ export class Statistics {
             this._columnStats.set(newKey, this._columnStats.get(oldKey));
             this._columnStats.delete(oldKey);
         }
+        if (this._mutationCounts.has(oldKey)) {
+            this._mutationCounts.set(newKey, this._mutationCounts.get(oldKey));
+            this._mutationCounts.delete(oldKey);
+        }
+        if (this._lastAnalyzedRowCounts.has(oldKey)) {
+            this._lastAnalyzedRowCounts.set(newKey, this._lastAnalyzedRowCounts.get(oldKey));
+            this._lastAnalyzedRowCounts.delete(oldKey);
+        }
+    }
+
+    /**
+     * Record committed row mutations (inserts, updates, deletes) for auto-ANALYZE tracking.
+     * @param {string} tableName
+     * @param {number} count
+     */
+    recordMutation(tableName, count) {
+        if (!count || count <= 0) return;
+        const key = getStatsKey(tableName);
+        this._mutationCounts.set(key, (this._mutationCounts.get(key) ?? 0) + count);
+    }
+
+    /**
+     * Get the number of mutations observed since the last ANALYZE for a table.
+     * @param {string} tableName
+     * @returns {number}
+     */
+    getMutationCount(tableName) {
+        const key = getStatsKey(tableName);
+        return this._mutationCounts.get(key) ?? 0;
+    }
+
+    /**
+     * Reset mutation tracking after ANALYZE completes for a table.
+     * @param {string} tableName
+     * @param {number|null} [analyzedRowCount=null]
+     */
+    resetMutationCount(tableName, analyzedRowCount = null) {
+        const key = getStatsKey(tableName);
+        this._mutationCounts.set(key, 0);
+        const rows = analyzedRowCount !== null && analyzedRowCount !== undefined
+            ? analyzedRowCount
+            : (this._rowCounts.get(key) ?? 0);
+        this._lastAnalyzedRowCounts.set(key, rows);
+    }
+
+    /**
+     * Returns true when accumulated mutations exceed `max(50, 20% * lastAnalyzedRowCount)`.
+     * @param {string} tableName
+     * @returns {boolean}
+     */
+    needsAutoAnalyze(tableName) {
+        const key = getStatsKey(tableName);
+        const mutations = this._mutationCounts.get(key) ?? 0;
+        const baseRows = this._lastAnalyzedRowCounts.get(key) ?? 0;
+        const threshold = Math.max(
+            AUTO_ANALYZE_MIN_MUTATIONS,
+            Math.floor(baseRows * AUTO_ANALYZE_SCALE_FACTOR)
+        );
+        return mutations >= threshold;
     }
 
     /**
@@ -170,6 +252,7 @@ export class Statistics {
 
     /**
      * Serializes all column statistics for manifest persistence.
+     * Uses `toStorageValue` so BigInt, Decimal, temporal, and UUID values round-trip safely through JSON.
      * @returns {Object}
      */
     getColumnStatsSnapshot() {
@@ -180,7 +263,11 @@ export class Statistics {
                 snapshot[table][col] = {
                     nullFrac: stats.nullFrac,
                     nDistinct: stats.nDistinct,
-                    histogram: stats.histogram
+                    histogram: (stats.histogram || []).map(v => toStorageValue(v)),
+                    mcvs: (stats.mcvs || []).map(m => ({
+                        value: toStorageValue(m.value),
+                        freq: m.freq
+                    }))
                 };
             }
         }
@@ -199,7 +286,11 @@ export class Statistics {
                 colMap.set(col, {
                     nullFrac: stats.nullFrac,
                     nDistinct: stats.nDistinct,
-                    histogram: stats.histogram
+                    histogram: (stats.histogram || []).map(v => fromStorageValue(v)),
+                    mcvs: (stats.mcvs || []).map(m => ({
+                        value: fromStorageValue(m.value),
+                        freq: m.freq
+                    }))
                 });
             }
             this._columnStats.set(key, colMap);
@@ -263,13 +354,92 @@ export function buildEquiDepthHistogram(sortedValues, numBuckets) {
     for (let i = 0; i <= numBuckets; i++) {
         const idx = Math.min(Math.round(i * step), sortedValues.length - 1);
         const val = sortedValues[idx];
-        // Avoid consecutive duplicate boundaries to keep the histogram compact
-        if (boundaries.length === 0 || boundaries[boundaries.length - 1] !== val) {
+        // Use value-aware comparison so object-wrapped values (Decimal, DateValue, UUID) deduplicate accurately.
+        if (boundaries.length === 0 || compareRuntimeValues(boundaries[boundaries.length - 1], val) !== 0) {
             boundaries.push(val);
         }
     }
 
     return boundaries;
+}
+
+/**
+ * Computes per-column statistics (`nullFrac`, `nDistinct`, `histogram`, `mcvs`) from sampled rows.
+ * Uses canonical `serializeKeyValue` for distinct/MCV counting and `compareValues` for histogram ordering
+ * so object-wrapped types (`Decimal`, temporal types, `UuidValue`, `BigInt`) are handled identically to primitives.
+ *
+ * @param {Array<{ value: Array<*> }>} sample - Sampled rows from `reservoirSample`
+ * @param {number} colIndex - Column position in each row
+ * @param {number} totalCount - Total visible row count in the table
+ * @param {{ numBuckets?: number, maxMcvs?: number }} [options={}]
+ * @returns {{ nullFrac: number, nDistinct: number, histogram: Array<*>, mcvs: Array<{ value: *, freq: number }> }}
+ */
+export function computeColumnStats(sample, colIndex, totalCount, options = {}) {
+    const numBuckets = options.numBuckets ?? DEFAULT_NUM_BUCKETS;
+    const maxMcvs = options.maxMcvs ?? DEFAULT_MAX_MCVS;
+
+    let nullCount = 0;
+    const values = [];
+    /** @type {Map<string, { value: *, count: number }>} */
+    const freqMap = new Map();
+
+    for (const entry of sample) {
+        const row = entry.value;
+        const rawVal = row ? row[colIndex] : null;
+        const val = fromStorageValue(rawVal);
+        if (val === null || val === undefined) {
+            nullCount++;
+        } else {
+            values.push(val);
+            const key = serializeKeyValue(val);
+            const existing = freqMap.get(key);
+            if (existing) {
+                existing.count++;
+            } else {
+                freqMap.set(key, { value: val, count: 1 });
+            }
+        }
+    }
+
+    const sampleSize = sample.length;
+    const nullFrac = sampleSize > 0 ? parseFloat((nullCount / sampleSize).toFixed(4)) : 0;
+
+    let nDistinct = freqMap.size;
+    if (totalCount > MAX_SAMPLE_SIZE && sampleSize > 0 && nDistinct > 0) {
+        nDistinct = Math.min(totalCount, Math.round(nDistinct * (totalCount / sampleSize)));
+    }
+
+    const mcvs = [];
+    if (sampleSize > 0 && maxMcvs > 0) {
+        const repeating = [];
+        for (const item of freqMap.values()) {
+            if (item.count >= 2) {
+                repeating.push(item);
+            }
+        }
+        repeating.sort((a, b) => {
+            if (b.count !== a.count) return b.count - a.count;
+            return compareRuntimeValues(a.value, b.value);
+        });
+        for (let i = 0; i < Math.min(maxMcvs, repeating.length); i++) {
+            mcvs.push({
+                value: repeating[i].value,
+                freq: parseFloat((repeating[i].count / sampleSize).toFixed(6))
+            });
+        }
+    }
+
+    values.sort(compareRuntimeValues);
+
+    const rawBoundaries = buildEquiDepthHistogram(values, numBuckets);
+    const histogram = rawBoundaries.map(truncateBoundary);
+
+    return {
+        nullFrac,
+        nDistinct,
+        histogram,
+        mcvs
+    };
 }
 
 /**
@@ -287,17 +457,13 @@ export function truncateBoundary(value) {
 }
 
 /**
- * Generic comparator that handles both numbers and strings, matching the
- * sort order used by B-Tree indexes.
+ * Value-aware comparator supporting primitives, BigInt, Decimal, temporal wrappers,
+ * UUID, BYTEA, JSON/JSONB, and arrays, matching index sort order.
  *
- * @param {number|string} a
- * @param {number|string} b
+ * @param {*} a
+ * @param {*} b
  * @returns {number}
  */
 export function compareValues(a, b) {
-    if (typeof a === 'number' && typeof b === 'number') return a - b;
-    // String comparison uses locale-insensitive lexicographic order, same as LSM keys
-    if (a < b) return -1;
-    if (a > b) return 1;
-    return 0;
+    return compareRuntimeValues(a, b);
 }

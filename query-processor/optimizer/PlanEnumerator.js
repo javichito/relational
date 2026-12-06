@@ -3,7 +3,9 @@
  *
  * For each LogicalFilter → LogicalScan subtree, the enumerator produces:
  *  1. A SeqScan + Filter baseline
- *  2. An IndexScan (+ optional residual filter) for every applicable index
+ *  2. A PkScan (+ optional residual filter) when primary key bounds apply
+ *  3. An IndexScan / Index Only Scan (+ optional residual filter) for every applicable index
+ *  4. A BitmapOrScan for indexable OR disjunctions
  *
  * The caller (Optimizer) picks the lowest-cost candidate.
  */
@@ -26,6 +28,7 @@ import {
 
 import { estimatePredicateSelectivity } from './SelectivityEstimator.js';
 import { combineConjuncts, containsVolatileFunction } from './PredicatePushdown.js';
+import { canIndexServeOnly } from '../../storage/lsm/SecondaryIndex.js';
 
 const ORDER_PRESERVING_COMPOSITE_PK_TYPES = new Set([
     'SMALLINT',
@@ -76,6 +79,102 @@ function splitAndConjuncts(expr, out = []) {
     return out;
 }
 
+/**
+ * Collects column names referenced inside a residual filter expression.
+ * Returns `false` if the expression contains a subquery, star, or unknown AST node.
+ *
+ * @param {Object|null} expr
+ * @param {Set<string>} outCols
+ * @returns {boolean}
+ */
+function collectResidualExprColumns(expr, outCols) {
+    if (!expr || typeof expr !== 'object') return true;
+    switch (expr.type) {
+        case 'BoundLiteral':
+        case 'BoundParameter':
+            return true;
+        case 'BoundColumn':
+            if ((expr.outerLevel || 0) === 0 && expr.column) {
+                outCols.add(expr.column.toLowerCase());
+            }
+            return true;
+        case 'BoundBinaryExpression':
+            return collectResidualExprColumns(expr.left, outCols) &&
+                collectResidualExprColumns(expr.right, outCols);
+        case 'BoundUnaryExpression':
+            return collectResidualExprColumns(expr.operand || expr.right, outCols);
+        case 'BoundFunction':
+        case 'BoundFunctionCall':
+            return (expr.args || expr.arguments || []).every(a => collectResidualExprColumns(a, outCols));
+        case 'BoundCastExpression':
+            return collectResidualExprColumns(expr.expression, outCols);
+        case 'BoundAtTimeZoneExpression':
+            return collectResidualExprColumns(expr.expression, outCols) &&
+                collectResidualExprColumns(expr.timezone, outCols);
+        case 'BoundCoalesceExpression':
+            return (expr.arguments || []).every(a => collectResidualExprColumns(a, outCols));
+        case 'BoundNullIfExpression':
+            return collectResidualExprColumns(expr.left, outCols) &&
+                collectResidualExprColumns(expr.right, outCols);
+        case 'BoundCaseExpression':
+            return collectResidualExprColumns(expr.baseExpression, outCols) &&
+                (expr.cases || []).every(c =>
+                    collectResidualExprColumns(c.condition, outCols) &&
+                    collectResidualExprColumns(c.result, outCols)
+                ) &&
+                collectResidualExprColumns(expr.elseResult, outCols);
+        case 'BoundBetweenExpression':
+            return collectResidualExprColumns(expr.left, outCols) &&
+                collectResidualExprColumns(expr.lowerBound, outCols) &&
+                collectResidualExprColumns(expr.upperBound, outCols);
+        case 'BoundIsNullExpression':
+        case 'BoundIsBooleanTestExpression':
+            return collectResidualExprColumns(expr.left, outCols);
+        case 'BoundIsDistinctFromExpression':
+            return collectResidualExprColumns(expr.left, outCols) &&
+                collectResidualExprColumns(expr.right, outCols);
+        case 'BoundInListExpression':
+            return collectResidualExprColumns(expr.left, outCols) &&
+                (expr.values || []).every(v => collectResidualExprColumns(v, outCols));
+        case 'BoundArrayQuantifiedExpression':
+            return collectResidualExprColumns(expr.left, outCols) &&
+                collectResidualExprColumns(expr.arrayExpr, outCols);
+        case 'BoundArrayLiteral':
+            return (expr.elements || []).every(el => collectResidualExprColumns(el, outCols));
+        case 'BoundSubscriptExpression':
+            return collectResidualExprColumns(expr.target, outCols) &&
+                collectResidualExprColumns(expr.index, outCols);
+        case 'BoundLikeExpression':
+            return collectResidualExprColumns(expr.left || expr.expression, outCols) &&
+                collectResidualExprColumns(expr.right || expr.pattern, outCols);
+        default:
+            return false;
+    }
+}
+
+/**
+ * Checks whether an index scan can run as an Index-Only Scan covering all output
+ * and residual-filter columns without primary LSM heap fetches.
+ *
+ * @param {Object} indexDesc
+ * @param {Object} tableDescriptor
+ * @param {Set<string>|null} requiredColumns
+ * @param {Object|null} residualCondition
+ * @returns {boolean}
+ */
+function canUseIndexOnlyScan(indexDesc, tableDescriptor, requiredColumns, residualCondition) {
+    if (requiredColumns === null || requiredColumns === undefined) {
+        return false;
+    }
+    const allNeeded = new Set(requiredColumns);
+    if (residualCondition) {
+        if (!collectResidualExprColumns(residualCondition, allNeeded)) {
+            return false;
+        }
+    }
+    return canIndexServeOnly(indexDesc, tableDescriptor, allNeeded);
+}
+
 function getUnderlyingScanNode(physicalNode) {
     let cur = physicalNode;
     while (cur && cur.type === 'PhysicalFilter') {
@@ -103,13 +202,20 @@ function getCandidateSelectivity(candidate) {
  */
 function buildBitmapOrCandidate(
     orCondition, residualAndCondition, scanNode, catalog, rowCount,
-    matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, classifyFn, depth
+    matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, classifyFn, depth,
+    requiredColumns
 ) {
     if (depth > MAX_BITMAP_OR_DEPTH || containsVolatileFunction(orCondition)) return null;
 
     const branches = splitOrDisjuncts(orCondition);
     if (branches.length < 2 || branches.length > MAX_BITMAP_OR_BRANCHES) {
         return null;
+    }
+
+    let branchReqCols = requiredColumns;
+    if (branchReqCols !== null && branchReqCols !== undefined && residualAndCondition) {
+        const extended = new Set(branchReqCols);
+        branchReqCols = collectResidualExprColumns(residualAndCondition, extended) ? extended : null;
     }
 
     const branchNodes = [];
@@ -126,7 +232,8 @@ function buildBitmapOrCandidate(
             buildResidualFn,
             hasTopLevelOrFn,
             classifyFn,
-            depth + 1
+            depth + 1,
+            branchReqCols
         );
         const bestIndexed = branchCandidates.find(isIndexBackedCandidate);
         if (!bestIndexed) {
@@ -206,12 +313,15 @@ function toPkScanBoundValue(val) {
  * @param {Function} buildResidualFn - Optimizer.buildResidualCondition bound
  * @param {Function} hasTopLevelOrFn - Optimizer.hasTopLevelOr bound
  * @param {Function} classifyFn - Optimizer.classifyPredicate bound
+ * @param {number} [depth=0] - Recursion depth for BitmapOrScan enumeration
+ * @param {Set<string>|null} [requiredColumns=null] - Required column names for Index-Only Scan detection
  * @returns {PlanCandidate[]} Array of plan candidates sorted ascending by cost
  */
 export function enumerateFilterScanPlans(
     condition, scanNode, catalog,
     matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, classifyFn,
-    depth = 0
+    depth = 0,
+    requiredColumns = null
 ) {
     const tableName = scanNode.tableName;
     const schemaName = scanNode.tableDescriptor?.schema ?? 'public';
@@ -239,7 +349,8 @@ export function enumerateFilterScanPlans(
             buildResidualFn,
             hasTopLevelOrFn,
             classifyFn,
-            depth
+            depth,
+            requiredColumns
         );
         if (bitmapOr) {
             candidates.push(bitmapOr);
@@ -262,86 +373,158 @@ export function enumerateFilterScanPlans(
                 };
                 const pkMatch = matchIndexFn(syntheticPkDesc, predicates, scanNode.tableDescriptor);
                 if (pkMatch) {
+                    const isInScan = Boolean(pkMatch.scanBounds.isInScan);
                     const isExact = Boolean(pkMatch.scanBounds.exactMatch);
                     const eqCount = pkMatch.scanBounds.eqCount ?? 0;
-                    const hasRange = !isExact && (
-                        pkMatch.scanBounds.startValues.length > eqCount ||
-                        pkMatch.scanBounds.endValues.length > eqCount
-                    );
-                    const rangeColDef = hasRange ? pkColDefs[eqCount] : null;
                     const allowedOrderTypes = pkColDefs.length === 1
                         ? ORDER_PRESERVING_PK_TYPES
                         : ORDER_PRESERVING_COMPOSITE_PK_TYPES;
-                    const supportsRange = !rangeColDef ||
-                        allowedOrderTypes.has((rangeColDef.dataType || 'TEXT').toUpperCase());
 
-                    if (isExact || supportsRange) {
-                        let pkSelectivity = 1.0;
-                        for (const coveredPred of pkMatch.coveredPredicates) {
-                            pkSelectivity *= estimatePredicateSelectivity(coveredPred, colStatsMap);
-                        }
+                    if (isInScan) {
+                        const inFullExact = Boolean(pkMatch.scanBounds.inFullExact);
+                        const inColDef = pkColDefs[eqCount];
+                        const supportsIn = inFullExact ||
+                            !inColDef ||
+                            allowedOrderTypes.has((inColDef.dataType || 'TEXT').toUpperCase());
 
-                        const startValues = pkMatch.scanBounds.startValues.map(toPkScanBoundValue);
-                        const endValues = pkMatch.scanBounds.endValues.map(toPkScanBoundValue);
-
-                        const pkScanBounds = isExact
-                            ? {
-                                exactMatch: true,
-                                eqCount: pkColDefs.length,
-                                values: startValues,
-                                startValues,
-                                endValues,
-                                startInclusive: true,
-                                endInclusive: true
+                        if (supportsIn) {
+                            let pkSelectivity = 1.0;
+                            for (const coveredPred of pkMatch.coveredPredicates) {
+                                pkSelectivity *= estimatePredicateSelectivity(coveredPred, colStatsMap);
                             }
-                            : {
+
+                            const prefixValues = (pkMatch.scanBounds.prefixValues || []).map(toPkScanBoundValue);
+                            const inValues = (pkMatch.scanBounds.inValues || []).map(toPkScanBoundValue);
+
+                            const pkScanBounds = {
+                                isInScan: true,
                                 exactMatch: false,
+                                inFullExact,
                                 eqCount,
-                                values: null,
-                                startValues,
-                                endValues,
-                                startInclusive: pkMatch.scanBounds.startInclusive,
-                                endInclusive: pkMatch.scanBounds.endInclusive
+                                prefixValues,
+                                inValues
                             };
 
-                        const pkScan = new PhysicalPkScan(
-                            scanNode.tableName,
-                            scanNode.alias,
-                            scanNode.tableDescriptor,
-                            pkColDefs,
-                            pkScanBounds
-                        );
-                        pkScan.estimatedSelectivity = pkSelectivity;
-
-                        // Both exact equality and prefix/range predicates on a primary key are fully
-                        // enforced by PhysicalPkScan's key bounds (primary keys are never NULL).
-                        const residualCondition = buildResidualFn(condition, pkMatch.coveredPredicates);
-                        const effectiveRowCount = rowCount > 0 ? rowCount : 1;
-                        const pkCost = estimatePkScanCost(effectiveRowCount, pkSelectivity, isExact);
-
-                        let candidateNode;
-                        let totalCost = pkCost;
-
-                        if (residualCondition) {
-                            candidateNode = new PhysicalFilter(pkScan, residualCondition);
-                            totalCost += estimateFilterCost(
-                                isExact ? 1 : effectiveRowCount * pkSelectivity
+                            const pkScan = new PhysicalPkScan(
+                                scanNode.tableName,
+                                scanNode.alias,
+                                scanNode.tableDescriptor,
+                                pkColDefs,
+                                pkScanBounds
                             );
-                        } else {
-                            candidateNode = pkScan;
-                        }
+                            pkScan.estimatedSelectivity = pkSelectivity;
 
-                        // Ensure PhysicalPkScan wins against SeqScan even when rowCount === 0 on a newly created table
-                        if (rowCount === 0) {
-                            totalCost = -0.01;
-                        }
+                            const residualCondition = buildResidualFn(
+                                condition,
+                                pkMatch.pkExactPredicates || pkMatch.coveredPredicates
+                            );
+                            const effectiveRowCount = rowCount > 0 ? rowCount : 1;
+                            const probeCount = inValues.length || 1;
+                            const pkCost = estimatePkScanCost(effectiveRowCount, pkSelectivity, inFullExact, probeCount);
 
-                        candidates.push({
-                            node: candidateNode,
-                            cost: totalCost,
-                            isUnique: isExact,
-                            isPrimaryKey: true
-                        });
+                            let candidateNode;
+                            let totalCost = pkCost;
+
+                            if (residualCondition) {
+                                candidateNode = new PhysicalFilter(pkScan, residualCondition);
+                                totalCost += estimateFilterCost(
+                                    inFullExact ? Math.min(effectiveRowCount, probeCount) : effectiveRowCount * pkSelectivity
+                                );
+                            } else {
+                                candidateNode = pkScan;
+                            }
+
+                            if (rowCount === 0) {
+                                totalCost = -0.01;
+                            }
+
+                            candidates.push({
+                                node: candidateNode,
+                                cost: totalCost,
+                                isUnique: false,
+                                isPrimaryKey: true
+                            });
+                        }
+                    } else {
+                        const hasRange = !isExact && (
+                            pkMatch.scanBounds.startValues.length > eqCount ||
+                            pkMatch.scanBounds.endValues.length > eqCount
+                        );
+                        const rangeColDef = hasRange ? pkColDefs[eqCount] : null;
+                        const supportsRange = !rangeColDef ||
+                            allowedOrderTypes.has((rangeColDef.dataType || 'TEXT').toUpperCase());
+
+                        if (isExact || supportsRange) {
+                            let pkSelectivity = 1.0;
+                            for (const coveredPred of pkMatch.coveredPredicates) {
+                                pkSelectivity *= estimatePredicateSelectivity(coveredPred, colStatsMap);
+                            }
+
+                            const startValues = pkMatch.scanBounds.startValues.map(toPkScanBoundValue);
+                            const endValues = pkMatch.scanBounds.endValues.map(toPkScanBoundValue);
+
+                            const pkScanBounds = isExact
+                                ? {
+                                    exactMatch: true,
+                                    eqCount: pkColDefs.length,
+                                    values: startValues,
+                                    startValues,
+                                    endValues,
+                                    startInclusive: true,
+                                    endInclusive: true
+                                }
+                                : {
+                                    exactMatch: false,
+                                    eqCount,
+                                    values: null,
+                                    startValues,
+                                    endValues,
+                                    startInclusive: pkMatch.scanBounds.startInclusive,
+                                    endInclusive: pkMatch.scanBounds.endInclusive
+                                };
+
+                            const pkScan = new PhysicalPkScan(
+                                scanNode.tableName,
+                                scanNode.alias,
+                                scanNode.tableDescriptor,
+                                pkColDefs,
+                                pkScanBounds
+                            );
+                            pkScan.estimatedSelectivity = pkSelectivity;
+
+                            // Exact equality, BETWEEN, and comparison range predicates on a primary key are
+                            // fully enforced by PhysicalPkScan's bounds, whereas LIKE_PREFIX keeps a residual LIKE filter.
+                            const residualCondition = buildResidualFn(
+                                condition,
+                                pkMatch.pkExactPredicates || pkMatch.coveredPredicates
+                            );
+                            const effectiveRowCount = rowCount > 0 ? rowCount : 1;
+                            const pkCost = estimatePkScanCost(effectiveRowCount, pkSelectivity, isExact);
+
+                            let candidateNode;
+                            let totalCost = pkCost;
+
+                            if (residualCondition) {
+                                candidateNode = new PhysicalFilter(pkScan, residualCondition);
+                                totalCost += estimateFilterCost(
+                                    isExact ? 1 : effectiveRowCount * pkSelectivity
+                                );
+                            } else {
+                                candidateNode = pkScan;
+                            }
+
+                            // Ensure PhysicalPkScan wins against SeqScan even when rowCount === 0 on a newly created table
+                            if (rowCount === 0) {
+                                totalCost = -0.01;
+                            }
+
+                            candidates.push({
+                                node: candidateNode,
+                                cost: totalCost,
+                                isUnique: isExact,
+                                isPrimaryKey: true
+                            });
+                        }
                     }
                 }
             }
@@ -352,20 +535,27 @@ export function enumerateFilterScanPlans(
                 const match = matchIndexFn(indexDesc, predicates, scanNode.tableDescriptor);
                 if (!match) continue;
 
-                // Selectivity from all predicates this index covers (EQ + range)
+                // Selectivity from all predicates this index covers (EQ + IS NULL + IN + BETWEEN + range + LIKE)
                 let indexSelectivity = 1.0;
                 for (const coveredPred of match.coveredPredicates) {
                     indexSelectivity *= estimatePredicateSelectivity(coveredPred, colStatsMap);
                 }
 
+                const residualCondition = buildResidualFn(condition, match.exactPredicates);
+                const indexOnly = canUseIndexOnlyScan(
+                    match.indexDescriptor,
+                    scanNode.tableDescriptor,
+                    requiredColumns,
+                    residualCondition
+                );
+
                 const indexScan = new PhysicalIndexScan(
                     scanNode.tableName, scanNode.alias, scanNode.tableDescriptor,
-                    match.indexDescriptor, match.scanBounds
+                    match.indexDescriptor, match.scanBounds, indexOnly
                 );
                 indexScan.estimatedSelectivity = indexSelectivity;
 
-                const residualCondition = buildResidualFn(condition, match.exactPredicates);
-                const idxCost = estimateIndexScanCost(rowCount, indexSelectivity);
+                const idxCost = estimateIndexScanCost(rowCount, indexSelectivity, indexOnly);
 
                 let candidateNode;
                 let totalCost = idxCost;
@@ -380,7 +570,8 @@ export function enumerateFilterScanPlans(
                 candidates.push({
                     node: candidateNode,
                     cost: totalCost,
-                    isUnique: match.isUnique
+                    isUnique: match.isUnique,
+                    indexOnly
                 });
             }
         }
@@ -403,7 +594,8 @@ export function enumerateFilterScanPlans(
                 buildResidualFn,
                 hasTopLevelOrFn,
                 classifyFn,
-                depth
+                depth,
+                requiredColumns
             );
             if (bitmapOr) {
                 candidates.push(bitmapOr);
@@ -411,12 +603,14 @@ export function enumerateFilterScanPlans(
         }
     }
 
-    // Prefer primary key scans and unique index matches when costs are very close
+    // Prefer primary key scans, index-only scans, and unique index matches when costs are very close
     candidates.sort((a, b) => {
         const costDiff = a.cost - b.cost;
         if (Math.abs(costDiff) < 0.001) {
             if (a.isPrimaryKey && !b.isPrimaryKey) return -1;
             if (b.isPrimaryKey && !a.isPrimaryKey) return 1;
+            if (a.indexOnly && !b.indexOnly) return -1;
+            if (b.indexOnly && !a.indexOnly) return 1;
             if (b.isUnique && !a.isUnique) return 1;
             if (a.isUnique && !b.isUnique) return -1;
         }

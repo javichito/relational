@@ -49,8 +49,8 @@ ANALYZE t1
 query T
 EXPLAIN SELECT id FROM t1 WHERE val = 50
 ----
-Project (cost=1.54)
-  IndexScan [t1 USE INDEX idx_cbo1 (val)] (cost=1.51)
+Project (cost=0.76)
+  Index Only Scan using idx_cbo1 on t1 (val) (cost=0.76)
 
 # IndexScan returns correct results with cost-based selection
 statement ok
@@ -176,8 +176,8 @@ ANALYZE t1
 query T
 EXPLAIN SELECT id FROM t1 WHERE val = 30
 ----
-Project (cost=1.53)
-  IndexScan [t1 USE INDEX idx_cbo4 (val)] (cost=1.51)
+Project (cost=0.76)
+  Index Only Scan using idx_cbo4 on t1 (val) (cost=0.76)
 
 # Correct results unchanged after cost-based optimization
 statement ok
@@ -247,9 +247,9 @@ ANALYZE t1
 query T
 EXPLAIN SELECT id FROM t1 WHERE price > 300
 ----
-Project (cost=3.80)
-  Filter (cost=3.80)
-    IndexScan [t1 USE INDEX idx_cbo7 (price)] (cost=3.79)
+Project (cost=1.90)
+  Filter (cost=1.89)
+    Index Only Scan using idx_cbo7 on t1 (price) (cost=1.89)
 
 # Cleanup
 statement ok

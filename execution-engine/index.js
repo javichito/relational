@@ -8,7 +8,7 @@ import { getSessionRegistry } from './SessionRegistry.js';
 import ValidationError from './errors/ValidationError.js';
 import DivisionByZeroError from './errors/DivisionByZeroError.js';
 import {
-    toStorageRow, fromStorageRow, encodeCompositePrimaryKey,
+    toStorageRow, fromStorageRow, toOutputValue, encodeCompositePrimaryKey,
     validateAndCastValue
 } from './ValueUtils.js';
 import {
@@ -19,7 +19,7 @@ import {
     normalizeCopyOptions
 } from './CopyFormat.js';
 import {
-    reservoirSample, buildEquiDepthHistogram, truncateBoundary, compareValues,
+    reservoirSample, computeColumnStats, compareValues,
     MAX_SAMPLE_SIZE, DEFAULT_NUM_BUCKETS
 } from '../catalog/Statistics.js';
 
@@ -8212,108 +8212,112 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         return `{"status":"ok","rows":[[${rowCount}]],"column_names":["row_count"],"column_types":["INTEGER"]}\0`;
 
     } else if (ast.type === 'ANALYZE_STATEMENT') {
-        const preResolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
-        if (!preResolved) {
-            throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
-        }
-        if (preResolved.table.isVirtual) {
-            throw new ValidationError(`Cannot analyze virtual system table ${preResolved.schema}.${ast.tableName}`, '42501');
-        }
-        assertObjectOwner(databaseManager, currentUser, preResolved.table.owner, 'table', preResolved.table.name);
-        const lockRequests = [{ schemaName: preResolved.schema, tableName: preResolved.table.name, mode: 'SHARE UPDATE EXCLUSIVE' }];
-
-        return await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
-            const resolved = waited
-                ? resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser)
-                : preResolved;
-            if (!resolved) {
-                throw new ValidationError(`Table ${ast.schemaName ? `${ast.schemaName}.` : ''}${ast.tableName} doesn't exist`, '42P01');
-            }
-            const { schema: schemaName, table } = resolved;
-            if (table.isVirtual) {
-                throw new ValidationError(`Cannot analyze virtual system table ${schemaName}.${ast.tableName}`, '42501');
-            }
-            assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
-            const statsKey = `${schemaName}.${ast.tableName}`;
-            const indexes = effectiveCatalog.getIndexesForTable(ast.tableName, schemaName);
-
-            // Collect the set of columns that have indexes
-            const indexedColNames = new Set();
-            for (const idx of indexes) {
-                for (const col of idx.columns) {
-                    indexedColNames.add(col);
+        const analyzeTargetTable = async (targetSchemaName, targetTableName, requireOwnership = true) => {
+            const preResolved = resolveTableWithSchema(effectiveCatalog, targetSchemaName, targetTableName, searchPath, currentUser);
+            if (!preResolved) {
+                if (requireOwnership) {
+                    throw new ValidationError(`Table ${targetSchemaName ? `${targetSchemaName}.` : ''}${targetTableName} doesn't exist`, '42P01');
                 }
+                return;
             }
-
-            // Reservoir sampling over MVCC-visible live rows: collect at most MAX_SAMPLE_SIZE rows
-            const { startKey, endKey } = buildRowScanRange(ast.tableName, schemaName);
-            const { sample, totalCount } = await withStatementSnapshot(txManager, session, async (readTs) => {
-                if (session && session.transaction) {
-                    const visible = await collectVisibleTableRows({
-                        lsm: effectiveLsm,
-                        schemaName,
-                        tableName: ast.tableName,
-                        readTs,
-                        overlay: session.transaction.writeOverlay
-                    });
-                    const mapped = visible.map(item => ({ value: item.row }));
-                    return await reservoirSample((async function* () { yield* mapped; })(), MAX_SAMPLE_SIZE);
+            if (preResolved.table.isVirtual) {
+                if (requireOwnership) {
+                    throw new ValidationError(`Cannot analyze virtual system table ${preResolved.schema}.${targetTableName}`, '42501');
                 }
-                const scanStream = effectiveLsm.scanVersioned(startKey, endKey, readTs);
-                return await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
-            });
+                return;
+            }
+            if (requireOwnership) {
+                assertObjectOwner(databaseManager, currentUser, preResolved.table.owner, 'table', preResolved.table.name);
+            } else if (!isObjectOwner(databaseManager, currentUser, preResolved.table.owner)) {
+                // Match PostgreSQL: database-wide bare ANALYZE silently skips tables the caller does not own.
+                return;
+            }
+            const lockRequests = [{ schemaName: preResolved.schema, tableName: preResolved.table.name, mode: 'SHARE UPDATE EXCLUSIVE' }];
 
-            // Reset the in-memory row count to the true count
-            const currentCount = catalog.getRowCount(statsKey);
-            catalog.updateStats(statsKey, totalCount - currentCount);
-
-            // Wipe previous column stats so dropped-index columns don't linger
-            catalog.stats.clearColumnStats(statsKey);
-
-            // Build per-column statistics for each indexed column
-            for (const colName of indexedColNames) {
-                const colIndex = table.columns.findIndex(c => c.name === colName);
-                if (colIndex === -1) continue;
-
-                let nullCount = 0;
-                const values = [];
-
-                for (const entry of sample) {
-                    const row = entry.value;
-                    const val = row[colIndex];
-                    if (val === null || val === undefined) {
-                        nullCount++;
-                    } else {
-                        values.push(val);
+            await withTableLocks({ lockManager, txManager, gucs, session }, lockRequests, async (waited) => {
+                const resolved = waited
+                    ? resolveTableWithSchema(effectiveCatalog, targetSchemaName, targetTableName, searchPath, currentUser)
+                    : preResolved;
+                if (!resolved) {
+                    if (requireOwnership) {
+                        throw new ValidationError(`Table ${targetSchemaName ? `${targetSchemaName}.` : ''}${targetTableName} doesn't exist`, '42P01');
                     }
+                    return;
                 }
-
-                const sampleSize = sample.length;
-                const nullFrac = sampleSize > 0 ? parseFloat((nullCount / sampleSize).toFixed(4)) : 0;
-
-                const distinctSet = new Set(values);
-                let nDistinct = distinctSet.size;
-                // Scale up distinct count estimate when sampling was used
-                if (totalCount > MAX_SAMPLE_SIZE && nDistinct > 0) {
-                    nDistinct = Math.round(nDistinct * (totalCount / sampleSize));
+                const { schema: schemaName, table } = resolved;
+                if (table.isVirtual) {
+                    if (requireOwnership) {
+                        throw new ValidationError(`Cannot analyze virtual system table ${schemaName}.${targetTableName}`, '42501');
+                    }
+                    return;
                 }
+                if (requireOwnership) {
+                    assertObjectOwner(databaseManager, currentUser, table.owner, 'table', table.name);
+                } else if (!isObjectOwner(databaseManager, currentUser, table.owner)) {
+                    return;
+                }
+                const statsKey = `${schemaName}.${table.name}`;
 
-                values.sort(compareValues);
-
-                const rawBoundaries = buildEquiDepthHistogram(values, DEFAULT_NUM_BUCKETS);
-                const histogram = rawBoundaries.map(truncateBoundary);
-
-                catalog.stats.setColumnStats(statsKey, colName, {
-                    nullFrac,
-                    nDistinct,
-                    histogram
+                // Reservoir sampling over MVCC-visible live rows: collect at most MAX_SAMPLE_SIZE rows
+                const { startKey, endKey } = buildRowScanRange(table.name, schemaName);
+                const { sample, totalCount } = await withStatementSnapshot(txManager, session, async (readTs) => {
+                    if (session && session.transaction) {
+                        const visible = await collectVisibleTableRows({
+                            lsm: effectiveLsm,
+                            schemaName,
+                            tableName: table.name,
+                            readTs,
+                            overlay: session.transaction.writeOverlay
+                        });
+                        const mapped = visible.map(item => ({ value: item.row }));
+                        return await reservoirSample((async function* () { yield* mapped; })(), MAX_SAMPLE_SIZE);
+                    }
+                    const scanStream = effectiveLsm.scanVersioned(startKey, endKey, readTs);
+                    return await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
                 });
+
+                // Reset the in-memory row count to the true count without re-triggering auto-ANALYZE
+                const currentCount = catalog.getRowCount(statsKey);
+                catalog.updateStats(statsKey, totalCount - currentCount, { fromAnalyze: true });
+                catalog.stats.resetMutationCount(statsKey, totalCount);
+
+                // Wipe previous column stats so dropped columns don't linger
+                catalog.stats.clearColumnStats(statsKey);
+
+                // Collect statistics (nullFrac, nDistinct, histogram, MCVs) for ALL columns
+                for (let colIndex = 0; colIndex < table.columns.length; colIndex++) {
+                    const colName = table.columns[colIndex].name;
+                    const colStats = computeColumnStats(sample, colIndex, totalCount, {
+                        numBuckets: DEFAULT_NUM_BUCKETS
+                    });
+                    catalog.stats.setColumnStats(statsKey, colName, colStats);
+                }
+
+                planExecutor?.planCache?.invalidateTable(statsKey);
+            });
+        };
+
+        if (!ast.tableName) {
+            const targets = [];
+            for (const [schemaName, schemaDesc] of effectiveCatalog.schemas.entries()) {
+                if (schemaDesc.isVirtual) continue;
+                for (const [tblName, tblDesc] of schemaDesc.tables.entries()) {
+                    if (tblDesc.isVirtual) continue;
+                    targets.push({ schemaName, tableName: tblName });
+                }
             }
-
-            planExecutor?.planCache?.invalidateTable(statsKey);
-
+            targets.sort((a, b) =>
+                a.schemaName.localeCompare(b.schemaName) || a.tableName.localeCompare(b.tableName)
+            );
+            for (const target of targets) {
+                // eslint-disable-next-line no-await-in-loop
+                await analyzeTargetTable(target.schemaName, target.tableName, false);
+            }
             return `{"status":"ok"}\0`;
-        });
+        }
+
+        await analyzeTargetTable(ast.schemaName, ast.tableName, true);
+        return `{"status":"ok"}\0`;
 
     } else if (ast.type === 'SHOW_COLUMN_STATS_STATEMENT') {
         const resolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
@@ -8324,11 +8328,14 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         const colStats = effectiveCatalog.getColumnStats(`${resolved.schema}.${ast.tableName}`);
         const rows = [];
         for (const [colName, stats] of [...colStats].sort((a, b) => a[0].localeCompare(b[0]))) {
+            const printableHistogram = (stats.histogram || []).map(v =>
+                (v === null || v === undefined) ? null : toOutputValue(v, session)
+            );
             rows.push([
                 colName,
                 stats.nullFrac,
                 stats.nDistinct,
-                JSON.stringify(stats.histogram)
+                JSON.stringify(printableHistogram)
             ]);
         }
         const rowsStr = rows.map(row =>

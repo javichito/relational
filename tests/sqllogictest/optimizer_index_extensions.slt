@@ -1,0 +1,480 @@
+# Issue #276: Optimizer Index Extensions (IN, BETWEEN, prefix LIKE, IS NULL),
+# Bare ANALYZE, Index-Only Scans (INCLUDE), and View/Derived-Table Predicate Pushdown
+
+statement ok
+DROP VIEW IF EXISTS v_emp_nested
+
+statement ok
+DROP VIEW IF EXISTS v_emp_aliased
+
+statement ok
+DROP VIEW IF EXISTS v_emp_high
+
+statement ok
+DROP VIEW IF EXISTS v_emp_limited
+
+statement ok
+DROP VIEW IF EXISTS v_emp_distinct
+
+statement ok
+DROP VIEW IF EXISTS v_emp_agg
+
+statement ok
+DROP TABLE IF EXISTS opt_emp
+
+statement ok
+DROP TABLE IF EXISTS opt_comp
+
+statement ok
+DROP TABLE IF EXISTS opt_extra
+
+statement ok
+CREATE TABLE opt_emp (
+    id INTEGER PRIMARY KEY,
+    dept TEXT,
+    name TEXT,
+    salary INTEGER,
+    manager_id INTEGER
+)
+
+statement ok
+CREATE INDEX idx_opt_emp_dept ON opt_emp (dept)
+
+statement ok
+CREATE INDEX idx_opt_emp_name ON opt_emp (name)
+
+statement ok
+CREATE INDEX idx_opt_emp_salary_inc ON opt_emp (salary) INCLUDE (name)
+
+statement ok
+CREATE INDEX idx_opt_emp_mgr ON opt_emp (manager_id)
+
+statement ok
+INSERT INTO opt_emp VALUES
+    (1,  'eng',   'alice',   100, NULL),
+    (2,  'eng',   'albert',  120, 1),
+    (3,  'eng',   'bob',     140, 1),
+    (4,  'sales', 'carol',   90,  2),
+    (5,  'sales', 'charlie', 110, 2),
+    (6,  'ops',   'dave',    80,  NULL),
+    (7,  'ops',   'diana',   150, 3),
+    (8,  'hr',    'erin',    95,  3),
+    (9,  'hr',    'frank',   130, 4),
+    (10, 'fin',   'grace',   160, 4),
+    (11, 'fin',   'heidi',   170, 5),
+    (12, 'legal', 'ivan',    180, 5)
+
+statement ok
+CREATE TABLE opt_extra (
+    k INTEGER PRIMARY KEY,
+    tag TEXT
+)
+
+statement ok
+INSERT INTO opt_extra VALUES (1, 'x'), (2, 'y'), (3, 'z')
+
+# ------------------------------------------------------------------------------
+# 1. Bare ANALYZE; analyzes ALL user tables and ALL columns
+# ------------------------------------------------------------------------------
+
+statement ok
+ANALYZE;
+
+query I
+SHOW TABLE STATS opt_emp
+----
+12
+
+query I
+SHOW TABLE STATS opt_extra
+----
+3
+
+query TRIT
+SHOW COLUMN STATS opt_extra
+----
+k	0	3	[1,2,3]
+tag	0	3	["x","y","z"]
+
+# ------------------------------------------------------------------------------
+# 2. IN (...) multi-point index probes (PK & secondary index, dedup, NULL handling)
+# ------------------------------------------------------------------------------
+
+query T
+EXPLAIN SELECT id, name FROM opt_emp WHERE id IN (5, 1, 3, 1)
+----
+Project (cost=<slt:ignore>
+  PkScan [opt_emp (id)] (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM opt_emp WHERE id IN (5, 1, 3, 1)
+----
+1	alice
+3	bob
+5	charlie
+
+# SQL 3VL: NULL in IN list is ignored cleanly
+query IT
+SELECT id, name FROM opt_emp WHERE id IN (2, NULL, 4, 2)
+----
+2	albert
+4	carol
+
+# Secondary index IN (...) probe
+query T
+EXPLAIN SELECT id, dept FROM opt_emp WHERE dept IN ('fin', 'legal')
+----
+Project (cost=<slt:ignore>
+  Index Only Scan using idx_opt_emp_dept on opt_emp (dept) (cost=<slt:ignore>
+
+query IT
+SELECT id, dept FROM opt_emp WHERE dept IN ('fin', 'legal') ORDER BY id
+----
+10	fin
+11	fin
+12	legal
+
+# Composite PK IN (...) probe
+statement ok
+CREATE TABLE opt_comp (
+    tenant_id INTEGER,
+    item_id INTEGER,
+    val TEXT,
+    PRIMARY KEY (tenant_id, item_id)
+)
+
+statement ok
+INSERT INTO opt_comp VALUES
+    (1, 10, 't1_10'), (1, 20, 't1_20'), (1, 30, 't1_30'), (1, 40, 't1_40'),
+    (2, 10, 't2_10'), (2, 20, 't2_20'), (3, 10, 't3_10')
+
+statement ok
+ANALYZE opt_comp
+
+query T
+EXPLAIN SELECT item_id, val FROM opt_comp WHERE tenant_id = 1 AND item_id IN (30, 10, 30)
+----
+Project (cost=<slt:ignore>
+  PkScan [opt_comp (tenant_id, item_id)] (cost=<slt:ignore>
+
+query IT
+SELECT item_id, val FROM opt_comp WHERE tenant_id = 1 AND item_id IN (30, 10, 30)
+----
+10	t1_10
+30	t1_30
+
+query IIT
+SELECT tenant_id, item_id, val FROM opt_comp WHERE tenant_id IN (3, 1) ORDER BY tenant_id, item_id
+----
+1	10	t1_10
+1	20	t1_20
+1	30	t1_30
+1	40	t1_40
+3	10	t3_10
+
+# ------------------------------------------------------------------------------
+# 3. BETWEEN index range matching (PK & secondary index)
+# ------------------------------------------------------------------------------
+
+query T
+EXPLAIN SELECT id, name FROM opt_emp WHERE id BETWEEN 3 AND 5
+----
+Project (cost=<slt:ignore>
+  PkScan [opt_emp (id)] (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM opt_emp WHERE id BETWEEN 3 AND 5
+----
+3	bob
+4	carol
+5	charlie
+
+# Inverted BETWEEN returns 0 rows
+query IT
+SELECT id, name FROM opt_emp WHERE id BETWEEN 8 AND 3
+----
+
+# Secondary index BETWEEN (covered via INCLUDE -> Index Only Scan)
+query T
+EXPLAIN SELECT id, name, salary FROM opt_emp WHERE salary BETWEEN 140 AND 160
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    Index Only Scan using idx_opt_emp_salary_inc on opt_emp (salary) (cost=<slt:ignore>
+
+query ITI
+SELECT id, name, salary FROM opt_emp WHERE salary BETWEEN 140 AND 160 ORDER BY salary
+----
+3	bob	140
+7	diana	150
+10	grace	160
+
+# ------------------------------------------------------------------------------
+# 4. Prefix LIKE 'abc%' index range scan (with residual LIKE filter)
+# ------------------------------------------------------------------------------
+
+query T
+EXPLAIN SELECT id, name FROM opt_emp WHERE name LIKE 'al%'
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    Index Only Scan using idx_opt_emp_name on opt_emp (name) (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM opt_emp WHERE name LIKE 'al%' ORDER BY name
+----
+2	albert
+1	alice
+
+# Wildcards after literal prefix are verified by the residual LIKE filter
+query IT
+SELECT id, name FROM opt_emp WHERE name LIKE 'al_ce'
+----
+1	alice
+
+query IT
+SELECT id, name FROM opt_emp WHERE name LIKE 'ch%ie'
+----
+5	charlie
+
+# Leading wildcard cannot use index prefix bounds -> SeqScan
+query T
+EXPLAIN SELECT id, name FROM opt_emp WHERE name LIKE '%ce'
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    SeqScan [opt_emp] (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM opt_emp WHERE name LIKE '%ce' ORDER BY id
+----
+1	alice
+10	grace
+
+# ILIKE cannot use binary case-sensitive index bounds -> SeqScan
+query T
+EXPLAIN SELECT id, name FROM opt_emp WHERE name ILIKE 'AL%'
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    SeqScan [opt_emp] (cost=<slt:ignore>
+
+# ------------------------------------------------------------------------------
+# 5. IS NULL index probe on nullable secondary index
+# ------------------------------------------------------------------------------
+
+query T
+EXPLAIN SELECT id, name FROM opt_emp WHERE manager_id IS NULL
+----
+Project (cost=<slt:ignore>
+  IndexScan [opt_emp USE INDEX idx_opt_emp_mgr (manager_id)] (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM opt_emp WHERE manager_id IS NULL ORDER BY id
+----
+1	alice
+6	dave
+
+# Covered IS NULL uses Index Only Scan
+query T
+EXPLAIN SELECT id FROM opt_emp WHERE manager_id IS NULL
+----
+Project (cost=<slt:ignore>
+  Index Only Scan using idx_opt_emp_mgr on opt_emp (manager_id) (cost=<slt:ignore>
+
+# IS NOT NULL falls back to SeqScan
+query T
+EXPLAIN SELECT id FROM opt_emp WHERE manager_id IS NOT NULL
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    SeqScan [opt_emp] (cost=<slt:ignore>
+
+# ------------------------------------------------------------------------------
+# 6. Index-Only Scans with INCLUDE vs heap-fetching IndexScan
+# ------------------------------------------------------------------------------
+
+# Covered by (salary) INCLUDE (name) + PK (id) -> Index Only Scan
+query T
+EXPLAIN SELECT id, name, salary FROM opt_emp WHERE salary = 150
+----
+Project (cost=<slt:ignore>
+  Index Only Scan using idx_opt_emp_salary_inc on opt_emp (salary) (cost=<slt:ignore>
+
+query ITI
+SELECT id, name, salary FROM opt_emp WHERE salary = 150
+----
+7	diana	150
+
+# Selecting uncovered column `dept` -> regular IndexScan
+query T
+EXPLAIN SELECT id, name, dept FROM opt_emp WHERE salary = 150
+----
+Project (cost=<slt:ignore>
+  IndexScan [opt_emp USE INDEX idx_opt_emp_salary_inc (salary)] (cost=<slt:ignore>
+
+query ITT
+SELECT id, name, dept FROM opt_emp WHERE salary = 150
+----
+7	diana	ops
+
+# ------------------------------------------------------------------------------
+# 7. View and Derived-Table Predicate Pushdown
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE VIEW v_emp_high AS
+SELECT id, dept, name, salary FROM opt_emp WHERE salary >= 100
+
+query T
+EXPLAIN SELECT id, name FROM v_emp_high WHERE id = 7
+----
+Project (cost=<slt:ignore>
+  SubqueryScan [AS v_emp_high] (cost=<slt:ignore>
+    Project (cost=<slt:ignore>
+      Filter (cost=<slt:ignore>
+        PkScan [opt_emp (id)] (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM v_emp_high WHERE id = 7
+----
+7	diana
+
+# View with column aliases maps outer alias to inner base column
+statement ok
+CREATE VIEW v_emp_aliased (emp_id, emp_pay) AS
+SELECT id, salary FROM opt_emp
+
+query T
+EXPLAIN SELECT emp_id, emp_pay FROM v_emp_aliased WHERE emp_id = 5
+----
+Project (cost=<slt:ignore>
+  SubqueryScan [AS v_emp_aliased] (cost=<slt:ignore>
+    Project (cost=<slt:ignore>
+      PkScan [opt_emp (id)] (cost=<slt:ignore>
+
+query II
+SELECT emp_id, emp_pay FROM v_emp_aliased WHERE emp_id = 5
+----
+5	110
+
+# Nested view over view pushes predicate down to base table PK
+statement ok
+CREATE VIEW v_emp_nested AS
+SELECT id, name FROM v_emp_high WHERE dept = 'eng'
+
+query T
+EXPLAIN SELECT id, name FROM v_emp_nested WHERE id = 2
+----
+Project (cost=<slt:ignore>
+  SubqueryScan [AS v_emp_nested] (cost=<slt:ignore>
+    Project (cost=<slt:ignore>
+      SubqueryScan [AS v_emp_high] (cost=<slt:ignore>
+        Project (cost=<slt:ignore>
+          Filter (cost=<slt:ignore>
+            PkScan [opt_emp (id)] (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM v_emp_nested WHERE id = 2
+----
+2	albert
+
+# Derived table predicate pushdown
+query T
+EXPLAIN SELECT d.id, d.name FROM (SELECT id, name FROM opt_emp) AS d WHERE d.id = 4
+----
+Project (cost=<slt:ignore>
+  SubqueryScan [AS d] (cost=<slt:ignore>
+    Project (cost=<slt:ignore>
+      PkScan [opt_emp (id)] (cost=<slt:ignore>
+
+query IT
+SELECT d.id, d.name FROM (SELECT id, name FROM opt_emp) AS d WHERE d.id = 4
+----
+4	carol
+
+# Views with LIMIT / DISTINCT / GROUP BY must NOT push outer filter inside
+statement ok
+CREATE VIEW v_emp_limited AS
+SELECT id, name FROM opt_emp ORDER BY id LIMIT 3
+
+query T
+EXPLAIN SELECT id, name FROM v_emp_limited WHERE id = 10
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    SubqueryScan [AS v_emp_limited] (cost=<slt:ignore>
+      Limit (cost=<slt:ignore>
+        Sort (cost=<slt:ignore>
+          Project (cost=<slt:ignore>
+            SeqScan [opt_emp] (cost=<slt:ignore>
+
+query IT
+SELECT id, name FROM v_emp_limited WHERE id = 10
+----
+
+statement ok
+CREATE VIEW v_emp_distinct AS
+SELECT DISTINCT dept FROM opt_emp
+
+query T
+EXPLAIN SELECT dept FROM v_emp_distinct WHERE dept = 'eng'
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    SubqueryScan [AS v_emp_distinct] (cost=<slt:ignore>
+      Distinct (cost=<slt:ignore>
+        Project (cost=<slt:ignore>
+          SeqScan [opt_emp] (cost=<slt:ignore>
+
+query T
+SELECT dept FROM v_emp_distinct WHERE dept = 'eng'
+----
+eng
+
+statement ok
+CREATE VIEW v_emp_agg AS
+SELECT dept, COUNT(*) AS cnt FROM opt_emp GROUP BY dept
+
+query T
+EXPLAIN SELECT dept, cnt FROM v_emp_agg WHERE dept = 'eng'
+----
+Project (cost=<slt:ignore>
+  Filter (cost=<slt:ignore>
+    SubqueryScan [AS v_emp_agg] (cost=<slt:ignore>
+      Project (cost=<slt:ignore>
+        Aggregate (cost=<slt:ignore>
+          SeqScan [opt_emp] (cost=<slt:ignore>
+
+query TI
+SELECT dept, cnt FROM v_emp_agg WHERE dept = 'eng'
+----
+eng	3
+
+# Cleanup
+statement ok
+DROP VIEW v_emp_nested
+
+statement ok
+DROP VIEW v_emp_aliased
+
+statement ok
+DROP VIEW v_emp_high
+
+statement ok
+DROP VIEW v_emp_limited
+
+statement ok
+DROP VIEW v_emp_distinct
+
+statement ok
+DROP VIEW v_emp_agg
+
+statement ok
+DROP TABLE opt_emp
+
+statement ok
+DROP TABLE opt_comp
+
+statement ok
+DROP TABLE opt_extra

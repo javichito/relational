@@ -221,8 +221,8 @@ ANALYZE or_t
 query T
 EXPLAIN SELECT id, tag FROM or_t WHERE id = 1 OR id = 5
 ----
-Project (cost=0.55)
-  BitmapOrScan [or_t] (cost=0.53)
+Project (cost=0.52)
+  BitmapOrScan [or_t] (cost=0.51)
     PkScan [or_t (id)] (cost=0.25)
     PkScan [or_t (id)] (cost=0.25)
 
@@ -236,10 +236,10 @@ SELECT id, tag FROM or_t WHERE id = 1 OR id = 5 ORDER BY id ASC
 query T
 EXPLAIN SELECT id, tag FROM or_t WHERE a = 10 OR b = 20
 ----
-Project (cost=3.26)
-  BitmapOrScan [or_t] (cost=3.26)
-    IndexScan [or_t USE INDEX idx_or_a (a)] (cost=1.62)
-    IndexScan [or_t USE INDEX idx_or_b (b)] (cost=1.62)
+Project (cost=6.09)
+  BitmapOrScan [or_t] (cost=6.08)
+    IndexScan [or_t USE INDEX idx_or_a (a)] (cost=3.03)
+    IndexScan [or_t USE INDEX idx_or_b (b)] (cost=3.03)
 
 query IT
 SELECT id, tag FROM or_t WHERE a = 10 OR b = 20 ORDER BY id ASC
@@ -259,11 +259,11 @@ SELECT id, tag FROM or_t WHERE (a = 10 AND c > 10) OR (b = 20 AND c < 10) ORDER 
 query T
 EXPLAIN SELECT id, tag FROM or_t WHERE (a = 10 OR b = 20) AND tag = 'only_a1'
 ----
-Project (cost=3.26)
-  Filter (cost=3.26)
-    BitmapOrScan [or_t] (cost=3.26)
-      IndexScan [or_t USE INDEX idx_or_a (a)] (cost=1.62)
-      IndexScan [or_t USE INDEX idx_or_b (b)] (cost=1.62)
+Project (cost=6.09)
+  Filter (cost=6.09)
+    BitmapOrScan [or_t] (cost=6.08)
+      IndexScan [or_t USE INDEX idx_or_a (a)] (cost=3.03)
+      IndexScan [or_t USE INDEX idx_or_b (b)] (cost=3.03)
 
 query IT
 SELECT id, tag FROM or_t WHERE (a = 10 OR b = 20) AND tag = 'only_a1'

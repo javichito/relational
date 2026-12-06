@@ -478,8 +478,9 @@ describe('PR 11 (#197): Cost-Based PhysicalHashJoin, work_mem Grace Spill, and C
             const olVals = [];
             const stockVals = [];
             const cVals = [];
-            for (let i = 1; i <= 60; i++) {
-                olVals.push(`(${i}, ${i % 5}, ${i * 10})`);
+            for (let i = 1; i <= 300; i++) {
+                const v = i <= 60 ? i * 10 : 10;
+                olVals.push(`(${i}, ${i % 5}, ${v})`);
                 stockVals.push(`(${i}, ${i % 5}, ${i})`);
                 cVals.push(`(${i}, 'lbl_${i}')`);
             }

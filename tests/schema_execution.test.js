@@ -260,8 +260,8 @@ describe('Execution Engine Schema Integration Tests (Phase 5)', () => {
         expect(tableStats.rows).toEqual([[3]]);
 
         const colStats = await query('SHOW COLUMN STATS reporting.metrics;');
-        expect(colStats.rows.length).toBe(1);
-        expect(colStats.rows[0][0]).toBe('val');
+        expect(colStats.rows.length).toBe(2);
+        expect(colStats.rows.map(r => r[0])).toEqual(['id', 'val']);
 
         // Unqualified via search_path
         await query('SET search_path TO reporting, public;');

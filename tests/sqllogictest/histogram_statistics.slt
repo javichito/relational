@@ -34,6 +34,7 @@ ANALYZE t1
 query TRIT
 SHOW COLUMN STATS t1
 ----
+id	0	5	[1,2,3,4,5]
 val	0	5	[10,20,30,40,50]
 
 # ANALYZE with NULLs computes correct null fraction
@@ -70,6 +71,7 @@ ANALYZE t1
 query TRIT
 SHOW COLUMN STATS t1
 ----
+id	0	5	[1,2,3,4,5]
 val	0.4	3	[10,30,50]
 
 # ANALYZE on VARCHAR column produces string histogram
@@ -106,6 +108,7 @@ ANALYZE t1
 query TRIT
 SHOW COLUMN STATS t1
 ----
+id	0	5	[1,2,3,4,5]
 name	0	5	["alice","bob","carol","dave","eve"]
 
 # ANALYZE on skewed data produces equi-depth histogram reflecting skew
@@ -157,6 +160,7 @@ ANALYZE t1
 query TRIT
 SHOW COLUMN STATS t1
 ----
+id	0	10	[1,2,3,4,5,6,7,8,9,10]
 val	0	3	[1,100,200]
 
 # ANALYZE on table WITHOUT indexes only updates row count

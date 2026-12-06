@@ -234,9 +234,35 @@ describe('DP Join Ordering & Cardinality Estimation (#92)', () => {
         expect(joinChild).toBeDefined();
     });
 
-    test('switches cleanly to connected greedy heuristic above maxDpRelations (8 relations)', () => {
-        const specs = [];
+    test('uses exact DP up to 8 relations and switches cleanly to connected greedy above maxDpRelations (10 relations)', () => {
+        expect(DP_MAX_RELATIONS).toBe(8);
+
+        // Verify 8-relation DP finishes rapidly and covers all relations
+        const dpSpecs = [];
         for (let i = 1; i <= 8; i++) {
+            dpSpecs.push({
+                name: `d${i}`,
+                rows: i === 5 ? 3 : 100 * i,
+                pk: 'id',
+                columns: ['id', 'prev_id']
+            });
+        }
+        const dpCatalog = makeMockCatalog(dpSpecs);
+        const dpOptimizer = new Optimizer(dpCatalog);
+        const dpLeaves = dpSpecs.map(s => makeLeaf(dpCatalog, s.name, s.rows));
+        const dpPreds = [];
+        for (let i = 1; i < 8; i++) {
+            dpPreds.push(eqExpr(`d${i}`, 'id', `d${i + 1}`, 'prev_id'));
+        }
+        const dpStart = performance.now();
+        const dpRes = enumerateJoinOrder({ leaves: dpLeaves, predicates: dpPreds, optimizer: dpOptimizer, catalog: dpCatalog });
+        expect(dpRes.abovePreds).toHaveLength(0);
+        expect(dpRes.node).toBeDefined();
+        expect(performance.now() - dpStart).toBeLessThan(200);
+
+        // Verify greedy fallback above DP_MAX_RELATIONS (10 relations)
+        const specs = [];
+        for (let i = 1; i <= 10; i++) {
             specs.push({
                 name: `g${i}`,
                 rows: i === 5 ? 3 : 100 * i,
@@ -246,11 +272,10 @@ describe('DP Join Ordering & Cardinality Estimation (#92)', () => {
         }
         const catalog = makeMockCatalog(specs);
         const optimizer = new Optimizer(catalog);
-        expect(DP_MAX_RELATIONS).toBe(6);
 
         const leaves = specs.map(s => makeLeaf(catalog, s.name, s.rows));
         const preds = [];
-        for (let i = 1; i < 8; i++) {
+        for (let i = 1; i < 10; i++) {
             preds.push(eqExpr(`g${i}`, 'id', `g${i + 1}`, 'prev_id'));
         }
 
@@ -262,7 +287,7 @@ describe('DP Join Ordering & Cardinality Estimation (#92)', () => {
         expect(node).toBeDefined();
         expect(elapsed).toBeLessThan(100);
 
-        // Collect all 8 leaf table names to guarantee connected greedy covered every relation.
+        // Collect all 10 leaf table names to guarantee connected greedy covered every relation.
         const visitedTables = new Set();
         const walk = (n) => {
             if (!n) return;
@@ -273,6 +298,6 @@ describe('DP Join Ordering & Cardinality Estimation (#92)', () => {
             for (const c of n.children || []) walk(c);
         };
         walk(node);
-        expect(visitedTables.size).toBe(8);
+        expect(visitedTables.size).toBe(10);
     });
 });

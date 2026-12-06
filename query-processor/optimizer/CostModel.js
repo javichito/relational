@@ -21,6 +21,10 @@ const HASH_BUILD_PER_ROW = 0.05;
 const HASH_PROBE_PER_ROW = 0.02;
 const MERGE_JOIN_STARTUP = 2.0;
 const MERGE_JOIN_PER_ROW = 0.015;
+// Materializing and sorting an unsorted join input carries setup overhead above hash build
+// so Sort+MergeJoin wins when a large input is already pre-ordered and the other is small,
+// while O(N+M) HashJoin remains preferred for medium/unsorted joins.
+const SORT_MERGE_MATERIALIZE_STARTUP = 15.0;
 
 export {
     SEQ_PAGE_COST,
@@ -32,7 +36,8 @@ export {
     HASH_BUILD_PER_ROW,
     HASH_PROBE_PER_ROW,
     MERGE_JOIN_STARTUP,
-    MERGE_JOIN_PER_ROW
+    MERGE_JOIN_PER_ROW,
+    SORT_MERGE_MATERIALIZE_STARTUP
 };
 
 /**
@@ -47,14 +52,19 @@ export function estimateSeqScanCost(rowCount) {
 
 /**
  * Estimate the total cost of an index scan for a given selectivity.
- * Index scans incur random I/O per row but touch fewer rows overall.
+ * Index scans incur random I/O per row but touch fewer rows overall;
+ * index-only scans avoid primary LSM heap fetches completely.
  *
  * @param {number} rowCount - Total rows in the table
  * @param {number} selectivity - Fraction of rows the index scan returns
+ * @param {boolean} [indexOnly=false] - True when satisfied solely from index key/INCLUDE entries
  * @returns {number}
  */
-export function estimateIndexScanCost(rowCount, selectivity) {
+export function estimateIndexScanCost(rowCount, selectivity, indexOnly = false) {
     const matchingRows = rowCount * selectivity;
+    if (indexOnly) {
+        return matchingRows * (RANDOM_PAGE_COST * 0.5 + CPU_INDEX_TUPLE_COST);
+    }
     const indexCost = matchingRows * (RANDOM_PAGE_COST + CPU_INDEX_TUPLE_COST);
     const heapFetchCost = matchingRows * CPU_TUPLE_COST;
     return indexCost + heapFetchCost;
@@ -68,11 +78,12 @@ export function estimateIndexScanCost(rowCount, selectivity) {
  * @param {number} rowCount - Total rows in the table
  * @param {number} selectivity - Fraction of rows matched by the predicate
  * @param {boolean} [exactMatch=false] - Whether the scan is an O(1) point lookup
+ * @param {number} [probeCount=1] - Number of point probes for multi-point IN lookups
  * @returns {number}
  */
-export function estimatePkScanCost(rowCount, selectivity, exactMatch = false) {
+export function estimatePkScanCost(rowCount, selectivity, exactMatch = false, probeCount = 1) {
     if (exactMatch) {
-        return 0.25;
+        return 0.25 * Math.max(1, probeCount);
     }
     return estimateIndexScanCost(rowCount, selectivity) * 0.8;
 }
@@ -132,6 +143,26 @@ export function estimateHashJoinCost(leftRows, rightRows, swapBuildSide = false)
  */
 export function estimateMergeJoinCost(leftRows, rightRows) {
     return MERGE_JOIN_STARTUP + (leftRows + rightRows) * MERGE_JOIN_PER_ROW;
+}
+
+/**
+ * Estimate combined cost of sorting any unordered input(s) plus streaming MergeJoin.
+ *
+ * @param {number} leftRows - Estimated rows from left input
+ * @param {number} rightRows - Estimated rows from right input
+ * @param {boolean} leftOrdered - Whether left input is already ordered on join keys
+ * @param {boolean} rightOrdered - Whether right input is already ordered on join keys
+ * @returns {number}
+ */
+export function estimateSortMergeJoinCost(leftRows, rightRows, leftOrdered, rightOrdered) {
+    let sortCost = 0;
+    if (!leftOrdered) {
+        sortCost += SORT_MERGE_MATERIALIZE_STARTUP + estimateSortCost(leftRows);
+    }
+    if (!rightOrdered) {
+        sortCost += SORT_MERGE_MATERIALIZE_STARTUP + estimateSortCost(rightRows);
+    }
+    return sortCost + estimateMergeJoinCost(leftRows, rightRows);
 }
 
 function _collectLeafScanNodes(node, out = []) {
@@ -337,16 +368,18 @@ export function annotateCosts(physicalNode, catalog, classifyFn, visited = new W
         case 'PhysicalIndexScan': {
             const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
             const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
-            const selectivity = physicalNode.estimatedSelectivity || 0.1;
-            ownCost = estimateIndexScanCost(rowCount, selectivity);
+            const selectivity = physicalNode.estimatedSelectivity ?? 0.1;
+            ownCost = estimateIndexScanCost(rowCount, selectivity, Boolean(physicalNode.indexOnly));
             break;
         }
         case 'PhysicalPkScan': {
             const schemaName = physicalNode.tableDescriptor?.schema ?? 'public';
             const rowCount = catalog.getRowCount(`${schemaName}.${physicalNode.tableName}`);
-            const exactMatch = Boolean(physicalNode.scanBounds?.exactMatch);
+            const isExactIn = Boolean(physicalNode.scanBounds?.isInScan && physicalNode.scanBounds?.inFullExact);
+            const exactMatch = Boolean(physicalNode.scanBounds?.exactMatch || isExactIn);
+            const probeCount = isExactIn ? (physicalNode.scanBounds.inValues?.length || 1) : 1;
             const selectivity = physicalNode.estimatedSelectivity ?? (exactMatch ? 0.1 : 0.33);
-            ownCost = estimatePkScanCost(rowCount, selectivity, exactMatch);
+            ownCost = estimatePkScanCost(rowCount, selectivity, exactMatch, probeCount);
             break;
         }
         case 'PhysicalBitmapOrScan': {
@@ -429,13 +462,24 @@ export function estimateInputRows(node, catalog) {
     if (typeof node.estimatedRows === 'number' && Number.isFinite(node.estimatedRows)) {
         return node.estimatedRows;
     }
-    if (node.type === 'PhysicalSeqScan' || node.type === 'PhysicalIndexScan') {
+    if (node.type === 'PhysicalSeqScan') {
         const schemaName = node.tableDescriptor?.schema ?? 'public';
         return catalog.getRowCount(`${schemaName}.${node.tableName}`);
+    }
+    if (node.type === 'PhysicalIndexScan') {
+        const schemaName = node.tableDescriptor?.schema ?? 'public';
+        const rowCount = catalog.getRowCount(`${schemaName}.${node.tableName}`);
+        return rowCount * (node.estimatedSelectivity ?? 0.1);
     }
     if (node.type === 'PhysicalPkScan') {
         if (node.scanBounds?.exactMatch) {
             return 1;
+        }
+        if (node.scanBounds?.isInScan && node.scanBounds?.inFullExact) {
+            const schemaName = node.tableDescriptor?.schema ?? 'public';
+            const rowCount = catalog.getRowCount(`${schemaName}.${node.tableName}`);
+            const probeCount = node.scanBounds.inValues?.length || 1;
+            return rowCount > 0 ? Math.min(rowCount, probeCount) : probeCount;
         }
         const schemaName = node.tableDescriptor?.schema ?? 'public';
         const rowCount = catalog.getRowCount(`${schemaName}.${node.tableName}`);

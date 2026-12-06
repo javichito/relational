@@ -67,8 +67,8 @@ CREATE INDEX idx_pc_items_code ON pc_items (code)
 query T
 EXPLAIN SELECT id, label FROM pc_items WHERE code = 70
 ----
-Project (cost=3.70)
-  IndexScan [pc_items USE INDEX idx_pc_items_code (code)] (cost=3.64)
+Project (cost=1.46)
+  IndexScan [pc_items USE INDEX idx_pc_items_code (code)] (cost=1.45)
 
 query IT
 SELECT id, label FROM pc_items WHERE code = 70
@@ -98,11 +98,11 @@ SELECT id, label FROM pc_items WHERE code = 120
 statement ok
 ANALYZE pc_items
 
-# After ANALYZE updates column nDistinct=24 (~1/24=0.0417 vs default 0.1), EXPLAIN cost updates cleanly
+# After ANALYZE updates column nDistinct=24 (~1/24=0.0417 vs pre-delete 1/25), EXPLAIN cost updates cleanly
 query T
 EXPLAIN SELECT id, label FROM pc_items WHERE code = 120
 ----
-Project (cost=1.57)
+Project (cost=1.52)
   IndexScan [pc_items USE INDEX idx_pc_items_code (code)] (cost=1.51)
 
 # 4. DISCARD PLANS and DISCARD ALL commands + transaction restrictions
@@ -112,7 +112,7 @@ DISCARD PLANS
 query T
 EXPLAIN SELECT id, label FROM pc_items WHERE code = 120
 ----
-Project (cost=1.57)
+Project (cost=1.52)
   IndexScan [pc_items USE INDEX idx_pc_items_code (code)] (cost=1.51)
 
 statement ok
@@ -177,7 +177,7 @@ COMMIT
 query T
 EXPLAIN SELECT id, label FROM pc_items WHERE code = 90
 ----
-Project (cost=1.57)
+Project (cost=1.52)
   IndexScan [pc_items USE INDEX idx_pc_tx (code)] (cost=1.51)
 
 statement ok
