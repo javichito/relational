@@ -3,7 +3,7 @@ import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
 import { collectAggregateExpressions } from '../../execution-engine/AggregateUtils.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import {
     Decimal,
@@ -19,6 +19,7 @@ import { PhysicalNode } from './PhysicalNode.js';
 import { PhysicalFilter } from './PhysicalFilter.js';
 import {
     createSpillDir,
+    createSpillBudget,
     estimateValueBytes,
     hashPartitionIndex,
     serializeSpillValue,
@@ -30,6 +31,7 @@ import {
 
 const AGG_SPILL_PARTITIONS = 16;
 const AGG_GROUP_OVERHEAD_BYTES = 160;
+const MAX_SPILL_DEPTH = 4;
 
 /**
  * Converts a validated numeric SQL runtime value to a `Decimal` instance for exact accumulation.
@@ -261,10 +263,16 @@ function finalizeAggResults(aggSpecs, states) {
 
         switch (spec.functionName) {
             case 'COUNT':
-                result = (!spec.isStar && spec.distinct) ? state.distinctSet.size : state.count;
+                if (state.spilledFinalized) {
+                    result = state.count;
+                } else {
+                    result = (!spec.isStar && spec.distinct) ? state.distinctSet.size : state.count;
+                }
                 break;
             case 'SUM': {
-                if (spec.distinct) {
+                if (state.spilledFinalized) {
+                    result = state.count === 0 ? null : state.sum;
+                } else if (spec.distinct) {
                     if (state.distinctMap.size === 0) {
                         result = null;
                     } else {
@@ -280,7 +288,9 @@ function finalizeAggResults(aggSpecs, states) {
                 break;
             }
             case 'AVG': {
-                if (spec.distinct) {
+                if (state.spilledFinalized) {
+                    result = state.count === 0 ? null : state.sum.dividedBy(state.count);
+                } else if (spec.distinct) {
                     if (state.distinctMap.size === 0) {
                         result = null;
                     } else {
@@ -322,7 +332,7 @@ export class PhysicalAggregate extends PhysicalNode {
      */
     constructor(input, groupByExprs, havingExpr, hasAggregates) {
         super('PhysicalAggregate', input ? [input] : []);
-        this.groupByExprs = groupByExprs;
+        this.groupByExprs = (Array.isArray(groupByExprs) && groupByExprs.length > 0) ? groupByExprs : null;
         this.havingExpr = havingExpr;
         this.hasAggregates = hasAggregates;
         this.lastExecutionStats = null;
@@ -377,26 +387,40 @@ export class PhysicalAggregate extends PhysicalNode {
             !ctx.fromClause;
 
         const workMemBytes = parseWorkMemBytes(ctx.workMem ?? ctx.gucs?.getOrNull('work_mem'));
+        const spillBudget = createSpillBudget(ctx);
         const havingHasSubquery = Boolean(this.havingExpr && ctx.subqueryExecutor && analyzeBoundExpression(this.havingExpr).hasSubquery);
         const groupByHasSubquery = Boolean(
             this.groupByExprs && ctx.subqueryExecutor && this.groupByExprs.some(e => analyzeBoundExpression(e).hasSubquery)
         );
+        const distinctSpecIndices = [];
+        for (let i = 0; i < aggSpecs.length; i++) {
+            if (aggSpecs[i].distinct && !aggSpecs[i].isStar) {
+                distinctSpecIndices.push(i);
+            }
+        }
 
         const groups = new Map();
         let memBytes = 0;
         let inputRows = 0;
         let groupCount = 0;
         let spilled = false;
+        let distinctSpilled = false;
         let spillDir = null;
         let writers = null;
+        /** @type {Map<number, SpillFileWriter[]>|null} */
+        let distinctWriters = null;
+        let subPartSeq = 0;
+        let repartitions = 0;
 
         const flushGroupsToSpill = async () => {
             if (groups.size === 0) return;
             if (!spillDir) {
                 spillDir = await createSpillDir('agg');
+            }
+            if (!writers) {
                 writers = Array.from(
                     { length: AGG_SPILL_PARTITIONS },
-                    (_, idx) => new SpillFileWriter(path.join(spillDir, `part-${idx}.ndjson`))
+                    (_, idx) => new SpillFileWriter(path.join(spillDir, `part-${idx}.ndjson`), { budget: spillBudget })
                 );
             }
             spilled = true;
@@ -415,13 +439,274 @@ export class PhysicalAggregate extends PhysicalNode {
             memBytes = 0;
         };
 
+        const flushUngroupedDistinctToSpill = async () => {
+            const singleGroup = groups.get('SINGLE_GROUP');
+            if (!singleGroup || distinctSpecIndices.length === 0) return;
+            if (!spillDir) {
+                spillDir = await createSpillDir('agg');
+            }
+            if (!distinctWriters) {
+                distinctWriters = new Map();
+                for (const specIdx of distinctSpecIndices) {
+                    distinctWriters.set(
+                        specIdx,
+                        Array.from(
+                            { length: AGG_SPILL_PARTITIONS },
+                            (_, pIdx) => new SpillFileWriter(
+                                path.join(spillDir, `dist-${specIdx}-p${pIdx}.ndjson`),
+                                { budget: spillBudget }
+                            )
+                        )
+                    );
+                }
+            }
+            spilled = true;
+            distinctSpilled = true;
+            for (const specIdx of distinctSpecIndices) {
+                const spec = aggSpecs[specIdx];
+                const state = singleGroup.states[specIdx];
+                const specWriters = distinctWriters.get(specIdx);
+                if (spec.functionName === 'COUNT') {
+                    for (const sk of state.distinctSet) {
+                        const partIdx = hashPartitionIndex(sk, AGG_SPILL_PARTITIONS);
+                        // eslint-disable-next-line no-await-in-loop -- sequential buffered partition writes
+                        await specWriters[partIdx].writeRecord({ k: sk });
+                    }
+                    state.distinctSet.clear();
+                } else {
+                    for (const [sk, val] of state.distinctMap.entries()) {
+                        const partIdx = hashPartitionIndex(sk, AGG_SPILL_PARTITIONS);
+                        // eslint-disable-next-line no-await-in-loop -- sequential buffered partition writes
+                        await specWriters[partIdx].writeRecord({ k: sk, v: toStorageValue(val) });
+                    }
+                    state.distinctMap.clear();
+                }
+            }
+            memBytes = AGG_GROUP_OVERHEAD_BYTES;
+        };
+
+        const estimatePartialStatesBytes = (partialStates) => {
+            let bytes = 0;
+            for (const part of partialStates) {
+                if (!part) continue;
+                if (part.t === 'ds' && Array.isArray(part.keys)) {
+                    for (const k of part.keys) bytes += 32 + k.length * 2;
+                } else if (part.t === 'd' && Array.isArray(part.entries)) {
+                    for (const [k, v] of part.entries) bytes += 48 + k.length * 2 + estimateValueBytes(v);
+                } else {
+                    bytes += 24;
+                }
+            }
+            return bytes;
+        };
+
+        let iterCount = 0;
+
+        const reduceDistinctPartition = async (partPath, spec, depth) => {
+            const isCount = spec.functionName === 'COUNT';
+            const seen = isCount ? new Set() : new Map();
+            let partMemBytes = 0;
+            let subWriters = null;
+            let subPaths = null;
+            const seed = depth + 1;
+
+            try {
+                for await (const rec of readSpillRecords(partPath)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        await checkCancellationAndYield(ctx.session, iterCount);
+                    }
+                    if (subWriters) {
+                        const subIdx = hashPartitionIndex(rec.k, AGG_SPILL_PARTITIONS, seed);
+                        await subWriters[subIdx].writeRecord(rec);
+                        continue;
+                    }
+                    if (isCount) {
+                        if (!seen.has(rec.k)) {
+                            seen.add(rec.k);
+                            partMemBytes += 32 + rec.k.length * 2;
+                        }
+                    } else if (!seen.has(rec.k)) {
+                        const val = fromStorageValue(rec.v);
+                        seen.set(rec.k, val);
+                        partMemBytes += 48 + rec.k.length * 2 + estimateValueBytes(val);
+                    }
+
+                    if (depth < MAX_SPILL_DEPTH && partMemBytes > workMemBytes && seen.size > 1) {
+                        const seqId = subPartSeq++;
+                        subPaths = Array.from(
+                            { length: AGG_SPILL_PARTITIONS },
+                            (_, idx) => path.join(spillDir, `dist-sub-${seqId}-${idx}.ndjson`)
+                        );
+                        subWriters = subPaths.map(p => new SpillFileWriter(p, { budget: spillBudget }));
+                        repartitions += 1;
+                        if (isCount) {
+                            for (const sk of seen) {
+                                const subIdx = hashPartitionIndex(sk, AGG_SPILL_PARTITIONS, seed);
+                                // eslint-disable-next-line no-await-in-loop
+                                await subWriters[subIdx].writeRecord({ k: sk });
+                            }
+                        } else {
+                            for (const [sk, val] of seen.entries()) {
+                                const subIdx = hashPartitionIndex(sk, AGG_SPILL_PARTITIONS, seed);
+                                // eslint-disable-next-line no-await-in-loop
+                                await subWriters[subIdx].writeRecord({ k: sk, v: toStorageValue(val) });
+                            }
+                        }
+                        seen.clear();
+                        partMemBytes = 0;
+                    }
+                }
+
+                if (!subWriters) {
+                    if (isCount) {
+                        return { count: seen.size, sum: new Decimal(0) };
+                    }
+                    let sum = new Decimal(0);
+                    for (const val of seen.values()) {
+                        sum = sum.plus(toDecimal(val));
+                    }
+                    return { count: seen.size, sum };
+                }
+
+                const subHasData = subWriters.map(w => w.hasData);
+                const subBytes = subWriters.map(w => w.bytesWritten);
+                await closeAllWriters(subWriters);
+                subWriters = null;
+
+                let totalCount = 0;
+                let totalSum = new Decimal(0);
+                for (let s = 0; s < AGG_SPILL_PARTITIONS; s++) {
+                    if (!subHasData[s]) continue;
+                    // eslint-disable-next-line no-await-in-loop
+                    const subRes = await reduceDistinctPartition(subPaths[s], spec, depth + 1);
+                    totalCount += subRes.count;
+                    totalSum = totalSum.plus(subRes.sum);
+                    // eslint-disable-next-line no-await-in-loop
+                    await fs.promises.unlink(subPaths[s]).catch(() => {});
+                    spillBudget.release(subBytes[s]);
+                }
+                return { count: totalCount, sum: totalSum };
+            } finally {
+                if (subWriters) {
+                    await closeAllWriters(subWriters);
+                }
+            }
+        };
+
+        const processGroupedPartition = async function* processGroupedPartition(partPath, depth) {
+            const partGroups = new Map();
+            let partMemBytes = 0;
+            let subWriters = null;
+            let subPaths = null;
+            const seed = depth + 1;
+
+            try {
+                for await (const rec of readSpillRecords(partPath)) {
+                    if ((++iterCount & 0xff) === 0) {
+                        await checkCancellationAndYield(ctx.session, iterCount);
+                    }
+                    if (subWriters) {
+                        const subIdx = hashPartitionIndex(rec.k, AGG_SPILL_PARTITIONS, seed);
+                        await subWriters[subIdx].writeRecord(rec);
+                        continue;
+                    }
+
+                    let merged = partGroups.get(rec.k);
+                    if (!merged) {
+                        const sampleRow = rec.sampleRow !== null ? deserializeSpillValue(rec.sampleRow) : null;
+                        merged = {
+                            key: rec.k,
+                            sampleRow,
+                            states: createInitialStates(aggSpecs)
+                        };
+                        partGroups.set(rec.k, merged);
+                        partMemBytes += AGG_GROUP_OVERHEAD_BYTES + rec.k.length * 2 + estimateValueBytes(sampleRow);
+                    }
+                    mergePartialStates(aggSpecs, merged.states, rec.states);
+                    partMemBytes += estimatePartialStatesBytes(rec.states);
+
+                    // Recursively re-partition when an individual partition exceeds work_mem and contains
+                    // multiple distinct keys; single-key skew falls back cleanly without wasted recursion.
+                    if (depth < MAX_SPILL_DEPTH && partMemBytes > workMemBytes && partGroups.size > 1) {
+                        const seqId = subPartSeq++;
+                        subPaths = Array.from(
+                            { length: AGG_SPILL_PARTITIONS },
+                            (_, idx) => path.join(spillDir, `part-sub-${seqId}-${idx}.ndjson`)
+                        );
+                        subWriters = subPaths.map(p => new SpillFileWriter(p, { budget: spillBudget }));
+                        repartitions += 1;
+                        for (const [gk, grp] of partGroups.entries()) {
+                            const subIdx = hashPartitionIndex(gk, AGG_SPILL_PARTITIONS, seed);
+                            // eslint-disable-next-line no-await-in-loop
+                            await subWriters[subIdx].writeRecord({
+                                k: gk,
+                                sampleRow: grp.sampleRow !== null && grp.sampleRow !== undefined
+                                    ? serializeSpillValue(grp.sampleRow)
+                                    : null,
+                                states: serializeStates(aggSpecs, grp.states)
+                            });
+                        }
+                        partGroups.clear();
+                        partMemBytes = 0;
+                    }
+                }
+
+                if (subWriters) {
+                    const subHasData = subWriters.map(w => w.hasData);
+                    const subBytes = subWriters.map(w => w.bytesWritten);
+                    await closeAllWriters(subWriters);
+                    subWriters = null;
+                    if (this.lastExecutionStats) {
+                        this.lastExecutionStats.repartitions = repartitions;
+                    }
+
+                    for (let s = 0; s < AGG_SPILL_PARTITIONS; s++) {
+                        if (!subHasData[s]) continue;
+                        yield* processGroupedPartition.call(this, subPaths[s], depth + 1);
+                        // eslint-disable-next-line no-await-in-loop
+                        await fs.promises.unlink(subPaths[s]).catch(() => {});
+                        spillBudget.release(subBytes[s]);
+                    }
+                    return;
+                }
+
+                groupCount += partGroups.size;
+                if (this.lastExecutionStats) {
+                    this.lastExecutionStats.groupCount = groupCount;
+                    this.lastExecutionStats.repartitions = repartitions;
+                }
+
+                for (const [groupKey, merged] of partGroups.entries()) {
+                    if ((++iterCount & 0xff) === 0) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(ctx.session, iterCount);
+                    }
+                    const aggResults = finalizeAggResults(aggSpecs, merged.states);
+                    const groupObj = {
+                        isGroup: true,
+                        rows: merged.sampleRow !== null && merged.sampleRow !== undefined ? [merged.sampleRow] : [],
+                        key: groupKey,
+                        _aggResults: aggResults
+                    };
+                    // eslint-disable-next-line no-await-in-loop -- optional async HAVING check per yielded group
+                    if (!(await this._passesHaving(groupObj, ctx, havingHasSubquery))) {
+                        continue;
+                    }
+                    yield groupObj;
+                }
+            } finally {
+                if (subWriters) {
+                    await closeAllWriters(subWriters);
+                }
+            }
+        };
+
         try {
-            let iterCount = 0;
             checkCancellation(ctx.session);
 
             for await (const row of this.children[0].execute(ctx)) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 inputRows += 1;
 
@@ -470,8 +755,12 @@ export class PhysicalAggregate extends PhysicalNode {
                 const deltaBytes = await accumulateRow(aggSpecs, group.states, evalRow, ctx);
                 memBytes += deltaBytes;
 
-                if (this.groupByExprs && memBytes > workMemBytes) {
-                    await flushGroupsToSpill();
+                if (memBytes > workMemBytes) {
+                    if (this.groupByExprs) {
+                        await flushGroupsToSpill();
+                    } else if (distinctSpecIndices.length > 0) {
+                        await flushUngroupedDistinctToSpill();
+                    }
                 }
             }
 
@@ -482,7 +771,7 @@ export class PhysicalAggregate extends PhysicalNode {
                         : { isGroup: true, rows: [] };
                     groups.set('SINGLE_GROUP', emptyGroup);
                 }
-                this.lastExecutionStats = { spilled: false, spillDir: null, inputRows, groupCount: groups.size, partitions: 0 };
+                this.lastExecutionStats = { spilled: false, spillDir: null, inputRows, groupCount: groups.size, partitions: 0, repartitions: 0 };
                 for (const group of groups.values()) {
                     // eslint-disable-next-line no-await-in-loop -- optional async HAVING check per yielded group
                     if (!(await this._passesHaving(group, ctx, havingHasSubquery))) {
@@ -501,7 +790,7 @@ export class PhysicalAggregate extends PhysicalNode {
                         ? { ...ctx.outerRow, isGroup: true, rows: [], _aggResults: emptyResults }
                         : { isGroup: true, rows: [], _aggResults: emptyResults };
                     groupCount = 1;
-                    this.lastExecutionStats = { spilled: false, spillDir: null, inputRows, groupCount, partitions: 0 };
+                    this.lastExecutionStats = { spilled: false, spillDir: null, inputRows, groupCount, partitions: 0, repartitions: 0 };
                     if (await this._passesHaving(emptyGroup, ctx, havingHasSubquery)) {
                         yield emptyGroup;
                     }
@@ -509,10 +798,11 @@ export class PhysicalAggregate extends PhysicalNode {
                 }
 
                 groupCount = groups.size;
-                this.lastExecutionStats = { spilled: false, spillDir: null, inputRows, groupCount, partitions: 0 };
+                this.lastExecutionStats = { spilled: false, spillDir: null, inputRows, groupCount, partitions: 0, repartitions: 0 };
                 for (const [groupKey, group] of groups.entries()) {
                     if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(ctx.session, iterCount);
                     }
                     const aggResults = finalizeAggResults(aggSpecs, group.states);
                     const groupObj = {
@@ -530,8 +820,69 @@ export class PhysicalAggregate extends PhysicalNode {
                 return;
             }
 
+            if (distinctSpilled) {
+                await flushUngroupedDistinctToSpill();
+                const specHasData = new Map();
+                const specBytes = new Map();
+                for (const [specIdx, specWriters] of distinctWriters.entries()) {
+                    specHasData.set(specIdx, specWriters.map(w => w.hasData));
+                    specBytes.set(specIdx, specWriters.map(w => w.bytesWritten));
+                    // eslint-disable-next-line no-await-in-loop
+                    await closeAllWriters(specWriters);
+                }
+                distinctWriters = null;
+
+                const singleGroup = groups.get('SINGLE_GROUP');
+                for (const specIdx of distinctSpecIndices) {
+                    const spec = aggSpecs[specIdx];
+                    const hasDataFlags = specHasData.get(specIdx);
+                    const bytesArr = specBytes.get(specIdx);
+                    let totalCount = 0;
+                    let totalSum = new Decimal(0);
+                    for (let p = 0; p < AGG_SPILL_PARTITIONS; p++) {
+                        if (!hasDataFlags[p]) continue;
+                        const partPath = path.join(spillDir, `dist-${specIdx}-p${p}.ndjson`);
+                        // eslint-disable-next-line no-await-in-loop
+                        const res = await reduceDistinctPartition(partPath, spec, 0);
+                        totalCount += res.count;
+                        totalSum = totalSum.plus(res.sum);
+                        // eslint-disable-next-line no-await-in-loop
+                        await fs.promises.unlink(partPath).catch(() => {});
+                        spillBudget.release(bytesArr[p]);
+                    }
+                    singleGroup.states[specIdx] = {
+                        spilledFinalized: true,
+                        count: totalCount,
+                        sum: totalSum
+                    };
+                }
+
+                this.lastExecutionStats = {
+                    spilled: true,
+                    distinctSpilled: true,
+                    spillDir,
+                    inputRows,
+                    groupCount: 1,
+                    partitions: AGG_SPILL_PARTITIONS,
+                    repartitions
+                };
+
+                const aggResults = finalizeAggResults(aggSpecs, singleGroup.states);
+                const groupObj = {
+                    isGroup: true,
+                    rows: singleGroup.sampleRow !== null && singleGroup.sampleRow !== undefined ? [singleGroup.sampleRow] : [],
+                    key: 'SINGLE_GROUP',
+                    _aggResults: aggResults
+                };
+                if (await this._passesHaving(groupObj, ctx, havingHasSubquery)) {
+                    yield groupObj;
+                }
+                return;
+            }
+
             await flushGroupsToSpill();
             const partitionHasData = writers.map(w => w.hasData);
+            const partitionBytes = writers.map(w => w.bytesWritten);
             await closeAllWriters(writers);
             writers = null;
 
@@ -540,56 +891,28 @@ export class PhysicalAggregate extends PhysicalNode {
                 spillDir,
                 inputRows,
                 groupCount: 0,
-                partitions: AGG_SPILL_PARTITIONS
+                partitions: AGG_SPILL_PARTITIONS,
+                repartitions: 0
             };
 
             for (let p = 0; p < AGG_SPILL_PARTITIONS; p++) {
                 if (!partitionHasData[p]) {
                     continue;
                 }
-                const partGroups = new Map();
                 const partPath = path.join(spillDir, `part-${p}.ndjson`);
-
-                // eslint-disable-next-line no-await-in-loop -- partition-by-partition merge keeps memory within work_mem
-                for await (const rec of readSpillRecords(partPath)) {
-                    if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
-                    }
-                    let merged = partGroups.get(rec.k);
-                    if (!merged) {
-                        merged = {
-                            key: rec.k,
-                            sampleRow: rec.sampleRow !== null ? deserializeSpillValue(rec.sampleRow) : null,
-                            states: createInitialStates(aggSpecs)
-                        };
-                        partGroups.set(rec.k, merged);
-                    }
-                    mergePartialStates(aggSpecs, merged.states, rec.states);
-                }
-
-                groupCount += partGroups.size;
-                this.lastExecutionStats.groupCount = groupCount;
-
-                for (const [groupKey, merged] of partGroups.entries()) {
-                    if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
-                    }
-                    const aggResults = finalizeAggResults(aggSpecs, merged.states);
-                    const groupObj = {
-                        isGroup: true,
-                        rows: merged.sampleRow !== null && merged.sampleRow !== undefined ? [merged.sampleRow] : [],
-                        key: groupKey,
-                        _aggResults: aggResults
-                    };
-                    // eslint-disable-next-line no-await-in-loop -- optional async HAVING check per yielded group
-                    if (!(await this._passesHaving(groupObj, ctx, havingHasSubquery))) {
-                        continue;
-                    }
-                    yield groupObj;
-                }
+                yield* processGroupedPartition.call(this, partPath, 0);
+                // eslint-disable-next-line no-await-in-loop
+                await fs.promises.unlink(partPath).catch(() => {});
+                spillBudget.release(partitionBytes[p]);
             }
         } finally {
             await closeAllWriters(writers);
+            if (distinctWriters) {
+                for (const specWriters of distinctWriters.values()) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await closeAllWriters(specWriters);
+                }
+            }
             if (spillDir) {
                 await fs.promises.rm(spillDir, { recursive: true, force: true }).catch(() => {});
             }

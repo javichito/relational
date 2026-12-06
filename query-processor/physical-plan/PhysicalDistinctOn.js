@@ -1,5 +1,5 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { isAsyncScalarFunction } from '../../execution-engine/ScalarFunctions.js';
 import { serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
@@ -119,7 +119,7 @@ export class PhysicalDistinctOn extends PhysicalNode {
 
             for await (const row of this.children[0].execute(ctx)) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 inputRows += 1;
 

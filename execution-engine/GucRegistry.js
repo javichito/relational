@@ -131,6 +131,74 @@ function validateWorkMem(raw, paramName) {
 }
 
 /**
+ * Parses a `temp_file_limit` GUC value into bytes, or `-1` when unlimited.
+ * Bare integers follow PostgreSQL semantics (kilobytes); unit-suffixed strings
+ * (`B`, `kB`, `MB`, `GB`, `TB`, case-insensitive) convert according to their unit.
+ * @param {string|number|null|undefined} raw - Raw GUC or configuration value
+ * @returns {number} Maximum temp file bytes (`>= 0`), or `-1` for unlimited
+ */
+export function parseTempFileLimitBytes(raw) {
+    if (raw === null || raw === undefined) {
+        return -1;
+    }
+    if (typeof raw === 'number') {
+        if (!Number.isFinite(raw) || raw < 0) {
+            return -1;
+        }
+        return Math.floor(raw) * 1024;
+    }
+    const str = String(raw).trim().toLowerCase();
+    if (!str || str === '-1') {
+        return -1;
+    }
+    const match = str.match(/^(\d+)\s*(b|kb|mb|gb|tb)?$/);
+    if (!match) {
+        return -1;
+    }
+    const value = Number(match[1]);
+    const unit = match[2] || 'kb';
+    const bytes = value * WORK_MEM_UNIT_MULTIPLIERS[unit];
+    return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : -1;
+}
+
+/**
+ * Validates and normalizes `temp_file_limit` (`-1` = unlimited, `0` = no temp files,
+ * bare positive integers in kB, or unit-suffixed strings `B`/`kB`/`MB`/`GB`/`TB`).
+ * @param {string|number} raw - Input value
+ * @param {string} paramName - Parameter name for error messages
+ * @returns {string} Canonical normalized GUC string
+ */
+function validateTempFileLimit(raw, paramName) {
+    const str = String(raw).trim().toLowerCase();
+    if (str === '-1') {
+        return '-1';
+    }
+    const match = str.match(/^(\d+)\s*(b|kb|mb|gb|tb)?$/);
+    if (!match) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
+    }
+    const num = Number(match[1]);
+    const unit = match[2] || 'kb';
+    const bytes = num * WORK_MEM_UNIT_MULTIPLIERS[unit];
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+        throw new ValidationError(`invalid value for parameter "${paramName}": "${raw}"`, '22023');
+    }
+    if (bytes === 0) {
+        return '0';
+    }
+    if (bytes % WORK_MEM_UNIT_MULTIPLIERS.gb === 0) {
+        return `${bytes / WORK_MEM_UNIT_MULTIPLIERS.gb}GB`;
+    }
+    if (bytes % WORK_MEM_UNIT_MULTIPLIERS.mb === 0) {
+        return `${bytes / WORK_MEM_UNIT_MULTIPLIERS.mb}MB`;
+    }
+    if (bytes % WORK_MEM_UNIT_MULTIPLIERS.kb === 0) {
+        return `${bytes / WORK_MEM_UNIT_MULTIPLIERS.kb}kB`;
+    }
+    return `${bytes}B`;
+}
+
+/**
  * Validates and normalizes a non-negative millisecond timeout GUC value.
  * Supports plain integers (ms) or values with units: ms, s, min, h, d.
  * @param {string|number} raw - Input value
@@ -558,6 +626,14 @@ export const GUC_DEFINITIONS = Object.freeze({
         readOnly: false,
         description: 'Sets the maximum memory to be used for query workspaces (such as hash joins) before spilling to disk.',
         validate: (raw) => validateWorkMem(raw, 'work_mem')
+    },
+    temp_file_limit: {
+        name: 'temp_file_limit',
+        type: 'integer',
+        defaultValue: '-1',
+        readOnly: false,
+        description: 'Limits the total size of temporary spill files used by a session (in kB, -1 disables).',
+        validate: (raw) => validateTempFileLimit(raw, 'temp_file_limit')
     },
     client_min_messages: {
         name: 'client_min_messages',

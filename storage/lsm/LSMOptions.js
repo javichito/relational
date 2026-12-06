@@ -1,6 +1,7 @@
 import { DEFAULT_BLOCK_SIZE, MIN_BLOCK_SIZE, MAX_BLOCK_SIZE } from './SSTableBuilder.js';
 import { DEFAULT_BLOOM_BITS_PER_KEY } from './BloomFilter.js';
 import { DEFAULT_BLOCK_CACHE_BYTES } from './BlockCache.js';
+import { DEFAULT_MAX_OPEN_FILES } from './FdCache.js';
 import { normalizeCompressionConfig } from './BlockCompression.js';
 import {
     DEFAULT_MAX_LEVELS,
@@ -209,6 +210,9 @@ export class LSMOptions {
         const blockCacheSize = src.blockCacheSize ?? DEFAULT_BLOCK_CACHE_BYTES;
         assertSafeIntegerInRange(blockCacheSize, 'blockCacheSize', 0);
 
+        const maxOpenFiles = src.maxOpenFiles ?? DEFAULT_MAX_OPEN_FILES;
+        assertSafeIntegerInRange(maxOpenFiles, 'maxOpenFiles', 0);
+
         const rateLimitBytesPerSec =
             src.rateLimitBytesPerSec ??
             rlOpt?.bytesPerSecond ??
@@ -272,6 +276,8 @@ export class LSMOptions {
         this.hardPendingCompactionLimit = hardPendingCompactionLimit;
         /** @type {number} */
         this.blockCacheSize = blockCacheSize;
+        /** @type {number} */
+        this.maxOpenFiles = maxOpenFiles;
         /** @type {number} */
         this.rateLimitBytesPerSec = rateLimitBytesPerSec;
         /** @type {number} */
@@ -341,6 +347,7 @@ export class LSMOptions {
             softPendingCompactionLimit: this.softPendingCompactionLimit,
             hardPendingCompactionLimit: this.hardPendingCompactionLimit,
             blockCacheSize: this.blockCacheSize,
+            maxOpenFiles: this.maxOpenFiles,
             rateLimitBytesPerSec: this.rateLimitBytesPerSec,
             tombstoneRetentionMs: this.tombstoneRetentionMs,
             syncWrites: this.syncWrites,

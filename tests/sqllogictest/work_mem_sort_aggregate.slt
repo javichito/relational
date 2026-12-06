@@ -75,3 +75,42 @@ ORDER BY SUM(num) DESC, grp ASC
 delta 3 3 2 1000 5 100 b
 alpha 4 3 3 600 2.5 100 z
 beta 2 2 1 100 15 50 x
+
+# temp_file_limit GUC default, setting, validation, and ungrouped DISTINCT aggregates
+query T
+SHOW temp_file_limit
+----
+-1
+
+statement ok
+SET temp_file_limit = '64kB'
+
+query T
+SHOW temp_file_limit
+----
+64kB
+
+statement ok
+SET temp_file_limit = 0
+
+query T
+SHOW temp_file_limit
+----
+0
+
+statement error invalid value for parameter "temp_file_limit"
+SET temp_file_limit = -2
+
+statement ok
+SET temp_file_limit = DEFAULT
+
+query T
+SHOW temp_file_limit
+----
+-1
+
+query IIR
+SELECT COUNT(DISTINCT tag), SUM(DISTINCT num), AVG(DISTINCT num) FROM wm_test
+----
+13 1860 143.07692307692307692
+

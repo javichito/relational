@@ -3,11 +3,11 @@ import getExpressionDataType from './getExpressionDataType.js';
 import { GucRegistry } from './GucRegistry.js';
 import {
     createOverlayFilteredLsm,
-    createTransactionalCatalogView,
+    getCachedTransactionalCatalogView,
     getHiddenCommittedTables,
     hasCatalogOverlay
 } from './TransactionCatalogOverlay.js';
-import { checkCancellation } from './QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from './QueryCancellation.js';
 import { compareValues, isDecimal, serializeKeyValue, toOutputValue } from './ValueUtils.js';
 import ValidationError from './errors/ValidationError.js';
 import processFromClause from './processFromClause.js';
@@ -15,6 +15,8 @@ import { LogicalPlanner } from '../query-processor/planner/LogicalPlanner.js';
 import { Optimizer } from '../query-processor/optimizer/Optimizer.js';
 import { PredicatePushdown } from '../query-processor/optimizer/PredicatePushdown.js';
 import { PlanCache, analyzeAndKeyBoundNode } from '../query-processor/optimizer/PlanCache.js';
+import { PhysicalSetOperation } from '../query-processor/physical-plan/PhysicalSetOperation.js';
+import { PhysicalSort } from '../query-processor/physical-plan/PhysicalSort.js';
 import { parsePlanCacheMaxSize } from '../utils/config.js';
 
 const VOLATILE_SUBQUERY_FUNCTIONS = new Set([
@@ -474,21 +476,19 @@ export class PlanExecutor {
     _resolveEffectiveContext(session) {
         const tx = session?.transaction || null;
         if (hasCatalogOverlay(tx) || (tx?.viewOverlay && tx.viewOverlay.size > 0)) {
-            const effectiveCatalog = createTransactionalCatalogView(
-                this.catalog,
-                tx.catalogOverlay,
-                tx.viewOverlay
-            );
-            const effectiveTables = effectiveCatalog.getTablesView();
+            const cached = getCachedTransactionalCatalogView(this.catalog, tx);
+            if (!cached.optimizer) {
+                cached.optimizer = new Optimizer(cached.view);
+            }
             const hiddenTables = getHiddenCommittedTables(tx.catalogOverlay);
             const effectiveLsm = hiddenTables.size > 0
                 ? createOverlayFilteredLsm(this.lsm, hiddenTables)
                 : this.lsm;
             return {
-                catalog: effectiveCatalog,
-                tables: effectiveTables,
+                catalog: cached.view,
+                tables: cached.tablesView,
                 lsm: effectiveLsm,
-                optimizer: new Optimizer(effectiveCatalog),
+                optimizer: cached.optimizer,
                 hasOverlay: true
             };
         }
@@ -610,7 +610,7 @@ export class PlanExecutor {
             checkCancellation(session);
             for await (const row of physicalPlan.execute(ctx)) {
                 if ((++rowCount & 0xff) === 0) {
-                    checkCancellation(session);
+                    await checkCancellationAndYield(session, rowCount);
                 }
                 const projected = this.projectRowValues(row, selectExpressions, columns, fromClause, session, params, effectiveTables);
                 if (!metaSent) {
@@ -637,7 +637,7 @@ export class PlanExecutor {
         checkCancellation(session);
         for await (const row of physicalPlan.execute(ctx)) {
             if ((++rowCount & 0xff) === 0) {
-                checkCancellation(session);
+                await checkCancellationAndYield(session, rowCount);
             }
             resultRows.push(row);
         }
@@ -757,8 +757,8 @@ export class PlanExecutor {
 
     /**
      * Execute a BoundSetOperation (UNION, INTERSECT, EXCEPT) and format results.
-     * Each operand is executed independently via recursive calls, then results are
-     * combined using the correct set algebra and optional ORDER BY / LIMIT / OFFSET.
+     * Streams operands through `PhysicalSetOperation` (and `PhysicalSort` for ORDER BY)
+     * so large set operations spill cleanly under `work_mem` and enforce `temp_file_limit`.
      * Column names are taken from the leftmost SELECT per PostgreSQL spec.
      * @param {Object} boundNode - A BoundSetOperation node from the binder.
      * @param {Object|null} [session] - Session context.
@@ -769,19 +769,23 @@ export class PlanExecutor {
      */
     async executeSetOperation(boundNode, session = null, readTs = Infinity, params = null, options = null) {
         const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
-        const resultRows = await this._collectSetOperationRows(boundNode, session, null, [], readTs, params, subqueryCache);
         const leftSelectList = this._getLeftmostSelectList(boundNode);
         if (options?.streamCallbacks) {
             const { onMeta, onRow } = options.streamCallbacks;
             const meta = this.buildSelectColumnMetadata(leftSelectList, [], null, true, false);
             await onMeta(meta);
             let rowCount = 0;
-            for (const row of resultRows) {
+            const streamNode = this._buildSetOperationPlanNode(
+                boundNode, session, null, [], readTs, params, subqueryCache
+            );
+            const setOpCtx = this._buildSetOpContext(session, params);
+            checkCancellation(session);
+            for await (const row of streamNode.execute(setOpCtx)) {
                 if ((++rowCount & 0xff) === 0) {
-                    checkCancellation(session);
+                    await checkCancellationAndYield(session, rowCount);
                 }
-                const outRow = row.map(v => (v === null || v === undefined) ? null : toOutputValue(v, session));
-                // eslint-disable-next-line no-await-in-loop -- propagate downstream socket backpressure row-by-row
+                const values = Array.isArray(row?._projected) ? row._projected : row;
+                const outRow = values.map(v => (v === null || v === undefined) ? null : toOutputValue(v, session));
                 await onRow(outRow);
             }
             return {
@@ -792,6 +796,7 @@ export class PlanExecutor {
                 ...meta
             };
         }
+        const resultRows = await this._collectSetOperationRows(boundNode, session, null, [], readTs, params, subqueryCache);
         return this.formatSetOperationResult(resultRows, leftSelectList, Boolean(options?.returnObject), session);
     }
 
@@ -856,8 +861,240 @@ export class PlanExecutor {
     }
 
     /**
+     * Builds the execution context passed to `PhysicalSetOperation` and `PhysicalSort`
+     * for streaming set-operation execution under `work_mem` and `temp_file_limit`.
+     * @param {Object|null} session
+     * @param {Array<*>|null} params
+     * @returns {Object}
+     * @private
+     */
+    _buildSetOpContext(session, params) {
+        const effectiveContext = this._resolveEffectiveContext(session);
+        return {
+            catalog: effectiveContext.catalog,
+            lsm: effectiveContext.lsm,
+            tables: effectiveContext.tables,
+            indexManager: this.indexManager,
+            txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
+            columns: [],
+            selectExpressions: [],
+            fromClause: null,
+            session,
+            params
+        };
+    }
+
+    /**
+     * Wraps a streaming physical node with a streaming LIMIT/OFFSET slice.
+     * @param {{ execute: (ctx: Object) => AsyncIterable }} childNode
+     * @param {Object|null} limitExpr
+     * @param {Object|null} offsetExpr
+     * @param {Object|null} session
+     * @param {Array<*>|null} params
+     * @returns {{ execute: (ctx: Object) => AsyncIterable }}
+     * @private
+     */
+    _wrapStreamingLimitOffset(childNode, limitExpr, offsetExpr, session, params) {
+        if (!limitExpr && !offsetExpr) {
+            return childNode;
+        }
+        const executor = this;
+        return {
+            async *execute(ctx) {
+                let offsetVal = 0;
+                if (offsetExpr) {
+                    const rawOffset = evaluateExpression(executor.tables, offsetExpr, {}, [], [], null, false, session, params);
+                    if (rawOffset !== null && rawOffset !== undefined) {
+                        offsetVal = executor._coerceLimitOffsetInt(rawOffset, 'OFFSET');
+                    }
+                }
+                let limitVal = null;
+                if (limitExpr) {
+                    const rawLimit = evaluateExpression(executor.tables, limitExpr, {}, [], [], null, false, session, params);
+                    if (rawLimit !== null && rawLimit !== undefined) {
+                        limitVal = executor._coerceLimitOffsetInt(rawLimit, 'LIMIT');
+                    }
+                }
+                if (limitVal === 0) {
+                    return;
+                }
+                let seen = 0;
+                let yielded = 0;
+                for await (const row of childNode.execute(ctx)) {
+                    if (seen++ < offsetVal) {
+                        continue;
+                    }
+                    yield row;
+                    yielded += 1;
+                    if (limitVal !== null && yielded >= limitVal) {
+                        break;
+                    }
+                }
+            }
+        };
+    }
+
+    /**
+     * Wraps a streaming physical node with ORDER BY (`PhysicalSort`) and LIMIT/OFFSET modifiers.
+     * @param {{ execute: (ctx: Object) => AsyncIterable }} node
+     * @param {Object} mod
+     * @param {Object|null} session
+     * @param {Array<*>|null} params
+     * @returns {{ execute: (ctx: Object) => AsyncIterable }}
+     * @private
+     */
+    _wrapSingleSetOpModifier(node, mod, session, params) {
+        let current = node;
+        if (mod.orderBy && mod.orderBy.length > 0) {
+            current = new PhysicalSort(current, mod.orderBy);
+        }
+        if (mod.limit || mod.offset) {
+            current = this._wrapStreamingLimitOffset(current, mod.limit, mod.offset, session, params);
+        }
+        return current;
+    }
+
+    /**
+     * Builds a streaming physical operator tree (`PhysicalSetOperation` + `PhysicalSort`)
+     * for a `BoundSetOperation` or `BoundSelect` node, avoiding full operand array materialization.
+     * @param {Object} node - A BoundSelect or BoundSetOperation node.
+     * @param {Object|null} [session] - Session context.
+     * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
+     * @param {Array} [outerColumns] - Optional outer columns for correlated subqueries.
+     * @param {number} [readTs=Infinity] - MVCC snapshot read timestamp.
+     * @param {Array<*>|null} [params=null] - Optional bound query parameters.
+     * @param {{ full: Map, exists: Map }|null} [subqueryCache=null] - Per-query memoization cache.
+     * @returns {{ execute: (ctx: Object) => AsyncIterable }}
+     * @private
+     */
+    _buildSetOperationPlanNode(node, session = null, outerRow = null, outerColumns = [], readTs = Infinity, params = null, subqueryCache = null) {
+        if (node.type === 'BoundSetOperation') {
+            const leftNode = this._buildSetOperationPlanNode(node.left, session, outerRow, outerColumns, readTs, params, subqueryCache);
+            const rightNode = this._buildSetOperationPlanNode(node.right, session, outerRow, outerColumns, readTs, params, subqueryCache);
+            const leftSelectList = this._getLeftmostSelectList(node);
+            let current = new PhysicalSetOperation(leftNode, rightNode, node.operator, node.all, leftSelectList);
+            current = this._wrapSingleSetOpModifier(current, node, session, params);
+            if (Array.isArray(node.outerModifiers)) {
+                for (const mod of node.outerModifiers) {
+                    current = this._wrapSingleSetOpModifier(current, mod, session, params);
+                }
+            }
+            return current;
+        }
+
+        const executor = this;
+        return {
+            execute: () => executor._streamSelectAsProjectedRows(node, session, outerRow, outerColumns, readTs, params, subqueryCache)
+        };
+    }
+
+    /**
+     * Streams a BoundSelect as `{ _projected: [...] }` rows without buffering all rows in memory.
+     * @param {Object} boundSelect
+     * @param {Object|null} [session=null]
+     * @param {Object|null} [outerRow=null]
+     * @param {Array} [outerColumns=[]]
+     * @param {number} [readTs=Infinity]
+     * @param {Array<*>|null} [params=null]
+     * @param {{ full: Map, exists: Map }|null} [subqueryCache=null]
+     * @yields {{ _projected: Array<*> }}
+     * @private
+     */
+    async *_streamSelectAsProjectedRows(boundSelect, session = null, outerRow = null, outerColumns = [], readTs = Infinity, params = null, subqueryCache = null) {
+        const effectiveContext = this._resolveEffectiveContext(session);
+        const {
+            catalog: effectiveCatalog,
+            tables: effectiveTables,
+            lsm: effectiveLsm,
+            optimizer: effectiveOptimizer
+        } = effectiveContext;
+
+        if (!boundSelect.from) {
+            const values = [];
+            for (const se of boundSelect.selectList) {
+                const expr = se.boundExpression || se.expression;
+                // eslint-disable-next-line no-await-in-loop -- sequential evaluation for subquery support
+                const val = await evaluateExpressionAsync(
+                    effectiveTables, expr, outerRow || {}, outerColumns, [], boundSelect,
+                    (innerBoundSelect, innerRow, innerColumns, innerOptions) =>
+                        this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params, innerOptions, subqueryCache),
+                    false,
+                    session,
+                    params
+                );
+                values.push(val);
+            }
+            let rows = [values];
+            rows = this._applySetOperationLimitOffset(rows, boundSelect.limit, boundSelect.offset, session, params);
+            rows = this._applyModifierList(rows, boundSelect.outerModifiers, session, params);
+            for (const r of rows) {
+                yield { _projected: r };
+            }
+            return;
+        }
+
+        const { columns } = await processFromClause(boundSelect.from, effectiveTables, effectiveLsm, null, readTs);
+        const mergedColumns = outerColumns.length > 0 ? [...columns, ...outerColumns] : columns;
+        const selectExpressions = boundSelect.selectList;
+
+        let physicalPlan;
+        if (!outerRow) {
+            physicalPlan = this._getOrBuildPhysicalPlan(boundSelect, effectiveContext, params);
+        } else {
+            const logicalPlan = this.logicalPlanner.plan(boundSelect);
+            const optimizedLogicalPlan = this.predicatePushdown.optimize(logicalPlan);
+            physicalPlan = effectiveOptimizer.optimize(optimizedLogicalPlan, params);
+        }
+
+        const ctx = {
+            catalog: effectiveCatalog,
+            lsm: effectiveLsm,
+            tables: effectiveTables,
+            indexManager: this.indexManager,
+            txManager: this.txManager,
+            lockManager: this.lockManager,
+            ssiManager: this.ssiManager,
+            gucs: GucRegistry.ensureSession(session),
+            readTs,
+            columns: mergedColumns,
+            selectExpressions,
+            fromClause: boundSelect,
+            outerRow,
+            session,
+            params,
+            subqueryExecutor: (innerBoundSelect, innerRow, innerColumns, innerOptions) =>
+                this.executeSubquery(innerBoundSelect, innerRow, innerColumns, session, readTs, params, innerOptions, subqueryCache),
+            derivedExecutor: (boundSubquery, cteMeta) =>
+                this._executeDerived(boundSubquery, cteMeta, session, outerRow, outerColumns, readTs, params, subqueryCache)
+        };
+
+        if (boundSelect.from?.type === 'BoundJoin') {
+            this.setupJoinContext(ctx, boundSelect.from);
+        }
+
+        let rowCount = 0;
+        checkCancellation(session);
+        for await (const row of physicalPlan.execute(ctx)) {
+            if ((++rowCount & 0xff) === 0) {
+                await checkCancellationAndYield(session, rowCount);
+            }
+            if (row._projected) {
+                yield row;
+            } else {
+                const projected = selectExpressions.map(exp =>
+                    evaluateExpression(effectiveTables, exp.boundExpression || exp.expression, row, mergedColumns, selectExpressions, boundSelect, false, session, params)
+                );
+                yield { _projected: projected };
+            }
+        }
+    }
+
+    /**
      * Recursively collects projected row arrays from a BoundSelect or BoundSetOperation,
-     * applying set-operation ORDER BY and LIMIT/OFFSET at each level.
+     * applying set-operation ORDER BY and LIMIT/OFFSET via streaming spill-capable operators.
      * @param {Object} node - A BoundSelect or BoundSetOperation node.
      * @param {Object|null} [session] - Session context.
      * @param {Object|null} [outerRow] - Optional outer row for correlated subqueries.
@@ -869,10 +1106,18 @@ export class PlanExecutor {
      */
     async _collectSetOperationRows(node, session = null, outerRow = null, outerColumns = [], readTs = Infinity, params = null, subqueryCache = null) {
         if (node.type === 'BoundSetOperation') {
-            const leftRows = await this._collectSetOperationRows(node.left, session, outerRow, outerColumns, readTs, params, subqueryCache);
-            const rightRows = await this._collectSetOperationRows(node.right, session, outerRow, outerColumns, readTs, params, subqueryCache);
-            const combined = this._applySetOperation(node.operator, node.all, leftRows, rightRows);
-            return this._applySetOperationModifiers(combined, node, session, params);
+            const planNode = this._buildSetOperationPlanNode(node, session, outerRow, outerColumns, readTs, params, subqueryCache);
+            const setOpCtx = this._buildSetOpContext(session, params);
+            const rows = [];
+            let rowCount = 0;
+            checkCancellation(session);
+            for await (const row of planNode.execute(setOpCtx)) {
+                if ((++rowCount & 0xff) === 0) {
+                    await checkCancellationAndYield(session, rowCount);
+                }
+                rows.push(Array.isArray(row?._projected) ? row._projected : row);
+            }
+            return rows;
         }
 
         // BoundSelect — execute as a standalone query and collect projected values

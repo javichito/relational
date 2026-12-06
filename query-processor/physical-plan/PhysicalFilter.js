@@ -1,4 +1,5 @@
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { PhysicalNode } from './PhysicalNode.js';
 
 export class PhysicalFilter extends PhysicalNode {
@@ -8,7 +9,12 @@ export class PhysicalFilter extends PhysicalNode {
     }
 
     async *execute(ctx) {
+        let iterCount = 0;
+        checkCancellation(ctx.session);
         for await (const row of this.children[0].execute(ctx)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkCancellationAndYield(ctx.session, iterCount);
+            }
             // Build a row that includes outer-scope data for correlated subqueries
             const evalRow = this._mergeOuterRow(row, ctx);
             let conditionValue;

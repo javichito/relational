@@ -7,11 +7,13 @@ import { encodeCompositePrimaryKey, fromStorageRow, serializeKeyValue } from './
 import { parseRowKey } from '../storage/lsm/keyUtils.js';
 
 /**
- * Create a blank transaction-local catalog DDL overlay.
- * @returns {{ ops: Array<Object>, schemas: Map<string, Object>, tables: Map<string, Object>, indexes: Map<string, Object>, sequences: Map<string, Object>, droppedCommittedTables: Set<string>, rewrittenCommittedTables: Set<string> }}
+ * Create a blank transaction-local catalog DDL overlay with a monotonic version counter
+ * used to cache `createTransactionalCatalogView()` results across statements in the same tx.
+ * @returns {{ version: number, ops: Array<Object>, schemas: Map<string, Object>, tables: Map<string, Object>, indexes: Map<string, Object>, sequences: Map<string, Object>, droppedCommittedTables: Set<string>, rewrittenCommittedTables: Set<string> }}
  */
 export function createEmptyCatalogOverlay() {
     return {
+        version: 0,
         ops: [],
         schemas: new Map(),
         tables: new Map(),
@@ -20,6 +22,17 @@ export function createEmptyCatalogOverlay() {
         droppedCommittedTables: new Set(),
         rewrittenCommittedTables: new Set()
     };
+}
+
+/**
+ * Increment the monotonic version counter on a transaction's `catalogOverlay` so cached
+ * transactional catalog views invalidate on the next lookup.
+ * @param {Object|null|undefined} overlay - Transaction catalog overlay
+ */
+export function bumpCatalogOverlayVersion(overlay) {
+    if (overlay && typeof overlay === 'object') {
+        overlay.version = (overlay.version ?? 0) + 1;
+    }
 }
 
 /**
@@ -123,6 +136,7 @@ export function cloneCatalogOverlay(overlay) {
         return createEmptyCatalogOverlay();
     }
     const copy = createEmptyCatalogOverlay();
+    copy.version = overlay.version ?? 0;
     copy.ops = overlay.ops.map(op => structuredClone(op));
     for (const [k, entry] of overlay.schemas.entries()) {
         copy.schemas.set(k, {
@@ -551,6 +565,58 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
         describeTable: (name, schema = 'public') => baseCatalog.describeTable(name, schema),
         getObjectByOid: (oid) => baseCatalog.getObjectByOid(oid)
     };
+}
+
+/**
+ * Retrieve or build a cached transactional catalog view on `tx` keyed by `baseCatalog.version`,
+ * `tx.catalogOverlay.version`, and `tx.viewOverlayVersion`, avoiding repeated deep clones of the
+ * full catalog on every statement inside a DDL transaction.
+ * @param {import('../catalog/Catalog.js').Catalog} baseCatalog - Committed database catalog
+ * @param {Object|null|undefined} tx - Active transaction descriptor
+ * @returns {{ view: Object, tablesView: Object, optimizer: Object|null }}
+ */
+export function getCachedTransactionalCatalogView(baseCatalog, tx) {
+    const catalogOverlay = tx?.catalogOverlay ?? null;
+    const viewOverlay = tx?.viewOverlay ?? null;
+    const baseVersion = baseCatalog?.version ?? 0;
+    const overlayVersion = catalogOverlay?.version ?? 0;
+    const opsLength = catalogOverlay?.ops?.length ?? 0;
+    const viewOverlayVersion = tx?.viewOverlayVersion ?? 0;
+    const viewOverlaySize = viewOverlay?.size ?? 0;
+
+    const cached = tx?._cachedCatalogView;
+    if (
+        cached &&
+        cached.baseCatalog === baseCatalog &&
+        cached.baseVersion === baseVersion &&
+        cached.catalogOverlay === catalogOverlay &&
+        cached.overlayVersion === overlayVersion &&
+        cached.opsLength === opsLength &&
+        cached.viewOverlay === viewOverlay &&
+        cached.viewOverlayVersion === viewOverlayVersion &&
+        cached.viewOverlaySize === viewOverlaySize
+    ) {
+        return cached;
+    }
+
+    const view = createTransactionalCatalogView(baseCatalog, catalogOverlay, viewOverlay);
+    const entry = {
+        baseCatalog,
+        baseVersion,
+        catalogOverlay,
+        overlayVersion,
+        opsLength,
+        viewOverlay,
+        viewOverlayVersion,
+        viewOverlaySize,
+        view,
+        tablesView: view.getTablesView(),
+        optimizer: null
+    };
+    if (tx && typeof tx === 'object') {
+        tx._cachedCatalogView = entry;
+    }
+    return entry;
 }
 
 /**

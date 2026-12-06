@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'readline';
 import { isProcessAlive } from '../../utils/DataDirLock.js';
+import ValidationError from '../../execution-engine/errors/ValidationError.js';
+import { parseTempFileLimitBytes } from '../../execution-engine/GucRegistry.js';
 import {
     isDecimal,
     isTemporal,
@@ -21,6 +23,7 @@ export const SPILL_DIR_PREFIXES = Object.freeze([
     'relational-agg-',
     'relational-distinct-',
     'relational-mergejoin-',
+    'relational-setop-',
     'relational-copy-'
 ]);
 
@@ -80,18 +83,93 @@ export function estimateValueBytes(val) {
 
 /**
  * Deterministic 32-bit FNV-1a partition hash mapping a canonical serialized key to `[0, numPartitions)`.
+ * An optional non-zero `seed` salts the basis for recursive re-partitioning of skewed buckets.
  *
  * @param {string} key - Canonical serialized partition key
  * @param {number} numPartitions - Number of spill partitions
+ * @param {number} [seed=0] - Optional recursion salt seed
  * @returns {number} Partition index
  */
-export function hashPartitionIndex(key, numPartitions) {
+export function hashPartitionIndex(key, numPartitions, seed = 0) {
     let hash = 0x811c9dc5;
+    if (seed !== 0) {
+        hash = Math.imul(hash ^ (seed * 0x9e3779b1), 0x01000193) >>> 0;
+    }
     for (let i = 0; i < key.length; i++) {
         hash ^= key.charCodeAt(i);
         hash = Math.imul(hash, 0x01000193);
     }
+    if (seed !== 0) {
+        hash ^= hash >>> 16;
+        hash = Math.imul(hash, 0x85ebca6b);
+        hash ^= hash >>> 13;
+    }
     return (hash >>> 0) % numPartitions;
+}
+
+/**
+ * Resolves the active `temp_file_limit` byte ceiling from execution context or GUC registry.
+ * Returns `-1` when unlimited.
+ *
+ * @param {Object|null|undefined} ctx - Execution context or object containing `tempFileLimitBytes` / `tempFileLimit` / `gucs`
+ * @returns {number} Byte limit (`>= 0`) or `-1` for unlimited
+ */
+export function resolveTempFileLimitBytes(ctx) {
+    if (!ctx) return -1;
+    if (typeof ctx.tempFileLimitBytes === 'number') {
+        return Number.isFinite(ctx.tempFileLimitBytes) && ctx.tempFileLimitBytes >= 0
+            ? Math.floor(ctx.tempFileLimitBytes)
+            : -1;
+    }
+    const raw = ctx.tempFileLimit ?? ctx.gucs?.getOrNull?.('temp_file_limit');
+    return parseTempFileLimitBytes(raw);
+}
+
+/**
+ * Shared byte budget tracking active temporary spill file space across all `SpillFileWriter`
+ * instances belonging to an operator or query, enforcing `temp_file_limit` (SQLSTATE `53400`).
+ */
+export class SpillBudget {
+    /**
+     * @param {number} [limitBytes=-1] - Maximum active temporary file bytes (`-1` = unlimited)
+     */
+    constructor(limitBytes = -1) {
+        this.limitBytes = (typeof limitBytes === 'number' && Number.isFinite(limitBytes) && limitBytes >= 0)
+            ? Math.floor(limitBytes)
+            : -1;
+        this.usedBytes = 0;
+    }
+
+    /**
+     * Reserve `deltaBytes` against the active budget, throwing SQLSTATE `53400` if exceeded.
+     * @param {number} deltaBytes - Encoded bytes about to be spilled
+     */
+    consume(deltaBytes) {
+        if (deltaBytes <= 0) return;
+        const next = this.usedBytes + deltaBytes;
+        if (this.limitBytes >= 0 && next > this.limitBytes) {
+            throw new ValidationError('temporary file size exceeds temp_file_limit', '53400');
+        }
+        this.usedBytes = next;
+    }
+
+    /**
+     * Release bytes back to the budget after an intermediate temporary file is unlinked.
+     * @param {number} deltaBytes - Reclaimed bytes
+     */
+    release(deltaBytes) {
+        if (deltaBytes <= 0) return;
+        this.usedBytes = Math.max(0, this.usedBytes - deltaBytes);
+    }
+}
+
+/**
+ * Create a `SpillBudget` initialized from execution context `temp_file_limit`.
+ * @param {Object|null|undefined} ctx - Execution context
+ * @returns {SpillBudget}
+ */
+export function createSpillBudget(ctx) {
+    return new SpillBudget(resolveTempFileLimitBytes(ctx));
 }
 
 /**
@@ -206,25 +284,42 @@ export function deserializeSpillValue(payload) {
 
 /**
  * Buffered lazy NDJSON writer for operator spill partitions and external sort runs.
+ * Optionally enforces a `SpillBudget` (`temp_file_limit`, SQLSTATE `53400`).
  */
 export class SpillFileWriter {
     /**
      * @param {string} filePath - Path to the temporary NDJSON spill file
+     * @param {Object} [options={}]
+     * @param {SpillBudget|null} [options.budget=null] - Shared temporary-file byte budget
+     * @param {number} [options.limitBytes=-1] - Standalone byte limit when no shared `budget` is passed
      */
-    constructor(filePath) {
+    constructor(filePath, options = {}) {
         this.filePath = filePath;
         this.handle = null;
         this.buffer = '';
         this.hasData = false;
+        this.bytesWritten = 0;
+        this.budget = options?.budget instanceof SpillBudget
+            ? options.budget
+            : (typeof options?.limitBytes === 'number' && options.limitBytes >= 0
+                ? new SpillBudget(options.limitBytes)
+                : null);
     }
 
     /**
-     * Appends a JSON-serializable record, flushing to disk once buffered chunks exceed 16 KB.
+     * Appends a JSON-serializable record, enforcing `temp_file_limit` and flushing to disk
+     * once buffered chunks exceed 16 KB.
      * @param {*} record
      */
     async writeRecord(record) {
+        const line = `${JSON.stringify(record)}\n`;
+        const lineBytes = Buffer.byteLength(line, 'utf8');
+        if (this.budget) {
+            this.budget.consume(lineBytes);
+        }
+        this.bytesWritten += lineBytes;
         this.hasData = true;
-        this.buffer += `${JSON.stringify(record)}\n`;
+        this.buffer += line;
         if (this.buffer.length >= SPILL_WRITE_FLUSH_BYTES) {
             await this.flush();
         }

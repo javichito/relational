@@ -6,6 +6,7 @@ import { Wal } from './Wal.js';
 import { SSTableBuilder } from './SSTableBuilder.js';
 import { SSTable } from './SSTable.js';
 import { BlockCache } from './BlockCache.js';
+import { FdCache } from './FdCache.js';
 import { Merger } from './Merger.js';
 import { VersionSet, formatSstFilename, parseSstId, fsyncDirectory } from './VersionSet.js';
 import { CompactionPolicy } from './Compaction.js';
@@ -52,6 +53,8 @@ export class LSMTree {
      * @param {number} [options.blobGcMinDeadBytes=65536] - Minimum dead bytes before `.blob` rewrite GC triggers
      * @param {BlockCache|null} [options.blockCache=null] - Shared LRU block cache instance
      * @param {number} [options.blockCacheSize] - Block cache size in bytes when creating a tree-local cache (0 disables)
+     * @param {FdCache|null} [options.fdCache=null] - Shared LRU file-descriptor cache instance
+     * @param {number} [options.maxOpenFiles] - Max open SSTable/BlobFile FDs when creating a tree-local FD cache (0 disables)
      * @param {string} [options.compression] - SSTable block compression algorithm (`'none' | 'deflate' | 'zstd'`)
      * @param {number} [options.compressionLevel] - Algorithm-specific block compression level
      * @param {number} [options.minCompressionRatio] - Adaptive compression skip threshold
@@ -114,6 +117,14 @@ export class LSMTree {
             this.blockCache = cacheBytes > 0 ? new BlockCache(cacheBytes) : null;
             this._ownsBlockCache = Boolean(this.blockCache);
         }
+        if (options.fdCache !== undefined) {
+            this.fdCache = options.fdCache;
+            this._ownsFdCache = false;
+        } else {
+            const maxOpen = this.options.maxOpenFiles;
+            this.fdCache = maxOpen > 0 ? new FdCache(maxOpen) : null;
+            this._ownsFdCache = Boolean(this.fdCache);
+        }
         this._standaloneWal = this.useExternalWal
             ? null
             : new Wal(directory, 'memtable.log', { syncWrites: this.syncWrites });
@@ -156,7 +167,7 @@ export class LSMTree {
         });
         /** @type {SSTable[][]} L0 (newest->oldest) and L1..L(N-1) (ascending non-overlapping minKey) */
         this.levels = Array.from({ length: this.compactionPolicy.maxLevels }, () => []);
-        this.blobStore = new BlobStore();
+        this.blobStore = new BlobStore({ fdCache: this.fdCache });
         /** @type {Map<number, number>} Tracks known live record bytes per blobId for GC fragmentation scoring. */
         this._blobLiveBytes = new Map();
         this.versionSet = new VersionSet(directory, {
@@ -295,6 +306,14 @@ export class LSMTree {
      */
     getBlockCacheStats() {
         return this.blockCache ? this.blockCache.getStats() : null;
+    }
+
+    /**
+     * Return snapshot statistics from the attached `FdCache`, or `null` when FD caching is disabled.
+     * @returns {{ maxOpenFiles: number, openCount: number, pinnedCount: number, hits: number, misses: number, evictions: number, opens: number, closes: number }|null}
+     */
+    getFdCacheStats() {
+        return this.fdCache ? this.fdCache.getStats() : null;
     }
 
     /**
@@ -725,7 +744,8 @@ export class LSMTree {
                         this.blobStore,
                         this.blockCache,
                         meta,
-                        this.metrics
+                        this.metrics,
+                        this.fdCache
                     );
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
@@ -780,7 +800,8 @@ export class LSMTree {
                         this.blobStore,
                         this.blockCache,
                         { level: 0 },
-                        this.metrics
+                        this.metrics,
+                        this.fdCache
                     );
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
@@ -1390,7 +1411,7 @@ export class LSMTree {
 
             try {
                 if (blobId !== null && blobPath) {
-                    newBlob = new BlobFile(blobPath, blobId);
+                    newBlob = new BlobFile(blobPath, blobId, this.fdCache);
                     await newBlob.open();
                 }
 
@@ -1402,7 +1423,7 @@ export class LSMTree {
                     maxKey: buildResult.maxKey ?? null,
                     blobBytes: buildResult.referencedBlobBytes ? { ...buildResult.referencedBlobBytes } : {}
                 };
-                sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics);
+                sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics, this.fdCache);
                 await sst.open();
                 sstMeta.fileSize = sst.fileSize;
                 sstMeta.minKey = sst.minKey;
@@ -1850,7 +1871,7 @@ export class LSMTree {
 
                 try {
                     if (workerResult?.blobId !== null && workerResult?.blobId !== undefined && workerResult?.blobPath) {
-                        newBlob = new BlobFile(workerResult.blobPath, workerResult.blobId);
+                        newBlob = new BlobFile(workerResult.blobPath, workerResult.blobId, this.fdCache);
                         await newBlob.open();
                     }
                     for (const out of finalizedOutputs) {
@@ -1860,7 +1881,8 @@ export class LSMTree {
                             this.blobStore,
                             this.blockCache,
                             out.meta,
-                            this.metrics
+                            this.metrics,
+                            this.fdCache
                         );
                         // eslint-disable-next-line no-await-in-loop
                         await sst.open();
@@ -2364,6 +2386,9 @@ export class LSMTree {
         this._blobLiveBytes.clear();
         if (this._ownsBlockCache && this.blockCache) {
             this.blockCache.clear();
+        }
+        if (this._ownsFdCache && this.fdCache) {
+            await this.fdCache.closeAll();
         }
 
         await this.versionSet.close();

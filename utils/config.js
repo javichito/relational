@@ -24,6 +24,7 @@ export const DEFAULT_AUTH_WINDOW_MS = 60_000;
 export const DEFAULT_WAL_GROUP_COMMIT_DELAY_MS = 0;
 export const DEFAULT_WAL_GROUP_COMMIT_MAX_BATCH = 64;
 export const DEFAULT_BLOCK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB
+export const DEFAULT_MAX_OPEN_FILES = 256;
 export const DEFAULT_TOMBSTONE_RETENTION_MS = 0;
 export const DEFAULT_PLAN_CACHE_MAX_SIZE = 1000;
 
@@ -117,6 +118,17 @@ export function parseWalCheckpointIntervalMs(rawValue, defaultMs = DEFAULT_WAL_C
  */
 export function parseBlockCacheSize(rawValue, defaultBytes = DEFAULT_BLOCK_CACHE_BYTES) {
     return parseNonNegativeIntSetting(rawValue, defaultBytes, 'BLOCK_CACHE_BYTES');
+}
+
+/**
+ * Parses and validates the cluster-wide LRU SSTable/BlobFile open file-descriptor budget (`MAX_OPEN_FILES`).
+ * A value of `0` disables the bounded FD cache.
+ * @param {string|number|undefined|null} rawValue - Raw descriptor limit
+ * @param {number} [defaultMax=DEFAULT_MAX_OPEN_FILES] - Fallback limit when unset
+ * @returns {number} Non-negative safe integer descriptor limit (`0` disables FD caching)
+ */
+export function parseMaxOpenFiles(rawValue, defaultMax = DEFAULT_MAX_OPEN_FILES) {
+    return parseNonNegativeIntSetting(rawValue, defaultMax, 'MAX_OPEN_FILES');
 }
 
 /**

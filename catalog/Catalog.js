@@ -77,6 +77,7 @@ export class Catalog {
         this._manifestMutex = new Mutex();
         this._sequenceMutex = new Mutex();
         this._editsSinceCompaction = 0;
+        this.version = 0;
         this.lastReplicatedLsn = 0n;
         this._onManifestEdit = null;
         this._onAutoAnalyzeNeeded = null;
@@ -932,6 +933,7 @@ export class Catalog {
         }
 
         if (this._state === Catalog.State.OPEN) {
+            this.version += 1;
             switch (edit.type) {
                 case 'CREATE_TABLE':
                 case 'DROP_TABLE':

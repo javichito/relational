@@ -1,5 +1,6 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { coerceLimitOffsetValue, resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import {
     COMPOSITE_PK_SEP,
     COMPOSITE_PK_SEP_NEXT,
@@ -194,6 +195,7 @@ export class PhysicalPkScan extends PhysicalNode {
      * @yields {Array} Storage row hydrated with `_meta: { key, txId }`
      */
     async *execute(ctx) {
+        checkCancellation(ctx.session);
         let maxYields = null;
         if (this.limitExpr || this.offsetExpr) {
             let offsetVal = 0;
@@ -278,9 +280,14 @@ export class PhysicalPkScan extends PhysicalNode {
 
             const sortedEncodedKeys = [...probeMap.keys()].sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
             let totalYielded = 0;
+            let inIterCount = 0;
 
             if (inFullExact) {
                 for (const encodedPk of sortedEncodedKeys) {
+                    if ((++inIterCount & 0xff) === 0) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(ctx.session, inIterCount);
+                    }
                     if (maxYields !== null && totalYielded >= maxYields) break;
                     const rowKey = buildRowKey(this.tableName, encodedPk, schemaName);
 
@@ -313,6 +320,10 @@ export class PhysicalPkScan extends PhysicalNode {
 
             // Composite PK prefix IN scan: each probe scans [prefix-, prefix.) in ascending PK order
             for (const encodedPrefix of sortedEncodedKeys) {
+                if ((++inIterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, inIterCount);
+                }
                 if (maxYields !== null && totalYielded >= maxYields) break;
                 const startKey = buildRowKey(this.tableName, `${encodedPrefix}${COMPOSITE_PK_SEP}`, schemaName);
                 const endKey = buildRowKey(this.tableName, `${encodedPrefix}${COMPOSITE_PK_SEP_NEXT}`, schemaName);
@@ -336,6 +347,9 @@ export class PhysicalPkScan extends PhysicalNode {
                 if (overlayEntries.length === 0) {
                     // eslint-disable-next-line no-await-in-loop
                     for await (const entry of ctx.lsm.scanVersioned(startKey, endKey, readTs)) {
+                        if ((++inIterCount & 0xff) === 0) {
+                            await checkCancellationAndYield(ctx.session, inIterCount);
+                        }
                         if (maxYields !== null && totalYielded >= maxYields) break;
                         if (ssiTxId !== null) {
                             ssiManager.recordReadKey(ssiTxId, entry.key);
@@ -357,6 +371,10 @@ export class PhysicalPkScan extends PhysicalNode {
                     let ovIdx = 0;
 
                     while (lsmCurr !== null || ovIdx < overlayEntries.length) {
+                        if ((++inIterCount & 0xff) === 0) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await checkCancellationAndYield(ctx.session, inIterCount);
+                        }
                         if (maxYields !== null && totalYielded >= maxYields) break;
                         const hasOv = ovIdx < overlayEntries.length;
                         if (!hasOv || (lsmCurr !== null && lsmCurr.key < overlayEntries[ovIdx].key)) {
@@ -591,7 +609,12 @@ export class PhysicalPkScan extends PhysicalNode {
 
         if (overlayEntries.length === 0) {
             let yielded = 0;
+            let iterCount = 0;
+            checkCancellation(ctx.session);
             for await (const entry of ctx.lsm.scanVersioned(startKey, endKey, readTs)) {
+                if ((++iterCount & 0xff) === 0) {
+                    await checkCancellationAndYield(ctx.session, iterCount);
+                }
                 if (maxYields !== null && yielded >= maxYields) break;
 
                 if (ssiTxId !== null) {
@@ -614,8 +637,14 @@ export class PhysicalPkScan extends PhysicalNode {
             let lsmNext = await lsmIter.next();
             let lsmCurr = lsmNext.done ? null : lsmNext.value;
             let ovIdx = 0;
+            let iterCount = 0;
+            checkCancellation(ctx.session);
 
             while (lsmCurr !== null || ovIdx < overlayEntries.length) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
+                }
                 if (maxYields !== null && yielded >= maxYields) break;
 
                 const hasOv = ovIdx < overlayEntries.length;

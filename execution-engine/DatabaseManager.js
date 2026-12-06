@@ -11,6 +11,8 @@ import {
 } from '../utils/ManifestIo.js';
 import { LSMTree } from '../storage/lsm/LSMTree.js';
 import { BlockCache } from '../storage/lsm/BlockCache.js';
+import { FdCache } from '../storage/lsm/FdCache.js';
+import { RateLimiter } from '../storage/lsm/WriteController.js';
 import { normalizeCompressionConfig } from '../storage/lsm/BlockCompression.js';
 import { Catalog } from '../catalog/Catalog.js';
 import {
@@ -40,6 +42,7 @@ import {
     parseWalArchiveConfig,
     parseReplicationConfig,
     parseBlockCacheSize,
+    parseMaxOpenFiles,
     parseSstableCompressionConfig,
     parseTombstoneRetentionMs,
     parseWriteControllerConfig
@@ -124,6 +127,12 @@ export class DatabaseManager {
             options.blockCacheBytes ?? process.env.BLOCK_CACHE_BYTES
         );
         this.blockCache = this.blockCacheBytes > 0 ? new BlockCache(this.blockCacheBytes) : null;
+        this.maxOpenFiles = parseMaxOpenFiles(
+            options.maxOpenFiles ?? process.env.MAX_OPEN_FILES
+        );
+        this.fdCache = options.fdCache !== undefined
+            ? options.fdCache
+            : (this.maxOpenFiles > 0 ? new FdCache(this.maxOpenFiles) : null);
         this.sstableCompression = options.sstableCompression
             ? normalizeCompressionConfig(options.sstableCompression)
             : parseSstableCompressionConfig(process.env);
@@ -137,6 +146,14 @@ export class DatabaseManager {
         this.rateLimiterConfig = options.rateLimiter !== undefined
             ? options.rateLimiter
             : parsedWriteCfg.rateLimiter;
+        // Share a single cluster-wide RateLimiter instance across primary and index LSMs so total I/O stays bounded.
+        if (this.rateLimiterConfig instanceof RateLimiter) {
+            this.rateLimiter = this.rateLimiterConfig;
+        } else if (this.rateLimiterConfig && this.rateLimiterConfig.bytesPerSecond > 0) {
+            this.rateLimiter = new RateLimiter(this.rateLimiterConfig.bytesPerSecond, this.rateLimiterConfig);
+        } else {
+            this.rateLimiter = null;
+        }
         this.walGroupCommit = options.walGroupCommit ?? parseWalGroupCommitConfig(process.env);
         const archiveCfg = parseWalArchiveConfig(process.env);
         this.walArchiveDir = options.walArchiveDir !== undefined ? options.walArchiveDir : archiveCfg.archiveDir;
@@ -620,9 +637,10 @@ export class DatabaseManager {
                 isCommitAborted,
                 getAbortedCommitTs,
                 blockCache: this.blockCache,
+                fdCache: this.fdCache,
                 tombstoneRetentionMs: this.tombstoneRetentionMs,
                 writeController: this.writeControllerConfig,
-                rateLimiter: this.rateLimiterConfig,
+                rateLimiter: this.rateLimiter,
                 ...this.sstableCompression
             });
             await lsm.open();
@@ -710,10 +728,11 @@ export class DatabaseManager {
                 isCommitAborted,
                 getAbortedCommitTs,
                 blockCache: this.blockCache,
+                fdCache: this.fdCache,
                 sstableCompression: this.sstableCompression,
                 tombstoneRetentionMs: this.tombstoneRetentionMs,
                 writeController: this.writeControllerConfig,
-                rateLimiter: this.rateLimiterConfig
+                rateLimiter: this.rateLimiter
             });
             await indexManager.init(catalog.tables);
             for (const index of indexManager.getAllIndexes()) {
@@ -1728,6 +1747,9 @@ export class DatabaseManager {
             } else if (edit.type === 'DROP_DATABASE' && this.databases.has(edit.name)) {
                 const ctx = this.databases.get(edit.name);
                 this.databases.delete(edit.name);
+                if (ctx.closeAutoAnalyze) {
+                    await ctx.closeAutoAnalyze();
+                }
                 ctx.lockManager?.close();
                 ctx.ssiManager?.close();
                 ctx.txManager?.close();
@@ -1778,6 +1800,9 @@ export class DatabaseManager {
             this.databases.clear();
             if (this.blockCache) {
                 this.blockCache.clear();
+            }
+            if (this.fdCache) {
+                await this.fdCache.closeAll();
             }
 
             if (this._manifestHandle) {
@@ -1855,6 +1880,10 @@ export class DatabaseManager {
                     this._manifestHandle = null;
                 }
                 for (const ctx of this.databases.values()) {
+                    if (ctx.closeAutoAnalyze) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await ctx.closeAutoAnalyze().catch(() => {});
+                    }
                     ctx.lockManager?.close();
                     ctx.ssiManager?.close();
                     ctx.txManager?.close();
@@ -1868,6 +1897,9 @@ export class DatabaseManager {
                     await ctx.catalog.close().catch(() => {});
                 }
                 this.databases.clear();
+                if (this.fdCache) {
+                    await this.fdCache.closeAll().catch(() => {});
+                }
 
                 for (const entry of movedNewEntries) {
                     if (localStageDir) {
@@ -1937,6 +1969,9 @@ export class DatabaseManager {
             this.databases.clear();
             if (this.blockCache) {
                 this.blockCache.clear();
+            }
+            if (this.fdCache) {
+                await this.fdCache.closeAll();
             }
 
             if (this._manifestHandle) {

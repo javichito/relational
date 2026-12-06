@@ -255,10 +255,11 @@ export class SecondaryIndex {
      * @param {((txId: number) => boolean)|null} [options.isCommitAborted=null] - Aborted MVCC commit predicate
      * @param {(() => number[])|null} [options.getAbortedCommitTs=null] - Aborted MVCC commit timestamp snapshot provider
      * @param {import('./BlockCache.js').BlockCache|null} [options.blockCache=null] - Optional shared SSTable block cache
+     * @param {import('./FdCache.js').FdCache|null} [options.fdCache=null] - Optional shared LRU file-descriptor cache
      * @param {Object|null} [options.sstableCompression=null] - SSTable block compression settings
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
      * @param {Object|null} [options.writeController=null] - Write stall/backpressure configuration
-     * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter configuration
+     * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter instance or configuration
      */
     constructor(baseDir, indexDef, options = {}) {
         this.indexDef = indexDef;
@@ -270,6 +271,7 @@ export class SecondaryIndex {
             isCommitAborted: options.isCommitAborted ?? null,
             getAbortedCommitTs: options.getAbortedCommitTs ?? null,
             blockCache: options.blockCache,
+            ...(options.fdCache !== undefined ? { fdCache: options.fdCache } : {}),
             tombstoneRetentionMs: options.tombstoneRetentionMs ?? 0,
             writeController: options.writeController ?? null,
             rateLimiter: options.rateLimiter ?? null,

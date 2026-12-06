@@ -1,11 +1,12 @@
 import fs from 'fs';
 import path from 'path';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
-import { checkCancellation } from '../../execution-engine/QueryCancellation.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
 import {
     createSpillDir,
+    createSpillBudget,
     estimateValueBytes,
     hashPartitionIndex,
     serializeSpillValue,
@@ -40,6 +41,7 @@ export class PhysicalDistinct extends PhysicalNode {
      */
     async *execute(ctx) {
         const workMemBytes = parseWorkMemBytes(ctx.workMem ?? ctx.gucs?.getOrNull('work_mem'));
+        const spillBudget = createSpillBudget(ctx);
 
         const entries = new Map();
         let memBytes = 0;
@@ -56,7 +58,7 @@ export class PhysicalDistinct extends PhysicalNode {
                 spillDir = await createSpillDir('distinct');
                 writers = Array.from(
                     { length: DISTINCT_SPILL_PARTITIONS },
-                    (_, idx) => new SpillFileWriter(path.join(spillDir, `part-${idx}.ndjson`))
+                    (_, idx) => new SpillFileWriter(path.join(spillDir, `part-${idx}.ndjson`), { budget: spillBudget })
                 );
             }
             spilled = true;
@@ -77,7 +79,7 @@ export class PhysicalDistinct extends PhysicalNode {
 
             for await (const row of this.children[0].execute(ctx)) {
                 if ((++iterCount & 0xff) === 0) {
-                    checkCancellation(ctx.session);
+                    await checkCancellationAndYield(ctx.session, iterCount);
                 }
                 inputRows += 1;
 
@@ -106,7 +108,8 @@ export class PhysicalDistinct extends PhysicalNode {
                 };
                 for (const row of entries.values()) {
                     if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
+                        // eslint-disable-next-line no-await-in-loop
+                        await checkCancellationAndYield(ctx.session, iterCount);
                     }
                     yield row;
                 }
@@ -115,6 +118,7 @@ export class PhysicalDistinct extends PhysicalNode {
 
             await flushToPartitions();
             const partitionHasData = writers.map(w => w.hasData);
+            const partitionBytes = writers.map(w => w.bytesWritten);
             await closeAllWriters(writers);
             writers = null;
 
@@ -136,7 +140,7 @@ export class PhysicalDistinct extends PhysicalNode {
                 // eslint-disable-next-line no-await-in-loop -- partition-by-partition dedup bounds memory usage
                 for await (const rec of readSpillRecords(partPath)) {
                     if ((++iterCount & 0xff) === 0) {
-                        checkCancellation(ctx.session);
+                        await checkCancellationAndYield(ctx.session, iterCount);
                     }
                     if (partSeen.has(rec.k)) {
                         continue;
@@ -146,6 +150,9 @@ export class PhysicalDistinct extends PhysicalNode {
                     this.lastExecutionStats.distinctRows = distinctRows;
                     yield deserializeSpillValue(rec.r);
                 }
+                // eslint-disable-next-line no-await-in-loop
+                await fs.promises.unlink(partPath).catch(() => {});
+                spillBudget.release(partitionBytes[p]);
             }
         } finally {
             await closeAllWriters(writers);

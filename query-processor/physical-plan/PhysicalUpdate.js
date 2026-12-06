@@ -10,6 +10,7 @@ import { parseLockTimeoutMs } from '../../execution-engine/LockManager.js';
 import { ForeignKeyManager } from '../../execution-engine/ForeignKeyManager.js';
 import { evaluateColumnDefault } from '../../execution-engine/DefaultUtils.js';
 import { enforceCheckConstraints } from '../../execution-engine/CheckConstraintUtils.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../../storage/lsm/mvccUtils.js';
@@ -141,8 +142,13 @@ export class PhysicalUpdate extends PhysicalNode {
         // prevent the Halloween problem and sort keys deterministically to avoid bulk-update deadlocks.
         const candidates = [];
         const seenSourceKeys = new Set();
+        let iterCount = 0;
+        checkCancellation(ctx.session);
 
         for await (const rowData of this.children[0].execute(ctx)) {
+            if ((++iterCount & 0xff) === 0) {
+                await checkCancellationAndYield(ctx.session, iterCount);
+            }
             const row = rowData[qualifiedKey] || rowData[this.tableName] || (targetAlias ? rowData[targetAlias] : null) || rowData;
             const key = row._meta.key;
             if (seenSourceKeys.has(key)) {
@@ -179,6 +185,10 @@ export class PhysicalUpdate extends PhysicalNode {
 
         try {
             for (const candidate of candidates) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
+                }
                 const { rowData, row, key, scannedTxId } = candidate;
                 const alreadyHeld = (ctx.lockManager && lockTxId !== null)
                     ? ctx.lockManager.hasLock(lockTxId, key)
@@ -530,7 +540,9 @@ export class PhysicalUpdate extends PhysicalNode {
                                 overlay: stagedOverlay,
                                 ssiManager: ctx.ssiManager,
                                 ssiTxId,
-                                tx
+                                tx,
+                                session: ctx.session,
+                                signal
                             });
                         }
                     }
@@ -549,7 +561,8 @@ export class PhysicalUpdate extends PhysicalNode {
                         timeoutMs,
                         readTs: constraintReadTs,
                         tx,
-                        signal
+                        signal,
+                        session: ctx.session
                     });
 
                     tx.writeOverlay = stagedOverlay;
@@ -558,247 +571,337 @@ export class PhysicalUpdate extends PhysicalNode {
                     throw err;
                 }
             } else {
-                // Autocommit mode: validate OCC + constraints, allocate commitTs, apply durably, publish commitTs
-                const commitResult = await ctx.commitMutex.runExclusive(async () => {
-                    const vacatedOldKeys = new Set(plannedUpdates.map(u => u.key));
-                    const vacatedOldPks = new Set(plannedUpdates.map(u => u.encodedPk));
-                    const usedNewKeys = new Set();
+                const hasChildFks = Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0;
+                const hasParentRefs = ctx.catalog
+                    ? ForeignKeyManager.findReferencingForeignKeys(ctx.catalog, this.schema, this.tableName).length > 0
+                    : false;
 
+                const buildAutocommitOverlay = () => {
+                    const autoOverlay = new Map();
                     for (const u of plannedUpdates) {
-                        // eslint-disable-next-line no-await-in-loop
-                        const latest = await ctx.lsm.getVersionedWithMeta(u.key, Infinity);
-                        if (
-                            latest === null ||
-                            latest.txId !== u.baseTxId ||
-                            (u.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(u.row)))
-                        ) {
-                            throw new ValidationError(
-                                'Serialization Error: could not serialize access due to concurrent update',
-                                '40001'
-                            );
+                        if (u.newKey !== u.key) {
+                            autoOverlay.set(u.key, {
+                                type: 'del',
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                encodedPk: u.encodedPk,
+                                row: null,
+                                baseRow: u.row,
+                                baseTxId: u.baseTxId,
+                                isNew: false
+                            });
                         }
                     }
-
-                    const pkConstraintName = table.primaryKeyConstraintName || `${this.tableName}_pkey`;
                     for (const u of plannedUpdates) {
-                        if (usedNewKeys.has(u.newKey)) {
-                            throw new ValidationError(
-                                `Duplicate key value violates unique constraint on ${u.pkColName}`,
-                                '23505',
-                                { schemaName: this.schema, tableName: this.tableName, constraintName: pkConstraintName }
-                            );
+                        if (u.newKey === u.key) {
+                            autoOverlay.set(u.key, {
+                                type: 'put',
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                encodedPk: u.encodedPk,
+                                row: u.newRow,
+                                baseRow: u.row,
+                                baseTxId: u.baseTxId,
+                                isNew: false
+                            });
+                        } else {
+                            const prev = autoOverlay.get(u.newKey);
+                            autoOverlay.set(u.newKey, {
+                                type: 'put',
+                                schemaName: this.schema,
+                                tableName: this.tableName,
+                                encodedPk: u.newEncodedPk,
+                                row: u.newRow,
+                                baseRow: prev ? prev.baseRow : null,
+                                baseTxId: prev ? prev.baseTxId : null,
+                                isNew: !prev
+                            });
                         }
-                        if (u.newKey !== u.key && !vacatedOldKeys.has(u.newKey)) {
+                    }
+                    return autoOverlay;
+                };
+
+                // Acquire FK cascade child row locks OUTSIDE commitMutex to prevent ABBA deadlocks
+                // with active transactions committing while holding child row locks.
+                if (hasParentRefs && ctx.lockManager && lockTxId !== null) {
+                    const preLockOverlay = buildAutocommitOverlay();
+                    await ForeignKeyManager.applyParentUpdates({
+                        parentTable: table,
+                        parentSchema: this.schema,
+                        updatedParentRows: plannedUpdates,
+                        stagedOverlay: preLockOverlay,
+                        catalog: ctx.catalog,
+                        lsm: ctx.lsm,
+                        indexManager: ctx.indexManager,
+                        lockManager: ctx.lockManager,
+                        lockTxId,
+                        timeoutMs,
+                        readTs: Infinity,
+                        signal,
+                        session: ctx.session
+                    });
+                }
+
+                // Wait for LSM backpressure OUTSIDE commitMutex so write stalls do not freeze unrelated commits/DDL.
+                if (typeof ctx.unifiedWal?.waitForWriteCapacity === 'function') {
+                    const targetLsmNames = hasParentRefs
+                        ? null
+                        : ['primary', ...(ctx.indexManager?.getIndexesForTable(this.tableName, this.schema) || [])
+                            .map(idx => `idx:${idx.indexDef.schema ?? this.schema}.${idx.indexDef.name}`)];
+                    await ctx.unifiedWal.waitForWriteCapacity(targetLsmNames);
+                }
+
+                const syncCommitMode = ctx.gucs?.getOrNull?.('synchronous_commit') ?? null;
+
+                // Non-blocking lock adapter for use inside commitMutex: acquires immediately if uncontended,
+                // or signals the outer loop to release commitMutex and wait safely on a newly-discovered child lock.
+                const createNonBlockingLockAdapter = (onContendedKey) => (ctx.lockManager && lockTxId !== null
+                    ? {
+                        acquire: async (reqTxId, reqKey, reqMode, opts = {}) => {
+                            if (ctx.lockManager.hasLock(reqTxId, reqKey)) {
+                                return { acquired: true, skipped: false };
+                            }
+                            try {
+                                return await ctx.lockManager.acquire(reqTxId, reqKey, reqMode, { ...opts, option: 'NOWAIT' });
+                            } catch (lockErr) {
+                                if (lockErr?.sqlState === '55P03') {
+                                    onContendedKey(reqKey);
+                                    const retryErr = new Error('FK_CASCADE_LOCK_CONTENDED');
+                                    retryErr._fkNeedLockKey = reqKey;
+                                    throw retryErr;
+                                }
+                                throw lockErr;
+                            }
+                        }
+                    }
+                    : null);
+
+                // Autocommit mode: validate OCC + constraints, allocate commitTs, stage durably, publish commitTs outside mutex
+                let commitResult = null;
+                while (true) {
+                    let contendedChildKey = null;
+                    const nonBlockingLockManager = createNonBlockingLockAdapter((k) => {
+                        contendedChildKey = k;
+                    });
+                    // eslint-disable-next-line no-await-in-loop
+                    commitResult = await ctx.commitMutex.runExclusive(async () => {
+                        const vacatedOldKeys = new Set(plannedUpdates.map(u => u.key));
+                        const vacatedOldPks = new Set(plannedUpdates.map(u => u.encodedPk));
+                        const usedNewKeys = new Set();
+
+                        for (const u of plannedUpdates) {
                             // eslint-disable-next-line no-await-in-loop
-                            const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, Infinity);
-                            if (existing !== null) {
+                            const latest = await ctx.lsm.getVersionedWithMeta(u.key, Infinity);
+                            if (
+                                latest === null ||
+                                latest.txId !== u.baseTxId ||
+                                (u.baseTxId === 0 && JSON.stringify(latest.value) !== JSON.stringify(toStorageRow(u.row)))
+                            ) {
+                                throw new ValidationError(
+                                    'Serialization Error: could not serialize access due to concurrent update',
+                                    '40001'
+                                );
+                            }
+                        }
+
+                        const pkConstraintName = table.primaryKeyConstraintName || `${this.tableName}_pkey`;
+                        for (const u of plannedUpdates) {
+                            if (usedNewKeys.has(u.newKey)) {
                                 throw new ValidationError(
                                     `Duplicate key value violates unique constraint on ${u.pkColName}`,
                                     '23505',
                                     { schemaName: this.schema, tableName: this.tableName, constraintName: pkConstraintName }
                                 );
                             }
+                            if (u.newKey !== u.key && !vacatedOldKeys.has(u.newKey)) {
+                                // eslint-disable-next-line no-await-in-loop
+                                const existing = await ctx.lsm.getVersionedWithMeta(u.newKey, Infinity);
+                                if (existing !== null) {
+                                    throw new ValidationError(
+                                        `Duplicate key value violates unique constraint on ${u.pkColName}`,
+                                        '23505',
+                                        { schemaName: this.schema, tableName: this.tableName, constraintName: pkConstraintName }
+                                    );
+                                }
+                            }
+                            usedNewKeys.add(u.newKey);
                         }
-                        usedNewKeys.add(u.newKey);
-                    }
 
-                    const allNewRows = plannedUpdates.map(u => ({ encodedPk: u.newEncodedPk, row: u.newRow }));
-                    for (const u of plannedUpdates) {
-                        const otherNewRows = allNewRows.filter(r => r.encodedPk !== u.newEncodedPk);
-                        // eslint-disable-next-line no-await-in-loop
-                        const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(
-                            u.newRow,
-                            table,
-                            this.tableName,
-                            u.newEncodedPk,
-                            this.schema,
-                            { readTs: Infinity, overlayExcludedPKs: vacatedOldPks, overlayAddedRows: otherNewRows }
-                        );
-                        if (uniqueViolation.violated) {
-                            throw new ValidationError(
-                                `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
-                                '23505',
-                                { schemaName: this.schema, tableName: this.tableName, constraintName: uniqueViolation.indexName }
+                        const allNewRows = plannedUpdates.map(u => ({ encodedPk: u.newEncodedPk, row: u.newRow }));
+                        for (const u of plannedUpdates) {
+                            const otherNewRows = allNewRows.filter(r => r.encodedPk !== u.newEncodedPk);
+                            // eslint-disable-next-line no-await-in-loop
+                            const uniqueViolation = await ctx.indexManager.checkUniqueConstraints(
+                                u.newRow,
+                                table,
+                                this.tableName,
+                                u.newEncodedPk,
+                                this.schema,
+                                { readTs: Infinity, overlayExcludedPKs: vacatedOldPks, overlayAddedRows: otherNewRows }
                             );
+                            if (uniqueViolation.violated) {
+                                throw new ValidationError(
+                                    `Duplicate key value violates unique constraint on index ${uniqueViolation.indexName}`,
+                                    '23505',
+                                    { schemaName: this.schema, tableName: this.tableName, constraintName: uniqueViolation.indexName }
+                                );
+                            }
                         }
-                    }
 
-                    // Build an overlay representation for FK validation and ON UPDATE cascades
-                    const hasChildFks = Array.isArray(table.foreignKeys) && table.foreignKeys.length > 0;
-                    const hasParentRefs = ctx.catalog
-                        ? ForeignKeyManager.findReferencingForeignKeys(ctx.catalog, this.schema, this.tableName).length > 0
-                        : false;
+                        if (hasChildFks || hasParentRefs) {
+                            const autoOverlay = buildAutocommitOverlay();
 
-                    if (hasChildFks || hasParentRefs) {
-                        const autoOverlay = new Map();
+                            if (hasChildFks) {
+                                for (const u of plannedUpdates) {
+                                    // eslint-disable-next-line no-await-in-loop
+                                    await ForeignKeyManager.validateChildRow({
+                                        childTable: table,
+                                        childSchema: this.schema,
+                                        childRow: u.newRow,
+                                        catalog: ctx.catalog,
+                                        lsm: ctx.lsm,
+                                        indexManager: ctx.indexManager,
+                                        readTs: Infinity,
+                                        overlay: autoOverlay,
+                                        session: ctx.session,
+                                        signal
+                                    });
+                                }
+                            }
+
+                            if (hasParentRefs) {
+                                try {
+                                    await ForeignKeyManager.applyParentUpdates({
+                                        parentTable: table,
+                                        parentSchema: this.schema,
+                                        updatedParentRows: plannedUpdates,
+                                        stagedOverlay: autoOverlay,
+                                        catalog: ctx.catalog,
+                                        lsm: ctx.lsm,
+                                        indexManager: ctx.indexManager,
+                                        lockManager: nonBlockingLockManager,
+                                        lockTxId,
+                                        timeoutMs,
+                                        readTs: Infinity,
+                                        signal,
+                                        session: ctx.session
+                                    });
+                                } catch (fkErr) {
+                                    if (fkErr?._fkNeedLockKey) {
+                                        return { needLockKey: fkErr._fkNeedLockKey };
+                                    }
+                                    throw fkErr;
+                                }
+
+                                return await ForeignKeyManager.commitAutocommitOverlay({
+                                    overlay: autoOverlay,
+                                    catalog: ctx.catalog,
+                                    indexManager: ctx.indexManager,
+                                    unifiedWal: ctx.unifiedWal,
+                                    txManager: ctx.txManager,
+                                    syncCommitMode,
+                                    skipBackpressureWait: true,
+                                    deferDurability: true
+                                });
+                            }
+                        }
+
+                        const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
+                        const primaryDeletes = [];
+                        const primaryPuts = [];
+                        const indexDeletes = new Map();
+                        const indexPuts = new Map();
+
                         for (const u of plannedUpdates) {
                             if (u.newKey !== u.key) {
-                                autoOverlay.set(u.key, {
-                                    type: 'del',
-                                    schemaName: this.schema,
-                                    tableName: this.tableName,
-                                    encodedPk: u.encodedPk,
-                                    row: null,
-                                    baseRow: u.row,
-                                    baseTxId: u.baseTxId,
-                                    isNew: false
-                                });
+                                if (commitTs !== null) {
+                                    primaryDeletes.push({
+                                        type: 'put',
+                                        key: encodeVersionedKey(u.key, commitTs),
+                                        value: MVCC_TOMBSTONE
+                                    });
+                                } else {
+                                    primaryDeletes.push({ type: 'del', key: u.key });
+                                }
                             }
-                        }
-                        for (const u of plannedUpdates) {
-                            if (u.newKey === u.key) {
-                                autoOverlay.set(u.key, {
-                                    type: 'put',
-                                    schemaName: this.schema,
-                                    tableName: this.tableName,
-                                    encodedPk: u.encodedPk,
-                                    row: u.newRow,
-                                    baseRow: u.row,
-                                    baseTxId: u.baseTxId,
-                                    isNew: false
-                                });
-                            } else {
-                                const prev = autoOverlay.get(u.newKey);
-                                autoOverlay.set(u.newKey, {
-                                    type: 'put',
-                                    schemaName: this.schema,
-                                    tableName: this.tableName,
-                                    encodedPk: u.newEncodedPk,
-                                    row: u.newRow,
-                                    baseRow: prev ? prev.baseRow : null,
-                                    baseTxId: prev ? prev.baseTxId : null,
-                                    isNew: !prev
-                                });
-                            }
-                        }
 
-                        if (hasChildFks) {
-                            for (const u of plannedUpdates) {
-                                // eslint-disable-next-line no-await-in-loop
-                                await ForeignKeyManager.validateChildRow({
-                                    childTable: table,
-                                    childSchema: this.schema,
-                                    childRow: u.newRow,
-                                    catalog: ctx.catalog,
-                                    lsm: ctx.lsm,
-                                    indexManager: ctx.indexManager,
-                                    readTs: Infinity,
-                                    overlay: autoOverlay
-                                });
-                            }
-                        }
-
-                        if (hasParentRefs) {
-                            await ForeignKeyManager.applyParentUpdates({
-                                parentTable: table,
-                                parentSchema: this.schema,
-                                updatedParentRows: plannedUpdates,
-                                stagedOverlay: autoOverlay,
-                                catalog: ctx.catalog,
-                                lsm: ctx.lsm,
-                                indexManager: ctx.indexManager,
-                                lockManager: null,
-                                lockTxId: null,
-                                timeoutMs,
-                                readTs: Infinity
+                            primaryPuts.push({
+                                type: 'put',
+                                key: commitTs !== null ? encodeVersionedKey(u.newKey, commitTs) : u.newKey,
+                                value: toStorageRow(u.newRow)
                             });
 
-                            await ForeignKeyManager.commitAutocommitOverlay({
-                                overlay: autoOverlay,
-                                catalog: ctx.catalog,
-                                indexManager: ctx.indexManager,
-                                unifiedWal: ctx.unifiedWal,
-                                txManager: ctx.txManager
-                            });
-                            return { deferred: false };
+                            const idxEntries = ctx.indexManager.buildUpdateEntriesGrouped(
+                                u.row, u.newRow, u.encodedPk, u.newEncodedPk, table, this.tableName, this.schema, commitTs
+                            );
+                            for (const [indexName, entries] of idxEntries) {
+                                for (const entry of entries) {
+                                    const isDel = entry.type === 'del' || entry.value?._mvccDel === true;
+                                    const bucket = isDel ? indexDeletes : indexPuts;
+                                    if (!bucket.has(indexName)) bucket.set(indexName, []);
+                                    bucket.get(indexName).push(entry);
+                                }
+                            }
                         }
-                    }
 
-                    const commitTs = ctx.txManager ? await ctx.txManager.allocateCommitTs() : null;
-                    const primaryDeletes = [];
-                    const primaryPuts = [];
-                    const indexDeletes = new Map();
-                    const indexPuts = new Map();
+                        // Place tombstones before puts so simultaneous key swaps overwrite tombstones cleanly
+                        const lsmBatches = new Map();
+                        lsmBatches.set('primary', [...primaryDeletes, ...primaryPuts]);
+                        const allIndexNames = new Set([...indexDeletes.keys(), ...indexPuts.keys()]);
+                        for (const indexName of allIndexNames) {
+                            const merged = [
+                                ...(indexDeletes.get(indexName) || []),
+                                ...(indexPuts.get(indexName) || [])
+                            ];
+                            if (merged.length > 0) {
+                                lsmBatches.set(indexName, merged);
+                            }
+                        }
 
-                    for (const u of plannedUpdates) {
-                        if (u.newKey !== u.key) {
-                            if (commitTs !== null) {
-                                primaryDeletes.push({
-                                    type: 'put',
-                                    key: encodeVersionedKey(u.key, commitTs),
-                                    value: MVCC_TOMBSTONE
+                        if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
+                            ctx.txManager.registerPendingCommit(commitTs);
+                            try {
+                                const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches, {
+                                    syncCommitMode,
+                                    skipBackpressureWait: true
                                 });
-                            } else {
-                                primaryDeletes.push({ type: 'del', key: u.key });
+                                return { deferred: true, durabilityPromise, commitTs };
+                            } catch (err) {
+                                ctx.txManager.abortPendingCommit(commitTs);
+                                await ctx.txManager.persistAbortedCommits().catch(() => {});
+                                throw err;
                             }
                         }
 
-                        primaryPuts.push({
-                            type: 'put',
-                            key: commitTs !== null ? encodeVersionedKey(u.newKey, commitTs) : u.newKey,
-                            value: toStorageRow(u.newRow)
-                        });
-
-                        const idxEntries = ctx.indexManager.buildUpdateEntriesGrouped(
-                            u.row, u.newRow, u.encodedPk, u.newEncodedPk, table, this.tableName, this.schema, commitTs
-                        );
-                        for (const [indexName, entries] of idxEntries) {
-                            for (const entry of entries) {
-                                const isDel = entry.type === 'del' || entry.value?._mvccDel === true;
-                                const bucket = isDel ? indexDeletes : indexPuts;
-                                if (!bucket.has(indexName)) bucket.set(indexName, []);
-                                bucket.get(indexName).push(entry);
-                            }
+                        if (ctx.txManager && commitTs !== null) {
+                            ctx.txManager.registerPendingCommit(commitTs);
                         }
-                    }
-
-                    // Place tombstones before puts so simultaneous key swaps overwrite tombstones cleanly
-                    const lsmBatches = new Map();
-                    lsmBatches.set('primary', [...primaryDeletes, ...primaryPuts]);
-                    const allIndexNames = new Set([...indexDeletes.keys(), ...indexPuts.keys()]);
-                    for (const indexName of allIndexNames) {
-                        const merged = [
-                            ...(indexDeletes.get(indexName) || []),
-                            ...(indexPuts.get(indexName) || [])
-                        ];
-                        if (merged.length > 0) {
-                            lsmBatches.set(indexName, merged);
-                        }
-                    }
-
-                    if (ctx.txManager && commitTs !== null && typeof ctx.unifiedWal.stageMultiLSMBatch === 'function') {
-                        ctx.txManager.registerPendingCommit(commitTs);
                         try {
-                            const { durabilityPromise } = await ctx.unifiedWal.stageMultiLSMBatch(lsmBatches, {
-                                syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
+                            await ctx.unifiedWal.multiLSMBatch(lsmBatches, {
+                                syncCommitMode,
+                                skipBackpressureWait: true
                             });
-                            return { deferred: true, durabilityPromise, commitTs };
                         } catch (err) {
-                            ctx.txManager.abortPendingCommit(commitTs);
-                            await ctx.txManager.persistAbortedCommits().catch(() => {});
+                            if (ctx.txManager && commitTs !== null) {
+                                ctx.txManager.abortPendingCommit(commitTs);
+                                await ctx.txManager.persistAbortedCommits().catch(() => {});
+                            }
                             throw err;
                         }
-                    }
-
-                    if (ctx.txManager && commitTs !== null) {
-                        ctx.txManager.registerPendingCommit(commitTs);
-                    }
-                    try {
-                        await ctx.unifiedWal.multiLSMBatch(lsmBatches, {
-                            syncCommitMode: ctx.gucs?.getOrNull?.('synchronous_commit')
-                        });
-                    } catch (err) {
                         if (ctx.txManager && commitTs !== null) {
-                            ctx.txManager.abortPendingCommit(commitTs);
-                            await ctx.txManager.persistAbortedCommits().catch(() => {});
+                            ctx.txManager.publishCommitTs(commitTs);
                         }
-                        throw err;
+                        return { deferred: false };
+                    });
+
+                    const lockKeyToWait = commitResult?.needLockKey || contendedChildKey;
+                    if (lockKeyToWait) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await ctx.lockManager.acquire(lockTxId, lockKeyToWait, 'EXCLUSIVE', { timeoutMs, signal });
+                        continue;
                     }
-                    if (ctx.txManager && commitTs !== null) {
-                        ctx.txManager.publishCommitTs(commitTs);
-                    }
-                    return { deferred: false };
-                });
+                    break;
+                }
 
                 if (commitResult?.deferred) {
                     try {
@@ -809,6 +912,13 @@ export class PhysicalUpdate extends PhysicalNode {
                         throw err;
                     }
                     ctx.txManager.publishCommitTs(commitResult.commitTs);
+                    if (commitResult.statDeltas) {
+                        for (const [qualifiedName, delta] of commitResult.statDeltas) {
+                            if (delta !== 0) {
+                                ctx.catalog.updateStats(qualifiedName, delta);
+                            }
+                        }
+                    }
                 }
                 if (plannedUpdates.length > 0) {
                     ctx.catalog?.recordTableMutation?.(`${this.schema}.${this.tableName}`, plannedUpdates.length);

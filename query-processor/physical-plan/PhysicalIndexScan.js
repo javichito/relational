@@ -1,5 +1,6 @@
 import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import { coerceLimitOffsetValue, resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
+import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { fromStorageRow } from '../../execution-engine/ValueUtils.js';
 import { buildRowKey } from '../../storage/lsm/keyUtils.js';
 import { PhysicalNode } from './PhysicalNode.js';
@@ -120,7 +121,12 @@ export class PhysicalIndexScan extends PhysicalNode {
         // Fast path: active transaction has no pending overlay writes for this table
         if (tableOverlayKeys.size === 0) {
             let yielded = 0;
+            let iterCount = 0;
+            checkCancellation(ctx.session);
             for await (const entry of secondaryIndex.scanVersioned(resolvedStartValues, resolvedEndValues, columnDefs, scanOptions)) {
+                if ((++iterCount & 0xff) === 0) {
+                    await checkCancellationAndYield(ctx.session, iterCount);
+                }
                 if (remainingLimit !== null && yielded >= remainingLimit) break;
 
                 const row = await this._materializeCommittedEntry(
@@ -154,9 +160,14 @@ export class PhysicalIndexScan extends PhysicalNode {
 
         const committedIter = secondaryIndex.scanVersioned(resolvedStartValues, resolvedEndValues, columnDefs, scanOptions);
         let yielded = 0;
+        let iterCount = 0;
 
         const nextCommitted = async () => {
             while (true) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
+                }
                 // eslint-disable-next-line no-await-in-loop
                 const res = await committedIter.next();
                 if (res.done) {
@@ -174,10 +185,15 @@ export class PhysicalIndexScan extends PhysicalNode {
         };
 
         try {
+            checkCancellation(ctx.session);
             let comm = await nextCommitted();
             let ovIdx = 0;
 
             while (comm !== null || ovIdx < overlayIndexEntries.length) {
+                if ((++iterCount & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, iterCount);
+                }
                 if (remainingLimit !== null && yielded >= remainingLimit) break;
 
                 const hasOv = ovIdx < overlayIndexEntries.length;
@@ -315,7 +331,12 @@ export class PhysicalIndexScan extends PhysicalNode {
                 .map(entry => entry[1]);
 
             let totalYielded = 0;
+            let probeIter = 0;
             for (const probeValues of sortedProbes) {
+                if ((++probeIter & 0xff) === 0) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await checkCancellationAndYield(ctx.session, probeIter);
+                }
                 if (maxYields !== null && totalYielded >= maxYields) break;
                 const remainingLimit = maxYields !== null ? (maxYields - totalYielded) : null;
                 const probeScanOptions = {
