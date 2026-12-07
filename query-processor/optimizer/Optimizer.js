@@ -14,6 +14,7 @@ import {
     PhysicalSort,
     PhysicalLimit,
     PhysicalAggregate,
+    PhysicalWindowAgg,
     PhysicalDistinct,
     PhysicalDistinctOn,
     PhysicalLockRows,
@@ -44,6 +45,7 @@ import {
     splitConjunctsWithFactoring
 } from './PredicatePushdown.js';
 import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
+import { canonicalizeExprNode } from '../../execution-engine/AggregateUtils.js';
 import { getTemporalType } from '../../execution-engine/ValueUtils.js';
 import * as TypeSystem from '../binder/TypeSystem.js';
 import { areHashKeyTypesCompatible } from '../binder/TypeSystem.js';
@@ -203,9 +205,21 @@ export function collectExpressionColumns(expr, onColumn, insideCountAgg = false)
             const fnName = (expr.name || expr.functionName || '').toUpperCase();
             const args = expr.args || expr.arguments || [];
             if (fnName === 'COUNT' && args.length === 1 && args[0]?.type === 'BoundStar') {
-                return true;
+                return expr.filter ? collectExpressionColumns(expr.filter, onColumn, false) : true;
             }
-            return args.every(arg => collectExpressionColumns(arg, onColumn, false));
+            return args.every(arg => collectExpressionColumns(arg, onColumn, false)) &&
+                (!expr.filter || collectExpressionColumns(expr.filter, onColumn, false));
+        }
+        case 'BoundWindowFunction': {
+            const fnName = (expr.name || expr.functionName || '').toUpperCase();
+            const args = expr.args || expr.arguments || [];
+            const argsOk = (fnName === 'COUNT' && args.length === 1 && args[0]?.type === 'BoundStar')
+                ? true
+                : args.every(arg => collectExpressionColumns(arg, onColumn, false));
+            return argsOk &&
+                (!expr.filter || collectExpressionColumns(expr.filter, onColumn, false)) &&
+                (expr.partitionBy || []).every(p => collectExpressionColumns(p, onColumn, false)) &&
+                (expr.orderBy || []).every(o => collectExpressionColumns(o.expression, onColumn, false));
         }
         case 'BoundCastExpression':
             return collectExpressionColumns(expr.expression, onColumn, false);
@@ -361,6 +375,11 @@ function analyzeRequiredColumnsByScan(rootNode, extraExprs = []) {
                     collectExpr(g);
                 }
                 collectExpr(node.havingExpr);
+                break;
+            case 'LogicalWindow':
+                for (const w of node.windowSpecs || []) {
+                    collectExpr(w.expr || w);
+                }
                 break;
             case 'LogicalSort':
                 for (const s of node.sortExpressions || []) {
@@ -631,6 +650,14 @@ export class Optimizer {
                     logicalNode.groupByExprs,
                     logicalNode.havingExpr,
                     logicalNode.hasAggregates
+                );
+
+            case 'LogicalWindow':
+                return new PhysicalWindowAgg(
+                    optimizedChildren[0] ?? null,
+                    logicalNode.windowSpecs,
+                    logicalNode.partitionBy,
+                    logicalNode.maxOrderBy
                 );
 
             case 'LogicalDistinct':
@@ -1471,7 +1498,7 @@ export class Optimizer {
         // Traverse down through operations that don't change row ordering
         let currentNode = physicalNode;
         const extraNonNullCols = new Set();
-        while (currentNode && ['PhysicalProject', 'PhysicalFilter', 'PhysicalLimit', 'PhysicalDistinctOn'].includes(currentNode.type)) {
+        while (currentNode && ['PhysicalProject', 'PhysicalFilter', 'PhysicalLimit', 'PhysicalDistinctOn', 'PhysicalWindowAgg'].includes(currentNode.type)) {
             if (currentNode.type === 'PhysicalFilter') {
                 this._collectNonNullFilterCols(currentNode.condition, extraNonNullCols);
             }
@@ -1480,6 +1507,34 @@ export class Optimizer {
 
         if (!currentNode) {
             return false;
+        }
+
+        if (currentNode.type === 'PhysicalSort') {
+            const provided = currentNode.sortExpressions || [];
+            if (sortExpressions.length > provided.length) {
+                return false;
+            }
+            for (let i = 0; i < sortExpressions.length; i++) {
+                const req = sortExpressions[i];
+                const prov = provided[i];
+                if (!req || !prov) return false;
+                if (typeof req.columnIndex === 'number' || typeof prov.columnIndex === 'number') {
+                    return false;
+                }
+                if (!req.isResolvedExpression && (req.expression?.type === 'LITERAL' || req.expression?.type === 'BoundLiteral') && typeof req.expression?.value === 'number') {
+                    return false;
+                }
+                const reqDir = (req.direction || req.order || 'ASC').toUpperCase();
+                const provDir = (prov.direction || prov.order || 'ASC').toUpperCase();
+                if (reqDir !== provDir) return false;
+                const reqNulls = (req.nullsOrder || (reqDir === 'DESC' ? 'FIRST' : 'LAST')).toUpperCase();
+                const provNulls = (prov.nullsOrder || (provDir === 'DESC' ? 'FIRST' : 'LAST')).toUpperCase();
+                if (reqNulls !== provNulls) return false;
+                if (canonicalizeExprNode(req.expression) !== canonicalizeExprNode(prov.expression)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         if (currentNode.type === 'PhysicalPkScan') {

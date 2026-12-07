@@ -272,6 +272,29 @@ export class LogicalAggregate extends LogicalNode {
     }
 }
 
+/**
+ * Logical window function evaluation operator.
+ */
+export class LogicalWindow extends LogicalNode {
+    /**
+     * @param {LogicalNode|null} input - Child logical plan node
+     * @param {Array<Object>} windowSpecs - Window function descriptors evaluated in this stage
+     * @param {Array<Object>} [partitionBy=[]] - Shared partition key expressions
+     * @param {Array<Object>} [maxOrderBy=[]] - Maximal ORDER BY prefix for this stage
+     */
+    constructor(input, windowSpecs, partitionBy = [], maxOrderBy = []) {
+        super('LogicalWindow', input ? [input] : []);
+        this.windowSpecs = windowSpecs;
+        this.partitionBy = partitionBy;
+        this.maxOrderBy = maxOrderBy;
+    }
+
+    toString() {
+        const names = this.windowSpecs.map(w => `${w.functionName}()`).join(', ');
+        return `LogicalWindow [${names}]`;
+    }
+}
+
 export class LogicalLockRows extends LogicalNode {
     constructor(input, lockMode, option = null, filterPredicate = null) {
         super('LogicalLockRows', [input]);

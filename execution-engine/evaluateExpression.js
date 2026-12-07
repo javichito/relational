@@ -19,6 +19,7 @@ import {
 } from "./ValueUtils.js";
 import * as TypeSystem from "../query-processor/binder/TypeSystem.js";
 import { buildAggregateExprKey } from "./AggregateUtils.js";
+import { buildWindowExprKey } from "./WindowUtils.js";
 import { resolveParameterValue } from "./ParameterUtils.js";
 import {
     evaluateScalarFunction,
@@ -464,7 +465,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`Unknown column: ${expression.value}`);
         }
 
-        const effectiveRow = row.isGroup ? (row.rows[0] ?? row) : row;
+        const baseRow = row && row._windowRow ? row.baseRow : row;
+        const effectiveRow = baseRow.isGroup ? (baseRow.rows[0] ?? baseRow) : baseRow;
 
         if (fromClause && fromClause.from.type === 'JOIN_CLAUSE') {
             const tableInfo = tableColumns[columnIndex];
@@ -517,7 +519,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const rowKey = resolveRowKey({ ...table, schemaName: tableSchema });
         const fallbackKey = table.alias || table.tableName;
         const schemaTableKey = tableSchema ? `${tableSchema}.${table.tableName}` : table.tableName;
-        const effectiveRow = row.isGroup ? (row.rows[0] ?? row) : row;
+        const baseRow = row && row._windowRow ? row.baseRow : row;
+        const effectiveRow = baseRow.isGroup ? (baseRow.rows[0] ?? baseRow) : baseRow;
         const rowArr = effectiveRow[rowKey] ?? effectiveRow[fallbackKey] ?? effectiveRow[schemaTableKey];
 
         if (rowArr) {
@@ -550,7 +553,8 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             throw new ValidationError(`Unknown column: ${columnName}${tableName ? ' in table ' + tableName : ''}`);
         }
 
-        const effectiveRow = row.isGroup ? (row.rows[0] ?? row) : row;
+        const baseRow = row && row._windowRow ? row.baseRow : row;
+        const effectiveRow = baseRow.isGroup ? (baseRow.rows[0] ?? baseRow) : baseRow;
         const colDef = tableColumns[columnIndex];
         const lookupTableData = (c) => tables.get(c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
         const resolveRowKey = (c) => c.tableAlias || (c.schemaName ? `${c.schemaName}.${c.tableName}` : c.tableName);
@@ -957,23 +961,42 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         return hasNull ? null : Boolean(expression.negated);
     }
 
+    if (expression.type === 'BoundWindowFunction' || expression.type === 'WINDOW_FUNCTION_EXPRESSION') {
+        if (!(row?._windowResults instanceof Map)) {
+            throw new ValidationError(
+                `Window function ${expression.name || expression.functionName} requires a window context`,
+                '42803'
+            );
+        }
+        const winKey = buildWindowExprKey(expression);
+        if (row._windowResults.has(winKey)) {
+            return row._windowResults.get(winKey);
+        }
+        throw new ValidationError(
+            `Missing precomputed result for window function ${expression.name || expression.functionName}`
+        );
+    }
+
     if (expression.type === 'FUNCTION_CALL' || expression.type === 'BoundFunction') {
         const functionName = (expression.functionName || expression.name).toUpperCase();
         const args = expression.arguments || expression.args;
 
         if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
-            if (!row.isGroup) {
+            const aggRow = row && row._windowRow ? row.baseRow : row;
+            if (!aggRow.isGroup) {
                 throw new ValidationError(`Aggregate function ${functionName} must be used with GROUP BY or in an aggregate query.`);
             }
 
-            if (row._aggResults instanceof Map) {
+            if (aggRow._aggResults instanceof Map) {
                 const aggKey = buildAggregateExprKey(expression);
-                if (row._aggResults.has(aggKey)) {
-                    return row._aggResults.get(aggKey);
+                if (aggRow._aggResults.has(aggKey)) {
+                    return aggRow._aggResults.get(aggKey);
                 }
             }
 
-            const rows = row.rows;
+            const rows = expression.filter
+                ? aggRow.rows.filter(r => evaluateExpression(tables, expression.filter, r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params) === true)
+                : aggRow.rows;
             const isDistinct = Boolean(expression.distinct);
 
             if (functionName === 'COUNT') {
@@ -1271,12 +1294,12 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
     // Build a keyed outer row for correlated subqueries so inner queries can
     // resolve outer columns even when the outer row is a flat array or group wrapper.
     const buildKeyedOuterRow = (flatRow, cols) => {
-        let sourceRow = flatRow;
-        if (flatRow && flatRow.isGroup) {
-            if (flatRow.rows.length > 0) {
-                sourceRow = flatRow.rows[0];
+        let sourceRow = flatRow && flatRow._windowRow ? flatRow.baseRow : flatRow;
+        if (sourceRow && sourceRow.isGroup) {
+            if (sourceRow.rows.length > 0) {
+                sourceRow = sourceRow.rows[0];
             } else {
-                const rest = { ...flatRow };
+                const rest = { ...sourceRow };
                 delete rest.isGroup;
                 delete rest.rows;
                 delete rest.key;
@@ -1457,6 +1480,10 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
             left: { type: 'BoundLiteral', value: left, dataType: expression.left?.dataType || 'UNKNOWN' },
             right
         }, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
+    }
+
+    if (expression.type === 'BoundWindowFunction' || expression.type === 'WINDOW_FUNCTION_EXPRESSION') {
+        return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
     }
 
     if (expression.type === 'FUNCTION_CALL' || expression.type === 'BoundFunctionCall' || expression.type === 'BoundFunction') {

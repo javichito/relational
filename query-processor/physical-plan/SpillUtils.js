@@ -191,6 +191,15 @@ export function serializeSpillValue(val) {
         };
     }
     if (val && typeof val === 'object' && !isDecimal(val) && !isTemporal(val)) {
+        if (Object.hasOwn(val, '_windowRow') && val._windowRow) {
+            return {
+                kind: 'window',
+                baseRow: serializeSpillValue(val.baseRow),
+                windowResults: val._windowResults instanceof Map
+                    ? Array.from(val._windowResults.entries()).map(([k, v]) => [k, toStorageValue(v)])
+                    : []
+            };
+        }
         if (Object.hasOwn(val, '_projected')) {
             return {
                 kind: 'projected',
@@ -241,6 +250,15 @@ export function deserializeSpillValue(payload) {
                 arr._meta = { key: payload.meta.key, txId: payload.meta.txId };
             }
             return arr;
+        }
+        case 'window': {
+            return {
+                _windowRow: true,
+                baseRow: deserializeSpillValue(payload.baseRow),
+                _windowResults: new Map(
+                    (payload.windowResults || []).map(([k, v]) => [k, fromStorageValue(v)])
+                )
+            };
         }
         case 'projected': {
             const out = { _projected: fromStorageRow(payload.projected) };

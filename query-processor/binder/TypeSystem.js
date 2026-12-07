@@ -350,6 +350,31 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
 }
 
 /**
+ * Infers the PostgreSQL-compatible SQL return type of a window function call.
+ * Ranking functions and window `COUNT` return `BIGINT`; `SUM`/`AVG` return `NUMERIC`;
+ * navigation functions and `MIN`/`MAX` preserve their argument type.
+ * @param {string} funcName - Window function name
+ * @param {Array<string|null|undefined>} [argTypes=[]] - Bound argument SQL types
+ * @returns {string}
+ */
+export function inferWindowFunctionReturnType(funcName, argTypes = []) {
+    const name = funcName.toUpperCase();
+    if (['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'COUNT'].includes(name)) {
+        return 'BIGINT';
+    }
+    if (name === 'SUM' || name === 'AVG') {
+        return 'NUMERIC';
+    }
+    if (['MIN', 'MAX', 'FIRST_VALUE', 'LAST_VALUE', 'NTH_VALUE'].includes(name)) {
+        return argTypes[0] || 'ANY';
+    }
+    if (name === 'LAG' || name === 'LEAD') {
+        return argTypes.find(t => t && t !== 'NULL' && t !== 'UNKNOWN' && t !== 'ANY') || argTypes[0] || 'ANY';
+    }
+    return 'ANY';
+}
+
+/**
  * Resolves the result type of `expr AT TIME ZONE tz`.
  * `TIMESTAMP`/`DATE` -> `TIMESTAMPTZ`; `TIMESTAMPTZ`/string/unknown -> `TIMESTAMP`.
  * Returns `null` when the operand type does not support `AT TIME ZONE`.

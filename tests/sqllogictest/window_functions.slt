@@ -1,0 +1,492 @@
+# Window functions: ranking, navigation, window aggregates, frames, named WINDOW, and errors (#138)
+
+statement ok
+DROP VIEW IF EXISTS wf_emp_view
+
+statement ok
+DROP TABLE IF EXISTS wf_emp
+
+statement ok
+DROP TABLE IF EXISTS wf_sales
+
+statement ok
+DROP TABLE IF EXISTS wf_empty
+
+statement ok
+DROP TABLE IF EXISTS wf_ctx_words
+
+statement ok
+CREATE TABLE wf_emp (
+    id INTEGER PRIMARY KEY,
+    dept TEXT,
+    name TEXT,
+    salary INTEGER,
+    bonus NUMERIC
+)
+
+statement ok
+INSERT INTO wf_emp VALUES
+    (1, 'eng',   'Alice',   100, 10.0),
+    (2, 'eng',   'Bob',     150, 15.0),
+    (3, 'eng',   'Charlie', 150, 20.0),
+    (4, 'eng',   'Diana',   200, NULL),
+    (5, 'sales', 'Eve',     120, 12.0),
+    (6, 'sales', 'Frank',   120, 8.0),
+    (7, 'sales', 'Grace',   90,  5.0),
+    (8, NULL,    'Heidi',   80,  NULL),
+    (9, NULL,    'Ivan',    NULL, 2.0)
+
+statement ok
+CREATE TABLE wf_empty (
+    id INTEGER PRIMARY KEY,
+    val INTEGER
+)
+
+# ============================================================================
+# 1. Ranking functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE
+# ============================================================================
+
+query ITIIII
+SELECT id, name, salary,
+       ROW_NUMBER() OVER (ORDER BY salary DESC NULLS LAST, id ASC),
+       RANK() OVER (ORDER BY salary DESC NULLS LAST),
+       DENSE_RANK() OVER (ORDER BY salary DESC NULLS LAST)
+FROM wf_emp
+ORDER BY id
+----
+1	Alice	100	6	6	4
+2	Bob	150	2	2	2
+3	Charlie	150	3	2	2
+4	Diana	200	1	1	1
+5	Eve	120	4	4	3
+6	Frank	120	5	4	3
+7	Grace	90	7	7	5
+8	Heidi	80	8	8	6
+9	Ivan	NULL	9	9	7
+
+# Partitioned ranking with NULL partition and NULLS FIRST/LAST ordering
+query ITIII
+SELECT id, dept, salary,
+       ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary ASC NULLS FIRST, id ASC),
+       RANK() OVER (PARTITION BY dept ORDER BY salary ASC NULLS FIRST)
+FROM wf_emp
+ORDER BY id
+----
+1	eng	100	1	1
+2	eng	150	2	2
+3	eng	150	3	2
+4	eng	200	4	4
+5	sales	120	2	2
+6	sales	120	3	2
+7	sales	90	1	1
+8	NULL	80	2	2
+9	NULL	NULL	1	1
+
+# NTILE across uneven partitions and n > partition size
+query IIII
+SELECT id, salary,
+       NTILE(4) OVER (ORDER BY id ASC),
+       NTILE(12) OVER (ORDER BY id ASC)
+FROM wf_emp
+ORDER BY id
+----
+1	100	1	1
+2	150	1	2
+3	150	1	3
+4	200	2	4
+5	120	2	5
+6	120	3	6
+7	90	3	7
+8	80	4	8
+9	NULL	4	9
+
+# NTILE(NULL) returns NULL; empty table returns 0 rows
+query II
+SELECT id, NTILE(NULL) OVER (ORDER BY id) FROM wf_emp WHERE id <= 2 ORDER BY id
+----
+1	NULL
+2	NULL
+
+query II
+SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM wf_empty
+----
+
+# Window functions without FROM clause
+query II
+SELECT ROW_NUMBER() OVER (), SUM(42) OVER ()
+----
+1	42
+
+# ============================================================================
+# 2. Navigation functions: LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE
+# ============================================================================
+
+# LAG/LEAD default offset=1, custom offset, custom default, and offset=0 (current row)
+query ITIIIIII
+SELECT id, dept, salary,
+       LAG(salary) OVER (PARTITION BY dept ORDER BY id),
+       LAG(salary, 2, -1) OVER (PARTITION BY dept ORDER BY id),
+       LEAD(salary) OVER (PARTITION BY dept ORDER BY id),
+       LEAD(salary, 2, 0) OVER (PARTITION BY dept ORDER BY id),
+       LAG(salary, 0, -99) OVER (PARTITION BY dept ORDER BY id)
+FROM wf_emp
+ORDER BY id
+----
+1	eng	100	NULL	-1	150	150	100
+2	eng	150	100	-1	150	200	150
+3	eng	150	150	100	200	0	150
+4	eng	200	150	150	NULL	0	200
+5	sales	120	NULL	-1	120	90	120
+6	sales	120	120	-1	90	0	120
+7	sales	90	120	120	NULL	0	90
+8	NULL	80	NULL	-1	NULL	0	80
+9	NULL	NULL	80	-1	NULL	0	NULL
+
+# Negative LAG/LEAD offsets rejected with error
+statement error
+SELECT LAG(salary, -1) OVER (ORDER BY id) FROM wf_emp
+
+statement error
+SELECT LEAD(salary, -2) OVER (ORDER BY id) FROM wf_emp
+
+# FIRST_VALUE, LAST_VALUE (default frame vs UNBOUNDED FOLLOWING), NTH_VALUE
+query ITTTT
+SELECT id,
+       FIRST_VALUE(name) OVER (PARTITION BY dept ORDER BY id),
+       LAST_VALUE(name) OVER (PARTITION BY dept ORDER BY id),
+       LAST_VALUE(name) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+       NTH_VALUE(name, 2) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM wf_emp
+ORDER BY id
+----
+1	Alice	Alice	Diana	Bob
+2	Alice	Bob	Diana	Bob
+3	Alice	Charlie	Diana	Bob
+4	Alice	Diana	Diana	Bob
+5	Eve	Eve	Grace	Frank
+6	Eve	Frank	Grace	Frank
+7	Eve	Grace	Grace	Frank
+8	Heidi	Heidi	Ivan	Ivan
+9	Heidi	Ivan	Ivan	Ivan
+
+# ============================================================================
+# 3. Window aggregates & PostgreSQL default RANGE peer-tie vs ROWS semantics
+# ============================================================================
+
+# Empty OVER () = full table partition; PARTITION BY without ORDER BY = full partition
+query IIIIR
+SELECT id, salary,
+       COUNT(*) OVER (),
+       COUNT(salary) OVER (PARTITION BY dept),
+       AVG(salary) OVER (PARTITION BY dept)
+FROM wf_emp
+ORDER BY id
+----
+1	100	9	4	150
+2	150	9	4	150
+3	150	9	4	150
+4	200	9	4	150
+5	120	9	3	110
+6	120	9	3	110
+7	90	9	3	110
+8	80	9	1	80
+9	NULL	9	1	80
+
+# Crucial PostgreSQL semantics: default frame with ORDER BY is RANGE UNBOUNDED PRECEDING..CURRENT ROW
+# (tied salary=150 rows 2 & 3 and salary=120 rows 5 & 6 share the same running sum!)
+# vs explicit ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (physical row order)
+query IIIIII
+SELECT id, dept, salary,
+       SUM(salary) OVER (PARTITION BY dept ORDER BY salary ASC),
+       SUM(salary) OVER (PARTITION BY dept ORDER BY salary ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+       COUNT(*) OVER (PARTITION BY dept ORDER BY salary ASC)
+FROM wf_emp
+WHERE dept IS NOT NULL
+ORDER BY dept, salary, id
+----
+1	eng	100	100	100	1
+2	eng	150	400	250	3
+3	eng	150	400	400	3
+4	eng	200	600	600	4
+7	sales	90	90	90	1
+5	sales	120	330	210	3
+6	sales	120	330	330	3
+
+# Moving ROWS frames (including strictly preceding/following empty edge frames)
+query IIIIII
+SELECT id, salary,
+       SUM(salary) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING),
+       MIN(salary) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+       MAX(salary) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+       COUNT(salary) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING)
+FROM wf_emp
+WHERE dept = 'eng'
+ORDER BY id
+----
+1	100	250	100	150	2
+2	150	400	100	150	1
+3	150	600	150	200	0
+4	200	500	150	200	0
+
+# Window aggregates with FILTER (WHERE ...)
+query III
+SELECT id,
+       COUNT(*) FILTER (WHERE salary >= 150) OVER (PARTITION BY dept),
+       SUM(salary) FILTER (WHERE salary >= 150) OVER (ORDER BY id)
+FROM wf_emp
+WHERE dept = 'eng'
+ORDER BY id
+----
+1	3	NULL
+2	3	150
+3	3	300
+4	3	500
+
+# ============================================================================
+# 4. RANGE offset frames (numeric and temporal intervals)
+# ============================================================================
+
+statement ok
+CREATE TABLE wf_sales (
+    id INTEGER PRIMARY KEY,
+    day DATE NOT NULL,
+    amount INTEGER NOT NULL
+)
+
+statement ok
+INSERT INTO wf_sales VALUES
+    (1, DATE '2025-01-01', 10),
+    (2, DATE '2025-01-02', 20),
+    (3, DATE '2025-01-04', 30),
+    (4, DATE '2025-01-04', 40),
+    (5, DATE '2025-01-10', 50)
+
+query ITIII
+SELECT id, day, amount,
+       SUM(amount) OVER (ORDER BY amount RANGE BETWEEN 15 PRECEDING AND 10 FOLLOWING),
+       SUM(amount) OVER (ORDER BY day RANGE BETWEEN INTERVAL '2 days' PRECEDING AND CURRENT ROW)
+FROM wf_sales
+ORDER BY id
+----
+1	2025-01-01	10	30	10
+2	2025-01-02	20	60	30
+3	2025-01-04	30	90	90
+4	2025-01-04	40	120	90
+5	2025-01-10	50	90	50
+
+# DESC RANGE offset frame
+query III
+SELECT id, amount,
+       SUM(amount) OVER (ORDER BY amount DESC RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING)
+FROM wf_sales
+ORDER BY id
+----
+1	10	30
+2	20	60
+3	30	90
+4	40	120
+5	50	90
+
+# ============================================================================
+# 5. Named WINDOW clause, multiple incompatible specs, expressions, GROUP BY, CTEs, DISTINCT
+# ============================================================================
+
+# Named WINDOW w AS (...) and OVER (w ORDER BY ...)
+query ITII
+SELECT id, dept,
+       ROW_NUMBER() OVER w,
+       SUM(salary) OVER (w ORDER BY id)
+FROM wf_emp
+WHERE dept IS NOT NULL
+WINDOW w AS (PARTITION BY dept)
+ORDER BY id
+----
+1	eng	1	100
+2	eng	2	250
+3	eng	3	400
+4	eng	4	600
+5	sales	1	120
+6	sales	2	240
+7	sales	3	330
+
+# Multiple incompatible window specs + outer ORDER BY different from all window ORDER BYs
+query ITII
+SELECT id, name,
+       ROW_NUMBER() OVER (ORDER BY salary DESC NULLS LAST, id ASC) AS sal_rn,
+       ROW_NUMBER() OVER (PARTITION BY dept ORDER BY name ASC) AS dept_name_rn
+FROM wf_emp
+ORDER BY name DESC
+----
+9	Ivan	9	2
+8	Heidi	8	1
+7	Grace	7	3
+6	Frank	5	2
+5	Eve	4	1
+4	Diana	1	4
+3	Charlie	3	3
+2	Bob	2	2
+1	Alice	6	1
+
+# Expressions over window functions (arithmetic + CASE)
+query TIRT
+SELECT name, salary,
+       salary - AVG(salary) OVER (PARTITION BY dept),
+       CASE WHEN ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id ASC) = 1 THEN 'top' ELSE 'other' END
+FROM wf_emp
+WHERE dept IS NOT NULL
+ORDER BY id
+----
+Alice	100	-50	other
+Bob	150	0	other
+Charlie	150	0	other
+Diana	200	50	top
+Eve	120	10	top
+Frank	120	10	other
+Grace	90	-20	other
+
+# GROUP BY + window functions
+query TII
+SELECT dept, SUM(salary) AS total_sal,
+       RANK() OVER (ORDER BY SUM(salary) DESC) AS dept_rank
+FROM wf_emp
+WHERE dept IS NOT NULL
+GROUP BY dept
+ORDER BY dept_rank, dept
+----
+eng	600	1
+sales	330	2
+
+# CTE & subquery filtering over window function results (predicate must NOT push past window)
+query TI
+WITH ranked AS (
+    SELECT name, ROW_NUMBER() OVER (ORDER BY salary DESC NULLS LAST, id ASC) AS rn
+    FROM wf_emp
+)
+SELECT name, rn FROM ranked WHERE rn <= 3 ORDER BY rn
+----
+Diana	1
+Bob	2
+Charlie	3
+
+# SELECT DISTINCT and DISTINCT ON with window functions
+query II
+SELECT DISTINCT COUNT(*) OVER (PARTITION BY dept) AS dept_size,
+       SUM(salary) OVER (PARTITION BY dept) AS dept_sum
+FROM wf_emp
+WHERE dept IS NOT NULL
+ORDER BY dept_size
+----
+3	330
+4	600
+
+query TI
+SELECT DISTINCT ON (dept) dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC NULLS LAST, id ASC)
+FROM wf_emp
+ORDER BY dept ASC NULLS LAST, salary DESC NULLS LAST, id ASC
+----
+eng	1
+sales	1
+NULL	1
+
+# ORDER BY window function not present in SELECT list
+query T
+SELECT name FROM wf_emp ORDER BY ROW_NUMBER() OVER (ORDER BY id DESC) ASC LIMIT 3
+----
+Ivan
+Heidi
+Grace
+
+# Contextual keywords remain usable as table/column identifiers
+statement ok
+CREATE TABLE wf_ctx_words (
+    over INTEGER,
+    partition INTEGER,
+    rows INTEGER,
+    range INTEGER,
+    unbounded INTEGER,
+    preceding INTEGER,
+    following INTEGER,
+    current INTEGER,
+    row INTEGER
+)
+
+statement ok
+INSERT INTO wf_ctx_words VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9)
+
+query IIIIIIIII
+SELECT over, partition, rows, range, unbounded, preceding, following, current, row FROM wf_ctx_words
+----
+1	2	3	4	5	6	7	8	9
+
+# ============================================================================
+# 6. EXPLAIN plan structure & SQL error cases
+# ============================================================================
+
+# Compatible window specs share a single Sort + WindowAgg
+query T
+EXPLAIN SELECT id,
+       ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC),
+       RANK() OVER (PARTITION BY dept ORDER BY salary DESC),
+       SUM(salary) OVER (PARTITION BY dept)
+FROM wf_emp
+----
+Project (cost=9.43)
+  WindowAgg [ROW_NUMBER, RANK, SUM] (cost=9.41)
+    Sort (cost=9.25)
+      SeqScan [wf_emp] (cost=9.09)
+
+statement ok
+EXPLAIN ANALYZE SELECT id,
+       ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC),
+       SUM(salary) OVER (ORDER BY id)
+FROM wf_emp
+
+# Window functions disallowed in WHERE, GROUP BY, HAVING, JOIN ON, CHECK, DEFAULT
+statement error
+SELECT id FROM wf_emp WHERE ROW_NUMBER() OVER (ORDER BY id) = 1
+
+statement error
+SELECT dept FROM wf_emp GROUP BY ROW_NUMBER() OVER (ORDER BY id)
+
+statement error
+SELECT dept FROM wf_emp GROUP BY dept HAVING ROW_NUMBER() OVER (ORDER BY dept) = 1
+
+statement error
+SELECT a.id FROM wf_emp a JOIN wf_emp b ON ROW_NUMBER() OVER (ORDER BY a.id) = b.id
+
+statement error
+CREATE TABLE wf_bad_check (x INT CHECK (ROW_NUMBER() OVER () > 0))
+
+statement error
+CREATE TABLE wf_bad_default (x INT DEFAULT ROW_NUMBER() OVER ())
+
+statement error
+SELECT ROW_NUMBER() FROM wf_emp
+
+statement error
+SELECT ABS(salary) OVER () FROM wf_emp
+
+statement error
+SELECT COUNT(DISTINCT salary) OVER () FROM wf_emp
+
+statement error
+SELECT SUM(salary) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING ORDER BY salary) FROM wf_emp
+
+statement error
+SELECT SUM(salary) OVER (ORDER BY dept, id RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wf_emp
+
+# ============================================================================
+# Cleanup: drop all created tables/views
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS wf_ctx_words
+
+statement ok
+DROP TABLE IF EXISTS wf_sales
+
+statement ok
+DROP TABLE IF EXISTS wf_empty
+
+statement ok
+DROP TABLE IF EXISTS wf_emp

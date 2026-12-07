@@ -40,6 +40,13 @@ export class PhysicalFilter extends PhysicalNode {
     _mergeOuterRow(row, ctx) {
         if (!ctx.outerRow) return row;
 
+        if (row && typeof row === 'object' && row._windowRow) {
+            return {
+                ...row,
+                baseRow: this._mergeOuterRow(row.baseRow, ctx)
+            };
+        }
+
         // If inner row is a flat array, key it by the inner table identifier(s)
         // so an unaliased inner table shadows an outer table of the same name.
         if (Array.isArray(row)) {

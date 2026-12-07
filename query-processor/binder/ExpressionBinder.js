@@ -2,6 +2,11 @@
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import * as TypeSystem from './TypeSystem.js';
 
+const RANKING_WINDOW_FUNCTIONS = new Set(['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE']);
+const NAVIGATION_WINDOW_FUNCTIONS = new Set(['LAG', 'LEAD', 'FIRST_VALUE', 'LAST_VALUE', 'NTH_VALUE']);
+const AGGREGATE_WINDOW_FUNCTIONS = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+const WINDOW_ONLY_FUNCTIONS = new Set([...RANKING_WINDOW_FUNCTIONS, ...NAVIGATION_WINDOW_FUNCTIONS]);
+
 /**
  * ExpressionBinder transforms AST expressions into BoundNodes.
  */
@@ -11,6 +16,33 @@ export class ExpressionBinder {
      */
     constructor(binder) {
         this.binder = binder;
+        this._windowDefStack = [];
+    }
+
+    /**
+     * Executes `fn` with a query-scoped `Map<string, Object>` of named `WINDOW w AS (...)` definitions active.
+     * Isolates nested subqueries from outer SELECT window definitions.
+     * @param {Map<string, Object>|null} windowDefs
+     * @param {Function} fn
+     * @returns {*}
+     */
+    withWindowDefs(windowDefs, fn) {
+        this._windowDefStack.push(windowDefs || null);
+        try {
+            return fn();
+        } finally {
+            this._windowDefStack.pop();
+        }
+    }
+
+    /**
+     * Returns the active named window map for the innermost SELECT block, or null.
+     * @returns {Map<string, Object>|null}
+     */
+    _activeWindowDefs() {
+        return this._windowDefStack.length > 0
+            ? this._windowDefStack[this._windowDefStack.length - 1]
+            : null;
     }
     /**
      * Checks whether a bound data type is concrete enough to infer a parameter's type.
@@ -181,6 +213,10 @@ export class ExpressionBinder {
 
         if (expr.type === 'FUNCTION_CALL') {
             return this.bindFunctionCall(expr, context, aliases, expectedType);
+        }
+
+        if (expr.type === 'WINDOW_FUNCTION_EXPRESSION') {
+            return this.bindWindowFunction(expr, context, aliases, expectedType);
         }
 
         if (expr.type === 'BETWEEN_EXPRESSION') {
@@ -636,16 +672,40 @@ export class ExpressionBinder {
             }
             dataType = this.inferCommonType(argTypes);
         }
-        const isAgg = ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(funcName);
+        const isAgg = AGGREGATE_WINDOW_FUNCTIONS.has(funcName);
         const distinct = Boolean(expr.distinct);
+
+        if (WINDOW_ONLY_FUNCTIONS.has(funcName)) {
+            throw new ValidationError(`window function ${expr.functionName} requires an OVER clause`, '42809');
+        }
 
         if (distinct && !isAgg) {
             throw new ValidationError(`DISTINCT specified, but ${expr.functionName} is not an aggregate function`, '42809');
         }
 
+        let boundFilter = null;
+        if (expr.filter) {
+            if (!isAgg) {
+                throw new ValidationError(`FILTER specified, but ${expr.functionName} is not an aggregate function`, '42809');
+            }
+            boundFilter = this.bindExpression(expr.filter, context, aliases, 'BOOLEAN');
+            if (!TypeSystem.isBoolean(boundFilter.dataType) && boundFilter.dataType !== 'NULL' && boundFilter.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`FILTER clause must be a boolean expression, but got ${boundFilter.dataType}`, '42804');
+            }
+            if (this.hasAggregates(boundFilter)) {
+                throw new ValidationError('FILTER clause cannot contain aggregate functions', '42803');
+            }
+            if (this.hasWindowFunctions(boundFilter)) {
+                throw new ValidationError('FILTER clause cannot contain window functions', '42803');
+            }
+        }
+
         if (isAgg) {
             if (args.some(arg => this.hasAggregates(arg))) {
                 throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain aggregate function calls`, '42803');
+            }
+            if (args.some(arg => this.hasWindowFunctions(arg))) {
+                throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain window function calls`, '42803');
             }
 
             if (args.length !== 1) {
@@ -705,7 +765,353 @@ export class ExpressionBinder {
             args,
             dataType,
             isAggregate: isAgg,
-            ...(distinct && { distinct: true })
+            ...(distinct && { distinct: true }),
+            ...(boundFilter && { filter: boundFilter })
+        };
+    }
+
+    /**
+     * Resolves and binds a window specification (`OVER (...)` or `WINDOW w AS (...)`),
+     * merging optional named-window inheritance and applying PostgreSQL default frame rules.
+     * @param {Object} overAst - Raw window specification AST node
+     * @param {import('./BindingContext.js').BindingContext} context - FROM binding scope
+     * @param {Map<string, Object>|null} [windowDefs=null] - Named windows in current SELECT block
+     * @returns {{ partitionBy: Array<Object>, orderBy: Array<Object>, frame: Object }}
+     */
+    bindWindowSpec(overAst, context, windowDefs = this._activeWindowDefs()) {
+        const rawSpec = overAst || {};
+        let baseSpec = null;
+        if (rawSpec.windowName) {
+            const key = String(rawSpec.windowName).toLowerCase();
+            baseSpec = windowDefs ? windowDefs.get(key) : null;
+            if (!baseSpec) {
+                throw new ValidationError(`window "${rawSpec.windowName}" does not exist`, '42704');
+            }
+        }
+
+        const rawPart = rawSpec.partitionBy || [];
+        const rawOrder = rawSpec.orderBy || [];
+        const rawFrame = rawSpec.frame || null;
+
+        if (baseSpec) {
+            if (rawPart.length > 0 && baseSpec.partitionBy.length > 0) {
+                throw new ValidationError(`cannot override PARTITION BY clause of window "${rawSpec.windowName}"`, '42P20');
+            }
+            if (rawOrder.length > 0 && baseSpec.orderBy.length > 0) {
+                throw new ValidationError(`cannot override ORDER BY clause of window "${rawSpec.windowName}"`, '42P20');
+            }
+            if (rawFrame && baseSpec.hasExplicitFrame) {
+                throw new ValidationError(`cannot copy window "${rawSpec.windowName}" because it has a frame clause`, '42P20');
+            }
+        }
+
+        const boundLocalPart = rawPart.map(p => {
+            const bp = this.bindExpression(p, context, null);
+            if (this.hasWindowFunctions(bp)) {
+                throw new ValidationError('window function calls cannot be nested', '42P20');
+            }
+            return bp;
+        });
+
+        const boundLocalOrder = rawOrder.map(item => {
+            const exprNode = this.bindExpression(item.expression, context, null);
+            if (this.hasWindowFunctions(exprNode)) {
+                throw new ValidationError('window function calls cannot be nested', '42P20');
+            }
+            const direction = (item.direction || item.order || 'ASC').toUpperCase();
+            const nullsOrder = item.nullsOrder
+                ? item.nullsOrder.toUpperCase()
+                : (direction === 'DESC' ? 'FIRST' : 'LAST');
+            return {
+                expression: exprNode,
+                direction,
+                nullsOrder,
+                isResolvedExpression: true
+            };
+        });
+
+        const partitionBy = (baseSpec && baseSpec.partitionBy.length > 0)
+            ? baseSpec.partitionBy
+            : boundLocalPart;
+        const orderBy = (baseSpec && baseSpec.orderBy.length > 0)
+            ? baseSpec.orderBy
+            : boundLocalOrder;
+
+        let frame;
+        let hasExplicitFrame = false;
+        if (baseSpec && baseSpec.hasExplicitFrame) {
+            frame = baseSpec.frame;
+            hasExplicitFrame = true;
+        } else if (rawFrame) {
+            frame = this._bindAndValidateWindowFrame(rawFrame, orderBy, context);
+            hasExplicitFrame = true;
+        } else {
+            // PostgreSQL default frame: RANGE UNBOUNDED PRECEDING..CURRENT ROW when ORDER BY is present
+            // (includes peer ties), or RANGE UNBOUNDED PRECEDING..UNBOUNDED FOLLOWING otherwise.
+            frame = {
+                mode: 'RANGE',
+                start: { type: 'UNBOUNDED_PRECEDING' },
+                end: orderBy.length > 0 ? { type: 'CURRENT_ROW' } : { type: 'UNBOUNDED_FOLLOWING' },
+                isDefault: true
+            };
+        }
+
+        return { partitionBy, orderBy, frame, hasExplicitFrame };
+    }
+
+    /**
+     * Binds and validates a window frame specification (`ROWS` / `RANGE` bounds and offsets).
+     * @param {Object} rawFrame - Parsed frame AST
+     * @param {Array<Object>} orderBy - Bound window ORDER BY items
+     * @param {import('./BindingContext.js').BindingContext} context - FROM binding scope
+     * @returns {{ mode: 'ROWS'|'RANGE', start: Object, end: Object, isDefault: boolean }}
+     * @private
+     */
+    _bindAndValidateWindowFrame(rawFrame, orderBy, context) {
+        const mode = rawFrame.mode;
+        const rawStart = rawFrame.start;
+        const rawEnd = rawFrame.end || { type: 'CURRENT_ROW' };
+
+        if (rawStart.type === 'UNBOUNDED_FOLLOWING') {
+            throw new ValidationError('frame start cannot be UNBOUNDED FOLLOWING', '42P20');
+        }
+        if (rawEnd.type === 'UNBOUNDED_PRECEDING') {
+            throw new ValidationError('frame end cannot be UNBOUNDED PRECEDING', '42P20');
+        }
+        if (rawStart.type === 'FOLLOWING' && (rawEnd.type === 'CURRENT_ROW' || rawEnd.type === 'PRECEDING')) {
+            throw new ValidationError('frame starting from offset following cannot end with current row or preceding', '42P20');
+        }
+        if (rawStart.type === 'CURRENT_ROW' && rawEnd.type === 'PRECEDING') {
+            throw new ValidationError('frame starting from current row cannot have preceding rows', '42P20');
+        }
+
+        const hasRangeOffset = mode === 'RANGE' &&
+            (rawStart.type === 'PRECEDING' || rawStart.type === 'FOLLOWING' ||
+             rawEnd.type === 'PRECEDING' || rawEnd.type === 'FOLLOWING');
+
+        if (hasRangeOffset) {
+            if (orderBy.length !== 1) {
+                throw new ValidationError('RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column', '42P20');
+            }
+            const sortType = (orderBy[0].expression.dataType || 'UNKNOWN').toUpperCase();
+            if (
+                sortType !== 'UNKNOWN' && sortType !== 'NULL' && sortType !== 'ANY' &&
+                !TypeSystem.isNumeric(sortType) && !TypeSystem.isTemporal(sortType)
+            ) {
+                throw new ValidationError(`RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${sortType}`, '42804');
+            }
+        }
+
+        const bindFrameBound = (bound) => {
+            if (bound.type !== 'PRECEDING' && bound.type !== 'FOLLOWING') {
+                return { type: bound.type };
+            }
+            let offsetHint = 'INTEGER';
+            if (mode === 'RANGE' && orderBy.length === 1) {
+                const sortType = (orderBy[0].expression.dataType || 'UNKNOWN').toUpperCase();
+                if (sortType === 'DATE') {
+                    offsetHint = 'INTERVAL';
+                } else if (TypeSystem.isTemporal(sortType)) {
+                    offsetHint = 'INTERVAL';
+                } else if (TypeSystem.isNumeric(sortType)) {
+                    offsetHint = sortType;
+                }
+            }
+            const boundOffset = this.bindExpression(bound.offset, context, null, offsetHint);
+            if (this.hasWindowFunctions(boundOffset)) {
+                throw new ValidationError('window function calls cannot be nested', '42P20');
+            }
+            if (this.hasAggregates(boundOffset)) {
+                throw new ValidationError(`argument of ${mode} must not contain aggregate functions`, '42803');
+            }
+            if (this.binder._boundExprReferencesColumn(boundOffset)) {
+                throw new ValidationError(`argument of ${mode} must not contain variables`, '42P20');
+            }
+
+            const offType = (boundOffset.dataType || 'UNKNOWN').toUpperCase();
+            if (mode === 'ROWS') {
+                if (offType !== 'UNKNOWN' && offType !== 'NULL' && !TypeSystem.isNumeric(offType)) {
+                    throw new ValidationError(`argument of ROWS must be type integer, not type ${offType}`, '42804');
+                }
+            } else {
+                const sortType = (orderBy[0].expression.dataType || 'UNKNOWN').toUpperCase();
+                if (offType !== 'UNKNOWN' && offType !== 'NULL') {
+                    if (TypeSystem.isTemporal(sortType)) {
+                        const validDateOffset = sortType === 'DATE' && (offType === 'INTERVAL' || TypeSystem.isNumeric(offType));
+                        const validTemporalOffset = sortType !== 'DATE' && offType === 'INTERVAL';
+                        if (!validDateOffset && !validTemporalOffset) {
+                            throw new ValidationError(`RANGE offset type ${offType} is incompatible with ORDER BY type ${sortType}`, '42804');
+                        }
+                    } else if (TypeSystem.isNumeric(sortType) && !TypeSystem.isNumeric(offType)) {
+                        throw new ValidationError(`RANGE offset type ${offType} is incompatible with ORDER BY type ${sortType}`, '42804');
+                    }
+                }
+            }
+
+            if (this.binder._isNegativeConstant(boundOffset)) {
+                throw new ValidationError(`argument of ${mode} must not be negative`, '22023');
+            }
+
+            return { type: bound.type, offset: boundOffset };
+        };
+
+        return {
+            mode,
+            start: bindFrameBound(rawStart),
+            end: bindFrameBound(rawEnd),
+            isDefault: false
+        };
+    }
+
+    /**
+     * Binds a `WINDOW_FUNCTION_EXPRESSION` AST node, validating function signatures,
+     * `FILTER (WHERE ...)` clauses, `OVER (...)` window specs, frames, and return types.
+     * @param {Object} expr - Raw WINDOW_FUNCTION_EXPRESSION AST node
+     * @param {import('./BindingContext.js').BindingContext} context - FROM binding scope
+     * @param {Map|null} [aliases=null] - Unused inside OVER arguments
+     * @param {string|null} [expectedType=null] - Optional contextual return type hint
+     * @returns {Object} BoundWindowFunction node
+     */
+    bindWindowFunction(expr, context, _aliases = null, expectedType = null) {
+        const funcName = expr.functionName.toUpperCase();
+        const isRanking = RANKING_WINDOW_FUNCTIONS.has(funcName);
+        const isNavigation = NAVIGATION_WINDOW_FUNCTIONS.has(funcName);
+        const isAgg = AGGREGATE_WINDOW_FUNCTIONS.has(funcName);
+
+        if (!isRanking && !isNavigation && !isAgg) {
+            throw new ValidationError(`OVER specified, but ${expr.functionName} is not a window function`, '42809');
+        }
+        if (expr.distinct) {
+            throw new ValidationError('DISTINCT is not implemented for window functions', '0A000');
+        }
+
+        let boundFilter = null;
+        if (expr.filter) {
+            if (!isAgg) {
+                throw new ValidationError('FILTER is not implemented for non-aggregate window functions', '0A000');
+            }
+            boundFilter = this.bindExpression(expr.filter, context, null, 'BOOLEAN');
+            if (!TypeSystem.isBoolean(boundFilter.dataType) && boundFilter.dataType !== 'NULL' && boundFilter.dataType !== 'UNKNOWN') {
+                throw new ValidationError(`FILTER clause must be a boolean expression, but got ${boundFilter.dataType}`, '42804');
+            }
+            if (this.hasAggregates(boundFilter)) {
+                throw new ValidationError('FILTER clause cannot contain aggregate functions', '42803');
+            }
+            if (this.hasWindowFunctions(boundFilter)) {
+                throw new ValidationError('window function calls cannot be nested', '42P20');
+            }
+        }
+
+        const rawArgs = expr.arguments || [];
+        let args;
+        if (funcName === 'LAG' || funcName === 'LEAD') {
+            if (rawArgs.length < 1 || rawArgs.length > 3) {
+                throw new ValidationError(`${funcName} takes 1 to 3 arguments, got ${rawArgs.length}`, '42883');
+            }
+            const arg0 = this.bindExpression(rawArgs[0], context, null, expectedType);
+            args = [arg0];
+            if (rawArgs.length >= 2) {
+                args.push(this.bindExpression(rawArgs[1], context, null, 'INTEGER'));
+            }
+            if (rawArgs.length === 3) {
+                const defHint = this._isConcreteType(arg0.dataType) ? arg0.dataType : expectedType;
+                const arg2 = this.bindExpression(rawArgs[2], context, null, defHint);
+                if (this._isConcreteType(arg0.dataType)) {
+                    this._coerceUntypedStringLiteral(arg2, arg0.dataType);
+                } else if (this._isConcreteType(arg2.dataType)) {
+                    this._coerceUntypedStringLiteral(arg0, arg2.dataType);
+                }
+                if (this._isFixedCharNode(arg0)) {
+                    this._coerceUntypedStringLiteralForChar(arg2, arg0);
+                } else if (this._isFixedCharNode(arg2)) {
+                    this._coerceUntypedStringLiteralForChar(arg0, arg2);
+                }
+                if (arg0.type === 'BoundParameter' && !this._isConcreteType(arg0.dataType) && this._isConcreteType(arg2.dataType)) {
+                    this.binder.inferParameterType(arg0.index, arg2.dataType);
+                }
+                args.push(arg2);
+            }
+        } else {
+            args = rawArgs.map((arg, idx) => {
+                let argHint = null;
+                if (funcName === 'NTILE' || (funcName === 'NTH_VALUE' && idx === 1)) {
+                    argHint = 'INTEGER';
+                } else if (['SUM', 'AVG'].includes(funcName)) {
+                    argHint = 'NUMERIC';
+                } else if (idx === 0 && ['FIRST_VALUE', 'LAST_VALUE', 'NTH_VALUE', 'MIN', 'MAX'].includes(funcName)) {
+                    argHint = expectedType;
+                }
+                return this.bindExpression(arg, context, null, argHint);
+            });
+        }
+
+        if (args.some(arg => this.hasWindowFunctions(arg))) {
+            throw new ValidationError('window function calls cannot be nested', '42P20');
+        }
+
+        const argTypes = args.map(a => a.dataType);
+
+        if (['ROW_NUMBER', 'RANK', 'DENSE_RANK'].includes(funcName)) {
+            if (args.length !== 0) {
+                throw new ValidationError(`${funcName} takes no arguments`, '42883');
+            }
+        } else if (funcName === 'NTILE') {
+            if (args.length !== 1 || args[0].type === 'BoundStar') {
+                throw new ValidationError('NTILE takes exactly one integer argument', '42883');
+            }
+            if (this._isConcreteType(argTypes[0]) && !TypeSystem.isNumeric(argTypes[0])) {
+                throw new ValidationError(`NTILE requires numeric argument, got ${argTypes[0]}`, '42883');
+            }
+        } else if (funcName === 'FIRST_VALUE' || funcName === 'LAST_VALUE') {
+            if (args.length !== 1 || args[0].type === 'BoundStar') {
+                throw new ValidationError(`${funcName} takes exactly one expression argument`, '42883');
+            }
+        } else if (funcName === 'NTH_VALUE') {
+            if (args.length !== 2 || args[0].type === 'BoundStar' || args[1].type === 'BoundStar') {
+                throw new ValidationError('NTH_VALUE takes exactly two arguments', '42883');
+            }
+            if (this._isConcreteType(argTypes[1]) && !TypeSystem.isNumeric(argTypes[1])) {
+                throw new ValidationError(`NTH_VALUE second argument must be numeric, got ${argTypes[1]}`, '42883');
+            }
+        } else if (funcName === 'LAG' || funcName === 'LEAD') {
+            if (args[0].type === 'BoundStar') {
+                throw new ValidationError(`${funcName} does not accept * as an argument`, '42883');
+            }
+            if (args.length >= 2 && (args[1].type === 'BoundStar' || (this._isConcreteType(argTypes[1]) && !TypeSystem.isNumeric(argTypes[1])))) {
+                throw new ValidationError(`${funcName} offset must be numeric, got ${argTypes[1]}`, '42883');
+            }
+        } else if (isAgg) {
+            if (args.length !== 1) {
+                throw new ValidationError(`${funcName} takes exactly one argument`, '42883');
+            }
+            if (funcName !== 'COUNT' && args[0].type === 'BoundStar') {
+                throw new ValidationError(`${funcName} does not accept * as an argument`, '42883');
+            }
+            if (['SUM', 'AVG'].includes(funcName) && args[0].type !== 'BoundStar') {
+                if (this._isConcreteType(argTypes[0]) && !TypeSystem.isNumeric(argTypes[0])) {
+                    throw new ValidationError(`Function ${funcName} requires numeric argument, got ${argTypes[0]}`, '42883');
+                }
+            }
+        }
+
+        let dataType = TypeSystem.inferWindowFunctionReturnType(funcName, argTypes);
+        if ((funcName === 'LAG' || funcName === 'LEAD') && args.length === 3) {
+            const common = this.inferCommonType([argTypes[0], argTypes[2]]);
+            dataType = common === 'UNKNOWN' ? 'ANY' : common;
+        }
+
+        const { partitionBy, orderBy, frame } = this.bindWindowSpec(expr.over, context);
+
+        return {
+            type: 'BoundWindowFunction',
+            name: expr.functionName,
+            args,
+            dataType,
+            isWindow: true,
+            ...(boundFilter && { filter: boundFilter }),
+            partitionBy,
+            orderBy,
+            frame
         };
     }
 
@@ -1367,6 +1773,13 @@ export class ExpressionBinder {
     hasAggregates(expr) {
         if (!expr) return false;
         if (expr.type === 'BoundFunction' && expr.isAggregate) return true;
+        if (expr.type === 'BoundFunction' && expr.filter && this.hasAggregates(expr.filter)) return true;
+        if (expr.type === 'BoundWindowFunction') {
+            return (expr.args || []).some(a => this.hasAggregates(a)) ||
+                Boolean(expr.filter && this.hasAggregates(expr.filter)) ||
+                (expr.partitionBy || []).some(p => this.hasAggregates(p)) ||
+                (expr.orderBy || []).some(o => this.hasAggregates(o.expression));
+        }
 
         // Subquery nodes without outer operands have fully isolated scope
         if (expr.type === 'BoundSubqueryExists' || expr.type === 'BoundScalarSubquery') {
@@ -1440,6 +1853,63 @@ export class ExpressionBinder {
     }
 
     /**
+     * Checks recursively whether a bound expression contains any window function call
+     * within the current query scope (stopping at nested subqueries).
+     * @param {Object|null|undefined} expr - Bound expression node
+     * @returns {boolean}
+     */
+    hasWindowFunctions(expr) {
+        if (!expr || typeof expr !== 'object') return false;
+        if (expr.type === 'BoundWindowFunction' || expr.type === 'WINDOW_FUNCTION_EXPRESSION') return true;
+        if (expr.type === 'BoundSubqueryExists' || expr.type === 'BoundScalarSubquery') return false;
+        if (expr.type === 'BoundSubqueryIn' || expr.type === 'BoundSubqueryAny' || expr.type === 'BoundSubqueryAll') {
+            return this.hasWindowFunctions(expr.left);
+        }
+        if (expr.type === 'BoundCastExpression') return this.hasWindowFunctions(expr.expression);
+        if (expr.type === 'BoundArrayLiteral') return (expr.elements || []).some(el => this.hasWindowFunctions(el));
+        if (expr.type === 'BoundSubscriptExpression') {
+            return this.hasWindowFunctions(expr.target) || this.hasWindowFunctions(expr.index);
+        }
+        if (expr.type === 'BoundCoalesceExpression') return expr.arguments.some(arg => this.hasWindowFunctions(arg));
+        if (expr.type === 'BoundNullIfExpression') {
+            return this.hasWindowFunctions(expr.left) || this.hasWindowFunctions(expr.right);
+        }
+        if (expr.type === 'BoundBetweenExpression') {
+            return this.hasWindowFunctions(expr.left) ||
+                this.hasWindowFunctions(expr.lowerBound) ||
+                this.hasWindowFunctions(expr.upperBound);
+        }
+        if (expr.type === 'BoundIsNullExpression' || expr.type === 'BoundIsBooleanTestExpression') {
+            return this.hasWindowFunctions(expr.left);
+        }
+        if (expr.type === 'BoundIsDistinctFromExpression') {
+            return this.hasWindowFunctions(expr.left) || this.hasWindowFunctions(expr.right);
+        }
+        if (expr.type === 'BoundArrayQuantifiedExpression') {
+            return this.hasWindowFunctions(expr.left) || this.hasWindowFunctions(expr.arrayExpr);
+        }
+        if (expr.type === 'BoundAtTimeZoneExpression') {
+            return this.hasWindowFunctions(expr.expression) || this.hasWindowFunctions(expr.timezone);
+        }
+        if (expr.type === 'BoundInListExpression') {
+            return this.hasWindowFunctions(expr.left) || (expr.values || []).some(v => this.hasWindowFunctions(v));
+        }
+        if (expr.type === 'BoundCaseExpression') {
+            return (expr.baseExpression ? this.hasWindowFunctions(expr.baseExpression) : false) ||
+                expr.cases.some(c => this.hasWindowFunctions(c.condition) || this.hasWindowFunctions(c.result)) ||
+                (expr.elseResult ? this.hasWindowFunctions(expr.elseResult) : false);
+        }
+        if (expr.type === 'BoundFunction') {
+            return (expr.args || []).some(arg => this.hasWindowFunctions(arg)) ||
+                Boolean(expr.filter && this.hasWindowFunctions(expr.filter));
+        }
+        if (expr.left && this.hasWindowFunctions(expr.left)) return true;
+        if (expr.right && this.hasWindowFunctions(expr.right)) return true;
+        if (expr.args && expr.args.some(arg => this.hasWindowFunctions(arg))) return true;
+        return false;
+    }
+
+    /**
      * Structural equality check for bound expression trees.
      * @param {Object} a - First bound expression
      * @param {Object} b - Second bound expression
@@ -1474,8 +1944,35 @@ export class ExpressionBinder {
         if (a.type === 'BoundFunction') {
             return a.name?.toUpperCase() === b.name?.toUpperCase() &&
                 Boolean(a.distinct) === Boolean(b.distinct) &&
+                this.areBoundExpressionsEqual(a.filter || null, b.filter || null) &&
                 a.args.length === b.args.length &&
                 a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
+        }
+        if (a.type === 'BoundWindowFunction') {
+            if (a.name?.toUpperCase() !== b.name?.toUpperCase()) return false;
+            if (!this.areBoundExpressionsEqual(a.filter || null, b.filter || null)) return false;
+            if ((a.args?.length || 0) !== (b.args?.length || 0)) return false;
+            if (!a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]))) return false;
+            const ap = a.partitionBy || [];
+            const bp = b.partitionBy || [];
+            if (ap.length !== bp.length || !ap.every((p, i) => this.areBoundExpressionsEqual(p, bp[i]))) return false;
+            const ao = a.orderBy || [];
+            const bo = b.orderBy || [];
+            if (ao.length !== bo.length) return false;
+            if (!ao.every((o, i) =>
+                o.direction === bo[i].direction &&
+                o.nullsOrder === bo[i].nullsOrder &&
+                this.areBoundExpressionsEqual(o.expression, bo[i].expression)
+            )) {
+                return false;
+            }
+            const af = a.frame || {};
+            const bf = b.frame || {};
+            return af.mode === bf.mode &&
+                af.start?.type === bf.start?.type &&
+                this.areBoundExpressionsEqual(af.start?.offset || null, bf.start?.offset || null) &&
+                af.end?.type === bf.end?.type &&
+                this.areBoundExpressionsEqual(af.end?.offset || null, bf.end?.offset || null);
         }
         if (a.type === 'BoundCastExpression') {
             return a.targetType?.dataType === b.targetType?.dataType &&

@@ -1,13 +1,15 @@
+import { isAsyncScalarFunction } from './ScalarFunctions.js';
+
 const AGGREGATE_FUNCTION_NAMES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
 
 /**
  * Serializes any expression AST or bound expression node into a canonical structural string
- * so `PhysicalAggregate` and `evaluateExpression` match precomputed aggregate results in O(1).
+ * so `PhysicalAggregate`, `PhysicalWindowAgg`, and `evaluateExpression` match precomputed results in O(1).
  *
  * @param {Object|null|undefined} node - Expression AST or bound node
  * @returns {string} Canonical expression signature
  */
-function canonicalizeExprNode(node) {
+export function canonicalizeExprNode(node) {
     if (!node || typeof node !== 'object') {
         return String(node);
     }
@@ -85,7 +87,27 @@ function canonicalizeExprNode(node) {
             const fnName = (node.functionName || node.name || '').toUpperCase();
             const args = (node.arguments || node.args || []).map(canonicalizeExprNode).join(',');
             const distinctTag = node.distinct ? 'DISTINCT:' : '';
-            return `fn(${fnName},${distinctTag}[${args}])`;
+            const filterTag = node.filter ? `,filter:${canonicalizeExprNode(node.filter)}` : '';
+            return `fn(${fnName},${distinctTag}[${args}]${filterTag})`;
+        }
+        case 'WINDOW_FUNCTION_EXPRESSION':
+        case 'BoundWindowFunction': {
+            const fnName = (node.functionName || node.name || '').toUpperCase();
+            const args = (node.arguments || node.args || []).map(canonicalizeExprNode).join(',');
+            const filterTag = node.filter ? `,filter:${canonicalizeExprNode(node.filter)}` : '';
+            const partTag = (node.partitionBy || node.over?.partitionBy || []).map(canonicalizeExprNode).join(',');
+            const orderTag = (node.orderBy || node.over?.orderBy || [])
+                .map(o => {
+                    const dir = (o.direction || o.order || 'ASC').toUpperCase();
+                    const nulls = (o.nullsOrder || (dir === 'DESC' ? 'FIRST' : 'LAST')).toUpperCase();
+                    return `${canonicalizeExprNode(o.expression)}:${dir}:${nulls}`;
+                })
+                .join(',');
+            const frame = node.frame || node.over?.frame || null;
+            const frameStr = frame
+                ? `${frame.mode}:${frame.start?.type}:${canonicalizeExprNode(frame.start?.offset)}..${frame.end?.type || 'CURRENT_ROW'}:${canonicalizeExprNode(frame.end?.offset)}`
+                : 'default';
+            return `win(${fnName},[${args}]${filterTag},part:[${partTag}],ord:[${orderTag}],frame:${frameStr})`;
         }
         default:
             return JSON.stringify(node, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v));
@@ -99,7 +121,7 @@ function canonicalizeExprNode(node) {
  * @param {Object|null|undefined} node - Expression AST or bound node
  * @returns {boolean}
  */
-function exprContainsSubquery(node) {
+export function exprContainsSubquery(node) {
     if (!node || typeof node !== 'object') {
         return false;
     }
@@ -120,6 +142,38 @@ function exprContainsSubquery(node) {
     for (const [k, v] of Object.entries(node)) {
         if (k === 'subquery') continue;
         if (v && typeof v === 'object' && exprContainsSubquery(v)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Checks recursively whether a bound expression node requires asynchronous evaluation
+ * (either a nested subquery or an async scalar function such as SLEEP/NEXTVAL).
+ *
+ * @param {Object|null|undefined} node - Expression AST or bound node
+ * @returns {boolean}
+ */
+export function exprContainsAsync(node) {
+    if (!node || typeof node !== 'object') {
+        return false;
+    }
+    if (exprContainsSubquery(node)) {
+        return true;
+    }
+    if (node.type === 'FUNCTION_CALL' || node.type === 'BoundFunction') {
+        const fnName = (node.functionName || node.name || '').toUpperCase();
+        if (isAsyncScalarFunction(fnName)) {
+            return true;
+        }
+    }
+    if (Array.isArray(node)) {
+        return node.some(exprContainsAsync);
+    }
+    for (const [k, v] of Object.entries(node)) {
+        if (k === 'subquery') continue;
+        if (v && typeof v === 'object' && exprContainsAsync(v)) {
             return true;
         }
     }
@@ -190,7 +244,9 @@ export function collectAggregateExpressions(roots) {
                         distinct: Boolean(node.distinct),
                         isStar,
                         argExpr: isStar ? null : arg0,
-                        hasSubquery: arg0 ? exprContainsSubquery(arg0) : false
+                        filter: node.filter || null,
+                        hasSubquery: (arg0 ? exprContainsSubquery(arg0) : false) ||
+                            (node.filter ? exprContainsSubquery(node.filter) : false)
                     });
                 }
                 return;

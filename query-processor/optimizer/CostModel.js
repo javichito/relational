@@ -463,6 +463,12 @@ export function annotateCosts(physicalNode, catalog, classifyFn, visited = new W
             ownCost = inputRows * CPU_OPERATOR_COST;
             break;
         }
+        case 'PhysicalWindowAgg': {
+            const inputRows = physicalNode.children[0] ? estimateInputRows(physicalNode.children[0], catalog) : 1;
+            const winCount = Math.max(1, physicalNode.windowSpecs?.length || 1);
+            ownCost = inputRows * (CPU_OPERATOR_COST * winCount + CPU_TUPLE_COST);
+            break;
+        }
         default:
             break;
     }
