@@ -8271,6 +8271,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 // Mark pending FIRST for crash recovery
                 await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef, schemaName);
 
+                // Checkpoint before opening/registering the new index so unified.log contains no stale entries from an earlier dropped index of the same name.
+                await unifiedWal.checkpointAll();
+
                 try {
                     // Backfill live rows at current committed timestamp and write index entries at a new commitTs
                     const readTs = txManager.lastCommittedTs;
@@ -8393,6 +8396,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
 
                 // Drop from catalog (clears pending)
                 await catalog.dropIndex(indexName, ifExists, schemaName);
+
+                // Truncate unified.log so pre-drop index WAL records cannot replay if an index with the same name is created later.
+                await unifiedWal.checkpointAll();
 
                 return `{"status":"ok"}\0`;
             });

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import tls from 'node:tls';
 import { defaultRealEnv } from '../../utils/env/index.js';
 import { createUserCancelError } from '../../execution-engine/QueryCancellation.js';

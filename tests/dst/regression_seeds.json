@@ -72,6 +72,12 @@
         "description": "SQL ACID smoke seed 2: mid-flight crash during COMMIT/DDL and index parity recovery"
     },
     {
+        "scenario": "sql_acid",
+        "seed": "0x549113c5ad012f9e",
+        "steps": 150,
+        "description": "Regression: DROP INDEX -> crash -> CREATE INDEX stale UnifiedWal replay causing duplicate index scan rows"
+    },
+    {
         "scenario": "replication",
         "seed": "0x2468ace013579bdf",
         "steps": 30,
