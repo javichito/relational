@@ -3,7 +3,7 @@ import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import parseSql from '../../parser/index.js';
 import { TableDescriptor, ColumnDescriptor } from '../../catalog/index.js';
 import { BindingContext } from './BindingContext.js';
-import { ExpressionBinder } from './ExpressionBinder.js';
+import { ExpressionBinder, areBoundExpressionsEquivalentForTable, doesConditionImplyIndexPredicate } from './ExpressionBinder.js';
 import * as TypeSystem from './TypeSystem.js';
 import {
     hasSchemaPrivilege,
@@ -188,12 +188,21 @@ export class Binder {
         if (this.inferredParamTypes.has(index)) {
             return;
         }
-        const normalized = dataType.toUpperCase();
+        const enumRec = !TypeSystem.isBuiltinType(dataType)
+            ? this.catalog?.resolveEnumType?.(dataType, this.searchPath)
+            : null;
+        const normalized = enumRec
+            ? (TypeSystem.isArrayType(dataType) ? `${enumRec.typeName}[]` : enumRec.typeName)
+            : dataType.toUpperCase();
         this.inferredParamTypes.set(index, normalized);
         const nodes = this.paramNodes.get(index);
         if (nodes) {
             for (const n of nodes) {
                 n.dataType = normalized;
+                if (enumRec) {
+                    n.enumLabels = [...enumRec.labels];
+                    n.enumOid = enumRec.oid ?? null;
+                }
             }
         }
     }
@@ -1376,18 +1385,45 @@ export class Binder {
             }
             arbiter = { type: 'ANY', matchPrimaryKey: true, matchedIndexNames: [] };
         } else if (onConflict.target.type === 'COLUMNS') {
-            const targetColSet = new Set();
-            for (const colName of onConflict.target.columns) {
-                const normalized = colName.toLowerCase();
-                const colExists = table.columns.some(c => c.name.toLowerCase() === normalized);
-                if (!colExists) {
-                    throw new ValidationError(`Column ${colName} does not exist in table ${table.name}`, '42703');
+            const targetCols = onConflict.target.columns || [];
+            const targetItems = onConflict.target.items || null;
+
+            const inferCtx = new BindingContext(this.catalog);
+            inferCtx.registerTable(targetAlias, table, schema);
+
+            let boundTargetWhere = null;
+            if (onConflict.target.where) {
+                boundTargetWhere = this.expressionBinder.bindExpression(onConflict.target.where, inferCtx, null, 'BOOLEAN');
+                if (this.expressionBinder.hasAggregates(boundTargetWhere)) {
+                    throw new ValidationError('aggregate functions are not allowed in ON CONFLICT WHERE clause', '42803');
                 }
-                targetColSet.add(normalized);
             }
 
+            const boundTargetKeys = [];
+            for (let i = 0; i < targetCols.length; i++) {
+                const colName = targetCols[i];
+                if (colName !== null && colName !== undefined) {
+                    const normalized = colName.toLowerCase();
+                    const colExists = table.columns.some(c => c.name.toLowerCase() === normalized);
+                    if (!colExists) {
+                        throw new ValidationError(`Column ${colName} does not exist in table ${table.name}`, '42703');
+                    }
+                    boundTargetKeys.push({ kind: 'col', col: normalized });
+                } else {
+                    const exprAst = targetItems?.[i]?.expression;
+                    const boundKeyExpr = this.expressionBinder.bindExpression(exprAst, inferCtx, null);
+                    if (this.expressionBinder.hasAggregates(boundKeyExpr)) {
+                        throw new ValidationError('aggregate functions are not allowed in ON CONFLICT expression', '42803');
+                    }
+                    boundTargetKeys.push({ kind: 'expr', bound: boundKeyExpr });
+                }
+            }
+
+            const hasExprTargets = boundTargetKeys.some(k => k.kind === 'expr');
+
             const sameColumnSet = (cols) => {
-                if (!cols || cols.length === 0) return false;
+                if (!cols || cols.length === 0 || hasExprTargets) return false;
+                const targetColSet = new Set(boundTargetKeys.map(k => k.col));
                 const set = new Set(cols.map(c => c.toLowerCase()));
                 if (set.size !== targetColSet.size) return false;
                 for (const c of set) {
@@ -1396,9 +1432,39 @@ export class Binder {
                 return true;
             };
 
-            const matchPrimaryKey = sameColumnSet(pkColumns);
+            const matchesIndexKeys = (idx) => {
+                if (!idx.columns || idx.columns.length !== boundTargetKeys.length) return false;
+                if (!hasExprTargets && !idx.expressions) {
+                    return sameColumnSet(idx.columns);
+                }
+                const unmatched = [...boundTargetKeys];
+                for (let i = 0; i < idx.columns.length; i++) {
+                    const idxCol = idx.columns[i];
+                    const idxExprBound = idx.expressions?.[i]?.bound ?? null;
+                    const pos = unmatched.findIndex(k => {
+                        if (idxCol !== null && idxCol !== undefined) {
+                            return k.kind === 'col' && k.col === idxCol.toLowerCase();
+                        }
+                        return k.kind === 'expr' && idxExprBound && areBoundExpressionsEquivalentForTable(k.bound, idxExprBound);
+                    });
+                    if (pos === -1) return false;
+                    unmatched.splice(pos, 1);
+                }
+                return unmatched.length === 0;
+            };
+
+            const matchPrimaryKey = !hasExprTargets && sameColumnSet(pkColumns);
             const matchedIndexNames = uniqueIndexes
-                .filter(idx => sameColumnSet(idx.columns))
+                .filter(idx => {
+                    if (!matchesIndexKeys(idx)) return false;
+                    if (idx.whereClause?.bound) {
+                        return Boolean(
+                            boundTargetWhere &&
+                            doesConditionImplyIndexPredicate(boundTargetWhere, idx.whereClause.bound)
+                        );
+                    }
+                    return true;
+                })
                 .map(idx => idx.name);
 
             if (!matchPrimaryKey && matchedIndexNames.length === 0) {

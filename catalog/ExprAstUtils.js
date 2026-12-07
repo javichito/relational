@@ -23,6 +23,10 @@ export function collectColumnRefsInExpr(node, out = new Set()) {
         out.add(node.attribute);
         return out;
     }
+    if (node.type === 'BoundColumn' && typeof node.column === 'string') {
+        out.add(node.column);
+        return out;
+    }
     for (const [key, val] of Object.entries(node)) {
         if (key === '_boundExpr') continue;
         if (val && typeof val === 'object') {
@@ -53,6 +57,9 @@ export function renameColumnInExpr(node, oldColumnName, newColumnName) {
     if (node.type === 'SCOPED_IDENTIFIER' && node.attribute === oldColumnName) {
         return { ...node, attribute: newColumnName };
     }
+    if (node.type === 'BoundColumn' && node.column === oldColumnName) {
+        return { ...node, column: newColumnName };
+    }
     const out = {};
     for (const [key, val] of Object.entries(node)) {
         if (key === '_boundExpr') continue;
@@ -77,6 +84,9 @@ export function renameTableInExpr(node, oldTableName, newTableName) {
         return node.map(item => renameTableInExpr(item, oldTableName, newTableName));
     }
     if (node.type === 'SCOPED_IDENTIFIER' && node.table === oldTableName) {
+        return { ...node, table: newTableName };
+    }
+    if (node.type === 'BoundColumn' && node.table === oldTableName) {
         return { ...node, table: newTableName };
     }
     const out = {};

@@ -1,4 +1,5 @@
 import ValidationError from './errors/ValidationError.js';
+import * as TypeSystem from '../query-processor/binder/TypeSystem.js';
 import { checkCancellation, checkCancellationAndYield } from './QueryCancellation.js';
 import {
     ForeignKeyManager,
@@ -18,7 +19,7 @@ import { evaluateColumnDefault, validateColumnDefaults } from './DefaultUtils.js
 import { enforceCheckConstraints, validateCheckConstraints } from './CheckConstraintUtils.js';
 import evaluateExpression from './evaluateExpression.js';
 import { ColumnDescriptor, serializeDefaultExpr } from '../catalog/ColumnDescriptor.js';
-import { IndexDescriptor } from '../catalog/IndexDescriptor.js';
+import { IndexDescriptor, indexReferencesColumn, renameColumnInIndexDef, renameTableInIndexDef } from '../catalog/IndexDescriptor.js';
 import { TableDescriptor } from '../catalog/TableDescriptor.js';
 import {
     collectColumnRefsInExpr,
@@ -364,6 +365,9 @@ export async function validateExistingForeignKeyRows({
  * @returns {boolean}
  */
 export function isSupportedPkType(dataType) {
+    if (!TypeSystem.isBuiltinType(dataType) && !TypeSystem.isArrayType(dataType)) {
+        return true;
+    }
     return SUPPORTED_PK_TYPES.has((dataType || 'TEXT').toUpperCase());
 }
 
@@ -545,7 +549,7 @@ export function findColumnDependencies(catalog, schemaName, table, columnName) {
         }
     }
     const indexes = [...table.indexes.values()].filter(
-        idx => idx.columns.includes(columnName) || (idx.includeColumns || []).includes(columnName)
+        idx => indexReferencesColumn(idx, columnName)
     );
     const checkConstraints = (table.checkConstraints || []).filter(
         cc => collectColumnRefsInExpr(cc.expression).has(columnName)
@@ -1314,7 +1318,21 @@ export async function applyAlterTableActionsToOverlay({
         }
 
         if (action.type === 'ADD_COLUMN') {
-            const rawCol = action.column;
+            const rawColInput = action.column;
+            let rawCol = rawColInput;
+            if (!TypeSystem.isBuiltinType(rawColInput.dataType)) {
+                const isArr = TypeSystem.isArrayType(rawColInput.dataType);
+                const enumRec = effCatalog.resolveEnumType?.(rawColInput.dataType, searchPath);
+                if (!enumRec) {
+                    throw new ValidationError(`type "${rawColInput.dataType}" does not exist`, '42704');
+                }
+                rawCol = {
+                    ...rawColInput,
+                    dataType: isArr ? `${enumRec.typeName}[]` : enumRec.typeName,
+                    enumLabels: [...enumRec.labels],
+                    enumOid: enumRec.oid ?? null
+                };
+            }
             if (table.getColumn(rawCol.name)) {
                 if (action.ifNotExists) {
                     return;
@@ -1805,7 +1823,20 @@ export async function applyAlterTableActionsToOverlay({
             }
             const oldCol = table.columns[colIdx];
             const isPkCol = table.getPrimaryKeyColumns().includes(action.columnName);
-            const targetType = action.targetType;
+            let targetType = action.targetType;
+            if (!TypeSystem.isBuiltinType(targetType.dataType)) {
+                const isArr = TypeSystem.isArrayType(targetType.dataType);
+                const enumRec = effCatalog.resolveEnumType?.(targetType.dataType, searchPath);
+                if (!enumRec) {
+                    throw new ValidationError(`type "${targetType.dataType}" does not exist`, '42704');
+                }
+                targetType = {
+                    ...targetType,
+                    dataType: isArr ? `${enumRec.typeName}[]` : enumRec.typeName,
+                    enumLabels: [...enumRec.labels],
+                    enumOid: enumRec.oid ?? null
+                };
+            }
 
             if (isPkCol && !isSupportedPkType(targetType.dataType)) {
                 throw new ValidationError(
@@ -1850,12 +1881,16 @@ export async function applyAlterTableActionsToOverlay({
             delete oldJson.maxLength;
             delete oldJson.precision;
             delete oldJson.scale;
+            delete oldJson.enumLabels;
+            delete oldJson.enumOid;
             const newColDesc = new ColumnDescriptor({
                 ...oldJson,
                 dataType: targetType.dataType,
                 ...(targetType.maxLength !== null && targetType.maxLength !== undefined && { maxLength: targetType.maxLength }),
                 ...(targetType.precision !== null && targetType.precision !== undefined && { precision: targetType.precision }),
-                ...(targetType.scale !== null && targetType.scale !== undefined && { scale: targetType.scale })
+                ...(targetType.scale !== null && targetType.scale !== undefined && { scale: targetType.scale }),
+                ...(Array.isArray(targetType.enumLabels) && { enumLabels: targetType.enumLabels }),
+                ...(targetType.enumOid != null && { enumOid: targetType.enumOid })
             });
 
             if (newColDesc.hasDefault) {
@@ -1971,11 +2006,27 @@ export async function applyAlterTableActionsToOverlay({
             }
 
             for (const idxDesc of table.indexes.values()) {
-                if (!idxDesc.unique || !idxDesc.columns.includes(action.columnName)) continue;
-                const idxColIndices = idxDesc.columns.map(cName => newTableCandidate.columns.findIndex(c => c.name === cName));
+                if (!idxDesc.unique || !indexReferencesColumn(idxDesc, action.columnName)) continue;
+                const evalCols = newTableCandidate.columns.map((c, idx) => ({
+                    ...c,
+                    schemaName,
+                    tableName: table.name,
+                    tableAlias: table.name,
+                    relativeIndex: idx
+                }));
                 const seen = new Set();
                 for (const { nextRow } of convertedRows) {
-                    const vals = idxColIndices.map(i => nextRow[i]);
+                    if (idxDesc.whereClause?.bound && evaluateExpression(null, idxDesc.whereClause.bound, nextRow, evalCols) !== true) {
+                        continue;
+                    }
+                    const vals = (idxDesc.columns || []).map((cName, i) => {
+                        if (cName !== null && cName !== undefined) {
+                            const cIdx = newTableCandidate.columns.findIndex(c => c.name === cName);
+                            return cIdx >= 0 ? nextRow[cIdx] : null;
+                        }
+                        const eb = idxDesc.expressions?.[i]?.bound;
+                        return eb ? evaluateExpression(null, eb, nextRow, evalCols) : null;
+                    });
                     if (vals.some(v => v === null || v === undefined)) continue;
                     const s = serializeKeyValue(vals);
                     if (seen.has(s)) {
@@ -2011,7 +2062,7 @@ export async function applyAlterTableActionsToOverlay({
 
             // Apply storage & index updates
             const affectsAnyIndex = isPkCol || [...table.indexes.values()].some(
-                idx => idx.columns.includes(action.columnName) || (idx.includeColumns || []).includes(action.columnName)
+                idx => indexReferencesColumn(idx, action.columnName)
             );
             if (convertedRows.length > 0) {
                 const materialized = await materializeRowsForRewrite(effCatalog, currentTableName, {
@@ -2248,16 +2299,14 @@ export async function applyAlterTableActionsToOverlay({
                 idx => (idx.includeColumns || []).includes(oldColumnName)
             );
             for (const idx of table.indexes.values()) {
-                const touchesKey = idx.columns.includes(oldColumnName);
+                const touchesKey = indexReferencesColumn(idx, oldColumnName);
                 const touchesInclude = (idx.includeColumns || []).includes(oldColumnName);
                 if (!touchesKey && !touchesInclude) continue;
                 const idxSchema = idx.schema ?? schemaName;
                 const iKey = `${idxSchema}.${idx.name}`;
                 const prevIdx = catalogOverlay.indexes.get(iKey);
                 const nextDesc = new IndexDescriptor({
-                    ...idx.toJSON(),
-                    columns: idx.columns.map(c => (c === oldColumnName ? newColumnName : c)),
-                    includeColumns: (idx.includeColumns || []).map(c => (c === oldColumnName ? newColumnName : c)),
+                    ...renameColumnInIndexDef(idx.toJSON(), oldColumnName, newColumnName),
                     isUncommitted: true
                 });
                 if (prevIdx?.op === 'create') {
@@ -2377,8 +2426,7 @@ export async function applyAlterTableActionsToOverlay({
                 const iKey = `${idxSchema}.${idx.name}`;
                 const prevIdx = catalogOverlay.indexes.get(iKey);
                 const nextDesc = new IndexDescriptor({
-                    ...idx.toJSON(),
-                    tableName: newName,
+                    ...renameTableInIndexDef(idx.toJSON(), oldName, newName),
                     isUncommitted: true
                 });
                 if (prevIdx?.op === 'create') {

@@ -11,6 +11,7 @@ import {
     uninvertEncodedIndexValue
 } from './keyUtils.js';
 import { getIndexColumnOption } from '../../catalog/IndexDescriptor.js';
+import evaluateExpression from '../../execution-engine/evaluateExpression.js';
 import path from 'path';
 import {
     Decimal,
@@ -31,7 +32,8 @@ import {
     getArrayBaseType,
     isArrayValue,
     parseArrayLiteral,
-    serializeKeyValue
+    serializeKeyValue,
+    isEnumValue
 } from '../../execution-engine/ValueUtils.js';
 
 // ASCII ordering invariants for lexicographically sortable index keys:
@@ -202,6 +204,7 @@ export function canIndexServeOnly(indexDesc, tableDescriptor, requiredColumns) {
 
     // Indexed key columns are decoded from the index key string.
     for (const keyCol of indexDesc.columns || []) {
+        if (!keyCol) continue;
         const lower = keyCol.toLowerCase();
         if (covered.has(lower)) continue;
         const colDef = colDefByLower.get(lower);
@@ -350,7 +353,7 @@ export class SecondaryIndex {
                 parts.push(colOpt.effectiveStorageNullsOrder === 'LAST' ? NULL_LAST_TAG : NULL_TAG);
                 continue;
             }
-            const ascEncoded = this._encodeValue(val, colDef?.dataType || 'TEXT');
+            const ascEncoded = this._encodeValue(val, colDef?.dataType || 'TEXT', colDef);
             parts.push(colOpt.direction === 'DESC' ? invertEncodedIndexValue(ascEncoded) : ascEncoded);
         }
         return parts.join(COL_SEP);
@@ -405,11 +408,25 @@ export class SecondaryIndex {
      * @param {string} dataType - SQL data type
      * @returns {string} Encoded value
      */
-    _encodeValue(value, dataType) {
+    _encodeValue(value, dataType, colDef = null) {
         const val = fromStorageValue(value);
         if (val === null || val === undefined) {
             // '!' (ASCII 33) sorts strictly before every non-null type tag ('b'..'t')
             return NULL_TAG;
+        }
+        if (isEnumValue(val)) {
+            const buf = Buffer.alloc(4);
+            buf.writeUInt32BE((val.sortOrder >>> 0));
+            return 'e' + buf.toString('hex');
+        }
+        if (Array.isArray(colDef?.enumLabels)) {
+            const idx = colDef.enumLabels.indexOf(String(val));
+            if (idx === -1) {
+                throw new Error(`Invalid input value for enum ${dataType}: "${val}"`);
+            }
+            const buf = Buffer.alloc(4);
+            buf.writeUInt32BE((idx + 1) >>> 0);
+            return 'e' + buf.toString('hex');
         }
 
         const normalizedType = dataType.toUpperCase();
@@ -505,6 +522,88 @@ export class SecondaryIndex {
     }
 
     /**
+     * Builds single-table column descriptor metadata needed to evaluate index expressions
+     * or partial `WHERE` predicates against a row array.
+     * @param {Object} table - TableDescriptor
+     * @returns {Array<Object>}
+     * @private
+     */
+    _buildEvalColumns(table) {
+        if (this._cachedEvalTable === table && this._cachedEvalCols) {
+            return this._cachedEvalCols;
+        }
+        const schemaName = table?.schema ?? 'public';
+        const tableName = table?.name ?? '';
+        const cols = (table?.columns || []).map((c, idx) => ({
+            ...c,
+            schemaName,
+            tableName,
+            tableAlias: tableName,
+            relativeIndex: idx
+        }));
+        this._cachedEvalTable = table;
+        this._cachedEvalCols = cols;
+        return cols;
+    }
+
+    /**
+     * Evaluates the partial-index `WHERE` predicate for a row. Always returns `true` for
+     * non-partial indexes; uses SQL three-valued logic (`true` only; `false`/`null` -> `false`).
+     * @param {Array} row - Table row
+     * @param {Object} table - TableDescriptor
+     * @returns {boolean}
+     */
+    matchesWherePredicate(row, table) {
+        const whereBound = this.indexDef.whereClause?.bound;
+        if (!whereBound) {
+            return true;
+        }
+        const evalCols = this._buildEvalColumns(table);
+        return evaluateExpression(null, whereBound, row, evalCols) === true;
+    }
+
+    /**
+     * Extracts indexed key values and matching column/type definitions for both plain-column
+     * slots and expression slots on a row.
+     * @param {Array} row - Full row data
+     * @param {Object} table - TableDescriptor
+     * @returns {{ values: Array<*>, columnDefs: Array<Object> }}
+     */
+    extractIndexValuesAndColumnDefs(row, table) {
+        const cols = this.indexDef.columns || [];
+        const exprs = this.indexDef.expressions || null;
+        const values = new Array(cols.length);
+        const columnDefs = new Array(cols.length);
+        let evalCols = null;
+
+        for (let i = 0; i < cols.length; i++) {
+            const colName = cols[i];
+            if (colName !== null && colName !== undefined) {
+                const colIdx = table.columns.findIndex(c => c.name === colName);
+                values[i] = colIdx >= 0 ? row[colIdx] : null;
+                columnDefs[i] = colIdx >= 0 ? table.columns[colIdx] : { name: colName, dataType: 'TEXT' };
+            } else {
+                const exprSlot = exprs?.[i];
+                if (!exprSlot?.bound) {
+                    values[i] = null;
+                    columnDefs[i] = { name: `expr_${i}`, dataType: 'TEXT' };
+                } else {
+                    if (!evalCols) {
+                        evalCols = this._buildEvalColumns(table);
+                    }
+                    values[i] = evaluateExpression(null, exprSlot.bound, row, evalCols);
+                    columnDefs[i] = {
+                        name: exprSlot.sql || `expr_${i}`,
+                        dataType: exprSlot.dataType || 'TEXT',
+                        ...(Array.isArray(exprSlot.enumLabels) ? { enumLabels: exprSlot.enumLabels, enumOid: exprSlot.enumOid ?? null } : {})
+                    };
+                }
+            }
+        }
+        return { values, columnDefs };
+    }
+
+    /**
      * Builds the full index key for a row.
      * @param {Array} row - Full row data
      * @param {string} encodedPK - Already-encoded primary key
@@ -512,15 +611,7 @@ export class SecondaryIndex {
      * @returns {string} Full index key
      */
     buildIndexKey(row, encodedPK, table) {
-        const indexedValues = this.indexDef.columns.map(colName => {
-            const colIdx = table.columns.findIndex(c => c.name === colName);
-            return colIdx >= 0 ? row[colIdx] : null;
-        });
-
-        const columnDefs = this.indexDef.columns.map(colName => {
-            return table.columns.find(c => c.name === colName);
-        });
-
+        const { values: indexedValues, columnDefs } = this.extractIndexValuesAndColumnDefs(row, table);
         const encodedIndexCols = this.encodeIndexedValues(indexedValues, columnDefs);
         return `idx:${this.indexDef.name}|${encodedIndexCols}${PK_SEP}${encodedPK}`;
     }
@@ -555,6 +646,9 @@ export class SecondaryIndex {
      * @returns {Object} Batch entry { type: 'put', key, value }
      */
     buildInsertEntry(row, encodedPK, table, commitTs = null) {
+        if (!this.matchesWherePredicate(row, table)) {
+            return null;
+        }
         const logicalKey = this.buildIndexKey(row, encodedPK, table);
         const key = commitTs !== null && commitTs !== undefined
             ? encodeVersionedKey(logicalKey, commitTs)
@@ -571,9 +665,12 @@ export class SecondaryIndex {
      * @param {string} encodedPK - Encoded primary key
      * @param {Object} table - Table schema
      * @param {number|null} [commitTs=null] - MVCC commit timestamp (null for physical delete)
-     * @returns {Object} Batch entry
+     * @returns {Object|null} Batch entry, or null if row was excluded by partial predicate
      */
     buildDeleteEntry(row, encodedPK, table, commitTs = null) {
+        if (!this.matchesWherePredicate(row, table)) {
+            return null;
+        }
         const logicalKey = this.buildIndexKey(row, encodedPK, table);
         if (commitTs !== null && commitTs !== undefined) {
             return { type: 'put', key: encodeVersionedKey(logicalKey, commitTs), value: MVCC_TOMBSTONE };
@@ -583,8 +680,7 @@ export class SecondaryIndex {
 
     /**
      * Generates batch entries for updating a row in this index.
-     * Emits a delete of the old entry + insert of the new entry; under MVCC, skips unchanged
-     * non-covering entries to avoid redundant tombstones at the same versioned key.
+     * Handles partial-index predicate transitions (enter, exit, stay outside, stay inside).
      * @param {Array} oldRow - Old row data
      * @param {Array} newRow - New row data
      * @param {string} oldEncodedPK - Encoded old primary key
@@ -594,6 +690,19 @@ export class SecondaryIndex {
      * @returns {Object[]} Array of batch entries
      */
     buildUpdateEntries(oldRow, newRow, oldEncodedPK, newEncodedPK, table, commitTs = null) {
+        const oldMatches = this.matchesWherePredicate(oldRow, table);
+        const newMatches = this.matchesWherePredicate(newRow, table);
+        if (!oldMatches && !newMatches) {
+            return [];
+        }
+        if (!oldMatches && newMatches) {
+            const ins = this.buildInsertEntry(newRow, newEncodedPK, table, commitTs);
+            return ins ? [ins] : [];
+        }
+        if (oldMatches && !newMatches) {
+            const del = this.buildDeleteEntry(oldRow, oldEncodedPK, table, commitTs);
+            return del ? [del] : [];
+        }
         if (commitTs !== null && commitTs !== undefined) {
             const oldKey = this.buildIndexKey(oldRow, oldEncodedPK, table);
             const newKey = this.buildIndexKey(newRow, newEncodedPK, table);
@@ -601,13 +710,16 @@ export class SecondaryIndex {
                 if (!this.indexDef.includeColumns || this.indexDef.includeColumns.length === 0) {
                     return [];
                 }
-                return [this.buildInsertEntry(newRow, newEncodedPK, table, commitTs)];
+                const ins = this.buildInsertEntry(newRow, newEncodedPK, table, commitTs);
+                return ins ? [ins] : [];
             }
         }
-        return [
-            this.buildDeleteEntry(oldRow, oldEncodedPK, table, commitTs),
-            this.buildInsertEntry(newRow, newEncodedPK, table, commitTs)
-        ];
+        const entries = [];
+        const del = this.buildDeleteEntry(oldRow, oldEncodedPK, table, commitTs);
+        if (del) entries.push(del);
+        const ins = this.buildInsertEntry(newRow, newEncodedPK, table, commitTs);
+        if (ins) entries.push(ins);
+        return entries;
     }
 
     /**
@@ -617,7 +729,7 @@ export class SecondaryIndex {
      */
     canServeIndexOnly(requestedColumns) {
         const covered = new Set([
-            ...this.indexDef.columns,
+            ...(this.indexDef.columns || []).filter(Boolean),
             ...(this.indexDef.includeColumns || [])
         ]);
         return requestedColumns.every(c => covered.has(c));
@@ -834,6 +946,7 @@ export class SecondaryIndex {
         // 2. Decode indexed key columns from the key prefix.
         for (let i = 0; i < this.indexDef.columns.length; i++) {
             const colName = this.indexDef.columns[i];
+            if (!colName) continue;
             const colIdx = table.columns.findIndex(c => c.name === colName);
             if (colIdx < 0 || populated.has(colIdx)) continue;
             const colDef = table.columns[colIdx];
@@ -903,25 +1016,22 @@ export class SecondaryIndex {
             throw new Error('Cannot check unique constraint: index is not open');
         }
 
+        if (!this.matchesWherePredicate(row, table)) {
+            return null;
+        }
+
         const {
             readTs = Infinity,
             overlayExcludedPKs = null,
             overlayAddedRows = null
         } = options;
 
-        const colIndices = this.indexDef.columns.map(colName =>
-            table.columns.findIndex(c => c.name === colName)
-        );
-        const indexedValues = colIndices.map(colIdx => (colIdx >= 0 ? row[colIdx] : null));
+        const { values: indexedValues, columnDefs } = this.extractIndexValuesAndColumnDefs(row, table);
 
         // If any indexed value is NULL, unique constraint doesn't apply (SQL semantics)
         if (indexedValues.some(v => v === null || v === undefined)) {
             return null;
         }
-
-        const columnDefs = this.indexDef.columns.map(colName =>
-            table.columns.find(c => c.name === colName)
-        );
 
         const encodedCols = this.encodeIndexedValues(indexedValues, columnDefs);
         const startKey = `idx:${this.indexDef.name}|${encodedCols}${PK_SEP}`;
@@ -943,11 +1053,14 @@ export class SecondaryIndex {
                 if (excludePK && ov.encodedPk === excludePK) {
                     continue;
                 }
-                const ovValues = colIndices.map(colIdx => (colIdx >= 0 ? ov.row[colIdx] : null));
+                if (!this.matchesWherePredicate(ov.row, table)) {
+                    continue;
+                }
+                const { values: ovValues, columnDefs: ovColDefs } = this.extractIndexValuesAndColumnDefs(ov.row, table);
                 if (ovValues.some(v => v === null || v === undefined)) {
                     continue;
                 }
-                if (this.encodeIndexedValues(ovValues, columnDefs) === encodedCols) {
+                if (this.encodeIndexedValues(ovValues, ovColDefs) === encodedCols) {
                     return ov.encodedPk;
                 }
             }

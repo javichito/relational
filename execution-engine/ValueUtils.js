@@ -230,6 +230,37 @@ export class JsonbValue {
 }
 
 /**
+ * Wrapper for PostgreSQL enumerated (`ENUM`) type values. Preserves definition-order
+ * comparison (`sortOrder`) rather than lexicographic label ordering.
+ */
+export class EnumValue {
+    /**
+     * @param {string} label - Enum label string
+     * @param {number} sortOrder - 1-based position within the enum definition
+     * @param {string|null} [typeName=null] - Canonical `schema.name` enum type name
+     * @param {number|null} [typeOid=null] - Catalog OID of the enum type
+     */
+    constructor(label, sortOrder, typeName = null, typeOid = null) {
+        this.label = label;
+        this.sortOrder = sortOrder;
+        this.typeName = typeName;
+        this.typeOid = typeOid;
+    }
+
+    /** @returns {string} */
+    toString() {
+        return this.label;
+    }
+}
+
+/**
+ * Type guard checking whether a runtime value is an `EnumValue`.
+ * @param {*} val - Value to test
+ * @returns {boolean}
+ */
+export const isEnumValue = (val) => val instanceof EnumValue;
+
+/**
  * Wrapper for PostgreSQL typed ARRAY column values. Uses a dedicated class instead of
  * raw JavaScript Arrays because execution-engine rows themselves are represented as JS Arrays.
  */
@@ -1875,6 +1906,15 @@ export const toStorageValue = (val) => {
     if (isJsonb(val)) {
         return { __jsonb: val.value };
     }
+    if (isEnumValue(val)) {
+        return {
+            __enum: true,
+            label: val.label,
+            sortOrder: val.sortOrder,
+            ...(val.typeName ? { typeName: val.typeName } : {}),
+            ...(val.typeOid != null ? { typeOid: val.typeOid } : {})
+        };
+    }
     if (isArrayValue(val)) {
         return {
             __array: val.elements.map(elem => (elem === null || elem === undefined ? null : toStorageValue(elem))),
@@ -1903,6 +1943,7 @@ export const fromStorageValue = (val) => {
         if ('__bytea' in val) return new ByteaValue(Buffer.from(val.__bytea, 'base64'));
         if ('__json' in val) return new JsonValue(val.__json);
         if ('__jsonb' in val) return new JsonbValue(JSON.parse(val.__jsonb), val.__jsonb);
+        if ('__enum' in val) return new EnumValue(val.label, val.sortOrder, val.typeName ?? null, val.typeOid ?? null);
         if ('__array' in val) {
             return new ArrayValue(
                 val.__array.map(elem => (elem === null || elem === undefined ? null : fromStorageValue(elem))),
@@ -1953,7 +1994,7 @@ export const toOutputValue = (val, session = null) => {
     if (isTimestampTZ(val)) return formatTimestampTZ(val, getSessionTimeZone(session));
     if (isTemporal(val)) return val.toString();
     if (isArrayValue(val)) return formatArrayText(val, getSessionTimeZone(session));
-    if (isUuid(val) || isBytea(val) || isJsonOrJsonb(val)) return val.toString();
+    if (isUuid(val) || isBytea(val) || isJsonOrJsonb(val) || isEnumValue(val)) return val.toString();
     return val;
 };
 
@@ -2020,6 +2061,7 @@ export const getValueType = (val) => {
     if (isBytea(val)) return 'BYTEA';
     if (isJson(val)) return 'JSON';
     if (isJsonb(val)) return 'JSONB';
+    if (isEnumValue(val)) return val.typeName || 'ENUM';
     if (isArrayValue(val)) return `${val.elementType}[]`;
     return 'UNKNOWN';
 };
@@ -2094,6 +2136,12 @@ export const compareValues = (a, b) => {
     }
     if (isJsonOrJsonb(a) && isJsonOrJsonb(b)) {
         return compareJsonValues(a.parsed, b.parsed);
+    }
+    if (isEnumValue(a) && isEnumValue(b)) {
+        if (a.typeName && b.typeName && a.typeName.toLowerCase() !== b.typeName.toLowerCase()) {
+            throw valueError(`operator does not exist: ${a.typeName} = ${b.typeName}`, '42883');
+        }
+        return a.sortOrder < b.sortOrder ? -1 : (a.sortOrder > b.sortOrder ? 1 : 0);
     }
     if (isArrayValue(a) && isArrayValue(b)) {
         const minLen = Math.min(a.elements.length, b.elements.length);
@@ -2181,6 +2229,7 @@ export function serializeKeyValue(value) {
     if (isBytea(value)) return `bytea:${value.buffer.toString('hex')}`;
     if (isJson(value)) return `json:${canonicalJsonStringify(value.parsed)}`;
     if (isJsonb(value)) return `jsonb:${value.value}`;
+    if (isEnumValue(value)) return `enum:${(value.typeName || '').toLowerCase()}:${value.label}`;
     if (isArrayValue(value)) return `arr:[${value.elements.map(serializeKeyValue).join(',')}]`;
     if (value instanceof Date) return `jsdate:${value.toISOString()}`;
 
@@ -2523,6 +2572,31 @@ export function validateAndCastValue(value, colDef, session = null, context = nu
         } else {
             throw valueError(`Cannot store ${valueType} into JSONB column ${colDef.name}`, '42804');
         }
+    } else if (Array.isArray(colDef?.enumLabels)) {
+        if (valueType === 'NULL') {
+            return null;
+        }
+        if (isEnumValue(value)) {
+            if (value.typeName && colDef.dataType && value.typeName.toLowerCase() !== colDef.dataType.toLowerCase()) {
+                throw valueError(
+                    `column "${colDef.name}" is of type ${colDef.dataType} but expression is of type ${value.typeName}`,
+                    '42804'
+                );
+            }
+            const idx = colDef.enumLabels.indexOf(value.label);
+            if (idx === -1) {
+                throw valueError(`invalid input value for enum ${colDef.dataType}: "${value.label}"`, '22P02');
+            }
+            return new EnumValue(value.label, idx + 1, colDef.dataType, colDef.enumOid ?? value.typeOid ?? null);
+        }
+        if (valueType === 'STRING') {
+            const idx = colDef.enumLabels.indexOf(value);
+            if (idx === -1) {
+                throw valueError(`invalid input value for enum ${colDef.dataType}: "${value}"`, '22P02');
+            }
+            return new EnumValue(value, idx + 1, colDef.dataType, colDef.enumOid ?? null);
+        }
+        throw valueError(`column "${colDef.name}" is of type ${colDef.dataType} but expression is of type ${valueType}`, '42804');
     } else if (isArrayTypeName(columnType)) {
         if (valueType === 'NULL') {
             return null;
@@ -2534,7 +2608,8 @@ export function validateAndCastValue(value, colDef, session = null, context = nu
             notNull: false,
             maxLength: colDef.maxLength ?? null,
             precision: colDef.precision ?? null,
-            scale: colDef.scale ?? null
+            scale: colDef.scale ?? null,
+            ...(Array.isArray(colDef.enumLabels) ? { enumLabels: colDef.enumLabels, enumOid: colDef.enumOid ?? null } : {})
         };
         if (isArrayValue(value)) {
             const coerced = value.elements.map(elem =>
@@ -2546,7 +2621,8 @@ export function validateAndCastValue(value, colDef, session = null, context = nu
             return parseArrayLiteral(value, elemType, {
                 maxLength: colDef.maxLength ?? null,
                 precision: colDef.precision ?? null,
-                scale: colDef.scale ?? null
+                scale: colDef.scale ?? null,
+                ...(Array.isArray(colDef.enumLabels) ? { enumLabels: colDef.enumLabels, enumOid: colDef.enumOid ?? null } : {})
             }, session);
         }
         throw valueError(`Cannot store ${valueType} into ${columnType} column ${colDef.name}`, '42804');
@@ -2589,8 +2665,8 @@ const PK_DECIMAL_EXP_MAX = 999999;
  * @returns {string} - Safe, order-preserving encoded key component
  * @throws {Error} - If PK exceeds length limit
  */
-export function encodePrimaryKey(value, dataType) {
-    return encodeCompositePKComponent(value, dataType);
+export function encodePrimaryKey(value, dataType, enumLabels = null) {
+    return encodeCompositePKComponent(value, dataType, enumLabels);
 }
 
 /**
@@ -2609,11 +2685,11 @@ export function encodeCompositePrimaryKey(values, colDefs) {
         throw new Error(`Primary key value count (${values?.length ?? 0}) does not match column count (${colDefs.length})`);
     }
     if (colDefs.length === 1) {
-        return encodePrimaryKey(values[0], colDefs[0].dataType);
+        return encodePrimaryKey(values[0], colDefs[0].dataType, colDefs[0].enumLabels ?? null);
     }
     const parts = new Array(colDefs.length);
     for (let i = 0; i < colDefs.length; i++) {
-        parts[i] = encodeCompositePKComponent(values[i], colDefs[i].dataType);
+        parts[i] = encodeCompositePKComponent(values[i], colDefs[i].dataType, colDefs[i].enumLabels ?? null);
     }
     return parts.join(COMPOSITE_PK_SEP);
 }
@@ -2632,11 +2708,11 @@ export function encodeCompositePrimaryKeyPrefix(values, colDefs, totalPkCols = c
         throw new Error(`Invalid primary key prefix length (${values?.length ?? 0}) for ${totalPkCols}-column key`);
     }
     if (totalPkCols === 1) {
-        return encodePrimaryKey(values[0], colDefs[0].dataType);
+        return encodePrimaryKey(values[0], colDefs[0].dataType, colDefs[0].enumLabels ?? null);
     }
     const parts = new Array(values.length);
     for (let i = 0; i < values.length; i++) {
-        parts[i] = encodeCompositePKComponent(values[i], colDefs[i].dataType);
+        parts[i] = encodeCompositePKComponent(values[i], colDefs[i].dataType, colDefs[i].enumLabels ?? null);
     }
     return parts.join(COMPOSITE_PK_SEP);
 }
@@ -2648,8 +2724,18 @@ export function encodeCompositePrimaryKeyPrefix(values, colDefs, totalPkCols = c
  * @param {string} dataType - SQL data type of the component column
  * @returns {string}
  */
-function encodeCompositePKComponent(value, dataType) {
+function encodeCompositePKComponent(value, dataType, enumLabels = null) {
     const val = fromStorageValue(value);
+    if (isEnumValue(val)) {
+        return encodeIntPK(val.sortOrder);
+    }
+    if (Array.isArray(enumLabels)) {
+        const idx = enumLabels.indexOf(String(val));
+        if (idx === -1) {
+            throw valueError(`invalid input value for enum ${dataType}: "${val}"`, '22P02');
+        }
+        return encodeIntPK(idx + 1);
+    }
     const normalizedType = (dataType || 'TEXT').toUpperCase();
 
     switch (normalizedType) {
@@ -2858,4 +2944,36 @@ function encodeStringPK(value) {
         throw new Error(`Primary key value exceeds maximum length of ${MAX_PK_LENGTH} bytes`);
     }
     return 's' + bytes.toString('hex');
+}
+
+/**
+ * Compares two pre-evaluated sort-key arrays according to `sortExpressions` (`ASC`/`DESC`
+ * and `NULLS FIRST`/`NULLS LAST`, defaulting to PostgreSQL's `ASC -> LAST`, `DESC -> FIRST`).
+ *
+ * @param {Array<*>} keysA - First sort key tuple
+ * @param {Array<*>} keysB - Second sort key tuple
+ * @param {Array<Object>} sortExpressions - Sort descriptors with `order`/`direction` and `nullsOrder`
+ * @returns {number} Negative, zero, or positive comparison result
+ */
+export function compareSortKeys(keysA, keysB, sortExpressions) {
+    for (let i = 0; i < sortExpressions.length; i++) {
+        const valA = keysA[i];
+        const valB = keysB[i];
+        const aNull = valA === null || valA === undefined;
+        const bNull = valB === null || valB === undefined;
+        const desc = sortExpressions[i].order === 'DESC' || sortExpressions[i].direction === 'DESC';
+        if (aNull || bNull) {
+            if (aNull && bNull) continue;
+            const nullsFirst = sortExpressions[i].nullsOrder
+                ? sortExpressions[i].nullsOrder === 'FIRST'
+                : desc;
+            if (aNull) return nullsFirst ? -1 : 1;
+            return nullsFirst ? 1 : -1;
+        }
+        const cmp = compareValues(valA, valB);
+        if (cmp !== 0) {
+            return desc ? -cmp : cmp;
+        }
+    }
+    return 0;
 }

@@ -2,7 +2,9 @@ import { ColumnDescriptor } from '../catalog/ColumnDescriptor.js';
 import { IndexDescriptor } from '../catalog/IndexDescriptor.js';
 import { SchemaDescriptor } from '../catalog/SchemaDescriptor.js';
 import { TableDescriptor } from '../catalog/TableDescriptor.js';
+import { advanceSequenceState, validateSequenceSetval } from '../catalog/Catalog.js';
 import ValidationError from './errors/ValidationError.js';
+import evaluateExpression from './evaluateExpression.js';
 import { encodeCompositePrimaryKey, fromStorageRow, serializeKeyValue } from './ValueUtils.js';
 import { parseRowKey } from '../storage/lsm/keyUtils.js';
 
@@ -19,6 +21,7 @@ export function createEmptyCatalogOverlay() {
         tables: new Map(),
         indexes: new Map(),
         sequences: new Map(),
+        types: new Map(),
         droppedCommittedTables: new Set(),
         rewrittenCommittedTables: new Set()
     };
@@ -49,6 +52,7 @@ export function hasCatalogOverlay(tx) {
         ov.tables.size > 0 ||
         ov.indexes.size > 0 ||
         ov.sequences.size > 0 ||
+        (ov.types?.size ?? 0) > 0 ||
         ov.droppedCommittedTables.size > 0 ||
         (ov.rewrittenCommittedTables?.size ?? 0) > 0
     );
@@ -162,7 +166,13 @@ export function cloneCatalogOverlay(overlay) {
         });
     }
     for (const [k, seq] of overlay.sequences.entries()) {
-        copy.sequences.set(k, { value: seq.value, isCalled: Boolean(seq.isCalled) });
+        copy.sequences.set(k, { ...seq });
+    }
+    for (const [k, typeRec] of (overlay.types || new Map()).entries()) {
+        copy.types.set(k, {
+            ...typeRec,
+            ...(Array.isArray(typeRec?.labels) ? { labels: [...typeRec.labels] } : {})
+        });
     }
     copy.droppedCommittedTables = new Set(overlay.droppedCommittedTables || []);
     copy.rewrittenCommittedTables = new Set(overlay.rewrittenCommittedTables || []);
@@ -435,7 +445,11 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
         return Array.from(table.indexes.values());
     };
 
+    let view = null;
     const getTablesView = () => ({
+        get catalog() {
+            return view;
+        },
         get(name) {
             return getTable(name) ?? undefined;
         },
@@ -467,37 +481,63 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
 
     const resolveSequenceKey = (seqName, searchPath = ['public']) => {
         const ovSeqs = catalogOverlay?.sequences;
-        if (ovSeqs) {
-            const cleaned = seqName.trim();
-            if (cleaned.includes('.')) {
-                const seq = ovSeqs.get(cleaned);
-                if (seq) return { key: cleaned, seq, inOverlay: true };
-            } else {
-                for (const s of searchPath) {
-                    const candidate = `${s}.${cleaned}`;
+        const cleaned = String(seqName).trim();
+        const stripQuotes = (part) => part.replace(/^"(.+)"$/, '$1').toLowerCase();
+        if (cleaned.includes('.')) {
+            const dotIdx = cleaned.indexOf('.');
+            const candidate = `${stripQuotes(cleaned.slice(0, dotIdx).trim())}.${stripQuotes(cleaned.slice(dotIdx + 1).trim())}`;
+            if (ovSeqs?.has(candidate)) {
+                const seq = ovSeqs.get(candidate);
+                if (seq?.dropped) return null;
+                return { key: candidate, seq, inOverlay: true };
+            }
+        } else if (ovSeqs) {
+            const bare = stripQuotes(cleaned);
+            for (const s of searchPath) {
+                const candidate = `${s}.${bare}`;
+                if (ovSeqs.has(candidate)) {
                     const seq = ovSeqs.get(candidate);
-                    if (seq) return { key: candidate, seq, inOverlay: true };
+                    if (seq?.dropped) return null;
+                    return { key: candidate, seq, inOverlay: true };
                 }
             }
         }
         const baseRes = baseCatalog.resolveSequenceKey(seqName, searchPath);
-        return baseRes ? { ...baseRes, inOverlay: false } : null;
+        if (!baseRes) return null;
+        if (ovSeqs?.get(baseRes.key)?.dropped) return null;
+        return { ...baseRes, inOverlay: false };
+    };
+
+    const resolveSequence = (schema, name) => {
+        const key = `${schema}.${name}`;
+        if (catalogOverlay?.sequences?.has(key)) {
+            const seq = catalogOverlay.sequences.get(key);
+            return seq?.dropped ? null : { key, seq };
+        }
+        return baseCatalog.resolveSequence?.(schema, name) ?? null;
+    };
+
+    const resolveSequenceBySearchPath = (name, searchPath = ['public']) => {
+        for (const schema of searchPath) {
+            const res = resolveSequence(schema, name);
+            if (res) return { schema, key: res.key, seq: res.seq };
+        }
+        return null;
     };
 
     const getSequence = (seqName, searchPath = ['public']) => {
         const resolved = resolveSequenceKey(seqName, searchPath);
         if (!resolved) return null;
-        return { key: resolved.key, value: resolved.seq.value, isCalled: resolved.seq.isCalled };
+        return { key: resolved.key, ...resolved.seq };
     };
 
     const nextval = async (seqName, searchPath = ['public']) => {
         const resolved = resolveSequenceKey(seqName, searchPath);
         if (resolved?.inOverlay) {
-            const seq = resolved.seq;
-            const nextValue = seq.isCalled ? seq.value + 1n : seq.value;
-            seq.value = nextValue;
-            seq.isCalled = true;
-            return { key: resolved.key, value: nextValue };
+            const nextState = advanceSequenceState(resolved.seq, seqName);
+            resolved.seq.value = nextState.value;
+            resolved.seq.isCalled = nextState.isCalled;
+            return { key: resolved.key, value: nextState.value };
         }
         return baseCatalog.nextval(seqName, searchPath);
     };
@@ -506,6 +546,7 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
         const resolved = resolveSequenceKey(seqName, searchPath);
         if (resolved?.inOverlay) {
             const valBigInt = typeof nextVal === 'bigint' ? nextVal : BigInt(Math.trunc(Number(nextVal)));
+            validateSequenceSetval(resolved.seq, valBigInt, seqName);
             resolved.seq.value = valBigInt;
             resolved.seq.isCalled = Boolean(isCalled);
             return { key: resolved.key, value: valBigInt };
@@ -513,14 +554,60 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
         return baseCatalog.setval(seqName, nextVal, isCalled, searchPath);
     };
 
-    return {
+    const mergedSequences = new Map(baseCatalog.sequences);
+    if (catalogOverlay?.sequences) {
+        for (const [k, seq] of catalogOverlay.sequences.entries()) {
+            if (seq?.dropped) {
+                mergedSequences.delete(k);
+            } else {
+                mergedSequences.set(k, seq);
+            }
+        }
+    }
+
+    const mergedTypes = new Map(baseCatalog.types || []);
+    if (catalogOverlay?.types) {
+        for (const [k, typeRec] of catalogOverlay.types.entries()) {
+            if (typeRec?.dropped) {
+                mergedTypes.delete(k);
+            } else {
+                mergedTypes.set(k, typeRec);
+            }
+        }
+    }
+
+    const getEnumType = (schema, name) => mergedTypes.get(`${schema}.${name}`) ?? null;
+
+    const resolveEnumType = (typeName, searchPath = ['public']) => {
+        if (!typeName || typeof typeName !== 'string') return null;
+        let clean = typeName.trim();
+        if (clean.endsWith('[]')) {
+            clean = clean.slice(0, -2).trim();
+        }
+        const stripQuotes = (part) => part.replace(/^"(.+)"$/, '$1').toLowerCase();
+        if (clean.includes('.')) {
+            const dotIdx = clean.indexOf('.');
+            const schemaPart = stripQuotes(clean.slice(0, dotIdx).trim());
+            const namePart = stripQuotes(clean.slice(dotIdx + 1).trim());
+            return mergedTypes.get(`${schemaPart}.${namePart}`) ?? null;
+        }
+        const bare = stripQuotes(clean);
+        for (const schema of searchPath) {
+            const found = mergedTypes.get(`${schema}.${bare}`);
+            if (found) return found;
+        }
+        return null;
+    };
+
+    view = {
         dataDir: baseCatalog.dataDir,
         state: baseCatalog.state,
         schemas,
         indexes,
         stats: baseCatalog.stats,
         oidToObject: baseCatalog.oidToObject,
-        sequences: catalogOverlay?.sequences ? new Map([...baseCatalog.sequences, ...catalogOverlay.sequences]) : baseCatalog.sequences,
+        sequences: mergedSequences,
+        types: mergedTypes,
         tables: getTablesView(),
         listDatabases: baseCatalog.listDatabases,
         getDatabaseMeta: baseCatalog.getDatabaseMeta,
@@ -557,14 +644,19 @@ export function createTransactionalCatalogView(baseCatalog, catalogOverlay, view
         getIndexesForTable,
         getTablesView,
         resolveSequenceKey,
+        resolveSequence,
+        resolveSequenceBySearchPath,
         getSequence,
         nextval,
         setval,
+        resolveEnumType,
+        getEnumType,
         getRowCount: (tableName) => baseCatalog.getRowCount(tableName),
         getColumnStats: (tableName) => baseCatalog.getColumnStats(tableName),
         describeTable: (name, schema = 'public') => baseCatalog.describeTable(name, schema),
         getObjectByOid: (oid) => baseCatalog.getObjectByOid(oid)
     };
+    return view;
 }
 
 /**
@@ -703,10 +795,30 @@ export async function findOverlayUniqueViolation({
         return { violated: false, indexName: null, conflictingPK: null };
     }
 
-    const colIndicesCache = uncommittedUniqueIndexes.map((idxDesc) => ({
-        indexName: idxDesc.name,
-        colIndices: idxDesc.columns.map(cName => table.columns.findIndex(c => c.name === cName))
+    const evalCols = (table.columns || []).map((c, idx) => ({
+        ...c,
+        schemaName,
+        tableName,
+        tableAlias: tableName,
+        relativeIndex: idx
     }));
+    const matchesIndexWhere = (idxDesc, targetRow) => {
+        const wb = idxDesc.whereClause?.bound;
+        if (!wb) return true;
+        return evaluateExpression(null, wb, targetRow, evalCols) === true;
+    };
+    const extractIndexVals = (idxDesc, targetRow) => {
+        const cols = idxDesc.columns || [];
+        const exprs = idxDesc.expressions || null;
+        return cols.map((cName, i) => {
+            if (cName !== null && cName !== undefined) {
+                const cIdx = table.columns.findIndex(c => c.name === cName);
+                return cIdx >= 0 ? targetRow[cIdx] : null;
+            }
+            const eb = exprs?.[i]?.bound;
+            return eb ? evaluateExpression(null, eb, targetRow, evalCols) : null;
+        });
+    };
 
     // Build visible row list across filtered committed storage, transaction writeOverlay, and batch siblings.
     const visibleByPk = new Map();
@@ -750,21 +862,26 @@ export async function findOverlayUniqueViolation({
         }
     }
 
-    for (const { indexName, colIndices } of colIndicesCache) {
-        if (colIndices.some(i => i < 0)) continue;
-        const targetVals = colIndices.map(i => row[i]);
+    for (const idxDesc of uncommittedUniqueIndexes) {
+        if (!matchesIndexWhere(idxDesc, row)) {
+            continue;
+        }
+        const targetVals = extractIndexVals(idxDesc, row);
         if (targetVals.some(v => v === null || v === undefined)) {
             continue;
         }
         const targetKey = serializeKeyValue(targetVals);
 
         for (const { encodedPk: existingPk, row: existingRow } of existingEntries) {
-            const existingVals = colIndices.map(i => existingRow[i]);
+            if (!matchesIndexWhere(idxDesc, existingRow)) {
+                continue;
+            }
+            const existingVals = extractIndexVals(idxDesc, existingRow);
             if (existingVals.some(v => v === null || v === undefined)) {
                 continue;
             }
             if (serializeKeyValue(existingVals) === targetKey) {
-                return { violated: true, indexName, conflictingPK: existingPk };
+                return { violated: true, indexName: idxDesc.name, conflictingPK: existingPk };
             }
         }
     }
@@ -866,13 +983,12 @@ export function validatePrimaryKeyColumnsAndRows({ table, pkColumns, constraintN
  * @param {Object} params
  */
 export function validateUniqueIndexColumnsAndRows({ indexDef, table, rows = [] }) {
-    const colIndices = [];
     for (const colName of indexDef.columns || []) {
+        if (!colName) continue;
         const colIdx = (table.columns || []).findIndex(c => c.name === colName);
         if (colIdx === -1) {
             throw new ValidationError(`Column "${colName}" does not exist in table "${table.name}"`, '42703');
         }
-        colIndices.push(colIdx);
     }
     for (const incCol of indexDef.includeColumns || []) {
         const incIdx = (table.columns || []).findIndex(c => c.name === incCol);
@@ -885,10 +1001,31 @@ export function validateUniqueIndexColumnsAndRows({ indexDef, table, rows = [] }
         return;
     }
 
+    const evalCols = (table.columns || []).map((c, idx) => ({
+        ...c,
+        schemaName: table.schema ?? 'public',
+        tableName: table.name,
+        tableAlias: table.name,
+        relativeIndex: idx
+    }));
+    const whereBound = indexDef.whereClause?.bound ?? null;
+    const cols = indexDef.columns || [];
+    const exprs = indexDef.expressions || null;
+
     const seenKeys = new Set();
     for (const entry of rows) {
         const row = entry.row ?? entry;
-        const vals = colIndices.map(i => row[i]);
+        if (whereBound && evaluateExpression(null, whereBound, row, evalCols) !== true) {
+            continue;
+        }
+        const vals = cols.map((colName, i) => {
+            if (colName !== null && colName !== undefined) {
+                const colIdx = (table.columns || []).findIndex(c => c.name === colName);
+                return colIdx >= 0 ? row[colIdx] : null;
+            }
+            const eb = exprs?.[i]?.bound;
+            return eb ? evaluateExpression(null, eb, row, evalCols) : null;
+        });
         if (vals.some(v => v === null || v === undefined)) {
             continue;
         }

@@ -1,15 +1,23 @@
 import fs from 'fs';
 import path from 'path';
 import evaluateExpression, { evaluateExpressionAsync } from '../../execution-engine/evaluateExpression.js';
-import { collectAggregateExpressions } from '../../execution-engine/AggregateUtils.js';
+import {
+    collectAggregateExpressions,
+    validateAggSpecs,
+    createInitialAggState,
+    accumulateAggState,
+    serializeAggState,
+    mergePartialAggState,
+    finalizeAggState,
+    STAT_AGG_NAMES,
+    toAggDecimal,
+    addWelfordSample,
+    mergeWelfordState
+} from '../../execution-engine/AggregateUtils.js';
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
 import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
-import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import {
     Decimal,
-    isDecimal,
-    isNumeric,
-    compareValues,
     serializeKeyValue,
     toStorageValue,
     fromStorageValue
@@ -34,60 +42,38 @@ const AGG_GROUP_OVERHEAD_BYTES = 160;
 const MAX_SPILL_DEPTH = 4;
 
 /**
- * Converts a validated numeric SQL runtime value to a `Decimal` instance for exact accumulation.
- * @param {*} val
- * @returns {Decimal}
+ * Evaluates a single expression synchronously or asynchronously depending on subquery presence.
+ * @param {Object} expr
+ * @param {boolean} hasSubquery
+ * @param {Object|Array} evalRow
+ * @param {Object} ctx
+ * @returns {Promise<*>}
  */
-function toDecimal(val) {
-    if (isDecimal(val)) return val;
-    if (typeof val === 'bigint') return new Decimal(val.toString());
-    return new Decimal(val);
-}
-
-/**
- * Validates static aggregate descriptors (e.g., COUNT arity and COUNT(DISTINCT *)) upfront.
- * @param {Array<Object>} aggSpecs
- */
-function validateAggSpecs(aggSpecs) {
-    for (const spec of aggSpecs) {
-        if (spec.functionName === 'COUNT') {
-            const args = spec.expr.arguments || spec.expr.args || [];
-            if (args.length === 0) {
-                throw new ValidationError('COUNT requires an argument');
-            }
-            if (spec.isStar && spec.distinct) {
-                throw new ValidationError('DISTINCT cannot be used with * in COUNT', '42601');
-            }
-        }
+async function evalAggSubExpr(expr, hasSubquery, evalRow, ctx) {
+    if (hasSubquery && ctx.subqueryExecutor) {
+        return evaluateExpressionAsync(
+            ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions,
+            ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
+        );
     }
+    return evaluateExpression(
+        ctx.tables, expr, evalRow, ctx.columns, ctx.selectExpressions,
+        ctx.fromClause, false, ctx.session, ctx.params
+    );
 }
 
 /**
- * Creates fresh O(1) / distinct-set streaming accumulator states for each aggregate descriptor.
+ * Creates fresh accumulator states for each aggregate descriptor.
  * @param {Array<Object>} aggSpecs
  * @returns {Array<Object>}
  */
 function createInitialStates(aggSpecs) {
-    return aggSpecs.map(spec => {
-        if (spec.functionName === 'COUNT') {
-            if (!spec.isStar && spec.distinct) {
-                return { distinctSet: new Set() };
-            }
-            return { count: 0 };
-        }
-        if (spec.functionName === 'SUM' || spec.functionName === 'AVG') {
-            if (spec.distinct) {
-                return { distinctMap: new Map() };
-            }
-            return { sum: new Decimal(0), count: 0 };
-        }
-        return { val: null, hasVal: false };
-    });
+    return aggSpecs.map(createInitialAggState);
 }
 
 /**
- * Updates one group's streaming accumulator states with one evaluated row and returns
- * the approximate incremental heap growth in bytes (for DISTINCT tracking).
+ * Updates one group's streaming accumulator states with one evaluated row (honoring `FILTER`)
+ * and returns the approximate incremental heap growth in bytes.
  * @param {Array<Object>} aggSpecs
  * @param {Array<Object>} states
  * @param {Object|Array} evalRow
@@ -102,16 +88,8 @@ async function accumulateRow(aggSpecs, states, evalRow, ctx) {
         const state = states[i];
 
         if (spec.filter) {
-            const filterVal = (spec.hasSubquery && ctx.subqueryExecutor)
-                // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves subquery ordering
-                ? await evaluateExpressionAsync(
-                    ctx.tables, spec.filter, evalRow, ctx.columns, ctx.selectExpressions,
-                    ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
-                )
-                : evaluateExpression(
-                    ctx.tables, spec.filter, evalRow, ctx.columns, ctx.selectExpressions,
-                    ctx.fromClause, false, ctx.session, ctx.params
-                );
+            // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves subquery ordering
+            const filterVal = await evalAggSubExpr(spec.filter, spec.filterHasSubquery, evalRow, ctx);
             if (filterVal !== true) {
                 continue;
             }
@@ -122,68 +100,22 @@ async function accumulateRow(aggSpecs, states, evalRow, ctx) {
             continue;
         }
 
-        const val = (spec.hasSubquery && ctx.subqueryExecutor)
-            // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves subquery ordering
-            ? await evaluateExpressionAsync(
-                ctx.tables, spec.argExpr, evalRow, ctx.columns, ctx.selectExpressions,
-                ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
-            )
-            : evaluateExpression(
-                ctx.tables, spec.argExpr, evalRow, ctx.columns, ctx.selectExpressions,
-                ctx.fromClause, false, ctx.session, ctx.params
-            );
-
-        if (val === null || val === undefined) {
-            continue;
+        const vals = [];
+        for (const argExpr of spec.argExprs) {
+            // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves side-effect/subquery ordering
+            vals.push(await evalAggSubExpr(argExpr, spec.hasSubquery, evalRow, ctx));
         }
 
-        switch (spec.functionName) {
-            case 'COUNT': {
-                if (spec.distinct) {
-                    const sk = serializeKeyValue(val);
-                    if (!state.distinctSet.has(sk)) {
-                        state.distinctSet.add(sk);
-                        memDelta += 32 + sk.length * 2;
-                    }
-                } else {
-                    state.count += 1;
-                }
-                break;
+        let sortKeys = null;
+        if (spec.orderBy) {
+            sortKeys = [];
+            for (const o of spec.orderBy) {
+                // eslint-disable-next-line no-await-in-loop
+                sortKeys.push(await evalAggSubExpr(o.expression, spec.orderByHasSubquery, evalRow, ctx));
             }
-            case 'SUM':
-            case 'AVG': {
-                if (!isNumeric(val)) {
-                    throw new ValidationError(`${spec.functionName} requires numeric values`);
-                }
-                if (spec.distinct) {
-                    const sk = serializeKeyValue(val);
-                    if (!state.distinctMap.has(sk)) {
-                        state.distinctMap.set(sk, val);
-                        memDelta += 48 + sk.length * 2 + estimateValueBytes(val);
-                    }
-                } else {
-                    state.sum = state.sum.plus(toDecimal(val));
-                    state.count += 1;
-                }
-                break;
-            }
-            case 'MIN': {
-                if (!state.hasVal || compareValues(val, state.val) < 0) {
-                    state.val = val;
-                    state.hasVal = true;
-                }
-                break;
-            }
-            case 'MAX': {
-                if (!state.hasVal || compareValues(val, state.val) > 0) {
-                    state.val = val;
-                    state.hasVal = true;
-                }
-                break;
-            }
-            default:
-                break;
         }
+
+        memDelta += accumulateAggState(spec, state, vals, sortKeys, ctx.session);
     }
 
     return memDelta;
@@ -196,29 +128,7 @@ async function accumulateRow(aggSpecs, states, evalRow, ctx) {
  * @returns {Array<Object>}
  */
 function serializeStates(aggSpecs, states) {
-    return states.map((state, i) => {
-        const spec = aggSpecs[i];
-        if (spec.functionName === 'COUNT') {
-            if (!spec.isStar && spec.distinct) {
-                return { t: 'ds', keys: Array.from(state.distinctSet) };
-            }
-            return { t: 'c', n: state.count };
-        }
-        if (spec.functionName === 'SUM' || spec.functionName === 'AVG') {
-            if (spec.distinct) {
-                return {
-                    t: 'd',
-                    entries: Array.from(state.distinctMap.entries()).map(([k, v]) => [k, toStorageValue(v)])
-                };
-            }
-            return { t: 's', sum: state.sum.toString(), n: state.count };
-        }
-        return {
-            t: 'm',
-            hasVal: state.hasVal,
-            val: state.hasVal ? toStorageValue(state.val) : null
-        };
-    });
+    return states.map((state, i) => serializeAggState(aggSpecs[i], state));
 }
 
 /**
@@ -229,37 +139,7 @@ function serializeStates(aggSpecs, states) {
  */
 function mergePartialStates(aggSpecs, targetStates, partialStates) {
     for (let i = 0; i < aggSpecs.length; i++) {
-        const spec = aggSpecs[i];
-        const target = targetStates[i];
-        const part = partialStates[i];
-        if (!part) continue;
-
-        if (part.t === 'ds') {
-            for (const k of part.keys) {
-                target.distinctSet.add(k);
-            }
-        } else if (part.t === 'c') {
-            target.count += part.n;
-        } else if (part.t === 'd') {
-            for (const [k, rawVal] of part.entries) {
-                if (!target.distinctMap.has(k)) {
-                    target.distinctMap.set(k, fromStorageValue(rawVal));
-                }
-            }
-        } else if (part.t === 's') {
-            target.sum = target.sum.plus(new Decimal(part.sum));
-            target.count += part.n;
-        } else if (part.t === 'm' && part.hasVal) {
-            const val = fromStorageValue(part.val);
-            if (!target.hasVal) {
-                target.val = val;
-                target.hasVal = true;
-            } else if (spec.functionName === 'MIN' && compareValues(val, target.val) < 0) {
-                target.val = val;
-            } else if (spec.functionName === 'MAX' && compareValues(val, target.val) > 0) {
-                target.val = val;
-            }
-        }
+        mergePartialAggState(aggSpecs[i], targetStates[i], partialStates[i]);
     }
 }
 
@@ -271,68 +151,84 @@ function mergePartialStates(aggSpecs, targetStates, partialStates) {
  */
 function finalizeAggResults(aggSpecs, states) {
     const results = new Map();
-
     for (let i = 0; i < aggSpecs.length; i++) {
-        const spec = aggSpecs[i];
-        const state = states[i];
-        let result = null;
-
-        switch (spec.functionName) {
-            case 'COUNT':
-                if (state.spilledFinalized) {
-                    result = state.count;
-                } else {
-                    result = (!spec.isStar && spec.distinct) ? state.distinctSet.size : state.count;
-                }
-                break;
-            case 'SUM': {
-                if (state.spilledFinalized) {
-                    result = state.count === 0 ? null : state.sum;
-                } else if (spec.distinct) {
-                    if (state.distinctMap.size === 0) {
-                        result = null;
-                    } else {
-                        let sum = new Decimal(0);
-                        for (const v of state.distinctMap.values()) {
-                            sum = sum.plus(toDecimal(v));
-                        }
-                        result = sum;
-                    }
-                } else {
-                    result = state.count === 0 ? null : state.sum;
-                }
-                break;
-            }
-            case 'AVG': {
-                if (state.spilledFinalized) {
-                    result = state.count === 0 ? null : state.sum.dividedBy(state.count);
-                } else if (spec.distinct) {
-                    if (state.distinctMap.size === 0) {
-                        result = null;
-                    } else {
-                        let sum = new Decimal(0);
-                        for (const v of state.distinctMap.values()) {
-                            sum = sum.plus(toDecimal(v));
-                        }
-                        result = sum.dividedBy(state.distinctMap.size);
-                    }
-                } else {
-                    result = state.count === 0 ? null : state.sum.dividedBy(state.count);
-                }
-                break;
-            }
-            case 'MIN':
-            case 'MAX':
-                result = state.hasVal ? state.val : null;
-                break;
-            default:
-                break;
-        }
-
-        results.set(spec.key, result);
+        results.set(aggSpecs[i].key, finalizeAggState(aggSpecs[i], states[i]));
     }
-
     return results;
+}
+
+/**
+ * Encodes a single `distinctMap` entry into a JSON-safe spill payload.
+ * @param {Object} spec
+ * @param {*} entry
+ * @returns {*}
+ */
+function encodeDistinctSpillEntry(spec, entry) {
+    const fn = spec.functionName;
+    if (fn === 'STRING_AGG') {
+        return {
+            val: entry.val,
+            delim: entry.delim,
+            sortKeys: Array.isArray(entry.sortKeys) ? entry.sortKeys.map(toStorageValue) : null
+        };
+    }
+    if (fn === 'ARRAY_AGG') {
+        return {
+            val: toStorageValue(entry.val),
+            sortKeys: Array.isArray(entry.sortKeys) ? entry.sortKeys.map(toStorageValue) : null
+        };
+    }
+    if (fn === 'JSON_AGG' || fn === 'JSONB_AGG') {
+        return {
+            val: entry.val,
+            sortKeys: Array.isArray(entry.sortKeys) ? entry.sortKeys.map(toStorageValue) : null
+        };
+    }
+    if (fn === 'JSON_OBJECT_AGG' || fn === 'JSONB_OBJECT_AGG') {
+        return {
+            key: entry.key,
+            val: entry.val,
+            sortKeys: Array.isArray(entry.sortKeys) ? entry.sortKeys.map(toStorageValue) : null
+        };
+    }
+    return toStorageValue(entry);
+}
+
+/**
+ * Restores a spilled `distinctMap` entry back to its runtime form.
+ * @param {Object} spec
+ * @param {*} raw
+ * @returns {*}
+ */
+function decodeDistinctSpillEntry(spec, raw) {
+    const fn = spec.functionName;
+    if (fn === 'STRING_AGG') {
+        return {
+            val: raw.val,
+            delim: raw.delim,
+            sortKeys: Array.isArray(raw.sortKeys) ? raw.sortKeys.map(fromStorageValue) : null
+        };
+    }
+    if (fn === 'ARRAY_AGG') {
+        return {
+            val: fromStorageValue(raw.val),
+            sortKeys: Array.isArray(raw.sortKeys) ? raw.sortKeys.map(fromStorageValue) : null
+        };
+    }
+    if (fn === 'JSON_AGG' || fn === 'JSONB_AGG') {
+        return {
+            val: raw.val,
+            sortKeys: Array.isArray(raw.sortKeys) ? raw.sortKeys.map(fromStorageValue) : null
+        };
+    }
+    if (fn === 'JSON_OBJECT_AGG' || fn === 'JSONB_OBJECT_AGG') {
+        return {
+            key: raw.key,
+            val: raw.val,
+            sortKeys: Array.isArray(raw.sortKeys) ? raw.sortKeys.map(fromStorageValue) : null
+        };
+    }
+    return fromStorageValue(raw);
 }
 
 /**
@@ -493,7 +389,7 @@ export class PhysicalAggregate extends PhysicalNode {
                     for (const [sk, val] of state.distinctMap.entries()) {
                         const partIdx = hashPartitionIndex(sk, AGG_SPILL_PARTITIONS);
                         // eslint-disable-next-line no-await-in-loop -- sequential buffered partition writes
-                        await specWriters[partIdx].writeRecord({ k: sk, v: toStorageValue(val) });
+                        await specWriters[partIdx].writeRecord({ k: sk, v: encodeDistinctSpillEntry(spec, val) });
                     }
                     state.distinctMap.clear();
                 }
@@ -520,6 +416,8 @@ export class PhysicalAggregate extends PhysicalNode {
 
         const reduceDistinctPartition = async (partPath, spec, depth) => {
             const isCount = spec.functionName === 'COUNT';
+            const isStat = STAT_AGG_NAMES.has(spec.functionName);
+            const isSumAvg = spec.functionName === 'SUM' || spec.functionName === 'AVG';
             const seen = isCount ? new Set() : new Map();
             let partMemBytes = 0;
             let subWriters = null;
@@ -542,7 +440,7 @@ export class PhysicalAggregate extends PhysicalNode {
                             partMemBytes += 32 + rec.k.length * 2;
                         }
                     } else if (!seen.has(rec.k)) {
-                        const val = fromStorageValue(rec.v);
+                        const val = decodeDistinctSpillEntry(spec, rec.v);
                         seen.set(rec.k, val);
                         partMemBytes += 48 + rec.k.length * 2 + estimateValueBytes(val);
                     }
@@ -565,7 +463,7 @@ export class PhysicalAggregate extends PhysicalNode {
                             for (const [sk, val] of seen.entries()) {
                                 const subIdx = hashPartitionIndex(sk, AGG_SPILL_PARTITIONS, seed);
                                 // eslint-disable-next-line no-await-in-loop
-                                await subWriters[subIdx].writeRecord({ k: sk, v: toStorageValue(val) });
+                                await subWriters[subIdx].writeRecord({ k: sk, v: encodeDistinctSpillEntry(spec, val) });
                             }
                         }
                         seen.clear();
@@ -575,13 +473,23 @@ export class PhysicalAggregate extends PhysicalNode {
 
                 if (!subWriters) {
                     if (isCount) {
-                        return { count: seen.size, sum: new Decimal(0) };
+                        return { count: seen.size, sum: new Decimal(0), mean: new Decimal(0), m2: new Decimal(0), entries: [] };
                     }
-                    let sum = new Decimal(0);
-                    for (const val of seen.values()) {
-                        sum = sum.plus(toDecimal(val));
+                    if (isStat) {
+                        const welford = { count: 0, mean: new Decimal(0), m2: new Decimal(0) };
+                        for (const val of seen.values()) {
+                            addWelfordSample(welford, toAggDecimal(val));
+                        }
+                        return { count: welford.count, sum: new Decimal(0), mean: welford.mean, m2: welford.m2, entries: [] };
                     }
-                    return { count: seen.size, sum };
+                    if (isSumAvg) {
+                        let sum = new Decimal(0);
+                        for (const val of seen.values()) {
+                            sum = sum.plus(toAggDecimal(val));
+                        }
+                        return { count: seen.size, sum, mean: new Decimal(0), m2: new Decimal(0), entries: [] };
+                    }
+                    return { count: seen.size, sum: new Decimal(0), mean: new Decimal(0), m2: new Decimal(0), entries: Array.from(seen.values()) };
                 }
 
                 const subHasData = subWriters.map(w => w.hasData);
@@ -591,17 +499,27 @@ export class PhysicalAggregate extends PhysicalNode {
 
                 let totalCount = 0;
                 let totalSum = new Decimal(0);
+                const totalWelford = { count: 0, mean: new Decimal(0), m2: new Decimal(0) };
+                const totalEntries = [];
                 for (let s = 0; s < AGG_SPILL_PARTITIONS; s++) {
                     if (!subHasData[s]) continue;
                     // eslint-disable-next-line no-await-in-loop
                     const subRes = await reduceDistinctPartition(subPaths[s], spec, depth + 1);
-                    totalCount += subRes.count;
-                    totalSum = totalSum.plus(subRes.sum);
+                    if (isStat) {
+                        mergeWelfordState(totalWelford, subRes.count, subRes.mean, subRes.m2);
+                    } else if (isCount || isSumAvg) {
+                        totalCount += subRes.count;
+                        totalSum = totalSum.plus(subRes.sum);
+                    } else {
+                        totalEntries.push(...subRes.entries);
+                    }
                     // eslint-disable-next-line no-await-in-loop
                     await fs.promises.unlink(subPaths[s]).catch(() => {});
                     spillBudget.release(subBytes[s]);
                 }
-                return { count: totalCount, sum: totalSum };
+                return isStat
+                    ? { count: totalWelford.count, sum: new Decimal(0), mean: totalWelford.mean, m2: totalWelford.m2, entries: [] }
+                    : { count: totalCount, sum: totalSum, mean: new Decimal(0), m2: new Decimal(0), entries: totalEntries };
             } finally {
                 if (subWriters) {
                     await closeAllWriters(subWriters);
@@ -855,22 +773,31 @@ export class PhysicalAggregate extends PhysicalNode {
                     const bytesArr = specBytes.get(specIdx);
                     let totalCount = 0;
                     let totalSum = new Decimal(0);
+                    const totalWelford = { count: 0, mean: new Decimal(0), m2: new Decimal(0) };
+                    const totalEntries = [];
+                    const isStat = STAT_AGG_NAMES.has(spec.functionName);
                     for (let p = 0; p < AGG_SPILL_PARTITIONS; p++) {
                         if (!hasDataFlags[p]) continue;
                         const partPath = path.join(spillDir, `dist-${specIdx}-p${p}.ndjson`);
                         // eslint-disable-next-line no-await-in-loop
                         const res = await reduceDistinctPartition(partPath, spec, 0);
-                        totalCount += res.count;
-                        totalSum = totalSum.plus(res.sum);
+                        if (isStat) {
+                            mergeWelfordState(totalWelford, res.count, res.mean, res.m2);
+                        } else if (spec.functionName === 'COUNT' || spec.functionName === 'SUM' || spec.functionName === 'AVG') {
+                            totalCount += res.count;
+                            totalSum = totalSum.plus(res.sum);
+                        } else {
+                            totalEntries.push(...res.entries);
+                        }
                         // eslint-disable-next-line no-await-in-loop
                         await fs.promises.unlink(partPath).catch(() => {});
                         spillBudget.release(bytesArr[p]);
                     }
-                    singleGroup.states[specIdx] = {
-                        spilledFinalized: true,
-                        count: totalCount,
-                        sum: totalSum
-                    };
+                    singleGroup.states[specIdx] = isStat
+                        ? { spilledFinalized: true, count: totalWelford.count, m2: totalWelford.m2 }
+                        : (spec.functionName === 'COUNT' || spec.functionName === 'SUM' || spec.functionName === 'AVG'
+                            ? { spilledFinalized: true, count: totalCount, sum: totalSum }
+                            : { spilledEntries: totalEntries });
                 }
 
                 this.lastExecutionStats = {

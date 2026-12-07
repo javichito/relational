@@ -154,12 +154,17 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             const leftIsTemporal = isTemporalType(leftType) || leftType === 'NULL';
             const rightIsTemporal = isTemporalType(rightType) || rightType === 'NULL';
             const bothTemporal = leftIsTemporal && rightIsTemporal;
+            const normLeft = normalizeTypeName(leftType);
+            const normRight = normalizeTypeName(rightType);
+            const bothSameCustom = (leftType === 'NULL' || !TypeSystem.isBuiltinType(leftType)) &&
+                (rightType === 'NULL' || !TypeSystem.isBuiltinType(rightType)) &&
+                (leftType === 'NULL' || rightType === 'NULL' || normLeft === normRight);
 
             if (bothTemporal && leftType !== 'NULL' && rightType !== 'NULL' && !TypeSystem.isComparableTemporalPair(leftType, rightType)) {
                 throw new ValidationError(`Cannot compare ${leftType} with ${rightType}. Temporal types must match.`);
             }
 
-            if (!(bothNumeric || bothBoolean || bothText || bothTemporal)) {
+            if (!(bothNumeric || bothBoolean || bothText || bothTemporal || bothSameCustom)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${leftType} and ${rightType}. Both must be numbers, booleans, strings, or matching temporal types.`);
             }
             return 'BOOLEAN';
@@ -186,7 +191,19 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
     if (expression.type === 'FUNCTION_CALL') {
         const fnName = expression.functionName?.toUpperCase();
         if (fnName === 'COUNT') return 'INTEGER';
-        if (fnName === 'AVG' || fnName === 'SUM') return 'NUMERIC';
+        if (['AVG', 'SUM', 'STDDEV', 'STDDEV_SAMP', 'STDDEV_POP', 'VARIANCE', 'VAR_SAMP', 'VAR_POP'].includes(fnName)) {
+            return 'NUMERIC';
+        }
+        if (['BOOL_AND', 'EVERY', 'BOOL_OR'].includes(fnName)) return 'BOOLEAN';
+        if (fnName === 'STRING_AGG') return 'TEXT';
+        if (fnName === 'JSON_AGG' || fnName === 'JSON_OBJECT_AGG') return 'JSON';
+        if (fnName === 'JSONB_AGG' || fnName === 'JSONB_OBJECT_AGG') return 'JSONB';
+        if (fnName === 'ARRAY_AGG') {
+            const elem = expression.arguments?.[0]
+                ? getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables)
+                : 'ANY';
+            return `${elem === 'STRING' ? 'TEXT' : elem}[]`;
+        }
         if (fnName === 'MIN' || fnName === 'MAX' || fnName === 'ABS') {
             return getExpressionDataType(expression.arguments[0], tableColumns, fromClause, selectExpressions, tables);
         }
@@ -210,7 +227,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
             return srcType === 'TIMESTAMPTZ' ? 'TIMESTAMPTZ' : 'TIMESTAMP';
         }
         if (fnName === 'AGE') return 'INTERVAL';
-        if (['NEXTVAL', 'CURRVAL', 'SETVAL'].includes(fnName)) return 'BIGINT';
+        if (['NEXTVAL', 'CURRVAL', 'SETVAL', 'LASTVAL'].includes(fnName)) return 'BIGINT';
         if (['ROUND', 'CEIL', 'CEILING', 'FLOOR', 'TRUNC', 'TRUNCATE'].includes(fnName)) return 'NUMERIC';
         if (['POWER', 'POW', 'SQRT', 'RANDOM', 'LN', 'LOG'].includes(fnName)) return 'DOUBLE PRECISION';
         if (['SIGN', 'ASCII', 'POSITION', 'STRPOS', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH'].includes(fnName)) return 'INTEGER';
@@ -222,7 +239,7 @@ const getExpressionDataType = (expression, tableColumns, fromClause, selectExpre
         if ([
             'VERSION', 'PG_GET_USERBYID', 'CURRENT_DATABASE', 'CURRENT_SETTING',
             'CURRENT_SCHEMA', 'CURRENT_SCHEMAS', 'CURRENT_USER', 'SESSION_USER',
-            'PG_GET_SERIAL_SEQUENCE', 'SLEEP', 'PG_SLEEP',
+            'PG_GET_SERIAL_SEQUENCE', 'PG_NOTIFY', 'SLEEP', 'PG_SLEEP',
             'CONCAT', 'CONCAT_WS', 'MD5', 'SUBSTR', 'SUBSTRING',
             'TRIM', 'BTRIM', 'LTRIM', 'RTRIM', 'REPLACE',
             'LEFT', 'RIGHT', 'LPAD', 'RPAD', 'REPEAT', 'REVERSE',

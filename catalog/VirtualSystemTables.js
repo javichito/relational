@@ -124,7 +124,24 @@ const STATIC_PG_PROCS = Object.freeze([
     { oid: 10045, proname: 'pg_is_in_recovery', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '' },
     { oid: 10046, proname: 'pg_current_wal_lsn', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '' },
     { oid: 10047, proname: 'pg_reload_conf', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '' },
-    { oid: 10048, proname: 'pg_sleep', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '701' }
+    { oid: 10048, proname: 'pg_sleep', prokind: 'f', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '701' },
+    { oid: 10049, proname: 'string_agg', prokind: 'a', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '25 25' },
+    { oid: 10050, proname: 'array_agg', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.TEXT_ARRAY, proargtypes: '' },
+    { oid: 10051, proname: 'json_agg', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.JSON, proargtypes: '' },
+    { oid: 10052, proname: 'jsonb_agg', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.JSONB, proargtypes: '' },
+    { oid: 10053, proname: 'json_object_agg', prokind: 'a', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.JSON, proargtypes: '25 25' },
+    { oid: 10054, proname: 'jsonb_object_agg', prokind: 'a', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.JSONB, proargtypes: '25 25' },
+    { oid: 10055, proname: 'bool_and', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '16' },
+    { oid: 10056, proname: 'every', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '16' },
+    { oid: 10057, proname: 'bool_or', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.BOOLEAN, proargtypes: '16' },
+    { oid: 10058, proname: 'stddev', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10059, proname: 'stddev_samp', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10060, proname: 'stddev_pop', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10061, proname: 'variance', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10062, proname: 'var_samp', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10063, proname: 'var_pop', prokind: 'a', proretset: false, pronargs: 1, prorettype: BUILTIN_TYPE_OIDS.NUMERIC, proargtypes: '1700' },
+    { oid: 10064, proname: 'lastval', prokind: 'f', proretset: false, pronargs: 0, prorettype: BUILTIN_TYPE_OIDS.BIGINT, proargtypes: '' },
+    { oid: 10065, proname: 'pg_notify', prokind: 'f', proretset: false, pronargs: 2, prorettype: BUILTIN_TYPE_OIDS.TEXT, proargtypes: '25 25' }
 ]);
 
 const STATIC_PG_COLLATIONS = Object.freeze([
@@ -1168,8 +1185,8 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         yield _buildClassIndexRow(catalog, s, idx);
                     }
                 } else if (catalog.sequences instanceof Map) {
-                    for (const seqKey of catalog.sequences.keys()) {
-                        if (getSequenceOid(seqKey) === hints.oid) {
+                    for (const [seqKey, seqState] of catalog.sequences.entries()) {
+                        if ((seqState?.oid ?? getSequenceOid(seqKey)) === hints.oid) {
                             const { schemaName: seqSchema, seqName } = _splitSequenceKey(seqKey);
                             const s = catalog.getSchema(seqSchema);
                             if (s && _matchesClassHints(seqName, s.oid, 'S', hints)) {
@@ -1253,7 +1270,12 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                 for (let i = 0; i < table.columns.length; i++) {
                     const col = table.columns[i];
                     if (hints.attname !== undefined && col.name !== hints.attname) continue;
-                    const meta = SQL_TYPE_TO_PG_META.get(col.dataType?.toUpperCase()) ?? DEFAULT_PG_TYPE_META;
+                    const enumRec = !SQL_TYPE_TO_PG_META.has(col.dataType?.toUpperCase())
+                        ? catalog.resolveEnumType?.(col.dataType)
+                        : null;
+                    const meta = enumRec
+                        ? { oid: enumRec.oid ?? BUILTIN_TYPE_OIDS.TEXT, typlen: 4, typcategory: 'E', typelem: 0 }
+                        : (SQL_TYPE_TO_PG_META.get(col.dataType?.toUpperCase()) ?? DEFAULT_PG_TYPE_META);
                     const typmod = computeAttTypmod(col);
                     const isStringCol = meta.typcategory === 'S' || (
                         meta.typcategory === 'A' &&
@@ -1406,6 +1428,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
             for (const t of BUILTIN_TYPE_METADATA) {
                 if (hints.oid !== undefined && t.oid !== hints.oid) continue;
                 if (hints.typname !== undefined && t.typname !== hints.typname) continue;
+                if (hints.typnamespace !== undefined && PG_CATALOG_OID !== hints.typnamespace) continue;
                 yield [
                     t.oid,
                     t.typname,
@@ -1423,6 +1446,33 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     false,
                     null
                 ];
+            }
+            if (catalog.types instanceof Map) {
+                for (const enumRec of catalog.types.values()) {
+                    const s = catalog.getSchema(enumRec.schema);
+                    const nsOid = s?.oid ?? 0;
+                    const typeOid = enumRec.oid ?? 0;
+                    if (hints.oid !== undefined && typeOid !== hints.oid) continue;
+                    if (hints.typname !== undefined && enumRec.name !== hints.typname) continue;
+                    if (hints.typnamespace !== undefined && nsOid !== hints.typnamespace) continue;
+                    yield [
+                        typeOid,
+                        enumRec.name,
+                        nsOid,
+                        4,
+                        'e',
+                        'E',
+                        true,
+                        ',',
+                        0,
+                        0,
+                        0,
+                        0,
+                        -1,
+                        false,
+                        null
+                    ];
+                }
             }
             return;
         }
@@ -1911,17 +1961,18 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                 if (hints.schemaname !== undefined && sName !== hints.schemaname) continue;
                 if (hints.sequencename !== undefined && seqName !== hints.sequencename) continue;
                 const owner = _resolveSequenceOwnerName(catalog, seqKey);
+                const inc = seqState?.increment ?? 1n;
                 yield [
                     sName,
                     seqName,
                     owner,
                     'bigint',
-                    1n,
-                    1n,
-                    9223372036854775807n,
-                    1n,
-                    false,
-                    1n,
+                    seqState?.startValue ?? 1n,
+                    seqState?.minValue ?? (inc > 0n ? 1n : -9223372036854775808n),
+                    seqState?.maxValue ?? (inc > 0n ? 9223372036854775807n : -1n),
+                    inc,
+                    Boolean(seqState?.cycle),
+                    seqState?.cache ?? 1n,
                     seqState?.isCalled ? BigInt(seqState.value) : null
                 ];
             }
@@ -1929,6 +1980,20 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
         }
 
         case 'pg_catalog.pg_enum': {
+            if (!(catalog.types instanceof Map)) return;
+            for (const enumRec of catalog.types.values()) {
+                if (enumRec.kind !== 'enum') continue;
+                const enumTypId = enumRec.oid ?? 0;
+                if (hints.enumtypid !== undefined && enumTypId !== hints.enumtypid) continue;
+                const labels = enumRec.labels || [];
+                for (let i = 0; i < labels.length; i++) {
+                    const label = labels[i];
+                    if (hints.enumlabel !== undefined && label !== hints.enumlabel) continue;
+                    const enumOid = (1 << 29) + (((enumTypId * 131) + i + 1) & 0x0fffffff);
+                    if (hints.oid !== undefined && enumOid !== hints.oid) continue;
+                    yield [enumOid, enumTypId, i + 1, label];
+                }
+            }
             return;
         }
 
@@ -2129,7 +2194,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     for (let i = 0; i < t.columns.length; i++) {
                         const col = t.columns[i];
                         if (hints.column_name !== undefined && col.name !== hints.column_name) continue;
-                        yield _buildInfoSchemaColumnRow(dbName, s.name, t.name, col, i + 1, 'YES');
+                        yield _buildInfoSchemaColumnRow(dbName, s.name, t.name, col, i + 1, 'YES', catalog);
                     }
                 }
 
@@ -2141,7 +2206,7 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                         for (let i = 0; i < v.columns.length; i++) {
                             const col = v.columns[i];
                             if (hints.column_name !== undefined && col.name !== hints.column_name) continue;
-                            yield _buildInfoSchemaColumnRow(dbName, s.name, v.name, col, i + 1, 'NO');
+                            yield _buildInfoSchemaColumnRow(dbName, s.name, v.name, col, i + 1, 'NO', catalog);
                         }
                     }
                 }
@@ -2318,10 +2383,14 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
         case 'information_schema.sequences': {
             const dbName = typeof catalog.getDatabaseName === 'function' ? catalog.getDatabaseName() : 'relational';
             if (!(catalog.sequences instanceof Map)) return;
-            for (const seqKey of catalog.sequences.keys()) {
+            for (const [seqKey, seqState] of catalog.sequences.entries()) {
                 const { schemaName: sName, seqName } = _splitSequenceKey(seqKey);
                 if (hints.sequence_schema !== undefined && sName !== hints.sequence_schema) continue;
                 if (hints.sequence_name !== undefined && seqName !== hints.sequence_name) continue;
+                const inc = seqState?.increment ?? 1n;
+                const minVal = seqState?.minValue ?? (inc > 0n ? 1n : -9223372036854775808n);
+                const maxVal = seqState?.maxValue ?? (inc > 0n ? 9223372036854775807n : -1n);
+                const startVal = seqState?.startValue ?? 1n;
                 yield [
                     dbName,
                     sName,
@@ -2330,11 +2399,11 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     64,
                     2,
                     0,
-                    '1',
-                    '1',
-                    '9223372036854775807',
-                    '1',
-                    'NO'
+                    String(startVal),
+                    String(minVal),
+                    String(maxVal),
+                    String(inc),
+                    seqState?.cycle ? 'YES' : 'NO'
                 ];
             }
             return;
@@ -2406,6 +2475,10 @@ function _splitSequenceKey(seqKey) {
 }
 
 function _resolveSequenceOwnerName(catalog, seqKey) {
+    const seqRec = catalog.sequences?.get?.(seqKey);
+    if (seqRec?.owner) {
+        return seqRec.owner;
+    }
     for (const [sName, schema] of catalog.schemas.entries()) {
         if (schema.isVirtual) continue;
         for (const table of schema.tables.values()) {
@@ -2490,8 +2563,9 @@ function _formatRelationAclArray(rel) {
     return entries.length > 0 ? new ArrayValue(entries, 'TEXT') : null;
 }
 
-function _buildInfoSchemaColumnRow(dbName, schemaName, tableName, col, ordinal, isUpdatable) {
+function _buildInfoSchemaColumnRow(dbName, schemaName, tableName, col, ordinal, isUpdatable, catalog = null) {
     const upperType = (col.dataType || '').toUpperCase();
+    const enumRec = (!SQL_TYPE_TO_PG_META.has(upperType)) ? catalog?.resolveEnumType?.(col.dataType) : null;
     const meta = getPgTypeMeta(col.dataType);
     const isCharType = ['CHAR', 'CHARACTER', 'BPCHAR', 'VARCHAR', 'CHARACTER VARYING'].includes(upperType);
     const charMaxLen = isCharType ? (col.maxLength ?? null) : null;
@@ -2527,14 +2601,14 @@ function _buildInfoSchemaColumnRow(dbName, schemaName, tableName, col, ordinal, 
         ordinal,
         isUpdatable === 'YES' ? getColumnDefaultDisplay(col, schemaName, tableName) : null,
         (isUpdatable === 'YES' && (col.notNull || col.primaryKey)) ? 'NO' : 'YES',
-        col.dataType.toLowerCase(),
+        enumRec ? 'USER-DEFINED' : col.dataType.toLowerCase(),
         charMaxLen,
         numPrecision,
         numScale,
         datetimePrecision,
         dbName,
-        'pg_catalog',
-        meta.typname,
+        enumRec ? enumRec.schema : 'pg_catalog',
+        enumRec ? enumRec.name : meta.typname,
         'NO',
         'NEVER',
         null,
@@ -2596,8 +2670,9 @@ function _buildClassViewRow(catalog, schema, view) {
 
 function _buildClassSequenceRow(catalog, schema, seqKey, seqName) {
     const owner = _resolveSequenceOwnerName(catalog, seqKey);
+    const seqRec = catalog.sequences?.get?.(seqKey);
     return [
-        getSequenceOid(seqKey),
+        seqRec?.oid ?? getSequenceOid(seqKey),
         seqName,
         schema.oid,
         'S',

@@ -8,17 +8,26 @@ import {
     Decimal, isDecimal, isNumeric, compareValues, getTemporalType,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseInterval,
     addIntervalToTemporal, addDaysToDate, diffDatesInDays, diffTimestampsToInterval,
-    getCurrentDate, getCurrentTime, getCurrentTimestampTZ, serializeKeyValue,
+    getCurrentDate, getCurrentTime, getCurrentTimestampTZ,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
     JsonValue, JsonbValue, ArrayValue,
     isUuid, isBytea, isJson, isJsonb, isJsonOrJsonb, isArrayValue, isArrayTypeName, getArrayBaseType,
     parseUuid, parseBytea, parseJson, parseJsonb, parseArrayLiteral,
     canonicalJsonStringify, compareJsonValues, validateAndCastValue,
+    EnumValue, isEnumValue,
     getSessionTimeZone, validateAndResolveTimeZone, formatTimestampTZ, formatArrayText,
     timestampToTimestampTz, timestampTzToTimestamp, enforceNumericPrecisionScale, NUMERIC_STRING_REGEX
 } from "./ValueUtils.js";
 import * as TypeSystem from "../query-processor/binder/TypeSystem.js";
-import { buildAggregateExprKey } from "./AggregateUtils.js";
+import {
+    AGGREGATE_FUNCTION_NAMES,
+    buildAggregateExprKey,
+    collectAggregateExpressions,
+    validateAggSpecs,
+    createInitialAggState,
+    accumulateAggState,
+    finalizeAggState
+} from "./AggregateUtils.js";
 import { buildWindowExprKey } from "./WindowUtils.js";
 import { resolveParameterValue } from "./ParameterUtils.js";
 import {
@@ -797,6 +806,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
             const bothBytea = (isBytea(left) || left === null) && (isBytea(right) || right === null);
             const bothJson = (isJsonOrJsonb(left) || left === null) && (isJsonOrJsonb(right) || right === null);
             const bothArray = (isArrayValue(left) || left === null) && (isArrayValue(right) || right === null);
+            const bothEnum = (isEnumValue(left) || left === null) && (isEnumValue(right) || right === null);
 
             // For temporal types, enforce compatible comparison (same type or DATE/TIMESTAMP/TIMESTAMPTZ)
             const leftTemporalType = getTemporalType(left);
@@ -807,7 +817,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 throw new ValidationError(`Cannot compare ${leftTemporalType} with ${rightTemporalType}. Temporal types must match.`);
             }
 
-            if (!(bothNumeric || bothBoolean || bothString || bothTemporal || bothUuid || bothBytea || bothJson || bothArray)) {
+            if (!(bothNumeric || bothBoolean || bothString || bothTemporal || bothUuid || bothBytea || bothJson || bothArray || bothEnum)) {
                 throw new ValidationError(`Invalid operand types for ${expression.operator}: ${typeof left} and ${typeof right}. Both must be numbers, booleans, strings, or matching temporal types.`);
             }
         } else if (isLogicalOperation) {
@@ -981,7 +991,7 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
         const functionName = (expression.functionName || expression.name).toUpperCase();
         const args = expression.arguments || expression.args;
 
-        if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
+        if (AGGREGATE_FUNCTION_NAMES.has(functionName)) {
             const aggRow = row && row._windowRow ? row.baseRow : row;
             if (!aggRow.isGroup) {
                 throw new ValidationError(`Aggregate function ${functionName} must be used with GROUP BY or in an aggregate query.`);
@@ -994,87 +1004,28 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 }
             }
 
-            const rows = expression.filter
-                ? aggRow.rows.filter(r => evaluateExpression(tables, expression.filter, r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params) === true)
-                : aggRow.rows;
-            const isDistinct = Boolean(expression.distinct);
-
-            if (functionName === 'COUNT') {
-                if (args.length === 0) {
-                    throw new ValidationError('COUNT requires an argument');
-                }
-                if (args[0].type === 'ASTERISK' || args[0].type === 'BoundStar') {
-                    if (isDistinct) {
-                        throw new ValidationError('DISTINCT cannot be used with * in COUNT', '42601');
-                    }
-                    return rows.length;
-                }
-                // COUNT(expression) / COUNT(DISTINCT expression) - count non-null values (deduplicated per group when DISTINCT)
-                if (isDistinct) {
-                    const seen = new Set();
-                    for (const r of rows) {
-                        const v = evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
-                        if (v !== null && v !== undefined) {
-                            seen.add(serializeKeyValue(v));
-                        }
-                    }
-                    return seen.size;
-                }
-                let count = 0;
-                for (const r of rows) {
-                    const v = evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
-                    if (v !== null && v !== undefined) {
-                        count++;
-                    }
-                }
-                return count;
-            }
-
-            if (rows.length === 0) return null;
-
-            const validValues = [];
-            const seen = isDistinct ? new Set() : null;
+            const [spec] = collectAggregateExpressions([expression]);
+            validateAggSpecs([spec]);
+            const state = createInitialAggState(spec);
+            const rows = aggRow.rows || [];
             for (const r of rows) {
-                const v = evaluateExpression(tables, args[0], r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
-                if (v === null || v === undefined) continue;
-                if (seen) {
-                    const key = serializeKeyValue(v);
-                    if (seen.has(key)) continue;
-                    seen.add(key);
+                if (spec.filter) {
+                    const fVal = evaluateExpression(tables, spec.filter, r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
+                    if (fVal !== true) continue;
                 }
-                validValues.push(v);
-            }
-
-            if (functionName === 'SUM') {
-                if (validValues.length === 0) return null;
-                if (validValues.some(v => !isNumeric(v))) throw new ValidationError('SUM requires numeric values');
-                return validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
-            }
-
-            if (functionName === 'AVG') {
-                if (validValues.length === 0) return null;
-                if (validValues.some(v => !isNumeric(v))) throw new ValidationError('AVG requires numeric values');
-                const sum = validValues.reduce((a, b) => toDecimal(a).plus(toDecimal(b)), new Decimal(0));
-                return sum.dividedBy(validValues.length);
-            }
-
-            if (functionName === 'MIN') {
-                if (validValues.length === 0) return null;
-                let min = validValues[0];
-                for (let i = 1; i < validValues.length; i++) {
-                    if (compareValues(validValues[i], min) < 0) min = validValues[i];
+                if (spec.isStar) {
+                    accumulateAggState(spec, state, [], null, session);
+                    continue;
                 }
-                return min;
+                const vals = spec.argExprs.map(arg =>
+                    evaluateExpression(tables, arg, r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params)
+                );
+                const sortKeys = spec.orderBy
+                    ? spec.orderBy.map(o => evaluateExpression(tables, o.expression, r, tableColumns, selectExpressions, fromClause, isOrderBy, session, params))
+                    : null;
+                accumulateAggState(spec, state, vals, sortKeys, session);
             }
-
-            if (functionName === 'MAX') {
-                if (validValues.length === 0) return null;
-                let max = validValues[0];
-                for (let i = 1; i < validValues.length; i++) {
-                    if (compareValues(validValues[i], max) > 0) max = validValues[i];
-                }
-                return max;
-            }
+            return finalizeAggState(spec, state);
         }
 
         const argsEvaluated = args.map(arg => evalChild(arg));
@@ -1488,7 +1439,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
 
     if (expression.type === 'FUNCTION_CALL' || expression.type === 'BoundFunctionCall' || expression.type === 'BoundFunction') {
         const functionName = (expression.functionName || expression.name || '').toUpperCase();
-        if (['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(functionName)) {
+        if (AGGREGATE_FUNCTION_NAMES.has(functionName)) {
             return evaluateExpression(tables, expression, row, tableColumns, selectExpressions, fromClause, isOrderBy, session, params);
         }
 
@@ -1883,6 +1834,26 @@ function applyCast(value, targetType, session = null) {
             return parseJsonb(value);
         }
         default: {
+            if (Array.isArray(targetType?.enumLabels)) {
+                if (isEnumValue(value)) {
+                    if (value.typeName && target && value.typeName.toLowerCase() !== target.toLowerCase()) {
+                        throw new ValidationError(`Cannot cast type ${value.typeName} to ${target}`, '42846');
+                    }
+                    const idx = targetType.enumLabels.indexOf(value.label);
+                    if (idx === -1) {
+                        throw new ValidationError(`invalid input value for enum ${target}: "${value.label}"`, '22P02');
+                    }
+                    return new EnumValue(value.label, idx + 1, target, targetType.enumOid ?? value.typeOid ?? null);
+                }
+                if (typeof value === 'string') {
+                    const idx = targetType.enumLabels.indexOf(value);
+                    if (idx === -1) {
+                        throw new ValidationError(`invalid input value for enum ${target}: "${value}"`, '22P02');
+                    }
+                    return new EnumValue(value, idx + 1, target, targetType.enumOid ?? null);
+                }
+                throw new ValidationError(`Cannot cast ${typeof value} to ${target}`, '42846');
+            }
             if (isArrayTypeName(target)) {
                 return validateAndCastValue(value, {
                     name: 'cast',

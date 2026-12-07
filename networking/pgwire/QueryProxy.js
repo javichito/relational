@@ -351,6 +351,11 @@ export class QueryProxy {
                     'DROP_VIEW_STATEMENT': 'DROP VIEW',
                     'CREATE_INDEX_STATEMENT': 'CREATE INDEX',
                     'DROP_INDEX_STATEMENT': 'DROP INDEX',
+                    'CREATE_SEQUENCE_STATEMENT': 'CREATE SEQUENCE',
+                    'ALTER_SEQUENCE_STATEMENT': 'ALTER SEQUENCE',
+                    'DROP_SEQUENCE_STATEMENT': 'DROP SEQUENCE',
+                    'CREATE_TYPE_STATEMENT': 'CREATE TYPE',
+                    'DROP_TYPE_STATEMENT': 'DROP TYPE',
                     'CHECKPOINT_STATEMENT': 'CHECKPOINT',
                     'BACKUP_STATEMENT': 'BACKUP',
                     'ANALYZE_STATEMENT': 'ANALYZE',
@@ -359,7 +364,10 @@ export class QueryProxy {
                     'SHOW_COLUMN_STATS_STATEMENT': 'SHOW',
                     'SHOW_TABLE_STATS_STATEMENT': 'SHOW',
                     'DESCRIBE_STATEMENT': 'DESCRIBE',
-                    'PREPARE_STATEMENT': 'PREPARE'
+                    'PREPARE_STATEMENT': 'PREPARE',
+                    'LISTEN_STATEMENT': 'LISTEN',
+                    'UNLISTEN_STATEMENT': 'UNLISTEN',
+                    'NOTIFY_STATEMENT': 'NOTIFY'
                 };
                 if (!result.command && ast && ast.type) {
                     if (ast.type === 'SELECT_STATEMENT' || ast.type === 'SET_OPERATION') {

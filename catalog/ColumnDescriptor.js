@@ -1,3 +1,5 @@
+import { EnumValue, isEnumValue } from '../execution-engine/ValueUtils.js';
+
 /**
  * Converts an expression AST node into a JSON-safe structure, preserving BigInt literals
  * using `{ __bigint: "..." }` tags so `MANIFEST` serialization never throws.
@@ -8,6 +10,15 @@ export function serializeDefaultExpr(node) {
     if (node === null || node === undefined) return node;
     if (typeof node === 'bigint') {
         return { __bigint: node.toString() };
+    }
+    if (isEnumValue(node)) {
+        return {
+            __enum: true,
+            label: node.label,
+            sortOrder: node.sortOrder,
+            ...(node.typeName ? { typeName: node.typeName } : {}),
+            ...(node.typeOid != null ? { typeOid: node.typeOid } : {})
+        };
     }
     if (Array.isArray(node)) {
         return node.map(serializeDefaultExpr);
@@ -36,6 +47,9 @@ export function deserializeDefaultExpr(node) {
     if (typeof node === 'object') {
         if (Object.keys(node).length === 1 && Object.hasOwn(node, '__bigint')) {
             return BigInt(node.__bigint);
+        }
+        if (node.__enum === true) {
+            return new EnumValue(node.label, node.sortOrder, node.typeName ?? null, node.typeOid ?? null);
         }
         const out = {};
         for (const [k, v] of Object.entries(node)) {
@@ -161,6 +175,8 @@ export class ColumnDescriptor {
 
         this.isSerial = def.isSerial ?? false;
         this.sequenceName = def.sequenceName ?? null;
+        this.enumLabels = Array.isArray(def.enumLabels) ? Object.freeze([...def.enumLabels]) : null;
+        this.enumOid = def.enumOid ?? null;
 
         let defaultExpr = def.defaultExpr !== undefined && def.defaultExpr !== null
             ? deserializeDefaultExpr(def.defaultExpr)
@@ -201,6 +217,8 @@ export class ColumnDescriptor {
             ...(this.scale !== null && { scale: this.scale }),
             ...(this.isSerial && { isSerial: true }),
             ...(this.sequenceName !== null && { sequenceName: this.sequenceName }),
+            ...(this.enumLabels !== null && { enumLabels: [...this.enumLabels] }),
+            ...(this.enumOid !== null && { enumOid: this.enumOid }),
             ...(this.hasDefault && {
                 hasDefault: true,
                 defaultExpr: serializeDefaultExpr(this.defaultExpr)
@@ -256,6 +274,10 @@ export function formatColumnTypeDisplay(col) {
     const isArr = dt.endsWith('[]');
     const base = isArr ? dt.slice(0, -2) : dt;
     const suffix = isArr ? '[]' : '';
+    if (col.enumLabels) {
+        const displayBase = base.startsWith('public.') ? base.slice('public.'.length) : base;
+        return `${displayBase}${suffix}`;
+    }
     const upperBase = base.toUpperCase();
     if (upperBase === 'NUMERIC' || upperBase === 'DECIMAL') {
         const precision = col.precision ?? col.maxLength ?? null;

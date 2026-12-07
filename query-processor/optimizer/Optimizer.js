@@ -47,6 +47,7 @@ import {
 import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
 import { canonicalizeExprNode } from '../../execution-engine/AggregateUtils.js';
 import { getTemporalType } from '../../execution-engine/ValueUtils.js';
+import { areBoundExpressionsEquivalentForTable, doesConditionImplyIndexPredicate } from '../binder/ExpressionBinder.js';
 import * as TypeSystem from '../binder/TypeSystem.js';
 import { areHashKeyTypesCompatible } from '../binder/TypeSystem.js';
 
@@ -204,11 +205,17 @@ export function collectExpressionColumns(expr, onColumn, insideCountAgg = false)
         case 'BoundFunctionCall': {
             const fnName = (expr.name || expr.functionName || '').toUpperCase();
             const args = expr.args || expr.arguments || [];
-            if (fnName === 'COUNT' && args.length === 1 && args[0]?.type === 'BoundStar') {
-                return expr.filter ? collectExpressionColumns(expr.filter, onColumn, false) : true;
+            const argsOk = (fnName === 'COUNT' && args.length === 1 && args[0]?.type === 'BoundStar')
+                ? true
+                : args.every(arg => collectExpressionColumns(arg, onColumn, false));
+            if (!argsOk) return false;
+            if (Array.isArray(expr.orderBy) && !expr.orderBy.every(o => collectExpressionColumns(o?.expression, onColumn, false))) {
+                return false;
             }
-            return args.every(arg => collectExpressionColumns(arg, onColumn, false)) &&
-                (!expr.filter || collectExpressionColumns(expr.filter, onColumn, false));
+            if (expr.filter && !collectExpressionColumns(expr.filter, onColumn, false)) {
+                return false;
+            }
+            return true;
         }
         case 'BoundWindowFunction': {
             const fnName = (expr.name || expr.functionName || '').toUpperCase();
@@ -1263,7 +1270,7 @@ export class Optimizer {
     _costBasedFilterScan(condition, scanNode, params = null, requiredColumns = null, desiredOrder = null) {
         const candidates = enumerateFilterScanPlans(
             condition, scanNode, this.catalog,
-            this.matchIndexToPredicates.bind(this),
+            (idxDesc, preds, tblDesc, cond) => this.matchIndexToPredicates(idxDesc, preds, tblDesc, cond, params),
             (cond) => this.extractPredicates(cond, params),
             this.buildResidualCondition.bind(this),
             this.hasTopLevelOr.bind(this),
@@ -1308,7 +1315,7 @@ export class Optimizer {
             const nullsOrder = reverse
                 ? (colOpt.effectiveStorageNullsOrder === 'FIRST' ? 'LAST' : 'FIRST')
                 : colOpt.effectiveStorageNullsOrder;
-            const colDef = tableCols.find(c => c.name.toLowerCase() === colName.toLowerCase());
+            const colDef = colName ? tableCols.find(c => c.name.toLowerCase() === colName.toLowerCase()) : null;
             return {
                 columnName: colName,
                 direction,
@@ -1393,7 +1400,7 @@ export class Optimizer {
                 tableDescriptor: physicalIndexScan.tableDescriptor
             });
             const constCols = new Set(
-                spec.columns.filter(c => c.isConstant).map(c => c.columnName.toLowerCase())
+                spec.columns.filter(c => c.isConstant && c.columnName).map(c => c.columnName.toLowerCase())
             );
             let nextIdx = eqCount;
             const seenNonConst = new Set();
@@ -1403,7 +1410,7 @@ export class Optimizer {
                 if (constCols.has(colName) || seenNonConst.has(colName)) {
                     continue;
                 }
-                if (nextIdx >= indexColumns.length || colName !== spec.columns[nextIdx].columnName.toLowerCase()) {
+                if (nextIdx >= indexColumns.length || !spec.columns[nextIdx]?.columnName || colName !== spec.columns[nextIdx].columnName.toLowerCase()) {
                     return false;
                 }
                 const reqDir = (sortExpr.direction || sortExpr.order || 'ASC').toUpperCase();
@@ -1691,22 +1698,36 @@ export class Optimizer {
         if (!expr) return null;
 
         if (expr.type === 'BoundIsNullExpression') {
-            if (expr.isNot || expr.left?.type !== 'BoundColumn') {
+            if (expr.isNot || !expr.left) {
                 return null;
             }
-            return {
-                column: expr.left.column,
-                table: expr.left.table,
-                operator: 'IS_NULL',
-                value: null,
-                valueNode: null,
-                isParameter: false,
-                original: expr
-            };
+            if (expr.left.type === 'BoundColumn') {
+                return {
+                    column: expr.left.column,
+                    table: expr.left.table,
+                    operator: 'IS_NULL',
+                    value: null,
+                    valueNode: null,
+                    isParameter: false,
+                    original: expr
+                };
+            }
+            if (!containsVolatileFunction(expr.left)) {
+                return {
+                    column: null,
+                    exprNode: expr.left,
+                    operator: 'IS_NULL',
+                    value: null,
+                    valueNode: null,
+                    isParameter: false,
+                    original: expr
+                };
+            }
+            return null;
         }
 
         if (expr.type === 'BoundBetweenExpression') {
-            if (expr.negated || expr.left?.type !== 'BoundColumn') {
+            if (expr.negated || !expr.left) {
                 return null;
             }
             if (!isIndexConstNode(expr.lowerBound) || !isIndexConstNode(expr.upperBound)) {
@@ -1717,21 +1738,37 @@ export class Optimizer {
             if (low.isNull || high.isNull) {
                 return null;
             }
-            return {
-                column: expr.left.column,
-                table: expr.left.table,
-                operator: 'BETWEEN',
-                lowerValue: low.value,
-                upperValue: high.value,
-                lowerNode: expr.lowerBound,
-                upperNode: expr.upperBound,
-                isParameter: low.isParameter || high.isParameter,
-                original: expr
-            };
+            if (expr.left.type === 'BoundColumn') {
+                return {
+                    column: expr.left.column,
+                    table: expr.left.table,
+                    operator: 'BETWEEN',
+                    lowerValue: low.value,
+                    upperValue: high.value,
+                    lowerNode: expr.lowerBound,
+                    upperNode: expr.upperBound,
+                    isParameter: low.isParameter || high.isParameter,
+                    original: expr
+                };
+            }
+            if (!containsVolatileFunction(expr.left)) {
+                return {
+                    column: null,
+                    exprNode: expr.left,
+                    operator: 'BETWEEN',
+                    lowerValue: low.value,
+                    upperValue: high.value,
+                    lowerNode: expr.lowerBound,
+                    upperNode: expr.upperBound,
+                    isParameter: low.isParameter || high.isParameter,
+                    original: expr
+                };
+            }
+            return null;
         }
 
         if (expr.type === 'BoundInListExpression') {
-            if (expr.negated || expr.left?.type !== 'BoundColumn') {
+            if (expr.negated || !expr.left) {
                 return null;
             }
             if (!Array.isArray(expr.values) || expr.values.length === 0) {
@@ -1758,15 +1795,29 @@ export class Optimizer {
             if (resolvedValues.length === 0) {
                 return null;
             }
-            return {
-                column: expr.left.column,
-                table: expr.left.table,
-                operator: 'IN',
-                values: resolvedValues,
-                valueNodes,
-                isParameter: hasParam,
-                original: expr
-            };
+            if (expr.left.type === 'BoundColumn') {
+                return {
+                    column: expr.left.column,
+                    table: expr.left.table,
+                    operator: 'IN',
+                    values: resolvedValues,
+                    valueNodes,
+                    isParameter: hasParam,
+                    original: expr
+                };
+            }
+            if (!containsVolatileFunction(expr.left)) {
+                return {
+                    column: null,
+                    exprNode: expr.left,
+                    operator: 'IN',
+                    values: resolvedValues,
+                    valueNodes,
+                    isParameter: hasParam,
+                    original: expr
+                };
+            }
+            return null;
         }
 
         if (expr.type !== 'BoundBinaryExpression') {
@@ -1777,7 +1828,7 @@ export class Optimizer {
 
         // Prefix LIKE 'abc%' (escape-safe, case-sensitive binary order only; ILIKE/NOT_LIKE excluded)
         if (operator === 'LIKE') {
-            if (expr.escape || left?.type !== 'BoundColumn' || !isIndexConstNode(right)) {
+            if (expr.escape || !left || !isIndexConstNode(right)) {
                 return null;
             }
             const resolved = resolveIndexConstNode(right, params);
@@ -1788,21 +1839,39 @@ export class Optimizer {
             if (!bounds) {
                 return null;
             }
-            return {
-                column: left.column,
-                table: left.table,
-                operator: 'LIKE_PREFIX',
-                prefix: bounds.prefix,
-                nextPrefix: bounds.nextPrefix,
-                hasWildcard: bounds.hasWildcard,
-                value: resolved.value,
-                valueNode: right,
-                isParameter: false,
-                original: expr
-            };
+            if (left.type === 'BoundColumn') {
+                return {
+                    column: left.column,
+                    table: left.table,
+                    operator: 'LIKE_PREFIX',
+                    prefix: bounds.prefix,
+                    nextPrefix: bounds.nextPrefix,
+                    hasWildcard: bounds.hasWildcard,
+                    value: resolved.value,
+                    valueNode: right,
+                    isParameter: false,
+                    original: expr
+                };
+            }
+            if (!containsVolatileFunction(left)) {
+                return {
+                    column: null,
+                    exprNode: left,
+                    operator: 'LIKE_PREFIX',
+                    prefix: bounds.prefix,
+                    nextPrefix: bounds.nextPrefix,
+                    hasWildcard: bounds.hasWildcard,
+                    value: resolved.value,
+                    valueNode: right,
+                    isParameter: false,
+                    original: expr
+                };
+            }
+            return null;
         }
 
         let column = null;
+        let exprTarget = null;
         let valueNode = null;
         let normalizedOp = operator;
         let flipped = false;
@@ -1812,6 +1881,13 @@ export class Optimizer {
             valueNode = right;
         } else if (isIndexConstNode(left) && right.type === 'BoundColumn') {
             column = right;
+            valueNode = left;
+            flipped = true;
+        } else if (left && !isIndexConstNode(left) && !containsVolatileFunction(left) && isIndexConstNode(right)) {
+            exprTarget = left;
+            valueNode = right;
+        } else if (isIndexConstNode(left) && right && !isIndexConstNode(right) && !containsVolatileFunction(right)) {
+            exprTarget = right;
             valueNode = left;
             flipped = true;
         } else {
@@ -1839,8 +1915,9 @@ export class Optimizer {
         }
 
         return {
-            column: column.column,
-            table: column.table,
+            column: column ? column.column : null,
+            table: column ? column.table : null,
+            ...(exprTarget && { exprNode: exprTarget }),
             operator: normalizedOp,
             value: resolved.value,
             valueNode,
@@ -1921,9 +1998,14 @@ export class Optimizer {
      * @param {Object} tableDescriptor
      * @returns {Object|null}
      */
-    matchIndexToPredicates(indexDesc, predicates, tableDescriptor) {
+    matchIndexToPredicates(indexDesc, predicates, tableDescriptor, fullCondition = null, params = null) {
         const indexColumns = indexDesc.columns;
         const isPk = indexDesc.name === '__pk__';
+        if (!isPk && indexDesc.whereClause?.bound) {
+            if (!doesConditionImplyIndexPredicate(fullCondition, indexDesc.whereClause.bound, params)) {
+                return null;
+            }
+        }
         const coveredPredicates = [];
         const exactPredicates = [];
         const pkExactPredicates = [];
@@ -1939,15 +2021,27 @@ export class Optimizer {
         let hasIsNull = false;
 
         for (let i = 0; i < indexColumns.length; i++) {
-            const idxCol = indexColumns[i].toLowerCase();
-            const matching = predicates.filter(p => p.column.toLowerCase() === idxCol);
+            const rawIdxCol = indexColumns[i];
+            let matching;
+            let colDef;
+            if (rawIdxCol !== null && rawIdxCol !== undefined) {
+                const idxCol = rawIdxCol.toLowerCase();
+                matching = predicates.filter(p => p.column && p.column.toLowerCase() === idxCol);
+                colDef = tableDescriptor?.columns?.find(
+                    c => c.name.toLowerCase() === idxCol
+                );
+            } else {
+                const exprSlot = indexDesc.expressions?.[i];
+                if (!exprSlot?.bound) break;
+                matching = predicates.filter(p => p.exprNode && areBoundExpressionsEquivalentForTable(p.exprNode, exprSlot.bound));
+                colDef = {
+                    name: exprSlot.sql || `expr_${i}`,
+                    dataType: exprSlot.dataType || 'TEXT',
+                    ...(Array.isArray(exprSlot.enumLabels) ? { enumLabels: exprSlot.enumLabels, enumOid: exprSlot.enumOid ?? null } : {})
+                };
+            }
 
-            if (matching.length === 0) break;
-
-            const colDef = tableDescriptor?.columns?.find(
-                c => c.name.toLowerCase() === idxCol
-            );
-            if (!colDef) break;
+            if (matching.length === 0 || !colDef) break;
 
             const eqPred = matching.find(p => p.operator === 'EQ' && this._isValueIndexableForColumn(p.value, colDef, p.valueNode));
             if (eqPred) {

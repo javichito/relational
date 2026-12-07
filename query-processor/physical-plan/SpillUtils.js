@@ -8,6 +8,11 @@ import { parseTempFileLimitBytes } from '../../execution-engine/GucRegistry.js';
 import {
     isDecimal,
     isTemporal,
+    isUuid,
+    isBytea,
+    isJsonOrJsonb,
+    isArrayValue,
+    isEnumValue,
     toStorageRow,
     fromStorageRow,
     toStorageValue,
@@ -190,7 +195,17 @@ export function serializeSpillValue(val) {
             meta: val._meta ? { key: val._meta.key, txId: val._meta.txId } : null
         };
     }
-    if (val && typeof val === 'object' && !isDecimal(val) && !isTemporal(val)) {
+    if (
+        val &&
+        typeof val === 'object' &&
+        !isDecimal(val) &&
+        !isTemporal(val) &&
+        !isUuid(val) &&
+        !isBytea(val) &&
+        !isJsonOrJsonb(val) &&
+        !isEnumValue(val) &&
+        !isArrayValue(val)
+    ) {
         if (Object.hasOwn(val, '_windowRow') && val._windowRow) {
             return {
                 kind: 'window',

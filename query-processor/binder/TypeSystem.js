@@ -31,6 +31,38 @@ export const isJson = (type) => {
     return u === 'JSON' || u === 'JSONB';
 };
 
+/**
+ * Type guard checking whether a SQL type name refers to a built-in scalar or typed array type.
+ * Custom user-defined types (such as schema-qualified `ENUM`s like `public.mood`) return false.
+ * @param {string|null|undefined} type - SQL type name
+ * @returns {boolean}
+ */
+export const isBuiltinType = (type) => {
+    if (!type || typeof type !== 'string') return false;
+    const upper = type.trim().toUpperCase();
+    if (upper.endsWith('[]')) {
+        return isBuiltinType(upper.slice(0, -2).trim());
+    }
+    return (
+        TypeCategories.NUMERIC.includes(upper) ||
+        TypeCategories.STRING.includes(upper) ||
+        TypeCategories.TEMPORAL.includes(upper) ||
+        TypeCategories.BOOLEAN.includes(upper) ||
+        ['UUID', 'BYTEA', 'JSON', 'JSONB', 'ANY', 'NULL', 'UNKNOWN', 'VOID', 'SERIAL', 'BIGSERIAL', 'SMALLSERIAL', 'REGCLASS'].includes(upper)
+    );
+};
+
+/**
+ * Type guard checking whether a canonical SQL type name represents a user-defined enum (`schema.name`).
+ * @param {string|null|undefined} type - SQL type name
+ * @returns {boolean}
+ */
+export const isEnumTypeName = (type) => {
+    if (!type || typeof type !== 'string') return false;
+    const trimmed = type.trim();
+    return !isArrayType(trimmed) && !isBuiltinType(trimmed);
+};
+
 /** @param {string|null|undefined} type @returns {boolean} */
 export const isArrayType = (type) => typeof type === 'string' && type.trim().endsWith('[]');
 
@@ -142,8 +174,12 @@ export function isCompatible(targetType, sourceType) {
     // String to Temporal (Implicit Cast)
     if (isTemporal(target) && isText(source)) return true;
 
-    // Extended core types: UUID, BYTEA, JSON/JSONB, and typed ARRAY compatibility
+    // Extended core types: UUID, BYTEA, JSON/JSONB, ENUM, and typed ARRAY compatibility
     if ((isUuid(target) || isBytea(target) || isJson(target) || isArrayType(target)) && isText(source)) {
+        return true;
+    }
+    // Untyped string literals ('STRING') coerce implicitly to user-defined enums; typed TEXT columns require explicit CAST
+    if (isEnumTypeName(target) && source === 'STRING') {
         return true;
     }
     if ((target === 'JSON' || target === 'JSONB') && (source === 'JSON' || source === 'JSONB')) {
@@ -191,7 +227,7 @@ export function isAssignable(targetType, sourceType) {
     }
     return isText(target) && (
         isNumeric(source) || isBoolean(source) || isTemporal(source) ||
-        isUuid(source) || isBytea(source) || isJson(source) || isArrayType(source)
+        isUuid(source) || isBytea(source) || isJson(source) || isArrayType(source) || isEnumTypeName(source)
     );
 }
 
@@ -226,8 +262,22 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
 
     // Aggregates
     if (name === 'COUNT') return 'INTEGER';
-    if (name === 'AVG' || name === 'SUM') return 'NUMERIC';
+    if (['AVG', 'SUM', 'STDDEV', 'STDDEV_SAMP', 'STDDEV_POP', 'VARIANCE', 'VAR_SAMP', 'VAR_POP'].includes(name)) {
+        return 'NUMERIC';
+    }
     if (['MIN', 'MAX'].includes(name)) return argTypes[0] || 'ANY';
+    if (name === 'STRING_AGG') return 'TEXT';
+    if (name === 'ARRAY_AGG') {
+        const rawElem = argTypes[0];
+        if (!rawElem || rawElem === 'NULL' || rawElem === 'UNKNOWN' || rawElem === 'ANY') {
+            return 'ANY[]';
+        }
+        const elemType = rawElem.toUpperCase() === 'STRING' ? 'TEXT' : rawElem;
+        return makeArrayType(elemType);
+    }
+    if (name === 'JSON_AGG' || name === 'JSON_OBJECT_AGG') return 'JSON';
+    if (name === 'JSONB_AGG' || name === 'JSONB_OBJECT_AGG') return 'JSONB';
+    if (['BOOL_AND', 'EVERY', 'BOOL_OR'].includes(name)) return 'BOOLEAN';
 
     // Math
     if (name === 'ABS') return argTypes[0] || 'ANY';
@@ -266,8 +316,8 @@ export function inferFunctionReturnType(funcName, argTypes = []) {
     if (name === 'SLEEP' || name === 'PG_SLEEP') return 'TEXT';
 
     // Sequences
-    if (['NEXTVAL', 'CURRVAL', 'SETVAL'].includes(name)) return 'BIGINT';
-    if (name === 'PG_GET_SERIAL_SEQUENCE') return 'TEXT';
+    if (['NEXTVAL', 'CURRVAL', 'SETVAL', 'LASTVAL'].includes(name)) return 'BIGINT';
+    if (name === 'PG_GET_SERIAL_SEQUENCE' || name === 'PG_NOTIFY') return 'TEXT';
 
     // Conditional
     if (name === 'GREATEST' || name === 'LEAST') {

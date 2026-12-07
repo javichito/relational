@@ -106,7 +106,9 @@ function collectResidualExprColumns(expr, outCols) {
             return collectResidualExprColumns(expr.operand || expr.right, outCols);
         case 'BoundFunction':
         case 'BoundFunctionCall':
-            return (expr.args || expr.arguments || []).every(a => collectResidualExprColumns(a, outCols));
+            return (expr.args || expr.arguments || []).every(a => collectResidualExprColumns(a, outCols)) &&
+                (!Array.isArray(expr.orderBy) || expr.orderBy.every(o => collectResidualExprColumns(o?.expression, outCols))) &&
+                (!expr.filter || collectResidualExprColumns(expr.filter, outCols));
         case 'BoundCastExpression':
             return collectResidualExprColumns(expr.expression, outCols);
         case 'BoundAtTimeZoneExpression':
@@ -535,7 +537,7 @@ export function enumerateFilterScanPlans(
             const indexes = (catalog.getIndexesForTable(tableName, schemaName) || [])
                 .filter(idx => !idx.isUncommitted);
             for (const indexDesc of indexes) {
-                const match = matchIndexFn(indexDesc, predicates, scanNode.tableDescriptor);
+                const match = matchIndexFn(indexDesc, predicates, scanNode.tableDescriptor, condition);
                 if (!match) continue;
 
                 // Selectivity from all predicates this index covers (EQ + IS NULL + IN + BETWEEN + range + LIKE)
