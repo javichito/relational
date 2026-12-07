@@ -19,6 +19,8 @@ export const SPILL_OWNER_FILENAME = '.owner.json';
 export const DEFAULT_SPILL_MAX_AGE_MS = 60 * 60 * 1000;
 export const SPILL_DIR_PREFIXES = Object.freeze([
     'relational-hashjoin-',
+    'relational-hashsemijoin-',
+    'relational-hashantijoin-',
     'relational-sort-',
     'relational-agg-',
     'relational-distinct-',
@@ -391,7 +393,7 @@ export async function closeAllWriters(writers) {
  * and stamps an owner PID marker so startup sweeps can reclaim orphaned crash directories
  * without deleting active spill directories of live concurrent processes.
  *
- * @param {'hashjoin'|'sort'|'agg'|'distinct'|'mergejoin'|'copy'} kind - Operator spill category
+ * @param {'hashjoin'|'hashsemijoin'|'hashantijoin'|'sort'|'agg'|'distinct'|'mergejoin'|'copy'} kind - Operator spill category
  * @param {string} [baseDir=os.tmpdir()] - Parent temporary directory
  * @returns {Promise<string>} Created temporary spill directory path
  */

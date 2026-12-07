@@ -10,6 +10,8 @@ export { PhysicalFilter } from './PhysicalFilter.js';
 export { PhysicalProject } from './PhysicalProject.js';
 export { PhysicalNestedLoopJoin } from './PhysicalNestedLoopJoin.js';
 export { PhysicalHashJoin } from './PhysicalHashJoin.js';
+export { PhysicalHashSemiJoin } from './PhysicalHashSemiJoin.js';
+export { PhysicalHashAntiJoin } from './PhysicalHashAntiJoin.js';
 export { PhysicalMergeJoin } from './PhysicalMergeJoin.js';
 export { PhysicalSort } from './PhysicalSort.js';
 export { PhysicalLimit } from './PhysicalLimit.js';

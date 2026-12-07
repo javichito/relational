@@ -368,6 +368,15 @@ export function collectSubtreeTableInfo(node) {
     };
     const walk = (cur) => {
         if (!cur) return;
+        if (
+            cur.type === 'LogicalHashSemiJoin' ||
+            cur.type === 'LogicalHashAntiJoin' ||
+            cur.type === 'PhysicalHashSemiJoin' ||
+            cur.type === 'PhysicalHashAntiJoin'
+        ) {
+            walk(cur.children?.[0]);
+            return;
+        }
         if (SCAN_NODE_TYPES.has(cur.type)) {
             const refName = (cur.alias || cur.tableName).toLowerCase();
             const schema = cur.tableDescriptor?.schema ? cur.tableDescriptor.schema.toLowerCase() : null;
@@ -855,6 +864,37 @@ export class PredicatePushdown {
                 return new LogicalFilter(newJoin, combineConjuncts(abovePreds));
             }
             return newJoin;
+        }
+
+        if (node.type === 'LogicalHashSemiJoin' || node.type === 'LogicalHashAntiJoin') {
+            const leftInfo = collectSubtreeTableInfo(node.children[0]);
+            const leftPreds = [];
+            const abovePreds = [];
+
+            for (const condition of predicates) {
+                const { tableRefs, hasSubquery, hasOuterRef, unpushable } = this._analyzeCondition(condition);
+                if (
+                    !hasSubquery &&
+                    !hasOuterRef &&
+                    !unpushable &&
+                    !containsVolatileFunction(condition) &&
+                    tableRefs.length > 0 &&
+                    tableRefs.every(ref => matchesSubtreeTable(ref, leftInfo))
+                ) {
+                    leftPreds.push(condition);
+                } else {
+                    abovePreds.push(condition);
+                }
+            }
+
+            const newLeft = leftPreds.length > 0
+                ? this._pushPredicatesDown(leftPreds, node.children[0])
+                : node.children[0];
+            const newSemiAnti = this._cloneNodeWithChildren(node, [newLeft, node.children[1]]);
+            if (abovePreds.length > 0) {
+                return new LogicalFilter(newSemiAnti, combineConjuncts(abovePreds));
+            }
+            return newSemiAnti;
         }
 
         if (node.type === 'LogicalProject') {

@@ -196,6 +196,29 @@ export function isAssignable(targetType, sourceType) {
 }
 
 /**
+ * Checks whether two bound expression SQL types share the same canonical hash-equality
+ * domain (`serializeKeyValue`) so hash join / semi-join / anti-join matching agrees
+ * with runtime `evaluateExpression` equality semantics.
+ *
+ * @param {string|null|undefined} leftType
+ * @param {string|null|undefined} rightType
+ * @returns {boolean}
+ */
+export function areHashKeyTypesCompatible(leftType, rightType) {
+    if (!leftType || !rightType) return true;
+    const l = leftType.toUpperCase();
+    const r = rightType.toUpperCase();
+    if (l === r) return true;
+    if (l === 'ANY' || r === 'ANY' || l === 'UNKNOWN' || r === 'UNKNOWN' || l === 'NULL' || r === 'NULL') {
+        return true;
+    }
+    if (isNumeric(l) && isNumeric(r)) return true;
+    if (isText(l) && isText(r)) return true;
+    if (isBoolean(l) && isBoolean(r)) return true;
+    return false;
+}
+
+/**
  * Infers the return type of a function based on its name and arguments.
  */
 export function inferFunctionReturnType(funcName, argTypes = []) {

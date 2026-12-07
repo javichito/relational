@@ -1,0 +1,528 @@
+# Hash Semi-Join and Anti-Join Operators (#106)
+
+statement ok
+DROP TABLE IF EXISTS hs_outer
+
+statement ok
+DROP TABLE IF EXISTS hs_inner
+
+statement ok
+DROP TABLE IF EXISTS hs_empty
+
+statement ok
+DROP TABLE IF EXISTS hs_nulls
+
+statement ok
+DROP TABLE IF EXISTS hs_dept
+
+statement ok
+CREATE TABLE hs_outer (id INTEGER PRIMARY KEY, k INTEGER, k2 INTEGER, tag TEXT, val INTEGER)
+
+statement ok
+CREATE TABLE hs_inner (id INTEGER PRIMARY KEY, k INTEGER, k2 INTEGER, label TEXT, min_val INTEGER)
+
+statement ok
+CREATE TABLE hs_empty (k INTEGER)
+
+statement ok
+CREATE TABLE hs_nulls (k INTEGER)
+
+statement ok
+CREATE TABLE hs_dept (dept_id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO hs_outer VALUES
+  (1, 10, 1, 'a', 100),
+  (2, 20, 2, 'b', 200),
+  (3, 20, 2, 'b2', 250),
+  (4, 30, 3, 'c', 300),
+  (5, 40, 4, 'd', 400),
+  (6, NULL, 1, 'n1', 500)
+
+# Inner has duplicates for k=20, unmatched k=99, and NULL k row
+statement ok
+INSERT INTO hs_inner VALUES
+  (1, 10, 1, 'x1', 50),
+  (2, 20, 2, 'x2a', 220),
+  (3, 20, 2, 'x2b', 150),
+  (4, 20, 99, 'x2c', 150),
+  (5, 99, 9, 'x99', 10),
+  (6, NULL, 1, 'xnull', 10)
+
+statement ok
+INSERT INTO hs_nulls VALUES (10), (NULL)
+
+statement ok
+INSERT INTO hs_dept VALUES (1, 'eng'), (2, 'sales'), (3, 'ops')
+
+statement ok
+ANALYZE hs_outer
+
+statement ok
+ANALYZE hs_inner
+
+statement ok
+ANALYZE hs_empty
+
+statement ok
+ANALYZE hs_nulls
+
+statement ok
+ANALYZE hs_dept
+
+# ============================================================================
+# 1. EXPLAIN verification: Hash Semi Join / Hash Anti Join vs Filter fallback
+# ============================================================================
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE k IN (SELECT k FROM hs_inner)
+----
+Project (cost=22.56)
+  Hash Semi Join (cost=22.55)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=6.07)
+      SeqScan [hs_inner] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE k = ANY (SELECT k FROM hs_inner)
+----
+Project (cost=22.56)
+  Hash Semi Join (cost=22.55)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=6.07)
+      SeqScan [hs_inner] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE k NOT IN (SELECT k FROM hs_inner WHERE k IS NOT NULL)
+----
+Project (cost=22.37)
+  Hash Anti Join (NOT_IN) (cost=22.36)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=6.08)
+      Filter (cost=6.07)
+        SeqScan [hs_inner] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE k <> ALL (SELECT k FROM hs_inner WHERE k IS NOT NULL)
+----
+Project (cost=22.37)
+  Hash Anti Join (NOT_IN) (cost=22.36)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=6.08)
+      Filter (cost=6.07)
+        SeqScan [hs_inner] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner)
+----
+Project (cost=12.21)
+  Hash Semi Join (cost=12.20)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=6.07)
+      SeqScan [hs_inner] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE NOT EXISTS (SELECT 1 FROM hs_empty)
+----
+Project (cost=6.14)
+  Hash Anti Join (NOT_EXISTS) (cost=6.13)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=0.00)
+      SeqScan [hs_empty] (cost=0.00)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k)
+----
+Project (cost=22.56)
+  Hash Semi Join (cost=22.55)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=6.07)
+      SeqScan [hs_inner] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE NOT EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k)
+----
+Project (cost=22.56)
+  Hash Anti Join (NOT_EXISTS) (cost=22.55)
+    SeqScan [hs_outer] (cost=6.06)
+    Project (cost=6.07)
+      SeqScan [hs_inner] (cost=6.06)
+
+# OR disjunction and complex correlated subqueries fall back to Filter safely
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE k IN (SELECT k FROM hs_inner) OR id = 5
+----
+Project (cost=6.08)
+  Filter (cost=6.07)
+    SeqScan [hs_outer] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k LIMIT 1 OFFSET 1)
+----
+Project (cost=6.08)
+  Filter (cost=6.07)
+    SeqScan [hs_outer] (cost=6.06)
+
+query T
+EXPLAIN SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k HAVING COUNT(*) = 0)
+----
+Project (cost=6.08)
+  Filter (cost=6.07)
+    SeqScan [hs_outer] (cost=6.06)
+
+# ============================================================================
+# 2. IN, = ANY, = SOME with inner duplicates (left row emitted at most once!)
+# ============================================================================
+
+query II
+SELECT id, k FROM hs_outer WHERE k IN (SELECT k FROM hs_inner) ORDER BY id
+----
+1	10
+2	20
+3	20
+
+query II
+SELECT id, k FROM hs_outer WHERE k = ANY (SELECT k FROM hs_inner) ORDER BY id
+----
+1	10
+2	20
+3	20
+
+query II
+SELECT id, k FROM hs_outer WHERE k = SOME (SELECT k FROM hs_inner) ORDER BY id
+----
+1	10
+2	20
+3	20
+
+# IN against empty subquery returns zero rows (including NULL outer rows)
+query I
+SELECT id FROM hs_outer WHERE k IN (SELECT k FROM hs_empty) ORDER BY id
+----
+
+# ============================================================================
+# 3. 3-Valued NULL Traps: NOT IN / <> ALL / NOT (IN) / NOT (= ANY)
+# ============================================================================
+
+# Inner contains NULL -> NOT IN and <> ALL return ZERO rows!
+query I
+SELECT id FROM hs_outer WHERE k NOT IN (SELECT k FROM hs_inner) ORDER BY id
+----
+
+query I
+SELECT id FROM hs_outer WHERE k <> ALL (SELECT k FROM hs_inner) ORDER BY id
+----
+
+query I
+SELECT id FROM hs_outer WHERE NOT (k IN (SELECT k FROM hs_inner)) ORDER BY id
+----
+
+query I
+SELECT id FROM hs_outer WHERE NOT (k = ANY (SELECT k FROM hs_inner)) ORDER BY id
+----
+
+query I
+SELECT id FROM hs_outer WHERE k NOT IN (SELECT k FROM hs_nulls) ORDER BY id
+----
+
+# Inner has NO NULLs -> non-null outer rows absent from inner match; NULL outer row does NOT match
+query II
+SELECT id, k FROM hs_outer WHERE k NOT IN (SELECT k FROM hs_inner WHERE k IS NOT NULL) ORDER BY id
+----
+4	30
+5	40
+
+query II
+SELECT id, k FROM hs_outer WHERE k <> ALL (SELECT k FROM hs_inner WHERE k IS NOT NULL) ORDER BY id
+----
+4	30
+5	40
+
+query II
+SELECT id, k FROM hs_outer WHERE NOT (k IN (SELECT k FROM hs_inner WHERE k IS NOT NULL)) ORDER BY id
+----
+4	30
+5	40
+
+# Inner is EMPTY -> ALL outer rows match, INCLUDING outer row with NULL key (id=6)!
+query II
+SELECT id, k FROM hs_outer WHERE k NOT IN (SELECT k FROM hs_empty) ORDER BY id
+----
+1	10
+2	20
+3	20
+4	30
+5	40
+6	NULL
+
+query II
+SELECT id, k FROM hs_outer WHERE k <> ALL (SELECT k FROM hs_empty) ORDER BY id
+----
+1	10
+2	20
+3	20
+4	30
+5	40
+6	NULL
+
+# ============================================================================
+# 4. Uncorrelated and Correlated EXISTS / NOT EXISTS
+# ============================================================================
+
+# Uncorrelated EXISTS / NOT EXISTS
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_empty) ORDER BY id
+----
+
+query I
+SELECT id FROM hs_outer WHERE NOT EXISTS (SELECT 1 FROM hs_empty) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+
+query I
+SELECT id FROM hs_outer WHERE NOT EXISTS (SELECT 1 FROM hs_inner) ORDER BY id
+----
+
+# Uncorrelated EXISTS over aggregate on empty table yields 1 row -> TRUE
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT COUNT(*) FROM hs_empty) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+
+# Uncorrelated EXISTS with LIMIT 0 -> FALSE
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner LIMIT 0) ORDER BY id
+----
+
+# Correlated EXISTS with duplicate inner rows emits each matching outer row once; NULLs do not match
+query II
+SELECT id, k FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k) ORDER BY id
+----
+1	10
+2	20
+3	20
+
+# Correlated NOT EXISTS: NULL outer row (id=6) IS emitted even when inner also has NULL!
+query II
+SELECT id, k FROM hs_outer WHERE NOT EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k) ORDER BY id
+----
+4	30
+5	40
+6	NULL
+
+# Correlated EXISTS with inner filter predicates pushed into inner plan
+query II
+SELECT id, k FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k AND hs_inner.label = 'x2b') ORDER BY id
+----
+2	20
+3	20
+
+# Correlated EXISTS / NOT EXISTS with multi-column equi-join keys
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k AND hs_inner.k2 = hs_outer.k2) ORDER BY id
+----
+1
+2
+3
+
+# Correlated EXISTS / NOT EXISTS with non-equi residual condition
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k AND hs_inner.min_val < hs_outer.val) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM hs_outer WHERE NOT EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k AND hs_inner.min_val > hs_outer.val) ORDER BY id
+----
+1
+3
+4
+5
+6
+
+# Self-table correlated EXISTS using aliases
+query I
+SELECT a.id FROM hs_outer a WHERE EXISTS (SELECT 1 FROM hs_outer b WHERE b.k = a.k AND b.id <> a.id) ORDER BY a.id
+----
+2
+3
+
+# ============================================================================
+# 5. CTEs, JOINs, Aggregates, DML (UPDATE/DELETE), and Row Locking (FOR UPDATE)
+# ============================================================================
+
+query I
+WITH valid_keys AS (SELECT k FROM hs_inner WHERE k IS NOT NULL AND min_val <= 200)
+SELECT id FROM hs_outer WHERE k IN (SELECT k FROM valid_keys) ORDER BY id
+----
+1
+2
+3
+
+query II
+SELECT o.id, d.name
+FROM hs_outer o
+JOIN hs_dept d ON o.k2 = d.dept_id
+WHERE o.k IN (SELECT k FROM hs_inner)
+ORDER BY o.id
+----
+1	eng
+2	sales
+3	sales
+
+# Fallback correctness checks: OR disjunction, correlated LIMIT/OFFSET, correlated HAVING, 3-level nesting
+query I
+SELECT id FROM hs_outer WHERE k IN (SELECT k FROM hs_inner) OR id = 5 ORDER BY id
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k LIMIT 1 OFFSET 1) ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM hs_outer WHERE EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_outer.k HAVING COUNT(*) = 0) ORDER BY id
+----
+4
+5
+6
+
+query I
+SELECT d.dept_id
+FROM hs_dept d
+WHERE EXISTS (
+    SELECT 1 FROM hs_outer o
+    WHERE o.k2 = d.dept_id
+      AND EXISTS (SELECT 1 FROM hs_inner i WHERE i.k = o.k AND i.k2 = d.dept_id)
+)
+ORDER BY d.dept_id
+----
+1
+2
+
+# UPDATE and DELETE with semi/anti-joins
+statement ok
+CREATE TABLE hs_mut (id INTEGER PRIMARY KEY, k INTEGER, status TEXT)
+
+statement ok
+INSERT INTO hs_mut VALUES (1, 10, 'init'), (2, 20, 'init'), (3, 30, 'init'), (4, NULL, 'init')
+
+statement ok
+UPDATE hs_mut SET status = 'matched' WHERE k IN (SELECT k FROM hs_inner)
+
+query IT
+SELECT id, status FROM hs_mut ORDER BY id
+----
+1	matched
+2	matched
+3	init
+4	init
+
+statement ok
+DELETE FROM hs_mut WHERE NOT EXISTS (SELECT 1 FROM hs_inner WHERE hs_inner.k = hs_mut.k)
+
+query IT
+SELECT id, status FROM hs_mut ORDER BY id
+----
+1	matched
+2	matched
+
+# SELECT ... FOR UPDATE with semi-join
+query I
+SELECT id FROM hs_mut WHERE k IN (SELECT k FROM hs_inner) ORDER BY id FOR UPDATE
+----
+1
+2
+
+# Cross-numeric key matching (INTEGER vs NUMERIC)
+statement ok
+CREATE TABLE hs_num_l (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+CREATE TABLE hs_num_r (v NUMERIC)
+
+statement ok
+INSERT INTO hs_num_l VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO hs_num_r VALUES (10.0), (30.5)
+
+query I
+SELECT id FROM hs_num_l WHERE v IN (SELECT v FROM hs_num_r) ORDER BY id
+----
+1
+
+# Subquery with GROUP BY / HAVING / ORDER BY / LIMIT / DISTINCT inside IN and NOT IN
+query I
+SELECT id FROM hs_outer WHERE k IN (SELECT k FROM hs_inner WHERE k IS NOT NULL GROUP BY k HAVING COUNT(*) >= 2) ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM hs_outer WHERE k IN (SELECT DISTINCT k FROM hs_inner WHERE k IS NOT NULL ORDER BY k ASC LIMIT 1) ORDER BY id
+----
+1
+
+# Filter fallback: NULL NOT IN (empty) inside OR disjunction matches SQL 3VL
+query I
+SELECT id FROM hs_outer WHERE k NOT IN (SELECT k FROM hs_empty) OR id = -1 ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+
+# Cleanup
+statement ok
+DROP TABLE IF EXISTS hs_num_r
+
+statement ok
+DROP TABLE IF EXISTS hs_num_l
+
+statement ok
+DROP TABLE IF EXISTS hs_mut
+
+statement ok
+DROP TABLE IF EXISTS hs_dept
+
+statement ok
+DROP TABLE IF EXISTS hs_nulls
+
+statement ok
+DROP TABLE IF EXISTS hs_empty
+
+statement ok
+DROP TABLE IF EXISTS hs_inner
+
+statement ok
+DROP TABLE IF EXISTS hs_outer

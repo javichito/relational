@@ -7,6 +7,8 @@ import {
     PhysicalProject,
     PhysicalNestedLoopJoin,
     PhysicalHashJoin,
+    PhysicalHashSemiJoin,
+    PhysicalHashAntiJoin,
     PhysicalMergeJoin,
     PhysicalSort,
     PhysicalLimit,
@@ -41,6 +43,7 @@ import {
 import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
 import { getTemporalType } from '../../execution-engine/ValueUtils.js';
 import * as TypeSystem from '../binder/TypeSystem.js';
+import { areHashKeyTypesCompatible } from '../binder/TypeSystem.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
 const FLATTENABLE_JOIN_TYPES = new Set(['CROSS', 'INNER', 'INNER JOIN']);
@@ -254,9 +257,10 @@ export function collectExpressionColumns(expr, onColumn, insideCountAgg = false)
  * Scans under UPDATE/DELETE/LockRows or without an enclosing projection are mapped to `null`.
  *
  * @param {Object} rootNode - Root logical plan node of a query block
+ * @param {Array<Object>} [extraExprs=[]] - Extra outer-bound expressions (e.g. semi/anti-join right keys)
  * @returns {Map<Object, Set<string>|null>}
  */
-function analyzeRequiredColumnsByScan(rootNode) {
+function analyzeRequiredColumnsByScan(rootNode, extraExprs = []) {
     const reqMap = new Map();
     if (!rootNode) return reqMap;
 
@@ -281,6 +285,10 @@ function analyzeRequiredColumnsByScan(rootNode) {
         if (node.type === 'LogicalScan') {
             scans.push(node);
             reqMap.set(node, new Set());
+            return;
+        }
+        if (node.type === 'LogicalHashSemiJoin' || node.type === 'LogicalHashAntiJoin') {
+            discoverScans(node.children?.[0]);
             return;
         }
         // Do not cross into derived subqueries; each subquery optimizes its own block.
@@ -378,6 +386,14 @@ function analyzeRequiredColumnsByScan(rootNode) {
                     collectExpr(node.condition);
                 }
                 break;
+            case 'LogicalHashSemiJoin':
+            case 'LogicalHashAntiJoin':
+                for (const keyExpr of node.leftKeys || []) {
+                    collectExpr(keyExpr);
+                }
+                collectExpr(node.residualCondition);
+                walkOps(node.children?.[0]);
+                return;
             default:
                 break;
         }
@@ -387,29 +403,10 @@ function analyzeRequiredColumnsByScan(rootNode) {
     };
 
     walkOps(rootNode);
-    return reqMap;
-}
-
-/**
- * Checks whether two bound expression data types share the same hash-equality
- * domain so canonical hash keys match runtime `evaluateExpression` semantics.
- *
- * @param {string|undefined} leftType
- * @param {string|undefined} rightType
- * @returns {boolean}
- */
-function areHashKeyTypesCompatible(leftType, rightType) {
-    if (!leftType || !rightType) return true;
-    const l = leftType.toUpperCase();
-    const r = rightType.toUpperCase();
-    if (l === r) return true;
-    if (l === 'ANY' || r === 'ANY' || l === 'UNKNOWN' || r === 'UNKNOWN' || l === 'NULL' || r === 'NULL') {
-        return true;
+    for (const extra of extraExprs) {
+        collectExpr(extra);
     }
-    if (TypeSystem.isNumeric(l) && TypeSystem.isNumeric(r)) return true;
-    if (TypeSystem.isText(l) && TypeSystem.isText(r)) return true;
-    if (TypeSystem.isBoolean(l) && TypeSystem.isBoolean(r)) return true;
-    return false;
+    return reqMap;
 }
 
 /**
@@ -483,15 +480,21 @@ export class Optimizer {
             }
         }
 
-        const optimizedChildren = (logicalNode.children || []).map(child =>
-            this.optimize(
-                child,
-                params,
-                ctePhysCache,
+        const isSemiAnti = logicalNode.type === 'LogicalHashSemiJoin' || logicalNode.type === 'LogicalHashAntiJoin';
+        const optimizedChildren = (logicalNode.children || []).map((child, idx) => {
+            let childReqCols = effectiveReqCols;
+            if (logicalNode.type === 'LogicalSetOperation') {
                 // Reset required-column analysis per SetOperation operand so each branch analyzes independently
-                logicalNode.type === 'LogicalSetOperation' ? null : effectiveReqCols
-            )
-        );
+                childReqCols = null;
+            } else if (isSemiAnti && idx === 1) {
+                const extraExprs = [
+                    ...(logicalNode.rightKeys || []),
+                    ...(logicalNode.residualCondition ? [logicalNode.residualCondition] : [])
+                ];
+                childReqCols = analyzeRequiredColumnsByScan(child, extraExprs);
+            }
+            return this.optimize(child, params, ctePhysCache, childReqCols);
+        });
 
         switch (logicalNode.type) {
             case 'LogicalUpdate':
@@ -572,6 +575,29 @@ export class Optimizer {
 
             case 'LogicalJoin':
                 return this.optimizeJoin(logicalNode, optimizedChildren);
+
+            case 'LogicalHashSemiJoin':
+                return new PhysicalHashSemiJoin(
+                    optimizedChildren[0],
+                    optimizedChildren[1],
+                    logicalNode.leftKeys,
+                    logicalNode.rightKeys,
+                    logicalNode.residualCondition,
+                    logicalNode.rightBoundQuery,
+                    logicalNode.useProjectedRightKey
+                );
+
+            case 'LogicalHashAntiJoin':
+                return new PhysicalHashAntiJoin(
+                    optimizedChildren[0],
+                    optimizedChildren[1],
+                    logicalNode.leftKeys,
+                    logicalNode.rightKeys,
+                    logicalNode.antiJoinMode,
+                    logicalNode.residualCondition,
+                    logicalNode.rightBoundQuery,
+                    logicalNode.useProjectedRightKey
+                );
 
             case 'LogicalSort': {
                 const physicalChild = optimizedChildren[0];

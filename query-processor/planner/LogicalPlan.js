@@ -128,6 +128,79 @@ export class LogicalJoin extends LogicalNode {
     }
 }
 
+/**
+ * Logical hash semi-join operator representing `IN`, `= ANY`, or uncorrelated/decorrelated `EXISTS`.
+ */
+export class LogicalHashSemiJoin extends LogicalNode {
+    /**
+     * @param {LogicalNode} left - Outer left logical plan
+     * @param {LogicalNode} right - Inner subquery logical plan
+     * @param {Array<Object>} [leftKeys=[]] - Bound key expressions on left input
+     * @param {Array<Object>} [rightKeys=[]] - Bound key expressions on right input
+     * @param {Object|null} [residualCondition=null] - Optional non-equi correlated residual predicate
+     * @param {Object|null} [rightBoundQuery=null] - BoundSelect metadata for subquery context
+     * @param {boolean} [useProjectedRightKey=false] - True for `IN` / `= ANY` (uses projected column 0)
+     */
+    constructor(
+        left,
+        right,
+        leftKeys = [],
+        rightKeys = [],
+        residualCondition = null,
+        rightBoundQuery = null,
+        useProjectedRightKey = false
+    ) {
+        super('LogicalHashSemiJoin', [left, right]);
+        this.leftKeys = leftKeys;
+        this.rightKeys = rightKeys;
+        this.residualCondition = residualCondition;
+        this.rightBoundQuery = rightBoundQuery;
+        this.useProjectedRightKey = Boolean(useProjectedRightKey);
+    }
+
+    toString() {
+        return 'LogicalHashSemiJoin';
+    }
+}
+
+/**
+ * Logical hash anti-join operator representing `NOT IN`, `<> ALL`, or uncorrelated/decorrelated `NOT EXISTS`.
+ */
+export class LogicalHashAntiJoin extends LogicalNode {
+    /**
+     * @param {LogicalNode} left - Outer left logical plan
+     * @param {LogicalNode} right - Inner subquery logical plan
+     * @param {Array<Object>} [leftKeys=[]] - Bound key expressions on left input
+     * @param {Array<Object>} [rightKeys=[]] - Bound key expressions on right input
+     * @param {'NOT_EXISTS'|'NOT_IN'} [antiJoinMode='NOT_EXISTS'] - Three-valued NULL semantics mode
+     * @param {Object|null} [residualCondition=null] - Optional non-equi correlated residual predicate
+     * @param {Object|null} [rightBoundQuery=null] - BoundSelect metadata for subquery context
+     * @param {boolean} [useProjectedRightKey=false] - True for `NOT IN` / `<> ALL` (uses projected column 0)
+     */
+    constructor(
+        left,
+        right,
+        leftKeys = [],
+        rightKeys = [],
+        antiJoinMode = 'NOT_EXISTS',
+        residualCondition = null,
+        rightBoundQuery = null,
+        useProjectedRightKey = false
+    ) {
+        super('LogicalHashAntiJoin', [left, right]);
+        this.leftKeys = leftKeys;
+        this.rightKeys = rightKeys;
+        this.antiJoinMode = antiJoinMode === 'NOT_IN' ? 'NOT_IN' : 'NOT_EXISTS';
+        this.residualCondition = residualCondition;
+        this.rightBoundQuery = rightBoundQuery;
+        this.useProjectedRightKey = Boolean(useProjectedRightKey);
+    }
+
+    toString() {
+        return `LogicalHashAntiJoin (${this.antiJoinMode})`;
+    }
+}
+
 export class LogicalLimit extends LogicalNode {
     constructor(input, limit, offset) {
         super('LogicalLimit', [input]);
