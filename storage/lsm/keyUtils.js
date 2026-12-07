@@ -4,6 +4,64 @@
 
 const DEFAULT_SCHEMA = 'public';
 
+// ASCII ordering invariants for lexicographically sortable secondary-index keys:
+// '!' (33) < '"' (34) < '#' (35) < '$' (36) < '%' (37) < '/'..'z' (47..122) < '}' (125) < '~' (126)
+export const INDEX_NULL_FIRST_TAG = '!';
+export const INDEX_NON_NULL_MIN = '"';
+export const INDEX_COL_SEP = '#';
+export const INDEX_PK_SEP = '$';
+export const INDEX_PK_SEP_NEXT = '%';
+export const INDEX_DESC_END_SENTINEL = '}';
+export const INDEX_NULL_LAST_TAG = '~';
+
+const INDEX_INVERT_MIN_CODE = 47;  // '/'
+const INDEX_INVERT_MAX_CODE = 122; // 'z'
+const INDEX_INVERT_SUM = INDEX_INVERT_MIN_CODE + INDEX_INVERT_MAX_CODE;
+
+/**
+ * Invert an ASC-encoded non-null secondary-index component into a DESC-ordered ASCII string.
+ * Mirrors characters across [47..122] to reverse lexicographic order without colliding with
+ * delimiters ('!'..'%' <= 37) or null markers, and appends '}' (125) so longer strings sort
+ * before shorter prefixes in DESC order.
+ *
+ * @param {string} encoded - ASC-encoded non-null index component
+ * @returns {string} DESC-encoded index component
+ */
+export function invertEncodedIndexValue(encoded) {
+    let out = '';
+    for (let i = 0; i < encoded.length; i++) {
+        const code = encoded.charCodeAt(i);
+        if (code < INDEX_INVERT_MIN_CODE || code > INDEX_INVERT_MAX_CODE) {
+            throw new Error(`Cannot invert out-of-range index key character code ${code} in "${encoded}"`);
+        }
+        out += String.fromCharCode(INDEX_INVERT_SUM - code);
+    }
+    return out + INDEX_DESC_END_SENTINEL;
+}
+
+/**
+ * Restore an ASC-encoded non-null index component from its DESC-inverted representation
+ * for lossless Index-Only Scan decoding.
+ *
+ * @param {string} encoded - DESC-encoded non-null index component
+ * @returns {string} Original ASC-encoded index component
+ */
+export function uninvertEncodedIndexValue(encoded) {
+    if (typeof encoded !== 'string' || !encoded.endsWith(INDEX_DESC_END_SENTINEL)) {
+        throw new Error(`Invalid DESC index key encoding: ${encoded}`);
+    }
+    const body = encoded.slice(0, -1);
+    let out = '';
+    for (let i = 0; i < body.length; i++) {
+        const code = body.charCodeAt(i);
+        if (code < INDEX_INVERT_MIN_CODE || code > INDEX_INVERT_MAX_CODE) {
+            throw new Error(`Invalid DESC index key character code ${code} in "${encoded}"`);
+        }
+        out += String.fromCharCode(INDEX_INVERT_SUM - code);
+    }
+    return out;
+}
+
 /**
  * Resolve a potentially schema-qualified name into schema, bare name, and qualified name.
  * @param {string} name - Bare name or 'schema.name'

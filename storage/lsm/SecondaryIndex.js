@@ -1,5 +1,16 @@
 import { LSMTree } from './LSMTree.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from './mvccUtils.js';
+import {
+    INDEX_NULL_FIRST_TAG,
+    INDEX_NON_NULL_MIN,
+    INDEX_COL_SEP,
+    INDEX_PK_SEP,
+    INDEX_PK_SEP_NEXT,
+    INDEX_NULL_LAST_TAG,
+    invertEncodedIndexValue,
+    uninvertEncodedIndexValue
+} from './keyUtils.js';
+import { getIndexColumnOption } from '../../catalog/IndexDescriptor.js';
 import path from 'path';
 import {
     Decimal,
@@ -24,12 +35,13 @@ import {
 } from '../../execution-engine/ValueUtils.js';
 
 // ASCII ordering invariants for lexicographically sortable index keys:
-// '!' (33) < '"' (34) < '#' (35) < '$' (36) < '%' (37) < '/' (47) < '0'-'9' (48-57) < ':' (58) < 'a'-'z' (97-122)
-const NULL_TAG = '!';
-const NON_NULL_MIN = '"';
-const COL_SEP = '#';
-const PK_SEP = '$';
-const PK_SEP_NEXT = '%';
+// '!' (33) < '"' (34) < '#' (35) < '$' (36) < '%' (37) < '/' (47) < '0'-'9' (48-57) < ':' (58) < 'a'-'z' (97-122) < '}' (125) < '~' (126)
+const NULL_TAG = INDEX_NULL_FIRST_TAG;
+const NON_NULL_MIN = INDEX_NON_NULL_MIN;
+const COL_SEP = INDEX_COL_SEP;
+const PK_SEP = INDEX_PK_SEP;
+const PK_SEP_NEXT = INDEX_PK_SEP_NEXT;
+const NULL_LAST_TAG = INDEX_NULL_LAST_TAG;
 const DECIMAL_EXP_BIAS = 500000;
 const DECIMAL_EXP_MAX = 999999;
 
@@ -63,7 +75,7 @@ export function isKeyTypeLosslesslyDecodable(dataType) {
  * @returns {*} Decoded runtime value
  */
 export function decodeEncodedKeyValue(encoded, dataType) {
-    if (encoded === NULL_TAG) {
+    if (encoded === NULL_TAG || encoded === NULL_LAST_TAG) {
         return null;
     }
     const normalizedType = String(dataType || 'TEXT').toUpperCase();
@@ -331,9 +343,15 @@ export class SecondaryIndex {
 
         const parts = [];
         for (let i = 0; i < values.length; i++) {
-            const value = values[i];
+            const val = fromStorageValue(values[i]);
             const colDef = columnDefs[i];
-            parts.push(this._encodeValue(value, colDef?.dataType || 'TEXT'));
+            const colOpt = getIndexColumnOption(this.indexDef, i);
+            if (val === null || val === undefined) {
+                parts.push(colOpt.effectiveStorageNullsOrder === 'LAST' ? NULL_LAST_TAG : NULL_TAG);
+                continue;
+            }
+            const ascEncoded = this._encodeValue(val, colDef?.dataType || 'TEXT');
+            parts.push(colOpt.direction === 'DESC' ? invertEncodedIndexValue(ascEncoded) : ascEncoded);
         }
         return parts.join(COL_SEP);
     }
@@ -625,8 +643,8 @@ export class SecondaryIndex {
 
         const prefix = `idx:${this.indexDef.name}|`;
         const totalCols = this.indexDef.columns.length;
-        const hasStart = Array.isArray(startValues) && startValues.length > 0;
-        const hasEnd = Array.isArray(endValues) && endValues.length > 0;
+        const sLen = Array.isArray(startValues) ? startValues.length : 0;
+        const eLen = Array.isArray(endValues) ? endValues.length : 0;
 
         // Immediately after k encoded columns in a stored key lies '#' (if k < totalCols) or '$' (if k == totalCols).
         // Stepping the separator by +1 ('$' or '%') stays strictly below '/' (47) and '0' (48),
@@ -634,25 +652,61 @@ export class SecondaryIndex {
         const sepFor = (count) => (count < totalCols ? COL_SEP : PK_SEP);
         const sepNextFor = (count) => (count < totalCols ? PK_SEP : PK_SEP_NEXT);
 
+        if (sLen === 0 && eLen === 0) {
+            const col0Nulls = getIndexColumnOption(this.indexDef, 0).effectiveStorageNullsOrder;
+            return {
+                startKey: (excludeNulls && col0Nulls === 'FIRST') ? prefix + NON_NULL_MIN : prefix,
+                endKey: (excludeNulls && col0Nulls === 'LAST') ? prefix + NULL_LAST_TAG : prefix + '\xFF'
+            };
+        }
+
+        const rangeIdx = Math.max(sLen, eLen) - 1;
+        const rangeOpt = getIndexColumnOption(this.indexDef, rangeIdx);
+        const isDesc = rangeOpt.direction === 'DESC';
+        const rangeNullsOrder = rangeOpt.effectiveStorageNullsOrder;
+
+        const rawStartDefs = startColumnDefs || columnDefs.slice(0, sLen);
+        const rawEndDefs = endColumnDefs || columnDefs.slice(0, eLen);
+
+        // DESC columns store inverted key bytes, so SQL lower/upper bounds swap in index key order.
+        const idxStartValues = isDesc ? (eLen > 0 ? endValues : []) : (sLen > 0 ? startValues : []);
+        const idxStartDefs = isDesc ? rawEndDefs : rawStartDefs;
+        const idxStartInc = isDesc ? endInclusive : startInclusive;
+
+        const idxEndValues = isDesc ? (sLen > 0 ? startValues : []) : (eLen > 0 ? endValues : []);
+        const idxEndDefs = isDesc ? rawStartDefs : rawEndDefs;
+        const idxEndInc = isDesc ? startInclusive : endInclusive;
+
+        const iS = idxStartValues.length;
+        const iE = idxEndValues.length;
+        // Any one-sided range bound on rangeIdx must never leak NULL entries from the unbounded side.
+        const skipNullsOnRangeCol = excludeNulls || (iS !== iE);
+
         let startKey;
-        if (hasStart) {
-            const sDefs = startColumnDefs || columnDefs.slice(0, startValues.length);
-            const startEncoded = this.encodeIndexedValues(startValues, sDefs);
-            const suffix = startInclusive ? sepFor(startValues.length) : sepNextFor(startValues.length);
-            const nullSkip = (excludeNulls && startInclusive && startValues.length < totalCols) ? NON_NULL_MIN : '';
-            startKey = prefix + startEncoded + suffix + nullSkip;
+        if (iS >= rangeIdx + 1) {
+            const startEncoded = this.encodeIndexedValues(idxStartValues, idxStartDefs);
+            const suffix = idxStartInc ? sepFor(iS) : sepNextFor(iS);
+            startKey = prefix + startEncoded + suffix;
+        } else if (iS === 0) {
+            startKey = (skipNullsOnRangeCol && rangeNullsOrder === 'FIRST') ? prefix + NON_NULL_MIN : prefix;
         } else {
-            startKey = excludeNulls ? prefix + NON_NULL_MIN : prefix;
+            const startEncoded = this.encodeIndexedValues(idxStartValues, idxStartDefs);
+            const nullSkip = (skipNullsOnRangeCol && rangeNullsOrder === 'FIRST') ? NON_NULL_MIN : '';
+            startKey = prefix + startEncoded + COL_SEP + nullSkip;
         }
 
         let endKey;
-        if (hasEnd) {
-            const eDefs = endColumnDefs || columnDefs.slice(0, endValues.length);
-            const endEncoded = this.encodeIndexedValues(endValues, eDefs);
-            const suffix = endInclusive ? sepNextFor(endValues.length) : sepFor(endValues.length);
+        if (iE >= rangeIdx + 1) {
+            const endEncoded = this.encodeIndexedValues(idxEndValues, idxEndDefs);
+            const suffix = idxEndInc ? sepNextFor(iE) : sepFor(iE);
             endKey = prefix + endEncoded + suffix;
+        } else if (iE === 0) {
+            endKey = (skipNullsOnRangeCol && rangeNullsOrder === 'LAST') ? prefix + NULL_LAST_TAG : prefix + '\xFF';
         } else {
-            endKey = prefix + '\xFF';
+            const endEncoded = this.encodeIndexedValues(idxEndValues, idxEndDefs);
+            endKey = (skipNullsOnRangeCol && rangeNullsOrder === 'LAST')
+                ? prefix + endEncoded + COL_SEP + NULL_LAST_TAG
+                : prefix + endEncoded + sepNextFor(iE);
         }
 
         return { startKey, endKey };
@@ -672,6 +726,7 @@ export class SecondaryIndex {
      * @param {Array} [options.startColumnDefs] - Optional column definitions for startValues
      * @param {Array} [options.endColumnDefs] - Optional column definitions for endValues
      * @param {number} [options.readTs] - Optional MVCC read timestamp (when omitted, runs unversioned raw scan)
+     * @param {boolean} [options.reverse=false] - Scan in reverse index key order
      * @yields {Object} Index entries with key and value
      */
     async *scan(startValues, endValues, columnDefs, options = {}) {
@@ -684,10 +739,11 @@ export class SecondaryIndex {
             return;
         }
 
+        const reverse = Boolean(options.reverse);
         if (options.readTs !== undefined) {
-            yield* this.lsm.scanVersioned(startKey, endKey, options.readTs);
+            yield* this.lsm.scanVersioned(startKey, endKey, options.readTs, { reverse });
         } else {
-            yield* this.lsm.scan(startKey, endKey);
+            yield* this.lsm.scanRaw(startKey, endKey, { reverse });
         }
     }
 
@@ -697,7 +753,7 @@ export class SecondaryIndex {
      * @param {Array} startValues - Lower bound values for leading indexed columns (empty = unbounded)
      * @param {Array} endValues - Upper bound values for leading indexed columns (empty = unbounded)
      * @param {Array} columnDefs - Column definitions for encoding
-     * @param {Object} [options] - Scan options including optional `readTs`
+     * @param {Object} [options] - Scan options including optional `readTs` and `reverse`
      * @yields {{ key: string, value: any, txId: number }}
      */
     async *scanVersioned(startValues, endValues, columnDefs, options = {}) {
@@ -711,7 +767,7 @@ export class SecondaryIndex {
         }
 
         const readTs = options.readTs ?? Infinity;
-        yield* this.lsm.scanVersioned(startKey, endKey, readTs);
+        yield* this.lsm.scanVersioned(startKey, endKey, readTs, { reverse: Boolean(options.reverse) });
     }
 
     /**
@@ -783,7 +839,14 @@ export class SecondaryIndex {
             const colDef = table.columns[colIdx];
             if (!isKeyTypeLosslesslyDecodable(colDef.dataType)) continue;
             try {
-                row[colIdx] = decodeEncodedKeyValue(encodedKeyParts[i], colDef.dataType);
+                const rawPart = encodedKeyParts[i];
+                if (rawPart === NULL_TAG || rawPart === NULL_LAST_TAG) {
+                    row[colIdx] = null;
+                } else {
+                    const colOpt = getIndexColumnOption(this.indexDef, i);
+                    const ascPart = colOpt.direction === 'DESC' ? uninvertEncodedIndexValue(rawPart) : rawPart;
+                    row[colIdx] = decodeEncodedKeyValue(ascPart, colDef.dataType);
+                }
                 populated.add(colIdx);
             } catch {
                 return null;

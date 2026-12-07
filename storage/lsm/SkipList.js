@@ -140,6 +140,22 @@ export class SkipList {
         }
     }
 
+    /**
+     * Reverse-iterate entries in `[startKey, endKey)` from highest key to lowest.
+     * Uses skip-list levels to seek to `startKey` in O(log N) before collecting the slice.
+     * @param {string|null} [startKey=null]
+     * @param {string|null} [endKey=null]
+     */
+    *reverseIterator(startKey = null, endKey = null) {
+        const collected = [];
+        for (const entry of this.iterator(startKey, endKey)) {
+            collected.push(entry);
+        }
+        for (let i = collected.length - 1; i >= 0; i--) {
+            yield collected[i];
+        }
+    }
+
     // Rough size estimation (bytes) - simplistic
     estimateSize() {
         // This is a rough heuristic. In a real LSM, we track actual bytes.

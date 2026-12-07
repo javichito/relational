@@ -600,6 +600,62 @@ export class SSTable {
     }
 
     /**
+     * Reverse async range iterator over `[startKey, endKey)` yielding entries from highest key to lowest.
+     * Binary-searches the block index to start directly at the last block that can overlap `endKey`.
+     * @param {string|null} [startKey]
+     * @param {string|null} [endKey]
+     * @param {Object} [options]
+     * @param {boolean} [options.resolveBlobs=true] - Dereference out-of-line BlobRefs into values
+     * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.blobSnapshot=null] - Pre-acquired BlobFile handles
+     * @yields {{ key: string, value: any }}
+     */
+    async *reverseIterator(startKey, endKey, options = {}) {
+        const { resolveBlobs = true, blobSnapshot = null } = options;
+        if (this.index.length === 0) {
+            return;
+        }
+        if (startKey && startKey > this.index[this.index.length - 1].key) {
+            return;
+        }
+
+        let endIndexIdx = this.index.length - 1;
+        if (endKey) {
+            let low = 0;
+            let high = this.index.length - 1;
+            let firstGe = this.index.length;
+            while (low <= high) {
+                const mid = (low + high) >>> 1;
+                if (this.index[mid].key >= endKey) {
+                    firstGe = mid;
+                    high = mid - 1;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            endIndexIdx = firstGe < this.index.length ? firstGe : this.index.length - 1;
+        }
+
+        for (let i = endIndexIdx; i >= 0; i--) {
+            // eslint-disable-next-line no-await-in-loop
+            const block = await this.readBlock(this.index[i].offset, this.index[i].length);
+            for (let j = block.length - 1; j >= 0; j--) {
+                const entry = block[j];
+                if (endKey && entry.key >= endKey) continue;
+                if (startKey && entry.key < startKey) return;
+                if (resolveBlobs && isBlobRef(entry.value)) {
+                    if (!this.blobStore) {
+                        throw new Error(`Cannot resolve BlobRef in ${this.filePath} without a BlobStore`);
+                    }
+                    // eslint-disable-next-line no-await-in-loop
+                    yield { key: entry.key, value: await this.blobStore.readValue(entry.value, blobSnapshot) };
+                } else {
+                    yield entry;
+                }
+            }
+        }
+    }
+
+    /**
      * Evict cached blocks and close the underlying file descriptor (idempotent across concurrent callers).
      */
     async close() {

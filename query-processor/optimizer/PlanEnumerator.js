@@ -23,6 +23,7 @@ import {
     estimateIndexScanCost,
     estimatePkScanCost,
     estimateFilterCost,
+    estimateSortCost,
     CPU_OPERATOR_COST
 } from './CostModel.js';
 
@@ -162,7 +163,7 @@ function collectResidualExprColumns(expr, outCols) {
  * @param {Object|null} residualCondition
  * @returns {boolean}
  */
-function canUseIndexOnlyScan(indexDesc, tableDescriptor, requiredColumns, residualCondition) {
+export function canUseIndexOnlyScan(indexDesc, tableDescriptor, requiredColumns, residualCondition) {
     if (requiredColumns === null || requiredColumns === undefined) {
         return false;
     }
@@ -321,7 +322,9 @@ export function enumerateFilterScanPlans(
     condition, scanNode, catalog,
     matchIndexFn, extractPredicatesFn, buildResidualFn, hasTopLevelOrFn, classifyFn,
     depth = 0,
-    requiredColumns = null
+    requiredColumns = null,
+    desiredOrder = null,
+    canSatisfyOrderFn = null
 ) {
     const tableName = scanNode.tableName;
     const schemaName = scanNode.tableDescriptor?.schema ?? 'public';
@@ -603,10 +606,29 @@ export function enumerateFilterScanPlans(
         }
     }
 
-    // Prefer primary key scans, index-only scans, and unique index matches when costs are very close
+    if (Array.isArray(desiredOrder) && desiredOrder.length > 0 && typeof canSatisfyOrderFn === 'function') {
+        for (const cand of candidates) {
+            const satisfies = canSatisfyOrderFn(cand.node, desiredOrder);
+            cand.satisfiesOrder = satisfies;
+            if (!satisfies) {
+                const scan = getUnderlyingScanNode(cand.node);
+                const estRows = scan?.type === 'PhysicalSeqScan'
+                    ? rowCount
+                    : Math.max(0, rowCount * (scan?.estimatedSelectivity ?? 0.1));
+                cand.sortPenalty = Math.max(0.01, estimateSortCost(estRows));
+                cand.cost += cand.sortPenalty;
+            } else {
+                cand.sortPenalty = 0;
+            }
+        }
+    }
+
+    // Prefer primary key scans, order-matching scans, index-only scans, and unique index matches when costs are very close
     candidates.sort((a, b) => {
         const costDiff = a.cost - b.cost;
         if (Math.abs(costDiff) < 0.001) {
+            if (a.satisfiesOrder && !b.satisfiesOrder) return -1;
+            if (b.satisfiesOrder && !a.satisfiesOrder) return 1;
             if (a.isPrimaryKey && !b.isPrimaryKey) return -1;
             if (b.isPrimaryKey && !a.isPrimaryKey) return 1;
             if (a.indexOnly && !b.indexOnly) return -1;

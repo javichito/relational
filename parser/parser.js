@@ -2284,9 +2284,12 @@ export default class Parser {
 
         const consumeIndexColumn = () => {
             const colName = this.consumeIdentifier().value;
+            let direction = 'ASC';
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
+                direction = this.currentToken.value;
                 this.eat(TOKEN_TYPES.KEYWORD);
             }
+            let nullsOrder = direction === 'DESC' ? 'FIRST' : 'LAST';
             if (
                 this.currentToken &&
                 (this.currentToken.type === TOKEN_TYPES.KEYWORD || this.currentToken.type === TOKEN_TYPES.IDENTIFIER) &&
@@ -2300,20 +2303,22 @@ export default class Parser {
                 if (dirUpper !== 'FIRST' && dirUpper !== 'LAST') {
                     throw new Error(`Parser error: Expected FIRST or LAST after NULLS, got ${dirToken ? dirToken.value : 'EOF'}`);
                 }
+                nullsOrder = dirUpper;
                 this.eat(dirToken.type);
             }
-            return colName;
+            return { columnName: colName, direction, nullsOrder };
         };
 
         // Parse indexed columns: (col1 [ASC|DESC] [NULLS FIRST|LAST], col2, ...)
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-        const columns = [];
-        columns.push(consumeIndexColumn());
+        const columnSpecs = [];
+        columnSpecs.push(consumeIndexColumn());
         while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
-            columns.push(consumeIndexColumn());
+            columnSpecs.push(consumeIndexColumn());
         }
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        const columns = columnSpecs.map(c => c.columnName);
 
         // Parse optional INCLUDE clause for covering indexes
         const includeColumns = [];
@@ -2341,6 +2346,7 @@ export default class Parser {
             ifNotExists,
             accessMethod,
             columns,
+            columnSpecs,
             includeColumns
         };
     }

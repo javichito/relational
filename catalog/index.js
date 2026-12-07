@@ -2,7 +2,19 @@ export { Catalog } from './Catalog.js';
 export { TableDescriptor } from './TableDescriptor.js';
 export { ViewDescriptor } from './ViewDescriptor.js';
 export { ColumnDescriptor } from './ColumnDescriptor.js';
-export { IndexDescriptor } from './IndexDescriptor.js';
+export {
+    IndexDescriptor,
+    INDOPTION_DESC,
+    INDOPTION_NULLS_FIRST,
+    INDEX_KEY_ENCODING_V1,
+    INDEX_KEY_ENCODING_V2,
+    normalizeIndexColumnDefinitions,
+    getIndexColumnOption,
+    formatIndexColumnDef,
+    formatIndexColumnsDisplay,
+    formatCreateIndexDefSql,
+    getIndexIndoptionArray
+} from './IndexDescriptor.js';
 export { ConstraintDescriptor } from './ConstraintDescriptor.js';
 export { SystemTables } from './SystemTables.js';
 export { Statistics } from './Statistics.js';

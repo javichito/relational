@@ -61,6 +61,20 @@ export class Merger {
      * @yields {{ key: string, value: any, sourceMtimeMs?: number|null }}
      */
     static async *merge(iterators, options = {}) {
+        yield* Merger._mergeDirectional(iterators, options, false);
+    }
+
+    /**
+     * Reverse K-way merge across descending-sorted iterators ordered by freshness (`id` ascending = freshest).
+     * @param {Array<{ id: number, iter: AsyncIterator|Iterator, next: Object|null, mtimeMs?: number|null }>} iterators
+     * @param {Object} [options={}]
+     * @yields {{ key: string, value: any, sourceMtimeMs?: number|null }}
+     */
+    static async *mergeReverse(iterators, options = {}) {
+        yield* Merger._mergeDirectional(iterators, options, true);
+    }
+
+    static async *_mergeDirectional(iterators, options = {}, reverse = false) {
         const dropTombstones = options?.dropTombstones !== false;
         const tombstoneRetentionMs = options?.tombstoneRetentionMs ?? 0;
         const nowMs = options?.nowMs ?? Date.now();
@@ -68,21 +82,22 @@ export class Merger {
         const includeSourceMtime = Boolean(options?.includeSourceMtime);
 
         while (true) {
-            let minKey = null;
+            let bestKey = null;
             let candidates = [];
 
             for (const it of iterators) {
                 if (it.next) {
-                    if (minKey === null || it.next.key < minKey) {
-                        minKey = it.next.key;
+                    const isBetter = bestKey === null || (reverse ? it.next.key > bestKey : it.next.key < bestKey);
+                    if (isBetter) {
+                        bestKey = it.next.key;
                         candidates = [it];
-                    } else if (it.next.key === minKey) {
+                    } else if (it.next.key === bestKey) {
                         candidates.push(it);
                     }
                 }
             }
 
-            if (minKey === null) break;
+            if (bestKey === null) break;
 
             candidates.sort((a, b) => a.id - b.id);
 
@@ -90,7 +105,7 @@ export class Merger {
             const value = winner.next.value;
             const sourceMtimeMs = winner.mtimeMs ?? null;
 
-            // Advance all sources holding minKey so older levels stay shadowed
+            // Advance all sources holding bestKey so older levels stay shadowed
             for (const it of candidates) {
                 // eslint-disable-next-line no-await-in-loop
                 const res = await it.iter.next();
@@ -105,13 +120,13 @@ export class Merger {
                         if (stats) stats.tombstonesPreserved += 1;
                         const outValue = preserveTombstoneValue(value, sourceMtimeMs, tombstoneRetentionMs);
                         yield includeSourceMtime
-                            ? { key: minKey, value: outValue, sourceMtimeMs }
-                            : { key: minKey, value: outValue };
+                            ? { key: bestKey, value: outValue, sourceMtimeMs }
+                            : { key: bestKey, value: outValue };
                     }
                 } else {
                     yield includeSourceMtime
-                        ? { key: minKey, value, sourceMtimeMs }
-                        : { key: minKey, value };
+                        ? { key: bestKey, value, sourceMtimeMs }
+                        : { key: bestKey, value };
                 }
             }
         }

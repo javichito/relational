@@ -1146,7 +1146,8 @@ export async function applyAlterTableActionsToOverlay({
                 schema: schemaName,
                 columns: [...action.columns],
                 includeColumns: [],
-                unique: true
+                unique: true,
+                encodingVersion: 2
             };
             catalogOverlay.indexes.set(`${schemaName}.${constraintName}`, {
                 op: 'create',
@@ -1575,7 +1576,8 @@ export async function applyAlterTableActionsToOverlay({
                     schema: schemaName,
                     columns: [...uq.columns],
                     includeColumns: [],
-                    unique: true
+                    unique: true,
+                    encodingVersion: 2
                 };
                 catalogOverlay.indexes.set(`${schemaName}.${uq.name}`, {
                     op: 'create',

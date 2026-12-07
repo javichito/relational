@@ -1,5 +1,6 @@
 import { ConstraintDescriptor } from './ConstraintDescriptor.js';
 import { formatColumnTypeDisplay } from './ColumnDescriptor.js';
+import { formatIndexColumnsDisplay } from './IndexDescriptor.js';
 
 /**
  * SystemTables - Virtual table provider for schema introspection.
@@ -108,7 +109,7 @@ export class SystemTables {
         const rows = indexes.map(idx => [
             idx.name,
             idx.tableName,
-            idx.columns.join(', '),
+            formatIndexColumnsDisplay(idx),
             idx.unique ? 'YES' : 'NO'
         ]);
 

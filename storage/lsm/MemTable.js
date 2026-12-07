@@ -224,6 +224,15 @@ export class MemTable {
     }
 
     /**
+     * Create a reverse-sorted generator over `[startKey, endKey)`.
+     * @param {string|null} [startKey]
+     * @param {string|null} [endKey]
+     */
+    reverseIterator(startKey, endKey) {
+        return this.skiplist.reverseIterator(startKey, endKey);
+    }
+
+    /**
      * Check whether the MemTable contains zero entries.
      * @returns {boolean}
      */
