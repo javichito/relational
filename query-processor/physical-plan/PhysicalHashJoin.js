@@ -35,6 +35,9 @@ const MAX_SPILL_DEPTH = 4;
  */
 function collectSubtreeTableSpecs(node, specs = []) {
     if (!node) return specs;
+    if (node.type === 'PhysicalHashSemiJoin' || node.type === 'PhysicalHashAntiJoin') {
+        return collectSubtreeTableSpecs(node.children?.[0], specs);
+    }
     if (node.tableName && (!node.children || node.children.length === 0)) {
         const schema = node.tableDescriptor?.schema;
         const rowKey = node.alias

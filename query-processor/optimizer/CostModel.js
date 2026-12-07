@@ -416,6 +416,26 @@ export function annotateCosts(physicalNode, catalog, classifyFn, visited = new W
             ownCost = estimateHashJoinCost(leftRows, rightRows, physicalNode.swapBuildSide);
             break;
         }
+        case 'PhysicalHashSemiJoin': {
+            const leftRows = estimateInputRows(physicalNode.children[0], catalog);
+            const rightRows = estimateInputRows(physicalNode.children[1], catalog);
+            if (!physicalNode.useProjectedRightKey && (!physicalNode.leftKeys || physicalNode.leftKeys.length === 0)) {
+                ownCost = CPU_TUPLE_COST + (leftRows * CPU_TUPLE_COST);
+            } else {
+                ownCost = estimateHashJoinCost(leftRows, rightRows, false);
+            }
+            break;
+        }
+        case 'PhysicalHashAntiJoin': {
+            const leftRows = estimateInputRows(physicalNode.children[0], catalog);
+            const rightRows = estimateInputRows(physicalNode.children[1], catalog);
+            if (physicalNode.antiJoinMode === 'NOT_EXISTS' && (!physicalNode.leftKeys || physicalNode.leftKeys.length === 0)) {
+                ownCost = CPU_TUPLE_COST + (leftRows * CPU_TUPLE_COST);
+            } else {
+                ownCost = estimateHashJoinCost(leftRows, rightRows, false);
+            }
+            break;
+        }
         case 'PhysicalMergeJoin': {
             const leftRows = estimateInputRows(physicalNode.children[0], catalog);
             const rightRows = estimateInputRows(physicalNode.children[1], catalog);
@@ -500,6 +520,10 @@ export function estimateInputRows(node, catalog) {
     if (node.type === 'PhysicalDistinct' || node.type === 'PhysicalDistinctOn') {
         const inputRows = estimateInputRows(node.children[0], catalog);
         return inputRows > 0 ? Math.max(1, inputRows * 0.5) : 0;
+    }
+    if (node.type === 'PhysicalHashSemiJoin' || node.type === 'PhysicalHashAntiJoin') {
+        const leftRows = estimateInputRows(node.children[0], catalog);
+        return leftRows > 0 ? Math.max(1, leftRows * 0.5) : 0;
     }
     // Pass-through nodes
     if (node.children && node.children.length > 0) {

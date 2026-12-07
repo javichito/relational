@@ -1325,6 +1325,7 @@ export async function evaluateExpressionAsync(tables, expression, row, tableColu
         const subRows = await subqueryExecutor(expression.subquery, outerRow, tableColumns);
         const subValues = subRows.map(r => r[0]);
 
+        if (subValues.length === 0) return Boolean(expression.negated);
         if (leftValue === null) return null;
 
         // PostgreSQL NULL semantics: if any subquery value is NULL and no exact
