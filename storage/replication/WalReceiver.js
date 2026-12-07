@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { formatLsn, parseLsn, ZERO_LSN } from './lsn.js';
 
 const PG_PROTOCOL_VERSION = 196608;
@@ -15,8 +14,8 @@ const MAX_RECONNECT_MS = 5000;
  * Returns the current wall-clock time encoded as microseconds since PostgreSQL's 2000-01-01 epoch.
  * @returns {bigint}
  */
-function nowPgMicros() {
-    return (BigInt(Date.now()) * 1000n) + PG_EPOCH_OFFSET_US;
+function nowPgMicros(env = defaultRealEnv) {
+    return (BigInt(env.clock.now()) * 1000n) + PG_EPOCH_OFFSET_US;
 }
 
 /**
@@ -49,10 +48,11 @@ function resolveSafeStagingPath(stagingRoot, relPosixPath) {
 class ScramClientAuth {
     /**
      * @param {string} password - Password secret
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
      */
-    constructor(password) {
+    constructor(password, env = defaultRealEnv) {
         this.password = password;
-        this.clientNonce = crypto.randomBytes(18).toString('base64');
+        this.clientNonce = (env || defaultRealEnv).rng.randomBytes(18).toString('base64');
         this.gs2Header = 'n,,';
         this.clientFirstBare = `n=,r=${this.clientNonce}`;
         this.serverSignature = null;
@@ -145,11 +145,13 @@ export class WalReceiver {
      * @param {import('./ReplicationManager.js').ReplicationManager} params.replicationManager
      * @param {import('./ReplicaApplier.js').ReplicaApplier} params.applier
      * @param {{ host: string, port: number, user?: string, password?: string, applicationName?: string, tls?: Object|null }} params.connInfo
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [params.env]
      */
-    constructor({ replicationManager, applier, connInfo }) {
+    constructor({ replicationManager, applier, connInfo, env = null }) {
         this.replicationManager = replicationManager;
         this.applier = applier;
         this.connInfo = connInfo;
+        this.env = env || replicationManager?.env || defaultRealEnv;
 
         this.running = false;
         this.stopping = false;
@@ -162,7 +164,7 @@ export class WalReceiver {
         this._wakeReconnect = null;
         this._loopPromise = null;
         this._closeError = null;
-        this._senderStartTimeMs = Date.now();
+        this._senderStartTimeMs = this.env.clock.now();
         this.lastMsgReceiptTimeMs = null;
         this.receivedLsn = ZERO_LSN;
         this.writtenLsn = ZERO_LSN;
@@ -191,7 +193,7 @@ export class WalReceiver {
         this.stopping = true;
         this.running = false;
         if (this._reconnectTimer) {
-            clearTimeout(this._reconnectTimer);
+            this.env.clock.clearTimeout(this._reconnectTimer);
             this._reconnectTimer = null;
         }
         if (this._wakeReconnect) {
@@ -226,7 +228,7 @@ export class WalReceiver {
      */
     async waitForReplay(targetLsn = ZERO_LSN, timeoutMs = 10000) {
         const want = parseLsn(targetLsn);
-        const deadline = Date.now() + timeoutMs;
+        const deadline = this.env.clock.now() + timeoutMs;
         while (!this.stopping) {
             if (this.replicationManager.getReplayedLsn() >= want && this.status === 'streaming') {
                 return;
@@ -234,14 +236,14 @@ export class WalReceiver {
             if (this.replicationManager.getReplayedLsn() >= want && want > ZERO_LSN) {
                 return;
             }
-            if (Date.now() >= deadline) {
+            if (this.env.clock.now() >= deadline) {
                 throw new Error(
                     `Timed out waiting for standby replay to reach ${formatLsn(want)} ` +
                     `(replayed=${formatLsn(this.replicationManager.getReplayedLsn())}, status=${this.status}, lastError=${this.lastError})`
                 );
             }
             // eslint-disable-next-line no-await-in-loop
-            await new Promise(r => setTimeout(r, 25));
+            await this.env.clock.sleep(25);
         }
     }
 
@@ -291,7 +293,7 @@ export class WalReceiver {
                         this._wakeReconnect = null;
                         resolve();
                     };
-                    this._reconnectTimer = setTimeout(() => {
+                    this._reconnectTimer = this.env.clock.setTimeout(() => {
                         this._reconnectTimer = null;
                         if (this._wakeReconnect) {
                             this._wakeReconnect();
@@ -367,7 +369,7 @@ export class WalReceiver {
         const host = this.connInfo.host || '127.0.0.1';
 
         const rawSock = await new Promise((resolve, reject) => {
-            const sock = net.connect({ host, port }, onConnect);
+            const sock = this.env.net.connect({ host, port }, onConnect);
             function onConnect() {
                 sock.off('error', onErr);
                 sock.setNoDelay(true);
@@ -447,7 +449,7 @@ export class WalReceiver {
             if (tlsCfg.key !== undefined) connectOpts.key = tlsCfg.key;
             if (tlsCfg.servername) {
                 connectOpts.servername = tlsCfg.servername;
-            } else if (!net.isIP(host)) {
+            } else if (!this.env.net.isIP(host)) {
                 connectOpts.servername = host;
             }
             if (tlsCfg.mode === 'verify-ca' && !tlsCfg.checkServerIdentity) {
@@ -588,7 +590,7 @@ export class WalReceiver {
                     if (!mechList.includes('SCRAM-SHA-256')) {
                         throw new Error(`Unsupported SASL mechanisms advertised by primary: ${mechList.join(', ')}`);
                     }
-                    scram = new ScramClientAuth(this.connInfo.password || '');
+                    scram = new ScramClientAuth(this.connInfo.password || '', this.env);
                     this._sendFramed('p', scram.buildInitialResponse());
                     continue;
                 }
@@ -670,9 +672,9 @@ export class WalReceiver {
     async _performBaseBackup(expectedSystemId) {
         this._sendSimpleQuery('BASE_BACKUP');
         const dbManager = this.replicationManager.databaseManager;
-        const stagingDir = path.join(dbManager.rootDataDir, 'replication', `.base_backup_${Date.now()}`);
-        await fs.rm(stagingDir, { recursive: true, force: true });
-        await fs.mkdir(stagingDir, { recursive: true });
+        const stagingDir = path.join(dbManager.rootDataDir, 'replication', `.base_backup_${this.env.clock.now()}`);
+        await this.env.fs.rm(stagingDir, { recursive: true, force: true });
+        await this.env.fs.mkdir(stagingDir, { recursive: true });
 
         let backupStartLsn = ZERO_LSN;
         let backupTimeline = 1;
@@ -714,9 +716,9 @@ export class WalReceiver {
                         const expectedSha256 = msg.payload.subarray(11 + pathLen, 75 + pathLen).toString('utf8');
                         const destPath = resolveSafeStagingPath(stagingDir, relPath);
                         // eslint-disable-next-line no-await-in-loop
-                        await fs.mkdir(path.dirname(destPath), { recursive: true });
+                        await this.env.fs.mkdir(path.dirname(destPath), { recursive: true });
                         // eslint-disable-next-line no-await-in-loop
-                        const fd = await fs.open(destPath, 'w');
+                        const fd = await this.env.fs.open(destPath, 'w');
                         currentFile = {
                             relPath,
                             fd,
@@ -755,7 +757,7 @@ export class WalReceiver {
             if (currentFile?.fd) {
                 await currentFile.fd.close().catch(() => {});
             }
-            await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+            await this.env.fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         }
     }
 
@@ -814,7 +816,7 @@ export class WalReceiver {
                 }
                 const walStart = msg.payload.readBigUInt64BE(1);
                 const walEnd = msg.payload.readBigUInt64BE(9);
-                this.lastMsgReceiptTimeMs = Date.now();
+                this.lastMsgReceiptTimeMs = this.env.clock.now();
                 if (walEnd > this.receivedLsn) this.receivedLsn = walEnd;
                 if (walStart > this.writtenLsn) this.writtenLsn = walStart;
 
@@ -832,7 +834,7 @@ export class WalReceiver {
                 }
                 const walEnd = msg.payload.readBigUInt64BE(1);
                 const replyRequested = msg.payload.readUInt8(17) === 1;
-                this.lastMsgReceiptTimeMs = Date.now();
+                this.lastMsgReceiptTimeMs = this.env.clock.now();
                 if (walEnd > this.receivedLsn) {
                     this.receivedLsn = walEnd;
                 }
@@ -856,7 +858,7 @@ export class WalReceiver {
         buf.writeBigUInt64BE(this.writtenLsn, 1);
         buf.writeBigUInt64BE(this.flushedLsn, 9);
         buf.writeBigUInt64BE(this.replayedLsn, 17);
-        buf.writeBigInt64BE(nowPgMicros(), 25);
+        buf.writeBigInt64BE(nowPgMicros(this.env), 25);
         buf.writeUInt8(replyRequested ? 1 : 0, 33);
         this._sendFramed('d', buf);
     }

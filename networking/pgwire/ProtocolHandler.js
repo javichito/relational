@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
-import crypto from 'node:crypto';
 import tls from 'node:tls';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { MessageBuilder } from './MessageBuilder.js';
 import { resolveFieldDescriptor, oidToInternalType } from './PgTypeOids.js';
 import { readBinaryParam } from './BinaryParamReader.js';
@@ -358,10 +358,11 @@ export class ProtocolHandler {
         if (this.session && this.session.backendPid === undefined) {
             this.session.backendPid = this.backendPid;
         }
-        this.secretKey = options.secretKey ?? crypto.randomInt(1, 2 ** 31);
+        this.databaseManager = options.databaseManager || null;
+        this.env = options.env || this.databaseManager?.env || defaultRealEnv;
+        this.secretKey = options.secretKey ?? this.env.rng.nextInt(1, 0x7fffffff);
         this.onRegisterBackend = typeof options.onRegisterBackend === 'function' ? options.onRegisterBackend : null;
         this.onCancelRequest = typeof options.onCancelRequest === 'function' ? options.onCancelRequest : null;
-        this.databaseManager = options.databaseManager || null;
         this.isReplicationSession = false;
         this.replicationHandler = null;
         this.isTlsUpgraded = false;
@@ -432,7 +433,7 @@ export class ProtocolHandler {
         this._onSocketData = (chunk) => runWithDatabaseManager(this.databaseManager, () => this._onDataBound(chunk));
 
         if (this.handshakeTimeoutMs > 0) {
-            this._handshakeTimer = setTimeout(() => {
+            this._handshakeTimer = this.env.clock.setTimeout(() => {
                 if (this.state !== STATE_READY && this.socket && !this.socket.destroyed) {
                     this.logger.error('PgWire handshake timed out', {
                         timeout_ms: this.handshakeTimeoutMs,
@@ -703,7 +704,7 @@ export class ProtocolHandler {
      */
     _clearHandshakeTimer() {
         if (this._handshakeTimer) {
-            clearTimeout(this._handshakeTimer);
+            this.env.clock.clearTimeout(this._handshakeTimer);
             this._handshakeTimer = null;
         }
     }
@@ -749,7 +750,7 @@ export class ProtocolHandler {
      */
     _clearIdleInTxTimer() {
         if (this._idleInTxTimer) {
-            clearTimeout(this._idleInTxTimer);
+            this.env.clock.clearTimeout(this._idleInTxTimer);
             this._idleInTxTimer = null;
         }
     }
@@ -770,7 +771,7 @@ export class ProtocolHandler {
         if (timeoutMs <= 0) {
             return;
         }
-        this._idleInTxTimer = setTimeout(() => {
+        this._idleInTxTimer = this.env.clock.setTimeout(() => {
             this._idleInTxTimer = null;
             if (this.isShuttingDown || this.pendingExecute || !this.session?.transaction || !this.socket || this.socket.destroyed) {
                 return;

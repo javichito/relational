@@ -1,0 +1,59 @@
+name: Nightly DST Fuzzing
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      seeds_per_shard:
+        description: 'Number of simulation seeds per shard'
+        required: false
+        default: '100'
+      steps_per_seed:
+        description: 'Simulation steps per seed'
+        required: false
+        default: '250'
+
+jobs:
+  nightly-fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 24.11.1
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Run sharded simulation fuzzing
+        id: fuzz
+        run: |
+          SEEDS="${{ inputs.seeds_per_shard || '100' }}"
+          STEPS="${{ inputs.steps_per_seed || '250' }}"
+          npm run dst -- \
+            --seed-base="nightly-${{ github.run_id }}-${{ github.sha }}" \
+            --shard=${{ matrix.shard }} \
+            --seeds="${SEEDS}" \
+            --steps="${STEPS}" \
+            --trace-out=dst-traces
+
+      - name: Report failure summary
+        if: failure()
+        run: |
+          echo "### Nightly DST Shard ${{ matrix.shard }} Failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download the \`dst-traces-nightly-shard-${{ matrix.shard }}\` artifact for reproduction seeds and traces." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-traces-nightly-shard-${{ matrix.shard }}
+          path: dst-traces
+          if-no-files-found: ignore

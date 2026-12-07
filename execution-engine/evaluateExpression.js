@@ -1101,21 +1101,27 @@ const evaluateExpression = (tables, expression, row, tableColumns = [], selectEx
                 return missingOk ? registry.getOrNull(paramName) : registry.get(paramName);
             }
             case 'CURRENT_TIMESTAMP':
-            case 'NOW':
+            case 'NOW': {
                 if (argsEvaluated.length > 0) {
                     throw new ValidationError(`${functionName} takes no arguments`, '42883');
                 }
-                return getCurrentTimestampTZ();
-            case 'CURRENT_DATE':
+                const nowMs = session?._env?.clock.now() ?? Date.now();
+                return getCurrentTimestampTZ(new Date(nowMs));
+            }
+            case 'CURRENT_DATE': {
                 if (argsEvaluated.length > 0) {
                     throw new ValidationError('CURRENT_DATE takes no arguments', '42883');
                 }
-                return getCurrentDate(new Date(), getSessionTimeZone(session));
-            case 'CURRENT_TIME':
+                const nowMs = session?._env?.clock.now() ?? Date.now();
+                return getCurrentDate(new Date(nowMs), getSessionTimeZone(session));
+            }
+            case 'CURRENT_TIME': {
                 if (argsEvaluated.length > 0) {
                     throw new ValidationError('CURRENT_TIME takes no arguments', '42883');
                 }
-                return getCurrentTime(new Date(), getSessionTimeZone(session));
+                const nowMs = session?._env?.clock.now() ?? Date.now();
+                return getCurrentTime(new Date(nowMs), getSessionTimeZone(session));
+            }
             case 'PG_GET_USERBYID': {
                 if (argsEvaluated.length !== 1) {
                     throw new ValidationError(`pg_get_userbyid takes 1 argument, got ${argsEvaluated.length}`);

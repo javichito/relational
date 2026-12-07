@@ -1,5 +1,5 @@
-import { mkdir, readFile } from 'node:fs/promises';
 import path from 'path';
+import { defaultRealEnv } from '../utils/env/index.js';
 import { TableDescriptor } from './TableDescriptor.js';
 import { ViewDescriptor } from './ViewDescriptor.js';
 import { ColumnDescriptor, serializeDefaultExpr, deserializeDefaultExpr } from './ColumnDescriptor.js';
@@ -289,9 +289,11 @@ export class Catalog {
      * @param {string} dataDir - Base data directory
      * @param {Object} [options={}]
      * @param {number} [options.manifestCompactThreshold=1000] - Appended edit threshold before auto-compacting `MANIFEST`
+     * @param {import('../utils/env/RealEnv.js').RealEnv|import('../utils/env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
+        this.env = options.env || defaultRealEnv;
         this.manifestPath = path.join(dataDir, 'MANIFEST');
         this.manifestCompactThreshold = options.manifestCompactThreshold ?? DEFAULT_CATALOG_MANIFEST_COMPACT_THRESHOLD;
         this.schemas = new Map();
@@ -374,10 +376,10 @@ export class Catalog {
         }
         this._state = Catalog.State.LOADING;
 
-        await mkdir(this.dataDir, { recursive: true });
+        await this.env.fs.mkdir(this.dataDir, { recursive: true });
 
         try {
-            this._manifestHandle = await openManifestHandle(this.manifestPath, this.dataDir);
+            this._manifestHandle = await openManifestHandle(this.manifestPath, this.dataDir, this.env);
             await this._replayManifest();
 
             if (!this.schemas.has('public')) {
@@ -1698,7 +1700,7 @@ export class Catalog {
     async readManifestBytes() {
         return this._manifestMutex.runExclusive(async () => {
             try {
-                return await readFile(this.manifestPath);
+                return await this.env.fs.readFile(this.manifestPath);
             } catch (err) {
                 if (err.code === 'ENOENT') {
                     return null;
@@ -1861,7 +1863,8 @@ export class Catalog {
             this.dataDir,
             (handle) => {
                 this._manifestHandle = handle;
-            }
+            },
+            this.env
         );
         this._editsSinceCompaction = 0;
     }

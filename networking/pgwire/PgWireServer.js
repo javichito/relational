@@ -1,6 +1,5 @@
-import crypto from 'node:crypto';
-import net from 'net';
 import tls from 'node:tls';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { createUserCancelError } from '../../execution-engine/QueryCancellation.js';
 import { ProtocolHandler } from './ProtocolHandler.js';
 import { MessageBuilder } from './MessageBuilder.js';
@@ -45,6 +44,7 @@ export class PgWireServer {
         this.handshakeTimeoutMs = parseHandshakeTimeoutMs(limitsConfig.handshakeTimeoutMs);
         this.authRateLimiter = limitsConfig.authRateLimiter ?? new AuthRateLimiter(limitsConfig.authRateLimit || {});
         this.databaseManager = limitsConfig.databaseManager || null;
+        this.env = limitsConfig.env || this.databaseManager?.env || defaultRealEnv;
         /** @type {Set<{ socket: import('net').Socket, handler: ProtocolHandler|null, session: object, roleName: string|null, backendPid: number|null, released: boolean }>} */
         this.activeConnections = new Set();
         /** @type {Map<string, number>} */
@@ -111,7 +111,7 @@ export class PgWireServer {
             }
         }
 
-        this.server = net.createServer((socket) => {
+        this.server = this.env.net.createServer((socket) => {
             if (this.maxConnections > 0 && this.activeConnections.size >= this.maxConnections) {
                 this.metricsRegistry.recordConnectionRejected('max_connections');
                 this.logger.warn('Rejected client connection: max_connections reached', {
@@ -148,7 +148,7 @@ export class PgWireServer {
 
             const backendPid = this._nextBackendPid;
             this._nextBackendPid = this._nextBackendPid >= 0x7fffffff ? 1 : this._nextBackendPid + 1;
-            const secretKey = crypto.randomInt(1, 2 ** 31);
+            const secretKey = this.env.rng.nextInt(1, 0x7fffffff);
 
             const releaseConnection = () => {
                 if (connEntry.released) {
@@ -392,7 +392,7 @@ export class PgWireServer {
         if (graceMs > 0) {
             let timer = null;
             const timeoutPromise = new Promise((resolve) => {
-                timer = setTimeout(() => {
+                timer = this.env.clock.setTimeout(() => {
                     timedOut = true;
                     resolve();
                 }, graceMs);
@@ -402,7 +402,7 @@ export class PgWireServer {
             });
             await Promise.race([completion, timeoutPromise]);
             if (timer) {
-                clearTimeout(timer);
+                this.env.clock.clearTimeout(timer);
             }
         } else {
             timedOut = true;

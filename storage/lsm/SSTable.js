@@ -1,9 +1,9 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import { BloomFilter, BLOOM_VERSION_V1, BLOOM_VERSION_V2 } from './BloomFilter.js';
 import { decode as binaryDecode, isBlobRef } from './BinaryCodec.js';
 import { parseSstId } from './VersionSet.js';
 import { BlockCache } from './BlockCache.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import {
     crc32,
     CorruptionError,
@@ -39,14 +39,16 @@ export class SSTable {
      * @param {Object|null} [meta=null] - Optional persisted level/key-range metadata from VersionSet
      * @param {import('./Metrics.js').LSMMetrics|null} [metrics=null] - Optional metrics collector
      * @param {import('./FdCache.js').FdCache|null} [fdCache=null] - Optional shared LRU file-descriptor cache
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv|null} [env=null] - Runtime environment
      */
-    constructor(filePath, id = null, blobStore = null, blockCache = null, meta = null, metrics = null, fdCache = null) {
+    constructor(filePath, id = null, blobStore = null, blockCache = null, meta = null, metrics = null, fdCache = null, env = null) {
         this.filePath = filePath;
         this.id = id ?? parseSstId(path.basename(filePath));
         this.blobStore = blobStore;
         this.blockCache = blockCache;
         this.metrics = metrics;
         this.fdCache = fdCache;
+        this.env = env || fdCache?.env || blobStore?.env || defaultRealEnv;
         this._fdCacheKey = `sst:${path.resolve(filePath)}`;
         this.level = Number.isInteger(meta?.level) && meta.level >= 0 ? meta.level : 0;
         this.minKey = typeof meta?.minKey === 'string' ? meta.minKey : null;
@@ -56,7 +58,7 @@ export class SSTable {
             ? { ...meta.blobBytes }
             : null;
         this.mtimeMs = null;
-        /** @type {fs.FileHandle|null} */
+        /** @type {import('node:fs/promises').FileHandle|null} */
         this.fd = null;
         this._isOpen = false;
         this._closed = false;
@@ -157,7 +159,7 @@ export class SSTable {
             return;
         }
 
-        this.fd = await fs.open(this.filePath, 'r');
+        this.fd = await this.env.fs.open(this.filePath, 'r');
         try {
             await loadMetadata(this.fd);
             this._isOpen = true;
@@ -174,7 +176,7 @@ export class SSTable {
 
     /**
      * Read exactly `length` bytes from an already-open file handle, looping across POSIX short reads.
-     * @param {fs.FileHandle} handle
+     * @param {import('node:fs/promises').FileHandle} handle
      * @param {number} length
      * @param {number} position
      * @returns {Promise<Buffer>}
@@ -206,7 +208,7 @@ export class SSTable {
      * and transparently acquiring/re-opening a pinned descriptor when backed by `FdCache`.
      * @param {number} length
      * @param {number} position
-     * @param {fs.FileHandle|null} [handleOverride=null]
+     * @param {import('node:fs/promises').FileHandle|null} [handleOverride=null]
      * @returns {Promise<Buffer>}
      */
     async _readExact(length, position, handleOverride = null) {
@@ -317,7 +319,7 @@ export class SSTable {
                 if (!this._deleted) {
                     this._deleted = true;
                     try {
-                        await fs.unlink(this.filePath);
+                        await this.env.fs.unlink(this.filePath);
                     } catch (err) {
                         if (err.code !== 'ENOENT') {
                             throw err;
@@ -514,7 +516,7 @@ export class SSTable {
      * Read, verify (for v3+), and decode a data block directly from disk.
      * @param {number} offset
      * @param {number} length
-     * @param {fs.FileHandle|null} [handleOverride=null]
+     * @param {import('node:fs/promises').FileHandle|null} [handleOverride=null]
      * @returns {Promise<ReadonlyArray<{ key: string, value: any }>>}
      */
     async _readBlockFromDisk(offset, length, handleOverride = null) {

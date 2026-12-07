@@ -1,7 +1,7 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import { fsyncDirectory } from '../storage/lsm/VersionSet.js';
 import Mutex from '../utils/Mutex.js';
+import { defaultRealEnv } from '../utils/env/index.js';
 
 export const TX_EPOCH_FILENAME = 'TX_EPOCH';
 export const DEFAULT_EPOCH_BLOCK_SIZE = 1000;
@@ -18,9 +18,11 @@ export class TransactionManager {
      * @param {string} dataDir - Database storage directory
      * @param {Object} [options]
      * @param {number} [options.epochBlockSize=1000] - Number of commit timestamps pre-allocated per durable epoch advance
+     * @param {import('../utils/env/RealEnv.js').RealEnv|import('../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
+        this.env = options.env || defaultRealEnv;
         this.epochPath = path.join(dataDir, TX_EPOCH_FILENAME);
         this.epochBlockSize = options.epochBlockSize ?? DEFAULT_EPOCH_BLOCK_SIZE;
         this.lastCommittedTs = 0;
@@ -52,11 +54,11 @@ export class TransactionManager {
      * never collide with or sort behind pre-crash commits.
      */
     async open() {
-        await fs.mkdir(this.dataDir, { recursive: true });
+        await this.env.fs.mkdir(this.dataDir, { recursive: true });
         this.closed = false;
 
         // Clean up any partial temp file left behind by an interrupted epoch advance
-        await fs.unlink(`${this.epochPath}.tmp`).catch(() => {});
+        await this.env.fs.unlink(`${this.epochPath}.tmp`).catch(() => {});
 
         let ceiling = 0;
         this.hadEpochFile = false;
@@ -66,7 +68,7 @@ export class TransactionManager {
         this.sstableAbortedTs.clear();
 
         try {
-            const raw = await fs.readFile(this.epochPath, 'utf8');
+            const raw = await this.env.fs.readFile(this.epochPath, 'utf8');
             if (raw.trim()) {
                 const parsed = JSON.parse(raw.trim());
                 if (Number.isSafeInteger(parsed.ceiling) && parsed.ceiling >= 0) {
@@ -448,20 +450,20 @@ export class TransactionManager {
             const payload = `${JSON.stringify(stateObj)}\n`;
             let handle = null;
             try {
-                handle = await fs.open(tmpPath, 'w');
+                handle = await this.env.fs.open(tmpPath, 'w');
                 await handle.writeFile(payload, 'utf8');
                 await handle.sync();
                 await handle.close();
                 handle = null;
 
-                await fs.rename(tmpPath, this.epochPath);
-                await fsyncDirectory(this.dataDir);
+                await this.env.fs.rename(tmpPath, this.epochPath);
+                await fsyncDirectory(this.dataDir, this.env);
                 this.persistedCeiling = targetCeiling;
             } catch (err) {
                 if (handle) {
                     await handle.close().catch(() => {});
                 }
-                await fs.unlink(tmpPath).catch(() => {});
+                await this.env.fs.unlink(tmpPath).catch(() => {});
                 throw err;
             }
         });

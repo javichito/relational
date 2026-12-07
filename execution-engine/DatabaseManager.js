@@ -1,7 +1,6 @@
-import crypto from 'node:crypto';
-import { mkdir, rm, readdir, rename } from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../utils/Mutex.js';
+import { defaultRealEnv } from '../utils/env/index.js';
 import { fsyncDirectory, writeAll } from '../storage/lsm/VersionSet.js';
 import {
     formatManifestLine,
@@ -110,9 +109,13 @@ export class DatabaseManager {
      * @param {Object} [options={}] - Optional checkpoint configuration overrides
      * @param {number|string} [options.walCheckpointBytes] - Byte threshold for size-based auto-checkpointing (`0` disables)
      * @param {number|string} [options.walCheckpointIntervalMs] - Interval in ms for periodic auto-checkpointing (`0` disables)
+     * @param {import('../utils/env/RealEnv.js').RealEnv|import('../utils/env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
+     * @param {Object|null} [options.lsmOptions=null] - Optional LSMTree tuning overrides
      */
     constructor(rootDataDir, options = {}) {
         this.rootDataDir = rootDataDir;
+        this.env = options.env || defaultRealEnv;
+        this.lsmOptions = options.lsmOptions || null;
         this.databasesDir = path.join(rootDataDir, 'databases');
         this.manifestPath = path.join(rootDataDir, 'DATABASES_MANIFEST');
         this.manifestCompactThreshold = options.manifestCompactThreshold ?? DEFAULT_DATABASES_MANIFEST_COMPACT_THRESHOLD;
@@ -132,7 +135,7 @@ export class DatabaseManager {
         );
         this.fdCache = options.fdCache !== undefined
             ? options.fdCache
-            : (this.maxOpenFiles > 0 ? new FdCache(this.maxOpenFiles) : null);
+            : (this.maxOpenFiles > 0 ? new FdCache(this.maxOpenFiles, { env: this.env }) : null);
         this.sstableCompression = options.sstableCompression
             ? normalizeCompressionConfig(options.sstableCompression)
             : parseSstableCompressionConfig(process.env);
@@ -171,7 +174,7 @@ export class DatabaseManager {
         this._manifestHandle = null;
         this._manifestMutex = new Mutex();
         this._ddlMutex = new Mutex();
-        this._dirLock = new DataDirLock(rootDataDir);
+        this._dirLock = new DataDirLock(rootDataDir, { env: this.env });
         const replCfg = options.replication !== undefined
             ? { ...parseReplicationConfig(process.env), ...options.replication }
             : parseReplicationConfig(process.env);
@@ -179,7 +182,8 @@ export class DatabaseManager {
         this.replicationManager = new ReplicationManager({
             databaseManager: this,
             rootDataDir,
-            config: replCfg
+            config: replCfg,
+            env: this.env
         });
         this._seedDefaultClusterMetadata();
     }
@@ -274,11 +278,14 @@ export class DatabaseManager {
 
         await this._dirLock.acquire();
         try {
-            await sweepStaleSpillDirs().catch(() => {});
-            await mkdir(this.rootDataDir, { recursive: true });
-            await mkdir(this.databasesDir, { recursive: true });
+            if (!this.env.isSimulated) {
+                await sweepStaleSpillDirs().catch(() => {});
+            }
+            await this.env.fs.mkdir(this.rootDataDir, { recursive: true });
+            await this.env.fs.mkdir(this.databasesDir, { recursive: true });
+            await fsyncDirectory(this.rootDataDir, this.env);
 
-            this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir);
+            this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir, this.env);
             await this._replayManifest();
 
             // Roll forward/back incomplete database DDL before opening surviving databases
@@ -286,7 +293,7 @@ export class DatabaseManager {
                 if (name !== DEFAULT_DATABASE && VALID_DATABASE_NAME_RE.test(name)) {
                     const dbDir = path.join(this.databasesDir, name);
                     // eslint-disable-next-line no-await-in-loop
-                    await rm(dbDir, { recursive: true, force: true });
+                    await this.env.fs.rm(dbDir, { recursive: true, force: true });
                 }
                 this.persistedDatabases.delete(name);
                 this.pendingOps.delete(name);
@@ -495,8 +502,9 @@ export class DatabaseManager {
                 dbWatermarks[dbName] = getTxWatermark(ctx.txManager);
             }
             await WalArchive.archiveClusterDdlEdit(this.walArchiveDir, edit, {
-                timeMs: Date.now(),
-                dbWatermarks
+                timeMs: this.env.clock.now(),
+                dbWatermarks,
+                env: this.env
             });
         }
         if (!options.skipReplication && this.replicationManager?.opened && this.replicationManager.isPrimary()) {
@@ -600,7 +608,8 @@ export class DatabaseManager {
             this.rootDataDir,
             (handle) => {
                 this._manifestHandle = handle;
-            }
+            },
+            this.env
         );
         this._editsSinceCompaction = 0;
     }
@@ -622,7 +631,7 @@ export class DatabaseManager {
         let ssiManager = null;
 
         try {
-            txManager = new TransactionManager(dbDir);
+            txManager = new TransactionManager(dbDir, { env: this.env });
             await txManager.open();
             const getSafeGcTs = () => txManager.getSafeGcTs();
             const isCommitInvisible = (txId) => txManager.isCommitInvisible(txId);
@@ -631,6 +640,7 @@ export class DatabaseManager {
 
             // Primary LSM is WAL-managed by UnifiedWal so it never collides on memtable.log
             lsm = new LSMTree(dbDir, {
+                env: this.env,
                 externalWal: true,
                 getSafeGcTs,
                 isCommitInvisible,
@@ -641,11 +651,12 @@ export class DatabaseManager {
                 tombstoneRetentionMs: this.tombstoneRetentionMs,
                 writeController: this.writeControllerConfig,
                 rateLimiter: this.rateLimiter,
-                ...this.sstableCompression
+                ...this.sstableCompression,
+                ...(this.lsmOptions || {})
             });
             await lsm.open();
 
-            catalog = new Catalog(dbDir);
+            catalog = new Catalog(dbDir, { env: this.env });
             catalog.listDatabases = () => this.listDatabases();
             catalog.getDatabaseMeta = (dbName) => this.getDatabaseMeta(dbName);
             catalog.listRoles = () => this.listRoles();
@@ -657,12 +668,14 @@ export class DatabaseManager {
             let walArchive = null;
             if (this.walArchiveDir) {
                 walArchive = new WalArchive(this.walArchiveDir, name, {
-                    archiveCommand: this.walArchiveCommand
+                    archiveCommand: this.walArchiveCommand,
+                    env: this.env
                 });
                 await walArchive.open();
             }
 
             unifiedWal = new UnifiedWal(dbDir, {
+                env: this.env,
                 maxWalSizeBytes: this.walCheckpointBytes,
                 checkpointIntervalMs: this.walCheckpointIntervalMs,
                 walGroupCommit: this.walGroupCommit,
@@ -711,7 +724,7 @@ export class DatabaseManager {
                 if (walArchive && !this.isStandby()) {
                     await walArchive.archiveDdlEdit(edit, {
                         afterTxId: getTxWatermark(txManager),
-                        timeMs: Date.now()
+                        timeMs: this.env.clock.now()
                     });
                 }
                 const rec = this.replicationManager.recordCatalogEdit(name, edit);
@@ -723,6 +736,7 @@ export class DatabaseManager {
             unifiedWal.register('primary', lsm);
 
             indexManager = new IndexManager(dbDir, {
+                env: this.env,
                 getSafeGcTs,
                 isCommitInvisible,
                 isCommitAborted,
@@ -910,7 +924,7 @@ export class DatabaseManager {
             }
 
             const commitMutex = new Mutex();
-            lockManager = new LockManager();
+            lockManager = new LockManager({ env: this.env });
             ssiManager = new SsiManager();
             const sessionRegistry = getSessionRegistry();
             catalog.getDatabaseName = () => name;
@@ -951,7 +965,11 @@ export class DatabaseManager {
                     const { startKey, endKey } = buildRowScanRange(tableName, schemaName);
                     const readTs = snapshot ? snapshot.readTs : Infinity;
                     const scanStream = lsm.scanVersioned(startKey, endKey, readTs);
-                    const { sample, totalCount } = await reservoirSample(scanStream, MAX_SAMPLE_SIZE);
+                    const { sample, totalCount } = await reservoirSample(
+                        scanStream,
+                        MAX_SAMPLE_SIZE,
+                        () => this.env.rng.nextFloat()
+                    );
 
                     if (autoAnalyzeState.closed || catalog.state !== Catalog.State.OPEN) {
                         return;
@@ -985,7 +1003,7 @@ export class DatabaseManager {
                 if (autoAnalyzeState.scheduled.has(statsKey) || autoAnalyzeState.inFlight.has(statsKey)) {
                     return;
                 }
-                const handle = setImmediate(() => {
+                const handle = this.env.clock.setImmediate(() => {
                     autoAnalyzeState.scheduled.delete(statsKey);
                     if (autoAnalyzeState.closed) return;
                     const task = runAutoAnalyzeForTable(statsKey).finally(() => {
@@ -993,7 +1011,7 @@ export class DatabaseManager {
                     });
                     autoAnalyzeState.inFlight.set(statsKey, task);
                 });
-                if (typeof handle.unref === 'function') {
+                if (typeof handle?.unref === 'function') {
                     handle.unref();
                 }
                 autoAnalyzeState.scheduled.set(statsKey, handle);
@@ -1002,7 +1020,7 @@ export class DatabaseManager {
             const closeAutoAnalyze = async () => {
                 autoAnalyzeState.closed = true;
                 for (const handle of autoAnalyzeState.scheduled.values()) {
-                    clearImmediate(handle);
+                    this.env.clock.clearImmediate(handle);
                 }
                 autoAnalyzeState.scheduled.clear();
                 if (autoAnalyzeState.inFlight.size > 0) {
@@ -1013,7 +1031,7 @@ export class DatabaseManager {
             const waitForAutoAnalyze = async () => {
                 // Allow any queued setImmediate callbacks to start before awaiting in-flight scans
                 if (autoAnalyzeState.scheduled.size > 0) {
-                    await new Promise(resolve => setImmediate(resolve));
+                    await new Promise(resolve => this.env.clock.setImmediate(resolve));
                 }
                 if (autoAnalyzeState.inFlight.size > 0) {
                     await Promise.allSettled([...autoAnalyzeState.inFlight.values()]);
@@ -1099,7 +1117,7 @@ export class DatabaseManager {
             try {
                 ctx = await this._initDatabaseContext(name, dbDir);
             } catch (err) {
-                await rm(dbDir, { recursive: true, force: true }).catch(() => {});
+                await this.env.fs.rm(dbDir, { recursive: true, force: true }).catch(() => {});
                 this.pendingOps.delete(name);
                 await this._appendEdit({ type: 'DROP_DATABASE', name });
                 await this._maybeCompactManifest();
@@ -1272,7 +1290,7 @@ export class DatabaseManager {
                 await ctx.lsm.close();
                 await ctx.catalog.close();
 
-                await rm(ctx.dataDir, { recursive: true, force: true });
+                await this.env.fs.rm(ctx.dataDir, { recursive: true, force: true });
                 await this._appendEdit({ type: 'DROP_DATABASE', name });
                 await this._maybeCompactManifest();
             });
@@ -1673,7 +1691,7 @@ export class DatabaseManager {
      * @private
      */
     async _fsyncTree(dirPath) {
-        const entries = await readdir(dirPath, { withFileTypes: true });
+        const entries = await this.env.fs.readdir(dirPath, { withFileTypes: true });
         for (const entry of entries) {
             const fullPath = path.join(dirPath, entry.name);
             if (entry.isDirectory()) {
@@ -1681,10 +1699,10 @@ export class DatabaseManager {
                 await this._fsyncTree(fullPath);
             } else if (entry.isFile()) {
                 // eslint-disable-next-line no-await-in-loop
-                await fsyncFile(fullPath);
+                await fsyncFile(fullPath, this.env);
             }
         }
-        await fsyncDirectory(dirPath);
+        await fsyncDirectory(dirPath, this.env);
     }
 
     /**
@@ -1696,8 +1714,8 @@ export class DatabaseManager {
      * @private
      */
     async _copyStagedTreeWithFsync(srcDir, dstDir, skipTopLevel) {
-        await mkdir(dstDir, { recursive: true });
-        const entries = await readdir(srcDir, { withFileTypes: true });
+        await this.env.fs.mkdir(dstDir, { recursive: true });
+        const entries = await this.env.fs.readdir(srcDir, { withFileTypes: true });
         for (const entry of entries) {
             if (skipTopLevel && skipTopLevel.has(entry.name)) {
                 continue;
@@ -1709,10 +1727,10 @@ export class DatabaseManager {
                 await this._copyStagedTreeWithFsync(srcPath, dstPath, null);
             } else if (entry.isFile()) {
                 // eslint-disable-next-line no-await-in-loop
-                await copyFileAtomicWithSha256(srcPath, dstPath);
+                await copyFileAtomicWithSha256(srcPath, dstPath, this.env);
             }
         }
-        await fsyncDirectory(dstDir);
+        await fsyncDirectory(dstDir, this.env);
     }
 
     /**
@@ -1758,7 +1776,7 @@ export class DatabaseManager {
                 await ctx.lsm.close();
                 await ctx.catalog.close();
                 if (edit.name !== DEFAULT_DATABASE) {
-                    await rm(ctx.dataDir, { recursive: true, force: true });
+                    await this.env.fs.rm(ctx.dataDir, { recursive: true, force: true });
                 }
             } else if (edit.type === 'DROP_ROLE') {
                 for (const ctx of this.databases.values()) {
@@ -1812,7 +1830,7 @@ export class DatabaseManager {
 
             const preservedTopLevel = new Set([LOCK_FILENAME, REPLICATION_DIRNAME, 'wal_archive']);
             const skipStaged = new Set(['BACKUP_META.json', LOCK_FILENAME, REPLICATION_DIRNAME, 'wal_archive']);
-            const suffix = `${Date.now()}_${process.pid}_${crypto.randomUUID().slice(0, 8)}`;
+            const suffix = `${this.env.clock.now()}_${process.pid}_${this.env.rng.randomUUID().slice(0, 8)}`;
 
             const resolvedRoot = path.resolve(this.rootDataDir);
             const resolvedStaging = path.resolve(stagingDir);
@@ -1827,40 +1845,40 @@ export class DatabaseManager {
             } else {
                 localStageDir = path.join(this.rootDataDir, `.reload_stage_${suffix}`);
                 await this._copyStagedTreeWithFsync(resolvedStaging, localStageDir, skipStaged);
-                await fsyncDirectoryTree(localStageDir);
+                await fsyncDirectoryTree(localStageDir, this.env);
                 sourceDir = localStageDir;
             }
 
             const oldBackupDir = path.join(this.rootDataDir, `.reload_old_${suffix}`);
-            await mkdir(oldBackupDir, { recursive: true });
+            await this.env.fs.mkdir(oldBackupDir, { recursive: true });
             const movedOldEntries = [];
             const movedNewEntries = [];
 
             try {
-                const existingEntries = await readdir(this.rootDataDir);
+                const existingEntries = await this.env.fs.readdir(this.rootDataDir);
                 for (const entry of existingEntries) {
                     if (preservedTopLevel.has(entry) || entry.startsWith('.reload_')) {
                         continue;
                     }
                     // eslint-disable-next-line no-await-in-loop
-                    await rename(path.join(this.rootDataDir, entry), path.join(oldBackupDir, entry));
+                    await this.env.fs.rename(path.join(this.rootDataDir, entry), path.join(oldBackupDir, entry));
                     movedOldEntries.push(entry);
                 }
 
-                const stagedEntries = await readdir(sourceDir);
+                const stagedEntries = await this.env.fs.readdir(sourceDir);
                 for (const entry of stagedEntries) {
                     if (skipStaged.has(entry) || entry.startsWith('.reload_')) {
                         continue;
                     }
                     // eslint-disable-next-line no-await-in-loop
-                    await rename(path.join(sourceDir, entry), path.join(this.rootDataDir, entry));
+                    await this.env.fs.rename(path.join(sourceDir, entry), path.join(this.rootDataDir, entry));
                     movedNewEntries.push(entry);
                 }
 
-                await mkdir(this.databasesDir, { recursive: true });
-                await fsyncDirectory(this.rootDataDir);
+                await this.env.fs.mkdir(this.databasesDir, { recursive: true });
+                await fsyncDirectory(this.rootDataDir, this.env);
 
-                this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir);
+                this._manifestHandle = await openManifestHandle(this.manifestPath, this.rootDataDir, this.env);
                 await this._replayManifest();
                 this.persistedDatabases.add(DEFAULT_DATABASE);
 
@@ -1904,27 +1922,27 @@ export class DatabaseManager {
                 for (const entry of movedNewEntries) {
                     if (localStageDir) {
                         // eslint-disable-next-line no-await-in-loop
-                        await rm(path.join(this.rootDataDir, entry), { recursive: true, force: true }).catch(() => {});
+                        await this.env.fs.rm(path.join(this.rootDataDir, entry), { recursive: true, force: true }).catch(() => {});
                     } else {
                         // eslint-disable-next-line no-await-in-loop
-                        await rename(path.join(this.rootDataDir, entry), path.join(sourceDir, entry)).catch(() => {});
+                        await this.env.fs.rename(path.join(this.rootDataDir, entry), path.join(sourceDir, entry)).catch(() => {});
                     }
                 }
                 for (const entry of movedOldEntries) {
                     // eslint-disable-next-line no-await-in-loop
-                    await rename(path.join(oldBackupDir, entry), path.join(this.rootDataDir, entry)).catch(() => {});
+                    await this.env.fs.rename(path.join(oldBackupDir, entry), path.join(this.rootDataDir, entry)).catch(() => {});
                 }
-                await fsyncDirectory(this.rootDataDir).catch(() => {});
-                await rm(oldBackupDir, { recursive: true, force: true }).catch(() => {});
+                await fsyncDirectory(this.rootDataDir, this.env).catch(() => {});
+                await this.env.fs.rm(oldBackupDir, { recursive: true, force: true }).catch(() => {});
                 if (localStageDir) {
-                    await rm(localStageDir, { recursive: true, force: true }).catch(() => {});
+                    await this.env.fs.rm(localStageDir, { recursive: true, force: true }).catch(() => {});
                 }
                 throw swapErr;
             }
 
-            await rm(oldBackupDir, { recursive: true, force: true }).catch(() => {});
+            await this.env.fs.rm(oldBackupDir, { recursive: true, force: true }).catch(() => {});
             if (localStageDir) {
-                await rm(localStageDir, { recursive: true, force: true }).catch(() => {});
+                await this.env.fs.rm(localStageDir, { recursive: true, force: true }).catch(() => {});
             }
         });
     }
@@ -1936,7 +1954,7 @@ export class DatabaseManager {
      * @returns {Promise<Object>} Backup metadata summary
      */
     async backup(targetDir, options = {}) {
-        return createBackup(this, targetDir, options);
+        return createBackup(this, targetDir, { ...options, env: options.env || this.env });
     }
 
     /**

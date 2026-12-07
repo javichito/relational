@@ -1,9 +1,9 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import { BloomFilter, BLOOM_VERSION_V1, DEFAULT_BLOOM_BITS_PER_KEY } from './BloomFilter.js';
 import { encode as binaryEncode, isBlobRef } from './BinaryCodec.js';
 import { BlobFileBuilder } from './BlobFile.js';
 import { fsyncDirectory } from './VersionSet.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { isMvccTombstone } from './mvccUtils.js';
 import {
     SSTABLE_FORMAT_V3,
@@ -71,6 +71,7 @@ export class SSTableBuilder {
      * @param {string} [options.compression] - Block compression algorithm (`'none' | 'deflate' | 'zstd'`)
      * @param {number} [options.compressionLevel] - Algorithm-specific compression level
      * @param {number} [options.minCompressionRatio] - Adaptive compression skip threshold
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      * @returns {Promise<{ blobId: number|null, blobPath: string|null, blobSize: number, referencedBlobBytes: Object<number, number>, compressionStats: { rawBytes: number, storedBytes: number, compressedBlocks: number, uncompressedBlocks: number } }>}
      */
     static async build(iterator, filePath, options = {}) {
@@ -82,8 +83,10 @@ export class SSTableBuilder {
             gcBlobFiles = null,
             formatVersion = SSTABLE_CURRENT_FORMAT_VERSION,
             blockSize = DEFAULT_BLOCK_SIZE,
-            bloomBitsPerKey = DEFAULT_BLOOM_BITS_PER_KEY
+            bloomBitsPerKey = DEFAULT_BLOOM_BITS_PER_KEY,
+            env = defaultRealEnv
         } = options;
+        const runtime = env || defaultRealEnv;
 
         if (
             !Number.isSafeInteger(blockSize) ||
@@ -126,7 +129,10 @@ export class SSTableBuilder {
                 return blobBuilder;
             }
             const { id, filePath: blobPath } = allocateBlobFile();
-            const builder = new BlobFileBuilder(blobPath, id, { enableCompression: enableBlobCompression });
+            const builder = new BlobFileBuilder(blobPath, id, {
+                enableCompression: enableBlobCompression,
+                env: runtime
+            });
             await builder.open();
             blobBuilder = builder;
             return blobBuilder;
@@ -137,7 +143,7 @@ export class SSTableBuilder {
         };
 
         try {
-            fd = await fs.open(tmpPath, 'w');
+            fd = await runtime.fs.open(tmpPath, 'w');
             const HASH_CHUNK_KEYS = 4096;
             const useBloomV2 = formatVersion >= SSTABLE_FORMAT_V3;
             // Buffer Murmur3 (h1, h2) pairs in compact chunks so we know exact keyCount before sizing the v2 Bloom filter.
@@ -309,8 +315,8 @@ export class SSTableBuilder {
             await fd.close();
             fd = null;
 
-            await fs.rename(tmpPath, filePath);
-            await fsyncDirectory(path.dirname(filePath));
+            await runtime.fs.rename(tmpPath, filePath);
+            await fsyncDirectory(path.dirname(filePath), runtime);
 
             return {
                 blobId: blobMeta ? blobMeta.id : null,
@@ -328,9 +334,9 @@ export class SSTableBuilder {
                 await fd.close().catch(() => {});
                 fd = null;
             }
-            await fs.unlink(tmpPath).catch(() => {});
+            await runtime.fs.unlink(tmpPath).catch(() => {});
             if (blobMeta) {
-                await fs.unlink(blobMeta.filePath).catch(() => {});
+                await runtime.fs.unlink(blobMeta.filePath).catch(() => {});
             } else if (blobBuilder) {
                 await blobBuilder.abort().catch(() => {});
             }

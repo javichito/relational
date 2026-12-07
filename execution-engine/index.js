@@ -61,10 +61,9 @@ import {
 import { buildRowKey, buildRowScanRange } from '../storage/lsm/keyUtils.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from '../storage/lsm/mvccUtils.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { rm } from 'node:fs/promises';
-import { randomUUID } from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { defaultRealEnv } from '../utils/env/index.js';
 import { Binder } from '../query-processor/binder/Binder.js';
 import { BindingContext } from '../query-processor/binder/BindingContext.js';
 import parseSql from '../parser/index.js';
@@ -151,6 +150,14 @@ export function runWithDatabaseManager(dbMgr, fn) {
  */
 export function getDatabaseManager() {
     return databaseManagerContext.getStore() || _defaultDatabaseManager;
+}
+
+/**
+ * Return the runtime environment (`RealEnv` or `SimEnv`) associated with the active DatabaseManager.
+ * @returns {import('../utils/env/RealEnv.js').RealEnv|import('../utils/env/SimEnv.js').SimEnv}
+ */
+function getActiveEnv() {
+    return getDatabaseManager()?.env || defaultRealEnv;
 }
 
 const databaseManager = new Proxy({}, {
@@ -2252,7 +2259,7 @@ async function insertValidatedRows({
                     storageKey = buildRowKey(tableName, encodedPk, schemaName);
                     lockKeys.add(storageKey);
                 } else {
-                    encodedPk = randomUUID();
+                    encodedPk = getActiveEnv().rng.randomUUID();
                     storageKey = buildRowKey(tableName, encodedPk, schemaName);
                 }
                 prepared.push({ row, encodedPk, storageKey });
@@ -2420,7 +2427,7 @@ async function insertValidatedRows({
             }
             batchPkSet.add(encodedPk);
         } else {
-            encodedPk = randomUUID();
+            encodedPk = getActiveEnv().rng.randomUUID();
             key = buildRowKey(tableName, encodedPk, schemaName);
         }
         preparedRows.push({ key, encodedPk, row });
@@ -2626,7 +2633,7 @@ async function upsertValidatedRows({
 
     const computeProposedPk = (row) => {
         if (!hasPk) {
-            const encodedPk = randomUUID();
+            const encodedPk = getActiveEnv().rng.randomUUID();
             return { encodedPk, storageKey: buildRowKey(tableName, encodedPk, schemaName) };
         }
         const pkValues = [];
@@ -3703,9 +3710,14 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
         session.currentDatabase = DEFAULT_DATABASE;
     }
 
+    const activeEnv = getActiveEnv();
+    if (session && typeof session === 'object') {
+        session._env = activeEnv;
+    }
+
     const sessionRegistry = getSessionRegistry();
     const metricsRegistry = getMetricsRegistry();
-    const startedAt = performance.now();
+    const startedAt = activeEnv.clock.hrtimeMs();
     sessionRegistry.markQueryStart(session, execOptions?.rawSql || ast.type);
 
     // Once a transaction has failed, PostgreSQL rejects everything except COMMIT/ROLLBACK
@@ -3731,10 +3743,10 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
                 abortedErr.sqlState = '25P02';
                 throw abortedErr;
             }
-            metricsRegistry.recordQuery(classifyAstCommand(ast.type), 'ok', (performance.now() - startedAt) / 1000);
+            metricsRegistry.recordQuery(classifyAstCommand(ast.type), 'ok', (activeEnv.clock.hrtimeMs() - startedAt) / 1000);
             return failedBlockResult;
         } catch (err) {
-            metricsRegistry.recordQuery(classifyAstCommand(ast.type), 'error', (performance.now() - startedAt) / 1000);
+            metricsRegistry.recordQuery(classifyAstCommand(ast.type), 'error', (activeEnv.clock.hrtimeMs() - startedAt) / 1000);
             throw err;
         } finally {
             sessionRegistry.markQueryEnd(session);
@@ -3747,9 +3759,9 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
         const statementTimeoutMs = parseLockTimeoutMs(gucs.getOrNull('statement_timeout'));
         controller = new AbortController();
         session.activeQueryController = controller;
-        session.activeQueryDeadline = statementTimeoutMs > 0 ? Date.now() + statementTimeoutMs : 0;
+        session.activeQueryDeadline = statementTimeoutMs > 0 ? activeEnv.clock.now() + statementTimeoutMs : 0;
         if (statementTimeoutMs > 0) {
-            statementTimer = setTimeout(() => {
+            statementTimer = activeEnv.clock.setTimeout(() => {
                 if (!controller.signal.aborted) {
                     controller.abort(createStatementTimeoutError());
                 }
@@ -3780,7 +3792,7 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
         throw err;
     } finally {
         if (statementTimer) {
-            clearTimeout(statementTimer);
+            activeEnv.clock.clearTimeout(statementTimer);
         }
         if (session && session.activeQueryController === controller) {
             session.activeQueryController = null;
@@ -3793,7 +3805,7 @@ export default async (ast, session = null, params = null, paramTypes = [], execO
             }
             session._statementAdvisoryTxIds.length = 0;
         }
-        const durationMs = performance.now() - startedAt;
+        const durationMs = activeEnv.clock.hrtimeMs() - startedAt;
         metricsRegistry.recordQuery(
             classifyAstCommand(ast.type),
             capturedError ? 'error' : 'ok',
@@ -4804,7 +4816,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     await spillWriter.close().catch(() => {});
                 }
                 if (spillDir) {
-                    await rm(spillDir, { recursive: true, force: true }).catch(() => {});
+                    await getActiveEnv().fs.rm(spillDir, { recursive: true, force: true }).catch(() => {});
                 }
             }
 

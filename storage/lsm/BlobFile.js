@@ -1,8 +1,8 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import zlib from 'node:zlib';
 import { decode as binaryDecode, BlobRef, isBlobRef } from './BinaryCodec.js';
 import { fsyncDirectory } from './VersionSet.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 export { BlobRef, isBlobRef };
 
@@ -62,13 +62,15 @@ export class BlobFileBuilder {
      * @param {number} id - Monotonic numeric blob file ID
      * @param {Object} [options]
      * @param {boolean} [options.enableCompression=true] - Compress large values with fast deflate when beneficial
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(filePath, id, options = {}) {
         this.filePath = filePath;
         this.tmpPath = `${filePath}.tmp`;
         this.id = id;
         this.enableCompression = options.enableCompression !== false;
-        /** @type {fs.FileHandle|null} */
+        this.env = options.env || defaultRealEnv;
+        /** @type {import('node:fs/promises').FileHandle|null} */
         this.fd = null;
         this.offset = 0;
         this.recordCount = 0;
@@ -79,7 +81,7 @@ export class BlobFileBuilder {
      * Open the temporary `.blob.tmp` file and write the 16-byte format header.
      */
     async open() {
-        this.fd = await fs.open(this.tmpPath, 'w');
+        this.fd = await this.env.fs.open(this.tmpPath, 'w');
         try {
             const header = Buffer.alloc(BLOB_HEADER_SIZE);
             header.writeBigUInt64BE(BLOB_MAGIC, 0);
@@ -148,8 +150,8 @@ export class BlobFileBuilder {
         await handle.sync();
         await handle.close();
 
-        await fs.rename(this.tmpPath, this.filePath);
-        await fsyncDirectory(path.dirname(this.filePath));
+        await this.env.fs.rename(this.tmpPath, this.filePath);
+        await fsyncDirectory(path.dirname(this.filePath), this.env);
         this._finished = true;
 
         return {
@@ -170,7 +172,7 @@ export class BlobFileBuilder {
             await handle.close().catch(() => {});
         }
         if (!this._finished) {
-            await fs.unlink(this.tmpPath).catch(() => {});
+            await this.env.fs.unlink(this.tmpPath).catch(() => {});
         }
     }
 }
@@ -184,13 +186,16 @@ export class BlobFile {
      * @param {string} filePath - Path to the `.blob` file
      * @param {number|null} [id=null] - Numeric blob ID (inferred from filename if omitted)
      * @param {import('./FdCache.js').FdCache|null} [fdCache=null] - Optional shared LRU file-descriptor cache
+     * @param {Object} [options={}]
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
-    constructor(filePath, id = null, fdCache = null) {
+    constructor(filePath, id = null, fdCache = null, options = {}) {
         this.filePath = filePath;
         this.id = id ?? parseBlobId(path.basename(filePath));
         this.fdCache = fdCache;
+        this.env = options.env || fdCache?.env || defaultRealEnv;
         this._fdCacheKey = `blob:${path.resolve(filePath)}`;
-        /** @type {fs.FileHandle|null} */
+        /** @type {import('node:fs/promises').FileHandle|null} */
         this.fd = null;
         this._isOpen = false;
         this._closed = false;
@@ -242,7 +247,7 @@ export class BlobFile {
             return;
         }
 
-        this.fd = await fs.open(this.filePath, 'r');
+        this.fd = await this.env.fs.open(this.filePath, 'r');
         try {
             await validateHeader(this.fd);
             this._isOpen = true;
@@ -259,7 +264,7 @@ export class BlobFile {
 
     /**
      * Read exactly `length` bytes from an already-open handle, looping across POSIX short reads.
-     * @param {fs.FileHandle} handle
+     * @param {import('node:fs/promises').FileHandle} handle
      * @param {number} length
      * @param {number} position
      * @returns {Promise<Buffer>}
@@ -364,7 +369,7 @@ export class BlobFile {
                 if (!this._deleted) {
                     this._deleted = true;
                     try {
-                        await fs.unlink(this.filePath);
+                        await this.env.fs.unlink(this.filePath);
                     } catch (err) {
                         if (err.code !== 'ENOENT') {
                             throw err;
@@ -489,10 +494,12 @@ export class BlobStore {
     /**
      * @param {Object} [options={}]
      * @param {import('./FdCache.js').FdCache|null} [options.fdCache=null] - Optional shared LRU file-descriptor cache
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(options = {}) {
         /** @type {import('./FdCache.js').FdCache|null} */
         this.fdCache = options.fdCache ?? null;
+        this.env = options.env || this.fdCache?.env || defaultRealEnv;
         /** @type {Map<number, BlobFile>} */
         this._blobs = new Map();
         /** @type {Map<number, { blob: BlobFile, promise: Promise<void> }>} */
@@ -514,7 +521,7 @@ export class BlobStore {
      * @returns {Promise<BlobFile>}
      */
     async openBlob(filePath, id) {
-        const blob = new BlobFile(filePath, id, this.fdCache);
+        const blob = new BlobFile(filePath, id, this.fdCache, { env: this.env });
         await blob.open();
         this.register(blob);
         return blob;

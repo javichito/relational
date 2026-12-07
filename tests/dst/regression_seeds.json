@@ -1,0 +1,98 @@
+[
+    {
+        "scenario": "storage_lsm",
+        "seed": "0x1",
+        "steps": 120,
+        "description": "Smoke seed 1: multi-LSM atomic batches, compaction, and crash recovery"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0x9f3a1c2b84e10d77",
+        "steps": 150,
+        "description": "Regression: WAL short-write + ENOSPC/EIO mid-log torn record corruption on subsequent append"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0x8809ad1b524f4bcc",
+        "steps": 150,
+        "description": "Regression: concurrent group commit + mid-flight crash generation isolation"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0x424242",
+        "steps": 150,
+        "description": "Regression: WAL multi-record torn EOF tail falsely flagged as mid-log corruption"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0x179af08ca90f8226",
+        "steps": 150,
+        "description": "Regression: LSM_MANIFEST partial append line concatenation on short-write + EIO"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0x63e0c493a365d2fb",
+        "steps": 150,
+        "description": "Regression: UnifiedWal background checkpoint spin-retry under repeated EIO/ENOSPC"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0x724d9eda26aaf5c6",
+        "steps": 150,
+        "description": "Regression: concurrent flush vs _retireUnreferencedBlobs prematurely unlinking live .blob file"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0xf2f26212ea4eae5b",
+        "steps": 150,
+        "description": "Regression: compactLevel() vs triggerCompaction() concurrent L0->L1 overlapping SSTable race"
+    },
+    {
+        "scenario": "storage_lsm",
+        "seed": "0xdeadbeefcafebabe",
+        "steps": 150,
+        "description": "Smoke seed 3: group commit coalescing, snapshots, and TX_EPOCH rollover"
+    },
+    {
+        "scenario": "sql_acid",
+        "seed": "0x1",
+        "steps": 60,
+        "description": "SQL ACID smoke seed 1: concurrent SSI transfers, write-skew guards, savepoints, DDL, crashes"
+    },
+    {
+        "scenario": "sql_acid",
+        "seed": "0x8809ad1b524f4bcc",
+        "steps": 60,
+        "description": "Regression: missing parent fsyncDirectory caused secondary index directories to vanish on power loss"
+    },
+    {
+        "scenario": "sql_acid",
+        "seed": "0xdeadbeefcafebabe",
+        "steps": 60,
+        "description": "SQL ACID smoke seed 2: mid-flight crash during COMMIT/DDL and index parity recovery"
+    },
+    {
+        "scenario": "replication",
+        "seed": "0x2468ace013579bdf",
+        "steps": 30,
+        "description": "Streaming replication smoke seed 1: BASE_BACKUP bootstrap, SimNet latency/chunking, partitions, index DDL, and promote"
+    },
+    {
+        "scenario": "replication",
+        "seed": "0x9182736455aabbcc",
+        "steps": 30,
+        "description": "Streaming replication smoke seed 2: partition catch-up and secondary index parity"
+    },
+    {
+        "scenario": "pitr",
+        "seed": "0x1122334455667788",
+        "steps": 30,
+        "description": "PITR smoke seed 1: hot backup, WAL archive rotation, DDL archive replay, and targetTxId restore"
+    },
+    {
+        "scenario": "pitr",
+        "seed": "0xfeedfacecafef00d",
+        "steps": 30,
+        "description": "PITR smoke seed 2: mid-history targetTxId recovery with dynamic secondary index parity"
+    }
+]

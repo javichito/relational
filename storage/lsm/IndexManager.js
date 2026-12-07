@@ -3,8 +3,9 @@ import { renameColumnInIndexDef, renameTableInIndexDef } from '../../catalog/Ind
 import { buildRowKey, buildRowScanRange, resolveSchemaAndName } from './keyUtils.js';
 import { encodeCompositePrimaryKey, fromStorageRow, serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
-import { mkdir, rm } from 'node:fs/promises';
 import path from 'path';
+import { defaultRealEnv } from '../../utils/env/index.js';
+import { fsyncDirectory } from './VersionSet.js';
 
 /**
  * IndexManager coordinates all secondary indexes in the database.
@@ -32,9 +33,11 @@ export class IndexManager {
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
      * @param {Object|null} [options.writeController=null] - Write stall/backpressure configuration
      * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter instance or configuration
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
+        this.env = options.env || defaultRealEnv;
         this.indexesDir = path.join(dataDir, 'indexes');
         this.indexes = new Map();       // indexName -> SecondaryIndex
         this.tableIndexes = new Map();  // tableName -> Set<indexName>
@@ -72,8 +75,9 @@ export class IndexManager {
         this.#state = 'INITIALIZING';
 
         try {
-            // Create indexes directory if needed
-            await mkdir(this.indexesDir, { recursive: true });
+            // Create indexes directory if needed and persist it in the parent database directory.
+            await this.env.fs.mkdir(this.indexesDir, { recursive: true });
+            await fsyncDirectory(this.dataDir, this.env);
 
             // Load indexes from table schemas
             for (const [tableKey, tableSchema] of tables) {
@@ -128,7 +132,8 @@ export class IndexManager {
             sstableCompression: this.sstableCompression,
             tombstoneRetentionMs: this.tombstoneRetentionMs,
             writeController: this.writeController,
-            rateLimiter: this.rateLimiter
+            rateLimiter: this.rateLimiter,
+            env: this.env
         });
         await index.open();
 
@@ -196,6 +201,11 @@ export class IndexManager {
             throw new Error(`Index ${rawIndexName} already exists`);
         }
 
+        // Remove any leftover directory from an un-synced drop or crashed create before opening a fresh index.
+        const staleIndexDir = path.join(this.indexesDir, qualifiedIndexName);
+        await this.env.fs.rm(staleIndexDir, { recursive: true, force: true });
+        await fsyncDirectory(this.indexesDir, this.env);
+
         const index = new SecondaryIndex(this.dataDir, normalizedDef, {
             getSafeGcTs: this.getSafeGcTs,
             isCommitInvisible: this.isCommitInvisible,
@@ -206,7 +216,8 @@ export class IndexManager {
             sstableCompression: this.sstableCompression,
             tombstoneRetentionMs: this.tombstoneRetentionMs,
             writeController: this.writeController,
-            rateLimiter: this.rateLimiter
+            rateLimiter: this.rateLimiter,
+            env: this.env
         });
         await index.open();
 
@@ -321,7 +332,7 @@ export class IndexManager {
         } catch (err) {
             // Cleanup on failure
             await index.close();
-            await rm(index.directory, { recursive: true, force: true });
+            await this.env.fs.rm(index.directory, { recursive: true, force: true });
             throw err;
         }
     }
@@ -348,8 +359,9 @@ export class IndexManager {
 
         await index.close();
 
-        // Remove from disk
-        await rm(index.directory, { recursive: true, force: true });
+        // Remove from disk and fsync parent so a power loss cannot resurrect the dropped index directory.
+        await this.env.fs.rm(index.directory, { recursive: true, force: true });
+        await fsyncDirectory(this.indexesDir, this.env);
 
         // Unregister
         this.indexes.delete(qualifiedIndexName);
@@ -414,9 +426,10 @@ export class IndexManager {
             return;
         }
 
-        // Otherwise just delete the directory
+        // Otherwise delete any leftover directory and persist the removal in indexesDir.
         const indexDir = path.join(this.indexesDir, qualifiedIndexName);
-        await rm(indexDir, { recursive: true, force: true });
+        await this.env.fs.rm(indexDir, { recursive: true, force: true });
+        await fsyncDirectory(this.indexesDir, this.env);
     }
 
     /**

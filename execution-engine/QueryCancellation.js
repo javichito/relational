@@ -1,4 +1,5 @@
 import ValidationError from './errors/ValidationError.js';
+import { defaultRealEnv } from '../utils/env/index.js';
 
 /**
  * Creates a PostgreSQL query_canceled (57014) error for statement_timeout expiration.
@@ -31,7 +32,8 @@ export function checkCancellation(session) {
         throw controller.signal.reason || createUserCancelError();
     }
 
-    if (session.activeQueryDeadline > 0 && Date.now() >= session.activeQueryDeadline) {
+    const env = session?._env || defaultRealEnv;
+    if (session.activeQueryDeadline > 0 && env.clock.now() >= session.activeQueryDeadline) {
         const err = createStatementTimeoutError();
         if (controller && !controller.signal.aborted) {
             controller.abort(err);
@@ -54,7 +56,8 @@ export const EVENT_LOOP_YIELD_INTERVAL = 2048;
 export async function checkCancellationAndYield(session, counter) {
     checkCancellation(session);
     if (counter === undefined || (counter > 0 && (counter & (EVENT_LOOP_YIELD_INTERVAL - 1)) === 0)) {
-        await new Promise((resolve) => setImmediate(resolve));
+        const env = session?._env || defaultRealEnv;
+        await new Promise((resolve) => env.clock.setImmediate(resolve));
         checkCancellation(session);
     }
 }

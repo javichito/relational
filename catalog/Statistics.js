@@ -307,9 +307,10 @@ export class Statistics {
  *
  * @param {AsyncIterable<*>} stream - Iterable of items (e.g. LSM scan entries)
  * @param {number} k - Maximum sample reservoir size
+ * @param {() => number} [rng=Math.random] - Uniform [0, 1) PRNG callback
  * @returns {Promise<{ sample: Array<*>, totalCount: number }>}
  */
-export async function reservoirSample(stream, k) {
+export async function reservoirSample(stream, k, rng = Math.random) {
     const reservoir = [];
     let count = 0;
 
@@ -322,7 +323,7 @@ export async function reservoirSample(stream, k) {
             reservoir.push(item);
         } else {
             // Replace elements with decreasing probability to maintain uniform sampling
-            const j = Math.floor(Math.random() * count);
+            const j = Math.floor(rng() * count);
             if (j < k) {
                 reservoir[j] = item;
             }

@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import Mutex from '../../utils/Mutex.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { fsyncDirectory } from '../lsm/VersionSet.js';
 import { formatLsn, parseLsn, ZERO_LSN } from './lsn.js';
 import { ReplicationLog, REPL_FRAME_KIND } from './ReplicationLog.js';
@@ -26,14 +26,17 @@ export class ReplicationManager extends EventEmitter {
      * @param {import('../../execution-engine/DatabaseManager.js').DatabaseManager} params.databaseManager
      * @param {string} params.rootDataDir - Cluster root data directory
      * @param {Object} [params.config={}] - Replication configuration (`role`, `primaryConnInfo`, `synchronousCommit`, `synchronousStandbyNames`, `syncTimeoutMs`, `walGroupCommit`, `segmentMaxBytes`, `walKeepSizeBytes`, `maxReplLogBytes`)
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [params.env=defaultRealEnv]
      */
-    constructor({ databaseManager, rootDataDir, config = {} }) {
+    constructor({ databaseManager, rootDataDir, config = {}, env = defaultRealEnv }) {
         super();
         this.databaseManager = databaseManager;
         this.rootDataDir = rootDataDir;
         this.config = config;
+        this.env = env || defaultRealEnv;
 
         this.replicationLog = new ReplicationLog(rootDataDir, {
+            env: this.env,
             groupCommitDelayMs: config.walGroupCommit?.delayMs ?? 0,
             groupCommitMaxBatchSize: config.walGroupCommit?.maxBatchSize ?? 64,
             segmentMaxBytes: config.segmentMaxBytes,
@@ -65,7 +68,8 @@ export class ReplicationManager extends EventEmitter {
 
         this.applier = new ReplicaApplier({
             databaseManager,
-            replicationLog: this.replicationLog
+            replicationLog: this.replicationLog,
+            env: this.env
         });
         this.walReceiver = null;
         this.opened = false;
@@ -288,7 +292,7 @@ export class ReplicationManager extends EventEmitter {
         await new Promise((resolve, reject) => {
             const waiter = { targetLsn: lsn, mode, resolve, reject, timer: null };
             if (this.syncTimeoutMs > 0) {
-                waiter.timer = setTimeout(() => {
+                waiter.timer = this.env.clock.setTimeout(() => {
                     const idx = this._syncWaiters.indexOf(waiter);
                     if (idx !== -1) this._syncWaiters.splice(idx, 1);
                     reject(new ValidationError(
@@ -333,7 +337,7 @@ export class ReplicationManager extends EventEmitter {
             const w = this._syncWaiters[i];
             if (!this.requiresSyncWait(w.mode) || this._hasMatchingSyncStandbyAt(w.targetLsn, w.mode)) {
                 this._syncWaiters.splice(i, 1);
-                if (w.timer) clearTimeout(w.timer);
+                if (w.timer) this.env.clock.clearTimeout(w.timer);
                 w.resolve();
             }
         }
@@ -345,9 +349,9 @@ export class ReplicationManager extends EventEmitter {
      */
     async _loadSlots() {
         this.slots.clear();
-        await fs.unlink(`${this.slotsPath}.tmp`).catch(() => {});
+        await this.env.fs.unlink(`${this.slotsPath}.tmp`).catch(() => {});
         try {
-            const raw = await fs.readFile(this.slotsPath, 'utf8');
+            const raw = await this.env.fs.readFile(this.slotsPath, 'utf8');
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed.slots)) {
                 for (const entry of parsed.slots) {
@@ -363,7 +367,7 @@ export class ReplicationManager extends EventEmitter {
                         restartLsn,
                         active: false,
                         activePid: null,
-                        createdAtMs: Number.isSafeInteger(entry.createdAtMs) ? entry.createdAtMs : Date.now()
+                        createdAtMs: Number.isSafeInteger(entry.createdAtMs) ? entry.createdAtMs : this.env.clock.now()
                     });
                 }
             }
@@ -392,7 +396,7 @@ export class ReplicationManager extends EventEmitter {
 
         let handle = null;
         try {
-            handle = await fs.open(tmpPath, 'w');
+            handle = await this.env.fs.open(tmpPath, 'w');
             await handle.writeFile(payload, 'utf8');
             await handle.sync();
         } finally {
@@ -400,8 +404,8 @@ export class ReplicationManager extends EventEmitter {
                 await handle.close();
             }
         }
-        await fs.rename(tmpPath, this.slotsPath);
-        await fsyncDirectory(this.replicationLog.replDir);
+        await this.env.fs.rename(tmpPath, this.slotsPath);
+        await fsyncDirectory(this.replicationLog.replDir, this.env);
     }
 
     /**
@@ -504,7 +508,7 @@ export class ReplicationManager extends EventEmitter {
                 restartLsn,
                 active: false,
                 activePid: null,
-                createdAtMs: Date.now()
+                createdAtMs: this.env.clock.now()
             });
             await this._saveSlotsUnlocked();
             return {
@@ -665,8 +669,8 @@ export class ReplicationManager extends EventEmitter {
             writeLsn: ZERO_LSN,
             flushLsn: ZERO_LSN,
             replayLsn: ZERO_LSN,
-            lastStatusAtMs: Date.now(),
-            backendStartMs: Date.now()
+            lastStatusAtMs: this.env.clock.now(),
+            backendStartMs: this.env.clock.now()
         };
         this.standbys.set(standbyId, record);
         return record;
@@ -695,7 +699,7 @@ export class ReplicationManager extends EventEmitter {
         if (progress.state) {
             sb.state = progress.state;
         }
-        sb.lastStatusAtMs = Date.now();
+        sb.lastStatusAtMs = this.env.clock.now();
         this._evaluateSyncWaiters();
     }
 
@@ -728,7 +732,8 @@ export class ReplicationManager extends EventEmitter {
         this.walReceiver = new WalReceiver({
             replicationManager: this,
             applier: this.applier,
-            connInfo: this.primaryConnInfo
+            connInfo: this.primaryConnInfo,
+            env: this.env
         });
         this.walReceiver.start();
         return this.walReceiver;
@@ -834,7 +839,7 @@ export class ReplicationManager extends EventEmitter {
         await this.flushSlotState();
         while (this._syncWaiters.length > 0) {
             const w = this._syncWaiters.shift();
-            if (w.timer) clearTimeout(w.timer);
+            if (w.timer) this.env.clock.clearTimeout(w.timer);
             w.reject(new Error('ReplicationManager closing'));
         }
         await this.replicationLog.close();

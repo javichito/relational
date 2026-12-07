@@ -1,3 +1,4 @@
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 export class SkipListNode {
     constructor(key, value, level) {
@@ -8,9 +9,10 @@ export class SkipListNode {
 }
 
 export class SkipList {
-    constructor(maxLevel = 16, p = 0.5) {
+    constructor(maxLevel = 16, p = 0.5, env = defaultRealEnv) {
         this.maxLevel = maxLevel;
         this.p = p;
+        this.env = env || defaultRealEnv;
         this.level = 0;
         this.head = new SkipListNode(null, null, maxLevel);
         this.size = 0;
@@ -19,7 +21,7 @@ export class SkipList {
     // Generate a random level for a new node
     randomLevel() {
         let lvl = 0;
-        while (Math.random() < this.p && lvl < this.maxLevel) {
+        while (this.env.rng.nextFloat() < this.p && lvl < this.maxLevel) {
             lvl++;
         }
         return lvl;

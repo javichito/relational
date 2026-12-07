@@ -60,7 +60,7 @@ export class SessionRegistry {
         backendType = 'client backend',
         onTerminate = null
     }) {
-        const now = new Date();
+        const now = new Date(session?._env?.clock.now() ?? Date.now());
         const entry = {
             pid,
             session,
@@ -125,7 +125,7 @@ export class SessionRegistry {
         if (!entry) {
             return;
         }
-        const now = new Date();
+        const now = new Date(session?._env?.clock.now() ?? Date.now());
         entry.state = 'active';
         entry.query = typeof queryText === 'string' ? queryText : String(queryText || '');
         entry.queryStart = now;
@@ -143,7 +143,7 @@ export class SessionRegistry {
         if (!entry) {
             return;
         }
-        const now = new Date();
+        const now = new Date(session?._env?.clock.now() ?? Date.now());
         if (session.transaction) {
             entry.state = session.transaction.failed ? 'idle in transaction (aborted)' : 'idle in transaction';
         } else {
@@ -165,7 +165,7 @@ export class SessionRegistry {
             return;
         }
         if (!entry.xactStart) {
-            entry.xactStart = new Date();
+            entry.xactStart = new Date(session?._env?.clock.now() ?? Date.now());
         }
     }
 

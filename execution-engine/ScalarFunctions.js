@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import ValidationError from './errors/ValidationError.js';
+import { defaultRealEnv } from '../utils/env/index.js';
 import {
     getCurrentUser,
     getSessionUser,
@@ -750,11 +751,11 @@ function evaluateDateTrunc(field, source, timeZone = 'UTC') {
  * @param {string} [timeZone='UTC'] - Session timezone
  * @returns {IntervalValue}
  */
-function evaluateAge(arg1, arg2 = undefined, timeZone = 'UTC') {
+function evaluateAge(arg1, arg2 = undefined, timeZone = 'UTC', env = defaultRealEnv) {
     let later;
     let earlier;
     if (arg2 === undefined) {
-        later = decomposeTemporal(getCurrentDate(new Date(), timeZone), 'AGE', timeZone);
+        later = decomposeTemporal(getCurrentDate(new Date(env.clock.now()), timeZone), 'AGE', timeZone);
         earlier = decomposeTemporal(arg1, 'AGE', timeZone);
     } else {
         later = decomposeTemporal(arg1, 'AGE', timeZone);
@@ -1249,7 +1250,8 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             if (args.length !== 0) {
                 throw new ValidationError('RANDOM takes no arguments', '42883');
             }
-            return { handled: true, value: Math.random() };
+            const env = session?._env || defaultRealEnv;
+            return { handled: true, value: env.rng.nextFloat() };
         }
         case 'LN': {
             if (args.length !== 1) {
@@ -1308,7 +1310,8 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             }
             if (args.some(a => a === null || a === undefined)) return { handled: true, value: null };
             const tz = getSessionTimeZone(session);
-            return { handled: true, value: args.length === 1 ? evaluateAge(args[0], undefined, tz) : evaluateAge(args[0], args[1], tz) };
+            const env = session?._env || defaultRealEnv;
+            return { handled: true, value: args.length === 1 ? evaluateAge(args[0], undefined, tz, env) : evaluateAge(args[0], args[1], tz, env) };
         }
         case 'TO_DATE': {
             if (args.length !== 2) {
@@ -1465,7 +1468,8 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             if (args.length !== 0) {
                 throw new ValidationError('gen_random_uuid takes no arguments', '42883');
             }
-            return { handled: true, value: new UuidValue(randomUUID()) };
+            const env = session?._env || defaultRealEnv;
+            return { handled: true, value: new UuidValue(env.rng.randomUUID()) };
         }
 
         // ==================== BYTEA Functions ====================
@@ -2248,6 +2252,7 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
             checkCancellation(session);
             if (seconds > 0) {
                 const ms = Math.round(seconds * 1000);
+                const env = session?._env || defaultRealEnv;
                 const signal = session?.activeQueryController?.signal;
                 await new Promise((resolve, reject) => {
                     if (signal?.aborted) {
@@ -2257,12 +2262,12 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
                     let timer = null;
                     const onAbort = () => {
                         if (timer) {
-                            clearTimeout(timer);
+                            env.clock.clearTimeout(timer);
                             timer = null;
                         }
                         reject(signal.reason || createUserCancelError());
                     };
-                    timer = setTimeout(() => {
+                    timer = env.clock.setTimeout(() => {
                         signal?.removeEventListener('abort', onAbort);
                         resolve();
                     }, ms);

@@ -1,4 +1,3 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { MemTable } from './MemTable.js';
@@ -25,6 +24,8 @@ import { encode as binaryEncode } from './BinaryCodec.js';
 import { WriteController, RateLimiter, DEFAULT_MAX_MEMTABLE_COUNT } from './WriteController.js';
 import { LSMMetrics } from './Metrics.js';
 import { LSMOptions } from './LSMOptions.js';
+import { executeCompactionTask } from './compactionWorker.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 export { LSMOptions } from './LSMOptions.js';
 export const MAX_IMMUTABLE_MEMTABLES = DEFAULT_MAX_MEMTABLE_COUNT;
@@ -70,9 +71,11 @@ export class LSMTree {
      * @param {RateLimiter|{ bytesPerSecond: number, burstBytes?: number }|null} [options.rateLimiter=null] - Optional I/O rate limiter
      * @param {number} [options.rateLimitBytesPerSec=0] - I/O rate limit in bytes/sec when `rateLimiter` object is not passed
      * @param {LSMMetrics|null} [options.metrics=null] - Optional LSM telemetry collector
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(directory, options = {}) {
         this.directory = directory;
+        this.env = options.env || defaultRealEnv;
         this.options = options instanceof LSMOptions ? new LSMOptions(options) : new LSMOptions(options);
         this.useExternalWal = Boolean(options.externalWal);
         /** @type {import('./UnifiedWal.js').UnifiedWal|null} */
@@ -90,7 +93,7 @@ export class LSMTree {
         this.bloomFilterBitsPerKey = this.options.bloomFilterBitsPerKey;
         this.syncWrites = this.options.syncWrites;
         this.tombstoneRetentionMs = this.options.tombstoneRetentionMs;
-        this._now = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+        this._now = typeof options.nowFn === 'function' ? options.nowFn : () => this.env.clock.now();
         this.tombstonesDroppedTotal = 0;
         this.tombstonesPreservedTotal = 0;
         this.lastCompactionTombstonesDropped = 0;
@@ -122,12 +125,12 @@ export class LSMTree {
             this._ownsFdCache = false;
         } else {
             const maxOpen = this.options.maxOpenFiles;
-            this.fdCache = maxOpen > 0 ? new FdCache(maxOpen) : null;
+            this.fdCache = maxOpen > 0 ? new FdCache(maxOpen, { env: this.env }) : null;
             this._ownsFdCache = Boolean(this.fdCache);
         }
         this._standaloneWal = this.useExternalWal
             ? null
-            : new Wal(directory, 'memtable.log', { syncWrites: this.syncWrites });
+            : new Wal(directory, 'memtable.log', { syncWrites: this.syncWrites, env: this.env });
         this.activeMemtable = this._createActiveMemtable();
         /** @type {MemTable[]} Ordered oldest (index 0) to newest (last) */
         this.immutableMemtables = [];
@@ -141,16 +144,25 @@ export class LSMTree {
                 l0SlowdownTrigger: this.options.l0SlowdownTrigger,
                 l0StopTrigger: this.options.l0StopTrigger,
                 softPendingCompactionLimit: this.options.softPendingCompactionLimit,
-                hardPendingCompactionLimit: this.options.hardPendingCompactionLimit
+                hardPendingCompactionLimit: this.options.hardPendingCompactionLimit,
+                nowFn: options.writeController?.nowFn ?? (() => this.env.clock.now()),
+                sleepFn: options.writeController?.sleepFn ?? ((ms) => this.env.clock.sleep(ms))
             });
         /** @type {RateLimiter|null} */
         this.rateLimiter = null;
         if (options.rateLimiter instanceof RateLimiter) {
             this.rateLimiter = options.rateLimiter;
         } else if (options.rateLimiter && options.rateLimiter.bytesPerSecond > 0) {
-            this.rateLimiter = new RateLimiter(options.rateLimiter.bytesPerSecond, options.rateLimiter);
+            this.rateLimiter = new RateLimiter(options.rateLimiter.bytesPerSecond, {
+                nowFn: () => this.env.clock.now(),
+                sleepFn: (ms) => this.env.clock.sleep(ms),
+                ...options.rateLimiter
+            });
         } else if (this.options.rateLimitBytesPerSec > 0) {
-            this.rateLimiter = new RateLimiter(this.options.rateLimitBytesPerSec);
+            this.rateLimiter = new RateLimiter(this.options.rateLimitBytesPerSec, {
+                nowFn: () => this.env.clock.now(),
+                sleepFn: (ms) => this.env.clock.sleep(ms)
+            });
         }
         /** @type {LSMMetrics} */
         this.metrics = options.metrics instanceof LSMMetrics ? options.metrics : new LSMMetrics();
@@ -167,11 +179,12 @@ export class LSMTree {
         });
         /** @type {SSTable[][]} L0 (newest->oldest) and L1..L(N-1) (ascending non-overlapping minKey) */
         this.levels = Array.from({ length: this.compactionPolicy.maxLevels }, () => []);
-        this.blobStore = new BlobStore({ fdCache: this.fdCache });
+        this.blobStore = new BlobStore({ fdCache: this.fdCache, env: this.env });
         /** @type {Map<number, number>} Tracks known live record bytes per blobId for GC fragmentation scoring. */
         this._blobLiveBytes = new Map();
         this.versionSet = new VersionSet(directory, {
-            compactThreshold: options.manifestCompactThreshold
+            compactThreshold: options.manifestCompactThreshold,
+            env: this.env
         });
         this.compactionMaxConsecutiveFailures = (
             Number.isInteger(options.compactionMaxConsecutiveFailures) &&
@@ -188,6 +201,7 @@ export class LSMTree {
         this.flushing = false;
         this._flushingMemtable = null;
         this.compacting = false;
+        this._retiringBlobs = false;
         this.activeWorker = null;
         this._flushLoopPromise = null;
         this._compactionPromise = null;
@@ -230,7 +244,8 @@ export class LSMTree {
     _createActiveMemtable() {
         const opts = {
             stampTombstoneTimestamp: this.tombstoneRetentionMs > 0,
-            nowFn: this._now
+            nowFn: this._now,
+            env: this.env
         };
         if (this.useExternalWal || !this._standaloneWal) {
             return new MemTable(this.directory, { ...opts, disableWal: true });
@@ -666,16 +681,33 @@ export class LSMTree {
     }
 
     async _retireUnreferencedBlobs() {
-        const unreferenced = this._getUnreferencedLiveBlobIds();
-        if (unreferenced.length === 0 || this.closed) {
+        // Never retire blobs while a flush or compaction may be publishing `versionSet.liveBlobIds`
+        // before updating `_blobLiveBytes` and `blobStore`.
+        if (
+            this.closed ||
+            this.flushing ||
+            this.compacting ||
+            this._flushLoopPromise ||
+            this._compactionPromise ||
+            this._retiringBlobs
+        ) {
             return false;
         }
-        await this.versionSet.recordCompaction([], [], [], unreferenced, []);
-        for (const id of unreferenced) {
-            this._blobLiveBytes.delete(id);
+        const unreferenced = this._getUnreferencedLiveBlobIds();
+        if (unreferenced.length === 0) {
+            return false;
         }
-        await this.blobStore.retireBlobs(unreferenced);
-        return true;
+        this._retiringBlobs = true;
+        try {
+            await this.versionSet.recordCompaction([], [], [], unreferenced, []);
+            for (const id of unreferenced) {
+                this._blobLiveBytes.delete(id);
+            }
+            await this.blobStore.retireBlobs(unreferenced);
+            return true;
+        } finally {
+            this._retiringBlobs = false;
+        }
     }
 
     /**
@@ -683,13 +715,15 @@ export class LSMTree {
      * open live `.blob` and `.sst` files, and replay standalone WAL if enabled.
      */
     async open() {
-        await fs.mkdir(this.directory, { recursive: true });
+        await this.env.fs.mkdir(this.directory, { recursive: true });
+        // Persist the LSM directory entry in its parent so newly created table/index LSMs survive power loss.
+        await fsyncDirectory(path.dirname(this.directory), this.env);
         this.closed = false;
 
         try {
             await this.versionSet.open();
 
-            const dirEntries = await fs.readdir(this.directory);
+            const dirEntries = await this.env.fs.readdir(this.directory);
             const diskSstFiles = new Map();
             const diskBlobFiles = new Map();
 
@@ -697,7 +731,7 @@ export class LSMTree {
                 if (file.endsWith('.sst.tmp') || file.endsWith('.sst.staged') || file.endsWith('.blob.tmp')) {
                     // Clean up partial SSTable or BlobFile artifacts left behind by an interrupted build
                     // eslint-disable-next-line no-await-in-loop
-                    await fs.unlink(path.join(this.directory, file)).catch(() => {});
+                    await this.env.fs.unlink(path.join(this.directory, file)).catch(() => {});
                     continue;
                 }
                 const sstId = parseSstId(file);
@@ -728,7 +762,7 @@ export class LSMTree {
                 for (const [blobId, blobFilename] of diskBlobFiles) {
                     if (!liveBlobIdSet.has(blobId)) {
                         // eslint-disable-next-line no-await-in-loop
-                        await fs.unlink(path.join(this.directory, blobFilename)).catch(() => {});
+                        await this.env.fs.unlink(path.join(this.directory, blobFilename)).catch(() => {});
                     }
                 }
 
@@ -745,7 +779,8 @@ export class LSMTree {
                         this.blockCache,
                         meta,
                         this.metrics,
-                        this.fdCache
+                        this.fdCache,
+                        this.env
                     );
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
@@ -760,7 +795,7 @@ export class LSMTree {
                 for (const [id, filename] of diskSstFiles) {
                     if (!liveIdSet.has(id)) {
                         // eslint-disable-next-line no-await-in-loop
-                        await fs.unlink(path.join(this.directory, filename)).catch(() => {});
+                        await this.env.fs.unlink(path.join(this.directory, filename)).catch(() => {});
                     }
                 }
 
@@ -801,7 +836,8 @@ export class LSMTree {
                         this.blockCache,
                         { level: 0 },
                         this.metrics,
-                        this.fdCache
+                        this.fdCache,
+                        this.env
                     );
                     // eslint-disable-next-line no-await-in-loop
                     await sst.open();
@@ -884,7 +920,7 @@ export class LSMTree {
 
     _clearCompactionBackoffTimer() {
         if (this._compactionBackoffTimer) {
-            clearTimeout(this._compactionBackoffTimer);
+            this.env.clock.clearTimeout(this._compactionBackoffTimer);
             this._compactionBackoffTimer = null;
         }
         if (this._resolveCompactionBackoff) {
@@ -902,7 +938,7 @@ export class LSMTree {
         const waitMs = Math.max(1, delayMs);
         this._compactionBackoffPromise = new Promise((resolve) => {
             this._resolveCompactionBackoff = resolve;
-            this._compactionBackoffTimer = setTimeout(() => {
+            this._compactionBackoffTimer = this.env.clock.setTimeout(() => {
                 this._compactionBackoffTimer = null;
                 this._compactionBackoffPromise = null;
                 this._resolveCompactionBackoff = null;
@@ -980,7 +1016,7 @@ export class LSMTree {
             return null;
         }
         if (this._compactionConsecutiveFailures > 0) {
-            const remainingMs = this._compactionNextRetryAt - Date.now();
+            const remainingMs = this._compactionNextRetryAt - this.env.clock.now();
             if (remainingMs > 0) {
                 return this._waitForCompactionBackoff(remainingMs, false);
             }
@@ -1147,7 +1183,7 @@ export class LSMTree {
      * @param {any} value
      */
     async put(key, value) {
-        const start = performance.now();
+        const start = this.env.clock.hrtimeMs();
         try {
             const estimatedBytes = this.rateLimiter
                 ? Buffer.byteLength(key) + (value !== undefined ? binaryEncode(value).length : 0)
@@ -1167,7 +1203,7 @@ export class LSMTree {
             await this.checkFlush();
         } finally {
             this.metrics.incrementCounter('lsm_put_total');
-            this.metrics.recordLatency('lsm_put_latency_ms', performance.now() - start);
+            this.metrics.recordLatency('lsm_put_latency_ms', this.env.clock.hrtimeMs() - start);
         }
     }
 
@@ -1200,7 +1236,7 @@ export class LSMTree {
      */
     async batch(entries) {
         if (!entries || entries.length === 0) return;
-        const start = performance.now();
+        const start = this.env.clock.hrtimeMs();
         try {
             const estimatedBytes = this.rateLimiter ? this._estimateEntriesBytes(entries) : 0;
             await this.waitForWriteCapacity(estimatedBytes);
@@ -1227,7 +1263,7 @@ export class LSMTree {
             }
             if (puts > 0) this.metrics.incrementCounter('lsm_put_total', puts);
             if (dels > 0) this.metrics.incrementCounter('lsm_delete_total', dels);
-            this.metrics.recordLatency('lsm_put_latency_ms', performance.now() - start);
+            this.metrics.recordLatency('lsm_put_latency_ms', this.env.clock.hrtimeMs() - start);
         }
     }
 
@@ -1238,7 +1274,7 @@ export class LSMTree {
      * @returns {Promise<any>} The stored value, or null if absent or deleted
      */
     async get(key) {
-        const start = performance.now();
+        const start = this.env.clock.hrtimeMs();
         try {
             const activeVal = this.activeMemtable.get(key);
             if (activeVal !== undefined) {
@@ -1296,7 +1332,7 @@ export class LSMTree {
             }
         } finally {
             this.metrics.incrementCounter('lsm_get_total');
-            this.metrics.recordLatency('lsm_get_latency_ms', performance.now() - start);
+            this.metrics.recordLatency('lsm_get_latency_ms', this.env.clock.hrtimeMs() - start);
         }
     }
 
@@ -1361,7 +1397,7 @@ export class LSMTree {
     }
 
     async _flushSingleImmutable(frozenMemtable) {
-        const flushStart = performance.now();
+        const flushStart = this.env.clock.hrtimeMs();
         this._flushingMemtable = frozenMemtable;
         try {
             const id = this.versionSet.allocateId();
@@ -1383,14 +1419,15 @@ export class LSMTree {
                 compression: this.compressionConfig.compression,
                 compressionLevel: this.compressionConfig.compressionLevel,
                 minCompressionRatio: this.compressionConfig.minCompressionRatio,
-                allocateBlobFile
+                allocateBlobFile,
+                env: this.env
             })) || {};
 
             if ((buildResult.entryCount ?? 0) === 0) {
                 if (buildResult.blobPath) {
-                    await fs.unlink(buildResult.blobPath).catch(() => {});
+                    await this.env.fs.unlink(buildResult.blobPath).catch(() => {});
                 }
-                await fs.unlink(sstPath).catch(() => {});
+                await this.env.fs.unlink(sstPath).catch(() => {});
                 const idx = this.immutableMemtables.indexOf(frozenMemtable);
                 if (idx !== -1) {
                     this.immutableMemtables.splice(idx, 1);
@@ -1411,7 +1448,7 @@ export class LSMTree {
 
             try {
                 if (blobId !== null && blobPath) {
-                    newBlob = new BlobFile(blobPath, blobId, this.fdCache);
+                    newBlob = new BlobFile(blobPath, blobId, this.fdCache, { env: this.env });
                     await newBlob.open();
                 }
 
@@ -1423,7 +1460,7 @@ export class LSMTree {
                     maxKey: buildResult.maxKey ?? null,
                     blobBytes: buildResult.referencedBlobBytes ? { ...buildResult.referencedBlobBytes } : {}
                 };
-                sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics, this.fdCache);
+                sst = new SSTable(sstPath, id, this.blobStore, this.blockCache, sstMeta, this.metrics, this.fdCache, this.env);
                 await sst.open();
                 sstMeta.fileSize = sst.fileSize;
                 sstMeta.minKey = sst.minKey;
@@ -1438,9 +1475,9 @@ export class LSMTree {
                     await newBlob.close().catch(() => {});
                 }
                 if (blobPath) {
-                    await fs.unlink(blobPath).catch(() => {});
+                    await this.env.fs.unlink(blobPath).catch(() => {});
                 }
-                await fs.unlink(sstPath).catch(() => {});
+                await this.env.fs.unlink(sstPath).catch(() => {});
                 throw err;
             }
 
@@ -1469,7 +1506,7 @@ export class LSMTree {
             if (flushedBytes > 0) {
                 this.metrics.incrementCounter('lsm_flush_bytes_written', flushedBytes);
             }
-            this.metrics.recordLatency('lsm_flush_duration_ms', performance.now() - flushStart);
+            this.metrics.recordLatency('lsm_flush_duration_ms', this.env.clock.hrtimeMs() - flushStart);
 
             if (this.rateLimiter && (buildResult.fileSize ?? 0) > 0) {
                 await this.rateLimiter.request(buildResult.fileSize);
@@ -1546,14 +1583,14 @@ export class LSMTree {
      */
     triggerCompaction(options = {}) {
         const ignoreBackoff = Boolean(options?.ignoreBackoff);
-        if (this.closed || this.compacting) {
+        if (this.closed || this.compacting || this._retiringBlobs) {
             return;
         }
         if (!ignoreBackoff && this._compactionConsecutiveFailures > 0) {
             if (this._compactionConsecutiveFailures >= this.compactionMaxConsecutiveFailures) {
                 return;
             }
-            const remainingMs = this._compactionNextRetryAt - Date.now();
+            const remainingMs = this._compactionNextRetryAt - this.env.clock.now();
             if (remainingMs > 0) {
                 this._waitForCompactionBackoff(remainingMs, true);
                 return;
@@ -1582,11 +1619,31 @@ export class LSMTree {
         if (this.closed) {
             throw new Error('Cannot compact a closed LSMTree');
         }
-        while (this._compactionPromise) {
-            // eslint-disable-next-line no-await-in-loop
-            await this._compactionPromise;
+        while (this._compactionPromise || this._flushLoopPromise) {
+            if (this._compactionPromise) {
+                // eslint-disable-next-line no-await-in-loop
+                await this._compactionPromise;
+            }
+            if (this._flushLoopPromise) {
+                // eslint-disable-next-line no-await-in-loop
+                await this._flushLoopPromise;
+            }
         }
         await this._retireUnreferencedBlobs();
+        // A background compaction may have started while awaiting flush drain or blob retirement.
+        while (this._compactionPromise || this._flushLoopPromise) {
+            if (this._compactionPromise) {
+                // eslint-disable-next-line no-await-in-loop
+                await this._compactionPromise;
+            }
+            if (this._flushLoopPromise) {
+                // eslint-disable-next-line no-await-in-loop
+                await this._flushLoopPromise;
+            }
+        }
+        if (this.closed) {
+            return false;
+        }
         const job = this.compactionPolicy.pickCompaction(this.levels) ?? this._pickBlobGcCompaction();
         if (!job) {
             return false;
@@ -1646,7 +1703,7 @@ export class LSMTree {
         this.compacting = true;
 
         this._compactionPromise = (async () => {
-            const compactionStart = performance.now();
+            const compactionStart = this.env.clock.hrtimeMs();
             let shouldRetrigger = false;
 
             try {
@@ -1696,7 +1753,7 @@ export class LSMTree {
                         this.lastCompactionTombstonesPreserved = 0;
                         this.compactionsWithTombstoneGc += 1;
                         this.metrics.incrementCounter('lsm_compaction_count');
-                        this.metrics.recordLatency('lsm_compaction_duration_ms', performance.now() - compactionStart);
+                        this.metrics.recordLatency('lsm_compaction_duration_ms', this.env.clock.hrtimeMs() - compactionStart);
 
                         this._compactionConsecutiveFailures = 0;
                         this._lastCompactionError = null;
@@ -1761,7 +1818,7 @@ export class LSMTree {
                     ? path.join(this.directory, formatSstFilename(singleId))
                     : null;
                 const stagingPrefix = isLeveled
-                    ? `compact_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`
+                    ? `compact_${this.env.clock.now()}_${this.env.rng.randomBytes(3).toString('hex')}`
                     : null;
                 const safeGcTs = this.getSafeGcTs ? this.getSafeGcTs() : null;
                 const abortedCommitTs = this.getAbortedCommitTs ? this.getAbortedCommitTs() : [];
@@ -1800,10 +1857,10 @@ export class LSMTree {
                     }
                     for (const f of producedFiles) {
                         // eslint-disable-next-line no-await-in-loop
-                        await fs.unlink(f).catch(() => {});
+                        await this.env.fs.unlink(f).catch(() => {});
                     }
                     if (workerResult?.blobPath) {
-                        await fs.unlink(workerResult.blobPath).catch(() => {});
+                        await this.env.fs.unlink(workerResult.blobPath).catch(() => {});
                     }
                 };
 
@@ -1826,7 +1883,7 @@ export class LSMTree {
                         const newId = this.versionSet.allocateId();
                         const finalPath = path.join(this.directory, formatSstFilename(newId));
                         // eslint-disable-next-line no-await-in-loop
-                        await fs.rename(out.stagedPath, finalPath);
+                        await this.env.fs.rename(out.stagedPath, finalPath);
                         finalizedOutputs.push({
                             id: newId,
                             filePath: finalPath,
@@ -1841,12 +1898,12 @@ export class LSMTree {
                         });
                     }
                     if (finalizedOutputs.length > 0) {
-                        await fsyncDirectory(this.directory);
+                        await fsyncDirectory(this.directory, this.env);
                     }
                 } else if (workerResult?.entryCount === 0) {
                     // Drop empty SSTable produced when bottommost GC reclaims every remaining tombstone
                     if (singleOutput) {
-                        await fs.unlink(singleOutput).catch(() => {});
+                        await this.env.fs.unlink(singleOutput).catch(() => {});
                     }
                 } else {
                     finalizedOutputs.push({
@@ -1871,7 +1928,7 @@ export class LSMTree {
 
                 try {
                     if (workerResult?.blobId !== null && workerResult?.blobId !== undefined && workerResult?.blobPath) {
-                        newBlob = new BlobFile(workerResult.blobPath, workerResult.blobId, this.fdCache);
+                        newBlob = new BlobFile(workerResult.blobPath, workerResult.blobId, this.fdCache, { env: this.env });
                         await newBlob.open();
                     }
                     for (const out of finalizedOutputs) {
@@ -1882,7 +1939,8 @@ export class LSMTree {
                             this.blockCache,
                             out.meta,
                             this.metrics,
-                            this.fdCache
+                            this.fdCache,
+                            this.env
                         );
                         // eslint-disable-next-line no-await-in-loop
                         await sst.open();
@@ -1977,7 +2035,7 @@ export class LSMTree {
                 if (tombstonesDropped > 0) {
                     this.metrics.incrementCounter('lsm_tombstones_dropped_total', tombstonesDropped);
                 }
-                this.metrics.recordLatency('lsm_compaction_duration_ms', performance.now() - compactionStart);
+                this.metrics.recordLatency('lsm_compaction_duration_ms', this.env.clock.hrtimeMs() - compactionStart);
 
                 if (this.rateLimiter && !this.closed && compactionBytes > 0) {
                     await this.rateLimiter.request(compactionBytes);
@@ -2022,7 +2080,7 @@ export class LSMTree {
                         this.compactionBackoffMaxMs,
                         this.compactionBackoffBaseMs * (2 ** (this._compactionConsecutiveFailures - 1))
                     );
-                    this._compactionNextRetryAt = Date.now() + delayMs;
+                    this._compactionNextRetryAt = this.env.clock.now() + delayMs;
                 }
                 throw err;
             } finally {
@@ -2041,6 +2099,10 @@ export class LSMTree {
     }
 
     async _runCompactionWorker(taskPayload) {
+        if (this.env.isSimulated) {
+            return executeCompactionTask(taskPayload, this.env);
+        }
+
         let Worker;
         try {
             ({ Worker } = await import('worker_threads'));
@@ -2225,7 +2287,7 @@ export class LSMTree {
      * @returns {Promise<{ value: any, txId: number }|null>}
      */
     async getVersionedWithMeta(logicalKey, readTs = Infinity) {
-        const start = performance.now();
+        const start = this.env.clock.hrtimeMs();
         const { startKey, endKey } = buildVersionScanRange(logicalKey);
         const blobSnapshot = this.blobStore.acquireAll();
         const invisibleCommits = this.isCommitInvisible || this.isCommitAborted;
@@ -2262,7 +2324,7 @@ export class LSMTree {
         } finally {
             this.blobStore.releaseAll(blobSnapshot);
             this.metrics.incrementCounter('lsm_get_total');
-            this.metrics.recordLatency('lsm_get_latency_ms', performance.now() - start);
+            this.metrics.recordLatency('lsm_get_latency_ms', this.env.clock.hrtimeMs() - start);
         }
     }
 

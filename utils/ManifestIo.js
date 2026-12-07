@@ -1,6 +1,6 @@
-import fs from 'node:fs/promises';
 import { crc32, CorruptionError } from '../storage/lsm/FormatVersion.js';
 import { fsyncDirectory, writeAll } from '../storage/lsm/VersionSet.js';
+import { defaultRealEnv } from './env/index.js';
 
 const CRC_ENVELOPE_RE = /^crc32:([0-9a-fA-F]{8})\|([\s\S]*)$/;
 
@@ -72,7 +72,7 @@ export function parseManifestLine(rawLine) {
 
 /**
  * Read the complete byte contents of a FileHandle starting at offset 0.
- * @param {fs.FileHandle} handle - Open readable FileHandle
+ * @param {import('node:fs/promises').FileHandle} handle - Open readable FileHandle
  * @returns {Promise<Buffer>}
  */
 export async function readBufferFromHandle(handle) {
@@ -98,14 +98,16 @@ export async function readBufferFromHandle(handle) {
  * fsyncing the parent directory when the manifest is created for the first time.
  * @param {string} manifestPath - Target manifest path
  * @param {string} dirPath - Parent directory containing the manifest
- * @returns {Promise<fs.FileHandle>}
+ * @param {import('./env/RealEnv.js').RealEnv|import('./env/SimEnv.js').SimEnv} [env=defaultRealEnv] - Runtime environment
+ * @returns {Promise<import('node:fs/promises').FileHandle>}
  */
-export async function openManifestHandle(manifestPath, dirPath) {
-    await fs.unlink(`${manifestPath}.tmp`).catch(() => {});
+export async function openManifestHandle(manifestPath, dirPath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
+    await runtime.fs.unlink(`${manifestPath}.tmp`).catch(() => {});
 
     let existed = false;
     try {
-        await fs.stat(manifestPath);
+        await runtime.fs.stat(manifestPath);
         existed = true;
     } catch (err) {
         if (err.code !== 'ENOENT') {
@@ -113,9 +115,9 @@ export async function openManifestHandle(manifestPath, dirPath) {
         }
     }
 
-    const handle = await fs.open(manifestPath, 'a+');
+    const handle = await runtime.fs.open(manifestPath, 'a+');
     if (!existed) {
-        await fsyncDirectory(dirPath);
+        await fsyncDirectory(dirPath, runtime);
     }
     return handle;
 }
@@ -123,7 +125,7 @@ export async function openManifestHandle(manifestPath, dirPath) {
 /**
  * Replay an append-only JSONL manifest, truncating and fsyncing an unterminated or
  * corrupt EOF tail while throwing `CorruptionError` if corruption occurs mid-file.
- * @param {fs.FileHandle} handle - Open `'a+'` FileHandle
+ * @param {import('node:fs/promises').FileHandle} handle - Open `'a+'` FileHandle
  * @param {string} manifestPath - File path for error diagnostics
  * @param {(edit: Object) => void} applyEdit - Callback invoked for each valid edit in order
  * @param {Object} [options={}]
@@ -203,12 +205,14 @@ export async function replayJsonlManifest(handle, manifestPath, applyEdit, optio
  * directory fsync, and handle reopen.
  * @param {string} manifestPath - Target manifest file path
  * @param {Array<Object>} edits - Ordered snapshot edits to persist
- * @param {fs.FileHandle|null} currentHandle - Currently open `'a+'` manifest handle
+ * @param {import('node:fs/promises').FileHandle|null} currentHandle - Currently open `'a+'` manifest handle
  * @param {string} dirPath - Parent directory containing the manifest
- * @param {((handle: fs.FileHandle|null) => void)|null} [setHandle=null] - Optional handle setter invoked before/after swap
- * @returns {Promise<fs.FileHandle>} Reopened `'a+'` FileHandle for subsequent appends
+ * @param {((handle: import('node:fs/promises').FileHandle|null) => void)|null} [setHandle=null] - Optional handle setter invoked before/after swap
+ * @param {import('./env/RealEnv.js').RealEnv|import('./env/SimEnv.js').SimEnv} [env=defaultRealEnv] - Runtime environment
+ * @returns {Promise<import('node:fs/promises').FileHandle>} Reopened `'a+'` FileHandle for subsequent appends
  */
-export async function writeManifestSnapshotAtomically(manifestPath, edits, currentHandle, dirPath, setHandle = null) {
+export async function writeManifestSnapshotAtomically(manifestPath, edits, currentHandle, dirPath, setHandle = null, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     const tmpPath = `${manifestPath}.tmp`;
     const payload = edits.length > 0
         ? Buffer.concat(edits.map((edit) => formatManifestLine(edit)))
@@ -216,7 +220,7 @@ export async function writeManifestSnapshotAtomically(manifestPath, edits, curre
 
     let tmpHandle = null;
     try {
-        tmpHandle = await fs.open(tmpPath, 'w');
+        tmpHandle = await runtime.fs.open(tmpPath, 'w');
         if (payload.length > 0) {
             await writeAll(tmpHandle, payload, tmpPath);
         }
@@ -227,7 +231,7 @@ export async function writeManifestSnapshotAtomically(manifestPath, edits, curre
         if (tmpHandle) {
             await tmpHandle.close().catch(() => {});
         }
-        await fs.unlink(tmpPath).catch(() => {});
+        await runtime.fs.unlink(tmpPath).catch(() => {});
         throw err;
     }
 
@@ -239,13 +243,13 @@ export async function writeManifestSnapshotAtomically(manifestPath, edits, curre
     }
     let reopened = null;
     try {
-        await fs.rename(tmpPath, manifestPath);
-        await fsyncDirectory(dirPath);
+        await runtime.fs.rename(tmpPath, manifestPath);
+        await fsyncDirectory(dirPath, runtime);
     } catch (err) {
-        await fs.unlink(tmpPath).catch(() => {});
+        await runtime.fs.unlink(tmpPath).catch(() => {});
         throw err;
     } finally {
-        reopened = await fs.open(manifestPath, 'a+');
+        reopened = await runtime.fs.open(manifestPath, 'a+');
         if (setHandle) {
             setHandle(reopened);
         }
