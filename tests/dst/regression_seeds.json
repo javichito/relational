@@ -54,6 +54,12 @@
         "description": "Smoke seed 3: group commit coalescing, snapshots, and TX_EPOCH rollover"
     },
     {
+        "scenario": "storage_lsm",
+        "seed": "0xbfba26d9630b12dd",
+        "steps": 150,
+        "description": "Regression: ENOSPC durability fault during stageMultiLSMBatch must persist abortedCommitTs before crash recovery"
+    },
+    {
         "scenario": "sql_acid",
         "seed": "0x1",
         "steps": 60,

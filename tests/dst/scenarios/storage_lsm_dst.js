@@ -503,7 +503,7 @@ export async function runStorageLsmScenario(seed, options = {}) {
             uncertainLog.set(commitTs, opRecord);
 
             try {
-                const res = await myDb.unifiedWal.multiLSMBatch(batches);
+                const res = await myDb.unifiedWal.stageMultiLSMBatch(batches);
                 durabilityPromise = res.durabilityPromise;
             } catch (err) {
                 if (myGen !== dbGeneration) {
@@ -512,6 +512,10 @@ export async function runStorageLsmScenario(seed, options = {}) {
                 uncertainLog.delete(commitTs);
                 myDb.txManager.abortPendingCommit(commitTs, { unreclaimed: true });
                 abortedTsSet.add(commitTs);
+                await myDb.txManager.persistAbortedCommits().catch(() => {});
+                if (myGen !== dbGeneration) {
+                    return;
+                }
                 env.recordEvent('stage_failed', { commitTs, code: err.code || err.message });
                 return;
             }
