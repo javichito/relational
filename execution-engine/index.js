@@ -31,8 +31,16 @@ import {
     TableDescriptor,
     ViewDescriptor
 } from '../catalog/index.js';
-import { deserializeDefaultExpr } from '../catalog/ColumnDescriptor.js';
+import {
+    buildSequenceRecord,
+    alterSequenceRecord,
+    serializeSequenceEdit,
+    buildEnumTypeRecord
+} from '../catalog/Catalog.js';
+import * as TypeSystem from '../query-processor/binder/TypeSystem.js';
+import { deserializeDefaultExpr, formatDefaultExpr } from '../catalog/ColumnDescriptor.js';
 import { renameColumnInExpr, renameTableInExpr } from '../catalog/ExprAstUtils.js';
+import { containsVolatileFunction } from '../query-processor/optimizer/PredicatePushdown.js';
 import {
     bumpCatalogOverlayVersion,
     checkOverlayUniqueConstraints,
@@ -500,6 +508,8 @@ function rollbackToSavepoint(session, gucs, name) {
     tx.localSessionUser = sp.localSessionUser;
     tx.deferredConstraints = new Map(sp.deferredConstraints || []);
     tx.deferredAll = sp.deferredAll ?? null;
+    tx.pendingNotifications = (sp.pendingNotifications || []).map(n => ({ ...n }));
+    tx.pendingListenOps = (sp.pendingListenOps || []).map(op => ({ ...op }));
     if (sp.sessionUser !== undefined && session) {
         session.user = sp.sessionUser;
     }
@@ -1560,6 +1570,25 @@ function rollbackTransactionState(session, gucs) {
  * @param {GucRegistry} gucs - Session GUC registry
  */
 function finalizeCommittedSessionState(tx, session, gucs) {
+    const registry = getSessionRegistry();
+    if (Array.isArray(tx.pendingListenOps) && tx.pendingListenOps.length > 0 && session) {
+        for (const op of tx.pendingListenOps) {
+            if (op.op === 'LISTEN') {
+                registry.subscribeChannel(session, op.channel);
+            } else if (op.op === 'UNLISTEN') {
+                if (op.all) {
+                    registry.unsubscribeAll(session);
+                } else {
+                    registry.unsubscribeChannel(session, op.channel);
+                }
+            }
+        }
+        tx.pendingListenOps.length = 0;
+    }
+    const committedNotifications = Array.isArray(tx.pendingNotifications) ? [...tx.pendingNotifications] : [];
+    const notifyDbName = session?.currentDatabase || 'relational';
+    const senderPid = session?.backendPid ?? session?._activity?.pid ?? process.pid;
+
     releaseTransactionSnapshot(tx);
     if (tx.localGucs) {
         for (const [k, prevVal] of tx.localGucs.entries()) {
@@ -1574,8 +1603,12 @@ function finalizeCommittedSessionState(tx, session, gucs) {
     syncSessionRoleState(session, gucs, databaseManager);
     session.transaction = null;
     session.closeNonHoldablePortals?.();
-    getSessionRegistry().markTransactionEnd(session);
+    registry.markTransactionEnd(session);
     getMetricsRegistry().recordTransaction('commit');
+
+    for (const notif of committedNotifications) {
+        registry.publishNotification(senderPid, notif.channel, notif.payload, notifyDbName);
+    }
 }
 
 /**
@@ -1604,6 +1637,7 @@ export function cleanupSession(session) {
         session._statementAdvisoryTxIds.length = 0;
     }
     const pid = session.backendPid ?? session._activity?.pid ?? null;
+    getSessionRegistry().unsubscribeAll(session);
     if (pid !== null && pid !== undefined) {
         getSessionRegistry().unregisterSession(pid);
     }
@@ -2065,6 +2099,7 @@ async function evaluateInsertDefault(table, colDef, schemaName, catalog, tables,
         if (session) {
             if (!session.sequenceValues) session.sequenceValues = new Map();
             session.sequenceValues.set(key, value);
+            session.lastSequenceValue = value;
         }
         return value;
     }
@@ -3833,7 +3868,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             'SET_SESSION_AUTHORIZATION_STATEMENT',
             'RESET_SESSION_AUTHORIZATION_STATEMENT',
             'PROMOTE_STATEMENT',
-            'LOCK_TABLE_STATEMENT'
+            'LOCK_TABLE_STATEMENT',
+            'LISTEN_STATEMENT',
+            'UNLISTEN_STATEMENT'
         ]);
         const blockedByStandby = !READ_ONLY_STANDBY_ALLOWED_TYPES.has(ast.type) ||
             (ast.type === 'COPY_STATEMENT' && ast.direction === 'FROM') ||
@@ -5574,6 +5611,24 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                                         constraintName: op.constraintName,
                                         constraintType: op.constraintType
                                     });
+                                } else if (op.type === 'CREATE_SEQUENCE') {
+                                    catalogEdits.push(op.edit);
+                                } else if (op.type === 'ALTER_SEQUENCE') {
+                                    catalogEdits.push(op.edit);
+                                } else if (op.type === 'DROP_SEQUENCE') {
+                                    catalogEdits.push({
+                                        type: 'DROP_SEQUENCE',
+                                        schema: op.schemaName,
+                                        name: op.seqName
+                                    });
+                                } else if (op.type === 'CREATE_TYPE') {
+                                    catalogEdits.push(op.edit);
+                                } else if (op.type === 'DROP_TYPE') {
+                                    catalogEdits.push({
+                                        type: 'DROP_TYPE',
+                                        schema: op.schemaName,
+                                        name: op.typeName
+                                    });
                                 } else if (op.type === 'DROP_TABLE') {
                                     const qKey = `${op.schemaName}.${op.tableName}`;
                                     if (op.cascade) {
@@ -5672,6 +5727,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                             }
 
                             for (const [seqKey, seqState] of catalogOverlay.sequences.entries()) {
+                                if (!seqState || seqState.dropped) continue;
                                 const dotIdx = seqKey.indexOf('.');
                                 const seqSchema = dotIdx !== -1 ? seqKey.slice(0, dotIdx) : 'public';
                                 if (postDdlCatalog.resolveSequenceKey(seqKey, [seqSchema])) {
@@ -5900,7 +5956,9 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             sessionUser: getSessionUser(session),
             localSessionUser: tx.localSessionUser,
             deferredConstraints: new Map(tx.deferredConstraints || []),
-            deferredAll: tx.deferredAll ?? null
+            deferredAll: tx.deferredAll ?? null,
+            pendingNotifications: (tx.pendingNotifications || []).map(n => ({ ...n })),
+            pendingListenOps: (tx.pendingListenOps || []).map(op => ({ ...op }))
         });
         return `{"status":"ok"}\0`;
     } else if (ast.type === 'ROLLBACK_TO_SAVEPOINT_STATEMENT') {
@@ -6178,7 +6236,21 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
                 throw new ValidationError(`Table ${ast.tableName} already exists`, '42P07');
             }
-            const columns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
+            const rawColumns = ast.expressions.filter(exp => exp.type === 'COLUMN_DEFINITION');
+            const columns = rawColumns.map(col => {
+                if (TypeSystem.isBuiltinType(col.dataType)) return col;
+                const isArr = TypeSystem.isArrayType(col.dataType);
+                const enumRec = targetCatalog.resolveEnumType?.(col.dataType, searchPath);
+                if (!enumRec) {
+                    throw new ValidationError(`type "${col.dataType}" does not exist`, '42704');
+                }
+                return {
+                    ...col,
+                    dataType: isArr ? `${enumRec.typeName}[]` : enumRec.typeName,
+                    enumLabels: [...enumRec.labels],
+                    enumOid: enumRec.oid ?? null
+                };
+            });
             validateColumnDefaults(columns, targetCatalog, targetTables, session);
             const checkConstraints = ast.checkConstraints || [];
             validateCheckConstraints(checkConstraints, ast.tableName, targetSchema, columns, targetCatalog);
@@ -6536,6 +6608,394 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     }
                 }
                 await catalog.dropView(ast.viewName, ast.ifExists, schemaName);
+            }
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'CREATE_SEQUENCE_STATEMENT') {
+        const resolveOwnedBy = (targetCatalog, seqSchema, ownedBy) => {
+            if (!ownedBy) return null;
+            const ownerSchema = ownedBy.schema || seqSchema;
+            if (ownerSchema !== seqSchema) {
+                throw new ValidationError('sequence must be in same schema as table it is linked to', '0A000');
+            }
+            const tbl = targetCatalog.resolveTable(ownerSchema, ownedBy.table);
+            if (!tbl) {
+                throw new ValidationError(`relation "${ownedBy.table}" does not exist`, '42P01');
+            }
+            if (!tbl.getColumn(ownedBy.column)) {
+                throw new ValidationError(`column "${ownedBy.column}" of relation "${ownedBy.table}" does not exist`, '42703');
+            }
+            return { schema: ownerSchema, table: ownedBy.table, column: ownedBy.column };
+        };
+
+        const prepareCreateSeq = (targetCatalog) => {
+            let targetSchema = ast.schemaName;
+            if (!targetSchema) {
+                targetSchema = searchPath.find(s => !s.startsWith('rel_') && s !== 'pg_catalog' && s !== 'information_schema' && targetCatalog.getSchema(s));
+                if (!targetSchema) {
+                    throw new ValidationError('No schema has been selected to create in', '3F000');
+                }
+            }
+            assertWritableSchema(targetSchema);
+            const schema = targetCatalog.getSchema(targetSchema);
+            if (!schema) {
+                throw new ValidationError(`Schema ${targetSchema} doesn't exist`, '3F000');
+            }
+            assertSchemaPrivilege(databaseManager, schema, currentUser, 'CREATE');
+            if (schema.tables.has(ast.sequenceName) || schema.views.has(ast.sequenceName)) {
+                if (ast.ifNotExists) return { skip: true };
+                throw new ValidationError(`relation "${ast.sequenceName}" already exists`, '42P07');
+            }
+            const existingSeq = targetCatalog.resolveSequence?.(targetSchema, ast.sequenceName);
+            if (existingSeq) {
+                if (ast.ifNotExists) return { skip: true };
+                throw new ValidationError(`relation "${ast.sequenceName}" already exists`, '42P07');
+            }
+            const ownedBy = resolveOwnedBy(targetCatalog, targetSchema, ast.options?.ownedBy);
+            const seqOpts = { ...(ast.options || {}), ownedBy, owner: currentUser };
+            return { skip: false, targetSchema, seqOpts };
+        };
+
+        const tx = session?.transaction || null;
+        if (tx) {
+            const prep = prepareCreateSeq(effectiveCatalog);
+            if (!prep.skip) {
+                const overlay = ensureCatalogOverlay(tx);
+                const key = `${prep.targetSchema}.${ast.sequenceName}`;
+                const seqRec = buildSequenceRecord(prep.targetSchema, ast.sequenceName, prep.seqOpts);
+                overlay.sequences.set(key, seqRec);
+                overlay.ops.push({
+                    type: 'CREATE_SEQUENCE',
+                    schemaName: prep.targetSchema,
+                    seqName: ast.sequenceName,
+                    edit: serializeSequenceEdit('CREATE_SEQUENCE', prep.targetSchema, ast.sequenceName, seqRec)
+                });
+                bumpCatalogOverlayVersion(overlay);
+            }
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const prep = prepareCreateSeq(catalog);
+            if (!prep.skip) {
+                await catalog.createSequence({
+                    schema: prep.targetSchema,
+                    name: ast.sequenceName,
+                    ifNotExists: Boolean(ast.ifNotExists),
+                    ...prep.seqOpts
+                });
+            }
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'ALTER_SEQUENCE_STATEMENT') {
+        const resolveOwnedBy = (targetCatalog, seqSchema, ownedBy) => {
+            if (!ownedBy) return null;
+            const ownerSchema = ownedBy.schema || seqSchema;
+            if (ownerSchema !== seqSchema) {
+                throw new ValidationError('sequence must be in same schema as table it is linked to', '0A000');
+            }
+            const tbl = targetCatalog.resolveTable(ownerSchema, ownedBy.table);
+            if (!tbl) {
+                throw new ValidationError(`relation "${ownedBy.table}" does not exist`, '42P01');
+            }
+            if (!tbl.getColumn(ownedBy.column)) {
+                throw new ValidationError(`column "${ownedBy.column}" of relation "${ownedBy.table}" does not exist`, '42703');
+            }
+            return { schema: ownerSchema, table: ownedBy.table, column: ownedBy.column };
+        };
+
+        const prepareAlterSeq = (targetCatalog) => {
+            let targetSchema = ast.schemaName;
+            let resolved = null;
+            if (targetSchema) {
+                resolved = targetCatalog.resolveSequence?.(targetSchema, ast.sequenceName)
+                    ?? (targetCatalog.sequences?.has(`${targetSchema}.${ast.sequenceName}`)
+                        ? { key: `${targetSchema}.${ast.sequenceName}`, seq: targetCatalog.sequences.get(`${targetSchema}.${ast.sequenceName}`) }
+                        : null);
+            } else {
+                const bySp = targetCatalog.resolveSequenceBySearchPath?.(ast.sequenceName, searchPath);
+                if (bySp) {
+                    targetSchema = bySp.schema;
+                    resolved = bySp;
+                }
+            }
+            if (!resolved || !resolved.seq) {
+                if (ast.ifExists) return { skip: true };
+                throw new ValidationError(`relation "${ast.sequenceName}" does not exist`, '42P01');
+            }
+            targetSchema = targetSchema || resolved.seq.schema || 'public';
+            assertWritableSchema(targetSchema);
+            const schema = targetCatalog.getSchema(targetSchema);
+            if (schema) {
+                assertSchemaPrivilege(databaseManager, schema, currentUser, 'USAGE');
+            }
+            const seqOwner = resolved.seq.owner || schema?.owner || 'postgres';
+            if (!isObjectOwner(databaseManager, currentUser, seqOwner) && !isObjectOwner(databaseManager, currentUser, schema?.owner)) {
+                throw new ValidationError(`must be owner of sequence ${ast.sequenceName}`, '42501');
+            }
+            const opts = { ...(ast.options || {}) };
+            if (opts.hasOwnedBy) {
+                opts.ownedBy = resolveOwnedBy(targetCatalog, targetSchema, opts.ownedBy);
+            }
+            return { skip: false, targetSchema, resolved, opts };
+        };
+
+        const tx = session?.transaction || null;
+        if (tx) {
+            const prep = prepareAlterSeq(effectiveCatalog);
+            if (!prep.skip) {
+                const overlay = ensureCatalogOverlay(tx);
+                const updated = alterSequenceRecord(prep.resolved.seq, prep.opts);
+                overlay.sequences.set(prep.resolved.key, updated);
+                overlay.ops.push({
+                    type: 'ALTER_SEQUENCE',
+                    schemaName: prep.targetSchema,
+                    seqName: ast.sequenceName,
+                    edit: serializeSequenceEdit('ALTER_SEQUENCE', prep.targetSchema, ast.sequenceName, updated)
+                });
+                bumpCatalogOverlayVersion(overlay);
+            }
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const prep = prepareAlterSeq(catalog);
+            if (!prep.skip) {
+                await catalog.alterSequence(prep.targetSchema, ast.sequenceName, prep.opts, Boolean(ast.ifExists));
+            }
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'DROP_SEQUENCE_STATEMENT') {
+        const prepareDropSeq = (targetCatalog) => {
+            const items = [];
+            for (const target of ast.targets) {
+                let targetSchema = target.schemaName;
+                let resolved = null;
+                if (targetSchema) {
+                    const key = `${targetSchema}.${target.sequenceName}`;
+                    const seq = targetCatalog.sequences?.get?.(key);
+                    if (seq && !seq.dropped) resolved = { key, seq };
+                } else {
+                    const bySp = targetCatalog.resolveSequenceBySearchPath?.(target.sequenceName, searchPath);
+                    if (bySp) {
+                        targetSchema = bySp.schema;
+                        resolved = bySp;
+                    }
+                }
+                if (!resolved || !resolved.seq) {
+                    if (ast.ifExists) continue;
+                    throw new ValidationError(`sequence "${target.sequenceName}" does not exist`, '42P01');
+                }
+                targetSchema = targetSchema || resolved.seq.schema || 'public';
+                assertWritableSchema(targetSchema);
+                const schema = targetCatalog.getSchema(targetSchema);
+                if (schema && !hasSchemaPrivilege(databaseManager, schema, currentUser, 'USAGE')) {
+                    throw new ValidationError(`permission denied for schema ${targetSchema}`, '42501');
+                }
+                const seqOwner = resolved.seq.owner || schema?.owner || 'postgres';
+                if (!isObjectOwner(databaseManager, currentUser, seqOwner) && !isObjectOwner(databaseManager, currentUser, schema?.owner)) {
+                    throw new ValidationError(`must be owner of sequence ${target.sequenceName}`, '42501');
+                }
+                if (resolved.seq.ownedBy && !ast.cascade) {
+                    const ownerSchema = resolved.seq.ownedBy.schema ?? 'public';
+                    const ownerTable = targetCatalog.resolveTable(ownerSchema, resolved.seq.ownedBy.table);
+                    if (ownerTable && ownerTable.getColumn(resolved.seq.ownedBy.column)) {
+                        throw new ValidationError(
+                            `cannot drop sequence ${target.sequenceName} because column ${resolved.seq.ownedBy.table}.${resolved.seq.ownedBy.column} requires it`,
+                            '2BP01'
+                        );
+                    }
+                }
+                items.push({ schemaName: targetSchema, seqName: target.sequenceName, key: resolved.key });
+            }
+            return items;
+        };
+
+        const tx = session?.transaction || null;
+        if (tx) {
+            const items = prepareDropSeq(effectiveCatalog);
+            if (items.length > 0) {
+                const overlay = ensureCatalogOverlay(tx);
+                for (const item of items) {
+                    overlay.sequences.set(item.key, { dropped: true });
+                    overlay.ops.push({
+                        type: 'DROP_SEQUENCE',
+                        schemaName: item.schemaName,
+                        seqName: item.seqName
+                    });
+                }
+                bumpCatalogOverlayVersion(overlay);
+            }
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const items = prepareDropSeq(catalog);
+            for (const item of items) {
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.dropSequence(item.schemaName, item.seqName, Boolean(ast.ifExists), Boolean(ast.cascade));
+            }
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'CREATE_TYPE_STATEMENT') {
+        const prepareCreateType = (targetCatalog) => {
+            let targetSchema = ast.schemaName;
+            if (!targetSchema) {
+                targetSchema = searchPath.find(s => !s.startsWith('rel_') && s !== 'pg_catalog' && s !== 'information_schema' && targetCatalog.getSchema(s));
+                if (!targetSchema) {
+                    throw new ValidationError('No schema has been selected to create in', '3F000');
+                }
+            }
+            assertWritableSchema(targetSchema);
+            const schema = targetCatalog.getSchema(targetSchema);
+            if (!schema) {
+                throw new ValidationError(`Schema ${targetSchema} doesn't exist`, '3F000');
+            }
+            assertSchemaPrivilege(databaseManager, schema, currentUser, 'CREATE');
+            const existingType = targetCatalog.getEnumType?.(targetSchema, ast.typeName);
+            if (existingType || schema.tables.has(ast.typeName) || schema.views.has(ast.typeName)) {
+                if (ast.ifNotExists && existingType) {
+                    return { skip: true };
+                }
+                throw new ValidationError(`type "${ast.typeName}" already exists`, '42710');
+            }
+            const typeRec = buildEnumTypeRecord(targetSchema, ast.typeName, ast.labels || [], { owner: currentUser });
+            return { skip: false, targetSchema, typeRec };
+        };
+
+        const tx = session?.transaction || null;
+        if (tx) {
+            const prep = prepareCreateType(effectiveCatalog);
+            if (!prep.skip) {
+                const overlay = ensureCatalogOverlay(tx);
+                const key = `${prep.targetSchema}.${ast.typeName}`;
+                overlay.types.set(key, prep.typeRec);
+                overlay.ops.push({
+                    type: 'CREATE_TYPE',
+                    schemaName: prep.targetSchema,
+                    typeName: ast.typeName,
+                    edit: {
+                        type: 'CREATE_TYPE',
+                        schema: prep.targetSchema,
+                        name: ast.typeName,
+                        kind: 'enum',
+                        labels: [...prep.typeRec.labels],
+                        owner: prep.typeRec.owner
+                    }
+                });
+                bumpCatalogOverlayVersion(overlay);
+            }
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const prep = prepareCreateType(catalog);
+            if (!prep.skip) {
+                await catalog.createEnumType({
+                    schema: prep.targetSchema,
+                    name: ast.typeName,
+                    labels: [...prep.typeRec.labels],
+                    owner: currentUser,
+                    ifNotExists: Boolean(ast.ifNotExists)
+                });
+            }
+            return `{"status":"ok"}\0`;
+        });
+    } else if (ast.type === 'DROP_TYPE_STATEMENT') {
+        const findDependentsInCatalog = (targetCatalog, schemaName, typeName) => {
+            const canonical = `${schemaName}.${typeName}`.toLowerCase();
+            const canonicalArr = `${canonical}[]`;
+            const deps = [];
+            for (const s of targetCatalog.schemas.values()) {
+                if (s.isVirtual) continue;
+                for (const tbl of s.tables.values()) {
+                    for (const col of tbl.columns || []) {
+                        const dt = String(col.dataType || '').toLowerCase();
+                        if (dt === canonical || dt === canonicalArr) {
+                            deps.push({ kind: 'table', schema: s.name, name: tbl.name, column: col.name });
+                        }
+                    }
+                }
+                for (const view of (s.views?.values() || [])) {
+                    for (const col of view.columns || []) {
+                        const dt = String(col.dataType || '').toLowerCase();
+                        if (dt === canonical || dt === canonicalArr) {
+                            deps.push({ kind: 'view', schema: s.name, name: view.name, column: col.name });
+                        }
+                    }
+                }
+            }
+            return deps;
+        };
+
+        const prepareDropTypes = (targetCatalog) => {
+            const items = [];
+            for (const target of ast.targets) {
+                let targetSchema = target.schemaName;
+                let resolved = null;
+                if (targetSchema) {
+                    resolved = targetCatalog.getEnumType?.(targetSchema, target.typeName) ?? null;
+                } else {
+                    const found = targetCatalog.resolveEnumType?.(target.typeName, searchPath);
+                    if (found) {
+                        targetSchema = found.schema;
+                        resolved = found;
+                    }
+                }
+                if (!resolved) {
+                    if (ast.ifExists) continue;
+                    throw new ValidationError(`type "${target.typeName}" does not exist`, '42704');
+                }
+                targetSchema = targetSchema || resolved.schema || 'public';
+                assertWritableSchema(targetSchema);
+                const schema = targetCatalog.getSchema(targetSchema);
+                if (schema && !hasSchemaPrivilege(databaseManager, schema, currentUser, 'USAGE')) {
+                    throw new ValidationError(`permission denied for schema ${targetSchema}`, '42501');
+                }
+                if (!isObjectOwner(databaseManager, currentUser, resolved.owner) && !isObjectOwner(databaseManager, currentUser, schema?.owner)) {
+                    throw new ValidationError(`must be owner of type ${target.typeName}`, '42501');
+                }
+                const deps = findDependentsInCatalog(targetCatalog, targetSchema, target.typeName);
+                if (!ast.cascade && deps.length > 0) {
+                    throw new ValidationError(
+                        `cannot drop type ${target.typeName} because ${deps[0].kind} ${deps[0].name} column ${deps[0].column} depends on it`,
+                        '2BP01'
+                    );
+                }
+                if (ast.cascade && deps.length > 0) {
+                    throw new ValidationError(
+                        `cannot drop type ${target.typeName} because ${deps[0].kind} ${deps[0].name} column ${deps[0].column} depends on it`,
+                        '2BP01'
+                    );
+                }
+                items.push({ schemaName: targetSchema, typeName: target.typeName, key: `${targetSchema}.${target.typeName}` });
+            }
+            return items;
+        };
+
+        const tx = session?.transaction || null;
+        if (tx) {
+            const items = prepareDropTypes(effectiveCatalog);
+            if (items.length > 0) {
+                const overlay = ensureCatalogOverlay(tx);
+                for (const item of items) {
+                    overlay.types.set(item.key, { dropped: true });
+                    overlay.ops.push({
+                        type: 'DROP_TYPE',
+                        schemaName: item.schemaName,
+                        typeName: item.typeName
+                    });
+                }
+                bumpCatalogOverlayVersion(overlay);
+            }
+            return `{"status":"ok"}\0`;
+        }
+
+        return await commitMutex.runExclusive(async () => {
+            const items = prepareDropTypes(catalog);
+            for (const item of items) {
+                // eslint-disable-next-line no-await-in-loop
+                await catalog.dropEnumType(item.schemaName, item.typeName, Boolean(ast.ifExists), Boolean(ast.cascade));
             }
             return `{"status":"ok"}\0`;
         });
@@ -7643,6 +8103,78 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
         if (ast.accessMethod && ast.accessMethod.toLowerCase() !== 'btree') {
             throw new ValidationError(`access method "${ast.accessMethod}" is not supported`, '0A000');
         }
+        const buildIndexDef = (targetCatalog, schemaName, table) => {
+            const hasExprs = Array.isArray(ast.expressions) && ast.expressions.some(Boolean);
+            let expressions = null;
+            let whereClause = null;
+            if (hasExprs || ast.whereClause) {
+                const idxBinder = new Binder(targetCatalog, [schemaName, ...searchPath]);
+                const bindCtx = new BindingContext(targetCatalog);
+                bindCtx.registerTable(table.name, table, schemaName);
+
+                const assertIndexExprSafe = (boundNode, label) => {
+                    if (idxBinder.expressionBinder.hasAggregates(boundNode)) {
+                        throw new ValidationError(`aggregate functions are not allowed in ${label}`, '42803');
+                    }
+                    if (containsVolatileFunction(boundNode)) {
+                        throw new ValidationError(`functions in ${label} must be marked IMMUTABLE`, '42P17');
+                    }
+                    const jsonStr = JSON.stringify(boundNode);
+                    if (jsonStr.includes('"BoundSubquery"') || jsonStr.includes('"BoundSubqueryIn"') || jsonStr.includes('"BoundSubqueryExists"')) {
+                        throw new ValidationError(`cannot use subquery in ${label}`, '0A000');
+                    }
+                };
+
+                if (hasExprs) {
+                    expressions = ast.expressions.map(slot => {
+                        if (!slot || !slot.ast) return null;
+                        const boundExpr = idxBinder.expressionBinder.bindExpression(slot.ast, bindCtx, null);
+                        assertIndexExprSafe(boundExpr, 'index expression');
+                        const enumRec = !TypeSystem.isBuiltinType(boundExpr.dataType)
+                            ? targetCatalog.resolveEnumType?.(boundExpr.dataType, searchPath)
+                            : null;
+                        return {
+                            ast: slot.ast,
+                            bound: boundExpr,
+                            dataType: boundExpr.dataType || 'TEXT',
+                            sql: formatDefaultExpr(slot.ast),
+                            ...(enumRec ? { enumLabels: [...enumRec.labels], enumOid: enumRec.oid ?? null } : {})
+                        };
+                    });
+                }
+
+                if (ast.whereClause) {
+                    const boundWhere = idxBinder.expressionBinder.bindExpression(ast.whereClause, bindCtx, null, 'BOOLEAN');
+                    if (boundWhere.dataType && boundWhere.dataType !== 'NULL' && boundWhere.dataType !== 'UNKNOWN' && !TypeSystem.isBoolean(boundWhere.dataType)) {
+                        throw new ValidationError(`argument of WHERE must be type boolean, not type ${boundWhere.dataType}`, '42804');
+                    }
+                    assertIndexExprSafe(boundWhere, 'index predicate');
+                    whereClause = {
+                        ast: ast.whereClause,
+                        bound: boundWhere,
+                        sql: formatDefaultExpr(ast.whereClause)
+                    };
+                }
+            }
+
+            const columnOptions = Array.isArray(ast.columnSpecs)
+                ? ast.columnSpecs.map(c => ({ direction: c.direction, nullsOrder: c.nullsOrder }))
+                : ast.columns.map(() => ({ direction: 'ASC', nullsOrder: 'LAST' }));
+
+            return {
+                name: ast.indexName,
+                tableName: table.name,
+                schema: schemaName,
+                columns: ast.columns,
+                columnOptions,
+                encodingVersion: 2,
+                includeColumns: ast.includeColumns || [],
+                unique: Boolean(ast.unique),
+                ...(expressions && { expressions }),
+                ...(whereClause && { whereClause })
+            };
+        };
+
         if (session && session.transaction) {
             const tx = session.transaction;
             const initialResolved = resolveTableWithSchema(effectiveCatalog, ast.schemaName, ast.tableName, searchPath, currentUser);
@@ -7666,19 +8198,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
                 }
 
-                const columnOptions = Array.isArray(ast.columnSpecs)
-                    ? ast.columnSpecs.map(c => ({ direction: c.direction, nullsOrder: c.nullsOrder }))
-                    : ast.columns.map(() => ({ direction: 'ASC', nullsOrder: 'LAST' }));
-                const indexDef = {
-                    name: ast.indexName,
-                    tableName: table.name,
-                    schema: schemaName,
-                    columns: ast.columns,
-                    columnOptions,
-                    encodingVersion: 2,
-                    includeColumns: ast.includeColumns || [],
-                    unique: Boolean(ast.unique)
-                };
+                const indexDef = buildIndexDef(effectiveCatalog, schemaName, table);
 
                 const visibleRows = await withStatementSnapshot(txManager, session, (readTs) =>
                     collectVisibleTableRows({
@@ -7734,19 +8254,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
 
                 // Build index definition from AST
-                const columnOptions = Array.isArray(ast.columnSpecs)
-                    ? ast.columnSpecs.map(c => ({ direction: c.direction, nullsOrder: c.nullsOrder }))
-                    : ast.columns.map(() => ({ direction: 'ASC', nullsOrder: 'LAST' }));
-                const indexDef = {
-                    name: ast.indexName,
-                    tableName: ast.tableName,
-                    schema: schemaName,
-                    columns: ast.columns,
-                    columnOptions,
-                    encodingVersion: 2,
-                    includeColumns: ast.includeColumns || [],
-                    unique: ast.unique || false
-                };
+                const indexDef = buildIndexDef(catalog, schemaName, table);
 
                 // Mark pending FIRST for crash recovery
                 await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef, schemaName);
@@ -8205,6 +8713,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 if (session?.authenticatedUser) {
                     session.user = session.authenticatedUser;
                 }
+                getSessionRegistry().unsubscribeAll(session);
                 resetAllSessionSettings();
             } else if (ast.target === 'PLANS') {
                 planExecutor?.planCache?.clear();
@@ -8234,6 +8743,31 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
             syncSessionRoleState(session, gucs, databaseManager);
         }
         return `{"status":"ok"}\0`;
+    } else if (ast.type === 'LISTEN_STATEMENT') {
+        if (session?.transaction) {
+            if (!Array.isArray(session.transaction.pendingListenOps)) {
+                session.transaction.pendingListenOps = [];
+            }
+            session.transaction.pendingListenOps.push({ op: 'LISTEN', channel: ast.channel });
+        } else {
+            getSessionRegistry().subscribeChannel(session, ast.channel);
+        }
+        return `{"status":"ok","command":"LISTEN"}\0`;
+    } else if (ast.type === 'UNLISTEN_STATEMENT') {
+        if (session?.transaction) {
+            if (!Array.isArray(session.transaction.pendingListenOps)) {
+                session.transaction.pendingListenOps = [];
+            }
+            session.transaction.pendingListenOps.push({ op: 'UNLISTEN', all: Boolean(ast.all), channel: ast.channel });
+        } else if (ast.all) {
+            getSessionRegistry().unsubscribeAll(session);
+        } else {
+            getSessionRegistry().unsubscribeChannel(session, ast.channel);
+        }
+        return `{"status":"ok","command":"UNLISTEN"}\0`;
+    } else if (ast.type === 'NOTIFY_STATEMENT') {
+        getSessionRegistry().queueOrPublishNotification(session, ast.channel, ast.payload, currentDbName);
+        return `{"status":"ok","command":"NOTIFY"}\0`;
     } else if (ast.type === 'SET_STATEMENT') {
         const paramName = ast.variable.toLowerCase();
         const tx = session?.transaction;

@@ -15,7 +15,9 @@ import {
     parseArrayLiteral,
     isArrayTypeName,
     getArrayBaseType,
-    getSessionTimeZone
+    getSessionTimeZone,
+    EnumValue,
+    isEnumValue
 } from './ValueUtils.js';
 
 const INTEGER_REGEX = /^[+-]?\d+$/;
@@ -258,6 +260,13 @@ export function resolveParameterValue(paramNode, params, session = null) {
             return value;
         }
         const targetType = paramDataType || (paramNode.dataType && paramNode.dataType !== 'UNKNOWN' ? paramNode.dataType : null);
+        if (typeof value === 'string' && Array.isArray(paramNode.enumLabels)) {
+            const idx = paramNode.enumLabels.indexOf(value);
+            if (idx === -1) {
+                throw new ValidationError(`invalid input value for enum ${targetType}: "${value}"`, '22P02');
+            }
+            return new EnumValue(value, idx + 1, targetType, paramNode.enumOid ?? null);
+        }
         return typeof value === 'string' ? coerceTextParameter(value, targetType, session) : value;
     }
 
@@ -266,8 +275,16 @@ export function resolveParameterValue(paramNode, params, session = null) {
     }
     if (typeof raw === 'string') {
         const targetType = paramNode.dataType && paramNode.dataType !== 'UNKNOWN' ? paramNode.dataType : null;
+        if (Array.isArray(paramNode.enumLabels)) {
+            const idx = paramNode.enumLabels.indexOf(raw);
+            if (idx === -1) {
+                throw new ValidationError(`invalid input value for enum ${targetType}: "${raw}"`, '22P02');
+            }
+            return new EnumValue(raw, idx + 1, targetType, paramNode.enumOid ?? null);
+        }
         return coerceTextParameter(raw, targetType, session);
     }
+    if (isEnumValue(raw)) return raw;
     return raw;
 }
 

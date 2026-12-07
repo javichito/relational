@@ -1042,7 +1042,7 @@ export default class Parser {
 
     /**
      * Parses a comma-separated list of `ORDER BY` items (`expr [ASC|DESC] [NULLS FIRST|LAST]`).
-     * Shared by query-level `ORDER BY` and window `OVER (ORDER BY ...)` clauses.
+     * Shared by query-level `ORDER BY`, aggregate `ORDER BY`, and window `OVER (ORDER BY ...)` clauses.
      * @returns {Array<{ expression: Object, order: string, nullsOrder?: string }>}
      */
     _parseOrderByItemList() {
@@ -2170,6 +2170,8 @@ export default class Parser {
 
         const args = [];
         let distinct = false;
+        let orderBy = null;
+
         if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) { // Handle no arguments
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'DISTINCT') {
                 this.eat(TOKEN_TYPES.KEYWORD);
@@ -2189,6 +2191,13 @@ export default class Parser {
                     this.eat(TOKEN_TYPES.COMMA);
                     args.push(this.parseExpression());
                 }
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ALL') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                args.push(this.parseExpression());
+                while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    args.push(this.parseExpression());
+                }
             } else if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
                 this.eat(TOKEN_TYPES.ASTERISK);
                 args.push({ type: 'ASTERISK', value: '*' });
@@ -2199,6 +2208,15 @@ export default class Parser {
                     args.push(this.parseExpression());
                 }
             }
+
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ORDER') {
+                this.eat(TOKEN_TYPES.KEYWORD); // ORDER
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'BY') {
+                    throw new Error(`Parser error: Expected 'BY' after 'ORDER' in ${functionName}(...)`);
+                }
+                this.eat(TOKEN_TYPES.KEYWORD); // BY
+                orderBy = this._parseOrderByItemList();
+            }
         }
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
 
@@ -2206,7 +2224,8 @@ export default class Parser {
             type: 'FUNCTION_CALL',
             functionName,
             arguments: args,
-            ...(distinct && { distinct: true })
+            ...(distinct && { distinct: true }),
+            ...(orderBy && { orderBy })
         };
     }
 
@@ -2270,6 +2289,20 @@ export default class Parser {
             return this.parseCreateDatabaseStatement();
         }
 
+        if (this._isContextualWord('SEQUENCE') && !this.currentToken.quoted) {
+            if (isUnique) {
+                throw new Error("Parser error: UNIQUE cannot be used with CREATE SEQUENCE");
+            }
+            return this.parseCreateSequenceStatement();
+        }
+
+        if (this._isContextualWord('TYPE') && !this.currentToken.quoted) {
+            if (isUnique) {
+                throw new Error("Parser error: UNIQUE cannot be used with CREATE TYPE");
+            }
+            return this.parseCreateTypeStatement();
+        }
+
         if (this._isContextualWord('USER') || this._isContextualWord('ROLE')) {
             if (isUnique) {
                 throw new Error(`Parser error: UNIQUE cannot be used with CREATE ${String(this.currentToken.value).toUpperCase()}`);
@@ -2278,6 +2311,343 @@ export default class Parser {
         }
 
         throw new Error(`Expected 'TABLE', 'VIEW', 'INDEX', 'SCHEMA', 'DATABASE', 'USER', or 'ROLE' but got ${this.currentToken.value}`);
+    }
+
+    /**
+     * Parses `CREATE TYPE [IF NOT EXISTS] [schema.]name AS ENUM ('a', 'b', ...)`.
+     * @returns {Object} `CREATE_TYPE_STATEMENT` AST node
+     */
+    parseCreateTypeStatement() {
+        this.eat(this.currentToken.type); // TYPE
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'NOT') {
+                throw new Error("Parser error: Expected 'NOT' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            ifNotExists = true;
+        }
+        const { schemaName, tableName: typeName } = this.parseQualifiedTableName();
+        if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'AS') {
+            throw new Error(`Parser error: Expected 'AS' in CREATE TYPE, got ${this.currentToken.value}`);
+        }
+        this.eat(TOKEN_TYPES.KEYWORD); // AS
+        if (!this._isContextualWord('ENUM')) {
+            throw new Error(`Parser error: Expected 'ENUM' in CREATE TYPE ... AS, got ${this.currentToken.value}`);
+        }
+        this.eat(this.currentToken.type); // ENUM
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+        const labels = [];
+        if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_CLOSE) {
+            while (true) {
+                if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                    throw new Error(`Parser error: Expected enum label string literal, got ${this.currentToken.type}`);
+                }
+                labels.push(this.currentToken.value);
+                this.eat(TOKEN_TYPES.STRING);
+                if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                    this.eat(TOKEN_TYPES.COMMA);
+                    continue;
+                }
+                break;
+            }
+        }
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'CREATE_TYPE_STATEMENT',
+            schemaName,
+            typeName,
+            kind: 'ENUM',
+            labels,
+            ifNotExists
+        };
+    }
+
+    /**
+     * Parses `DROP TYPE [IF EXISTS] [schema.]name [, ...] [RESTRICT | CASCADE]`.
+     * @returns {Object} `DROP_TYPE_STATEMENT` AST node
+     */
+    parseDropTypeStatement() {
+        this.eat(this.currentToken.type); // TYPE
+        let ifExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            ifExists = true;
+        }
+        const targets = [];
+        while (true) {
+            const { schemaName, tableName: typeName } = this.parseQualifiedTableName();
+            targets.push({ schemaName, typeName });
+            if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                continue;
+            }
+            break;
+        }
+        let cascade = false;
+        if (this._isContextualWord('CASCADE')) {
+            this.eat(this.currentToken.type);
+            cascade = true;
+        } else if (this._isContextualWord('RESTRICT')) {
+            this.eat(this.currentToken.type);
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'DROP_TYPE_STATEMENT',
+            targets,
+            ifExists,
+            cascade
+        };
+    }
+
+    /**
+     * Parses a signed 64-bit integer literal (`[-|+] <integer>`) for sequence DDL options.
+     * @param {string} contextLabel - Clause name for error reporting
+     * @returns {bigint}
+     */
+    _parseSignedBigInt(contextLabel) {
+        let sign = 1n;
+        if (this.currentToken.type === TOKEN_TYPES.MINUS) {
+            sign = -1n;
+            this.eat(TOKEN_TYPES.MINUS);
+        } else if (this.currentToken.type === TOKEN_TYPES.PLUS) {
+            this.eat(TOKEN_TYPES.PLUS);
+        }
+        if (
+            this.currentToken.type !== TOKEN_TYPES.NUMBER ||
+            (typeof this.currentToken.value !== 'number' && typeof this.currentToken.value !== 'bigint') ||
+            (typeof this.currentToken.value === 'number' && !Number.isInteger(this.currentToken.value))
+        ) {
+            throw new Error(`Parser error: Expected integer value for ${contextLabel}`);
+        }
+        const raw = BigInt(this.currentToken.value);
+        this.eat(TOKEN_TYPES.NUMBER);
+        return sign * raw;
+    }
+
+    /**
+     * Parses optional clauses shared by `CREATE SEQUENCE` and `ALTER SEQUENCE`.
+     * @param {{ allowRestart?: boolean }} [cfg={}]
+     * @returns {Object} Parsed sequence options
+     */
+    _parseSequenceOptions({ allowRestart = false } = {}) {
+        const opts = {};
+        while (this.currentToken && this.currentToken.type !== TOKEN_TYPES.EOF && this.currentToken.type !== TOKEN_TYPES.SEMICOLON) {
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'AS') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                const t = this.parseColumnType();
+                opts.dataType = t.dataType;
+            } else if (this._isContextualWord('INCREMENT') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'BY') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                }
+                opts.increment = this._parseSignedBigInt('INCREMENT');
+            } else if (this._isContextualWord('MINVALUE') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                opts.minValue = this._parseSignedBigInt('MINVALUE');
+                opts.noMinValue = false;
+            } else if (this._isContextualWord('MAXVALUE') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                opts.maxValue = this._parseSignedBigInt('MAXVALUE');
+                opts.noMaxValue = false;
+            } else if (this._isContextualWord('START') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                }
+                opts.startValue = this._parseSignedBigInt('START');
+            } else if (allowRestart && this._isContextualWord('RESTART') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
+                    this.eat(TOKEN_TYPES.KEYWORD);
+                    opts.restartValue = this._parseSignedBigInt('RESTART WITH');
+                } else if (
+                    this.currentToken.type === TOKEN_TYPES.NUMBER ||
+                    this.currentToken.type === TOKEN_TYPES.MINUS ||
+                    this.currentToken.type === TOKEN_TYPES.PLUS
+                ) {
+                    opts.restartValue = this._parseSignedBigInt('RESTART');
+                } else {
+                    opts.restart = true;
+                }
+            } else if (this._isContextualWord('CACHE') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                opts.cache = this._parseSignedBigInt('CACHE');
+            } else if (this._isContextualWord('CYCLE') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                opts.cycle = true;
+            } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NO') {
+                this.eat(TOKEN_TYPES.KEYWORD);
+                if (this._isContextualWord('MINVALUE') && !this.currentToken.quoted) {
+                    this.eat(this.currentToken.type);
+                    opts.noMinValue = true;
+                    delete opts.minValue;
+                } else if (this._isContextualWord('MAXVALUE') && !this.currentToken.quoted) {
+                    this.eat(this.currentToken.type);
+                    opts.noMaxValue = true;
+                    delete opts.maxValue;
+                } else if (this._isContextualWord('CYCLE') && !this.currentToken.quoted) {
+                    this.eat(this.currentToken.type);
+                    opts.cycle = false;
+                } else {
+                    throw new Error(`Parser error: Expected MINVALUE, MAXVALUE, or CYCLE after NO, got ${this.currentToken?.value}`);
+                }
+            } else if (this._isContextualWord('OWNED') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'BY') {
+                    throw new Error("Parser error: Expected 'BY' after 'OWNED'");
+                }
+                this.eat(TOKEN_TYPES.KEYWORD);
+                if (this._isContextualWord('NONE') && !this.currentToken.quoted) {
+                    this.eat(this.currentToken.type);
+                    opts.ownedBy = null;
+                    opts.hasOwnedBy = true;
+                } else {
+                    const p1 = this.consumeIdentifier().value;
+                    if (this.currentToken.type !== TOKEN_TYPES.DOT) {
+                        throw new Error("Parser error: Expected table.column in OWNED BY");
+                    }
+                    this.eat(TOKEN_TYPES.DOT);
+                    const p2 = this.consumeIdentifier().value;
+                    if (this.currentToken.type === TOKEN_TYPES.DOT) {
+                        this.eat(TOKEN_TYPES.DOT);
+                        const p3 = this.consumeIdentifier().value;
+                        opts.ownedBy = { schema: p1, table: p2, column: p3 };
+                    } else {
+                        opts.ownedBy = { schema: null, table: p1, column: p2 };
+                    }
+                    opts.hasOwnedBy = true;
+                }
+            } else if (allowRestart && this._isContextualWord('OWNER') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                this._eatContextualWord('TO', "Parser error: Expected 'TO' after OWNER");
+                opts.owner = this.consumeIdentifier().value;
+            } else {
+                throw new Error(`Parser error: Unexpected token '${this.currentToken.value}' in SEQUENCE options`);
+            }
+        }
+        return opts;
+    }
+
+    /**
+     * Parses `CREATE SEQUENCE [IF NOT EXISTS] [schema.]name [options...]`.
+     * @returns {Object} AST node for CREATE_SEQUENCE_STATEMENT
+     */
+    parseCreateSequenceStatement() {
+        this.eat(this.currentToken.type); // SEQUENCE
+        let ifNotExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'NOT') {
+                throw new Error("Parser error: Expected 'NOT' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF NOT'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            ifNotExists = true;
+        }
+        const { schemaName, tableName: sequenceName } = this.parseQualifiedTableName();
+        const options = this._parseSequenceOptions({ allowRestart: false });
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'CREATE_SEQUENCE_STATEMENT',
+            schemaName,
+            sequenceName,
+            ifNotExists,
+            options
+        };
+    }
+
+    /**
+     * Parses `ALTER SEQUENCE [IF EXISTS] [schema.]name [options...]`.
+     * @returns {Object} AST node for ALTER_SEQUENCE_STATEMENT
+     */
+    parseAlterSequenceStatement() {
+        this.eat(this.currentToken.type); // SEQUENCE
+        let ifExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            ifExists = true;
+        }
+        const { schemaName, tableName: sequenceName } = this.parseQualifiedTableName();
+        const options = this._parseSequenceOptions({ allowRestart: true });
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'ALTER_SEQUENCE_STATEMENT',
+            schemaName,
+            sequenceName,
+            ifExists,
+            options
+        };
+    }
+
+    /**
+     * Parses `DROP SEQUENCE [IF EXISTS] [schema.]name [, ...] [RESTRICT | CASCADE]`.
+     * @returns {Object} AST node for DROP_SEQUENCE_STATEMENT
+     */
+    parseDropSequenceStatement() {
+        this.eat(this.currentToken.type); // SEQUENCE
+        let ifExists = false;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'IF') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'EXISTS') {
+                throw new Error("Parser error: Expected 'EXISTS' after 'IF'");
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            ifExists = true;
+        }
+        const targets = [];
+        const first = this.parseQualifiedTableName();
+        targets.push({ schemaName: first.schemaName, sequenceName: first.tableName });
+        while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            const next = this.parseQualifiedTableName();
+            targets.push({ schemaName: next.schemaName, sequenceName: next.tableName });
+        }
+        let cascade = false;
+        if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'cascade') ||
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'CASCADE')) {
+            this.eat(this.currentToken.type);
+            cascade = true;
+        } else if ((this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'restrict') ||
+            (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'RESTRICT')) {
+            this.eat(this.currentToken.type);
+            cascade = false;
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return {
+            type: 'DROP_SEQUENCE_STATEMENT',
+            ifExists,
+            targets,
+            cascade
+        };
     }
 
     /**
@@ -2623,8 +2993,27 @@ export default class Parser {
             accessMethod = this.consumeIdentifier("Parser error: Expected index access method after 'USING'").value.toLowerCase();
         }
 
-        const consumeIndexColumn = () => {
-            const colName = this.consumeIdentifier().value;
+        const consumeIndexItem = () => {
+            let item;
+            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                const expr = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                if (expr.type === 'IDENTIFIER') {
+                    item = { column: expr.value, expression: null };
+                } else {
+                    item = { column: null, expression: expr };
+                }
+            } else if (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+                this._peekNextToken()?.type === TOKEN_TYPES.PARENTHESIS_OPEN
+            ) {
+                const expr = this.parseExpression();
+                item = { column: null, expression: expr };
+            } else {
+                const colName = this.consumeIdentifier().value;
+                item = { column: colName, expression: null };
+            }
             let direction = 'ASC';
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
                 direction = this.currentToken.value;
@@ -2647,19 +3036,27 @@ export default class Parser {
                 nullsOrder = dirUpper;
                 this.eat(dirToken.type);
             }
-            return { columnName: colName, direction, nullsOrder };
+            return { ...item, direction, nullsOrder };
         };
 
-        // Parse indexed columns: (col1 [ASC|DESC] [NULLS FIRST|LAST], col2, ...)
+        // Parse indexed items: (col_or_expr [ASC|DESC] [NULLS FIRST|LAST], ...)
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-        const columnSpecs = [];
-        columnSpecs.push(consumeIndexColumn());
+        const items = [];
+        items.push(consumeIndexItem());
         while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
-            columnSpecs.push(consumeIndexColumn());
+            items.push(consumeIndexItem());
         }
         this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
-        const columns = columnSpecs.map(c => c.columnName);
+
+        const columns = items.map(it => it.column);
+        const columnSpecs = items.map(it => ({
+            columnName: it.column,
+            direction: it.direction,
+            nullsOrder: it.nullsOrder
+        }));
+        const hasExpressions = items.some(it => it.expression !== null);
+        const expressions = hasExpressions ? items.map(it => (it.expression ? { ast: it.expression } : null)) : null;
 
         // Parse optional INCLUDE clause for covering indexes
         const includeColumns = [];
@@ -2672,6 +3069,13 @@ export default class Parser {
                 includeColumns.push(this.consumeIdentifier().value);
             }
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        }
+
+        // Parse optional partial index WHERE predicate
+        let whereClause = null;
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WHERE') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            whereClause = this.parseExpression();
         }
 
         if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
@@ -2688,7 +3092,9 @@ export default class Parser {
             accessMethod,
             columns,
             columnSpecs,
-            includeColumns
+            ...(expressions && { expressions }),
+            includeColumns,
+            ...(whereClause && { whereClause })
         };
     }
 
@@ -2701,6 +3107,7 @@ export default class Parser {
      */
     parseColumnType() {
         let columnType = this.currentToken.value;
+        let isCustomType = false;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD) {
             this.eat(TOKEN_TYPES.KEYWORD);
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER) {
@@ -2712,10 +3119,35 @@ export default class Parser {
             ) {
                 this.eat(TOKEN_TYPES.IDENTIFIER);
             } else {
-                throw new Error(`Parser error: Unknown column type: ${columnType}`);
+                const firstPart = this.currentToken.quoted ? columnType : lowerType;
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+                if (this.currentToken.type === TOKEN_TYPES.DOT) {
+                    this.eat(TOKEN_TYPES.DOT);
+                    const secondTok = this.consumeIdentifier();
+                    const secondPart = secondTok.quoted ? secondTok.value : secondTok.value.toLowerCase();
+                    columnType = `${firstPart}.${secondPart}`;
+                } else {
+                    columnType = firstPart;
+                }
+                isCustomType = true;
             }
         } else {
             throw new Error(`Parser error: Expected type name (keyword or identifier), got ${this.currentToken.type} with value ${columnType}`);
+        }
+
+        if (isCustomType) {
+            if (this.currentToken.type === TOKEN_TYPES.BRACKET_OPEN) {
+                this.eat(TOKEN_TYPES.BRACKET_OPEN);
+                this.eat(TOKEN_TYPES.BRACKET_CLOSE);
+                columnType = `${columnType}[]`;
+            } else if (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+                String(this.currentToken.value).toLowerCase() === 'array'
+            ) {
+                this.eat(TOKEN_TYPES.IDENTIFIER);
+                columnType = `${columnType}[]`;
+            }
+            return { dataType: columnType, maxLength: null };
         }
 
         // Normalize type names to uppercase to ensure compatibility with case-preserved identifiers.
@@ -3145,6 +3577,16 @@ export default class Parser {
             'BOOLEAN'
         ];
 
+        const isCustomTypeOrAllowedPk = (dt, allowed) => {
+            if (allowed.includes(dt)) return true;
+            const upper = String(dt || '').toUpperCase();
+            if (upper.endsWith('[]')) return false;
+            return ![
+                'REAL', 'FLOAT4', 'DOUBLE PRECISION', 'DOUBLE', 'FLOAT', 'FLOAT8',
+                'DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'INTERVAL', 'BOOLEAN', 'JSON'
+            ].includes(upper);
+        };
+
         const parseColumnDef = () => {
             const colName = this.consumeIdentifier().value;
             const typeInfo = this.parseColumnType();
@@ -3202,7 +3644,7 @@ export default class Parser {
                     this.eat(TOKEN_TYPES.KEYWORD); // KEY
                     isPrimaryKey = true;
 
-                    if (!validPKTypes.includes(typeInfo.dataType)) {
+                    if (!isCustomTypeOrAllowedPk(typeInfo.dataType, validPKTypes)) {
                         throw new Error(`Parser error: Data type ${typeInfo.dataType} cannot be used as a primary key`);
                     }
 
@@ -3404,7 +3846,7 @@ export default class Parser {
                 }
                 seenPkCols.add(pkColName);
                 const colExpr = expressions.find(e => e.type === 'COLUMN_DEFINITION' && e.name === pkColName);
-                if (!allowedTypes.includes(colExpr.dataType)) {
+                if (!isCustomTypeOrAllowedPk(colExpr.dataType, allowedTypes)) {
                     throw new Error(`Parser error: Data type ${colExpr.dataType} cannot be used as a primary key`);
                 }
                 matchedColExprs.push(colExpr);
@@ -3501,6 +3943,14 @@ export default class Parser {
                 tableName,
                 ...(cascade && { cascade: true })
             };
+        }
+
+        if (this._isContextualWord('SEQUENCE') && !this.currentToken.quoted) {
+            return this.parseDropSequenceStatement();
+        }
+
+        if (this._isContextualWord('TYPE') && !this.currentToken.quoted) {
+            return this.parseDropTypeStatement();
         }
 
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VIEW') {
@@ -3777,16 +4227,46 @@ export default class Parser {
         }
         this.eat(this.currentToken.type); // CONFLICT
 
+        const consumeConflictTargetItem = () => {
+            if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+                this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+                const expr = this.parseExpression();
+                this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+                if (expr.type === 'IDENTIFIER') {
+                    return { column: expr.value, expression: null };
+                }
+                return { column: null, expression: expr };
+            }
+            if (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER &&
+                this._peekNextToken()?.type === TOKEN_TYPES.PARENTHESIS_OPEN
+            ) {
+                return { column: null, expression: this.parseExpression() };
+            }
+            return { column: this.consumeAnyIdentifierOrKeyword().value, expression: null };
+        };
+
         let target = null;
         if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
             this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
-            const columns = [this.consumeAnyIdentifierOrKeyword().value];
+            const items = [consumeConflictTargetItem()];
             while (this.currentToken.type === TOKEN_TYPES.COMMA) {
                 this.eat(TOKEN_TYPES.COMMA);
-                columns.push(this.consumeAnyIdentifierOrKeyword().value);
+                items.push(consumeConflictTargetItem());
             }
             this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
-            target = { type: 'COLUMNS', columns };
+            let targetWhere = null;
+            if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WHERE') {
+                this.eat(TOKEN_TYPES.KEYWORD); // WHERE (index_predicate)
+                targetWhere = this.parseExpression();
+            }
+            const hasExprs = items.some(it => it.expression !== null);
+            target = {
+                type: 'COLUMNS',
+                columns: items.map(it => it.column),
+                ...(hasExprs && { items }),
+                ...(targetWhere && { where: targetWhere })
+            };
         } else if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ON') {
             this.eat(TOKEN_TYPES.KEYWORD); // ON
             if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'CONSTRAINT') {
@@ -4639,6 +5119,9 @@ export default class Parser {
         }
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'VIEW') {
             return this.parseAlterViewStatement();
+        }
+        if (this._isContextualWord('SEQUENCE') && !this.currentToken.quoted) {
+            return this.parseAlterSequenceStatement();
         }
         if (this._isContextualWord('USER') || this._isContextualWord('ROLE')) {
             return this.parseAlterRoleStatement();
@@ -5785,6 +6268,12 @@ export default class Parser {
             ast = this.parseExecuteStatement();
         } else if (this._isContextualWord('DEALLOCATE')) {
             ast = this.parseDeallocateStatement();
+        } else if (this._isContextualWord('LISTEN') && !this.currentToken.quoted) {
+            ast = this.parseListenStatement();
+        } else if (this._isContextualWord('UNLISTEN') && !this.currentToken.quoted) {
+            ast = this.parseUnlistenStatement();
+        } else if (this._isContextualWord('NOTIFY') && !this.currentToken.quoted) {
+            ast = this.parseNotifyStatement();
         } else if (this.currentToken.type === TOKEN_TYPES.IDENTIFIER && this.currentToken.value === 'use') {
             ast = this.parseUseStatement();
         } else {
@@ -5796,6 +6285,67 @@ export default class Parser {
         }
 
         return ast;
+    }
+
+    /**
+     * Parses `LISTEN <channel>`.
+     * @returns {{ type: 'LISTEN_STATEMENT', channel: string }}
+     */
+    parseListenStatement() {
+        this.eat(this.currentToken.type); // LISTEN
+        const channel = this.consumeIdentifier(
+            `Parser error: Expected channel name after LISTEN, got ${this.currentToken.value}`
+        ).value;
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'LISTEN_STATEMENT', channel };
+    }
+
+    /**
+     * Parses `UNLISTEN (<channel> | *)`.
+     * @returns {{ type: 'UNLISTEN_STATEMENT', all: boolean, channel: string|null }}
+     */
+    parseUnlistenStatement() {
+        this.eat(this.currentToken.type); // UNLISTEN
+        let all = false;
+        let channel = null;
+        if (this.currentToken.type === TOKEN_TYPES.ASTERISK) {
+            this.eat(TOKEN_TYPES.ASTERISK);
+            all = true;
+        } else {
+            channel = this.consumeIdentifier(
+                `Parser error: Expected channel name or '*' after UNLISTEN, got ${this.currentToken.value}`
+            ).value;
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'UNLISTEN_STATEMENT', all, channel };
+    }
+
+    /**
+     * Parses `NOTIFY <channel> [, '<payload>']`.
+     * @returns {{ type: 'NOTIFY_STATEMENT', channel: string, payload: string }}
+     */
+    parseNotifyStatement() {
+        this.eat(this.currentToken.type); // NOTIFY
+        const channel = this.consumeIdentifier(
+            `Parser error: Expected channel name after NOTIFY, got ${this.currentToken.value}`
+        ).value;
+        let payload = '';
+        if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+            this.eat(TOKEN_TYPES.COMMA);
+            if (this.currentToken.type !== TOKEN_TYPES.STRING) {
+                throw new Error(`Parser error: Expected string payload after ',' in NOTIFY, got ${this.currentToken.type}`);
+            }
+            payload = this.currentToken.value;
+            this.eat(TOKEN_TYPES.STRING);
+        }
+        if (this.currentToken.type === TOKEN_TYPES.SEMICOLON) {
+            this.eat(TOKEN_TYPES.SEMICOLON);
+        }
+        return { type: 'NOTIFY_STATEMENT', channel, payload };
     }
 
     /**

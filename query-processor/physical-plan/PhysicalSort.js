@@ -4,7 +4,7 @@ import evaluateExpression, { evaluateExpressionAsync } from '../../execution-eng
 import { parseWorkMemBytes } from '../../execution-engine/GucRegistry.js';
 import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
 import { isAsyncScalarFunction } from '../../execution-engine/ScalarFunctions.js';
-import { compareValues, toStorageValue, fromStorageValue } from '../../execution-engine/ValueUtils.js';
+import { compareSortKeys, toStorageValue, fromStorageValue } from '../../execution-engine/ValueUtils.js';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { analyzeBoundExpression } from '../optimizer/PredicatePushdown.js';
 import { PhysicalNode } from './PhysicalNode.js';
@@ -51,36 +51,7 @@ function exprNeedsAsync(node) {
     return false;
 }
 
-/**
- * Compares two pre-evaluated sort-key arrays according to `sortExpressions` (`ASC`/`DESC`
- * and `NULLS FIRST`/`NULLS LAST`, defaulting to PostgreSQL's `ASC -> LAST`, `DESC -> FIRST`).
- * @param {Array<*>} keysA
- * @param {Array<*>} keysB
- * @param {Array<Object>} sortExpressions
- * @returns {number}
- */
-function compareSortKeys(keysA, keysB, sortExpressions) {
-    for (let i = 0; i < sortExpressions.length; i++) {
-        const valA = keysA[i];
-        const valB = keysB[i];
-        const aNull = valA === null || valA === undefined;
-        const bNull = valB === null || valB === undefined;
-        const desc = sortExpressions[i].order === 'DESC' || sortExpressions[i].direction === 'DESC';
-        if (aNull || bNull) {
-            if (aNull && bNull) continue;
-            const nullsFirst = sortExpressions[i].nullsOrder
-                ? sortExpressions[i].nullsOrder === 'FIRST'
-                : desc;
-            if (aNull) return nullsFirst ? -1 : 1;
-            return nullsFirst ? 1 : -1;
-        }
-        const cmp = compareValues(valA, valB);
-        if (cmp !== 0) {
-            return desc ? -cmp : cmp;
-        }
-    }
-    return 0;
-}
+// Sort-key comparison shared via ValueUtils.compareSortKeys
 
 /**
  * Array-backed binary min-heap used for K-way external merge sort.

@@ -1,11 +1,12 @@
 import ValidationError from './errors/ValidationError.js';
+import { AGGREGATE_FUNCTION_NAMES } from './AggregateUtils.js';
 import evaluateExpression from './evaluateExpression.js';
 import { validateAndCastValue } from './ValueUtils.js';
 import { Binder } from '../query-processor/binder/Binder.js';
 import { BindingContext } from '../query-processor/binder/BindingContext.js';
 import * as TypeSystem from '../query-processor/binder/TypeSystem.js';
 
-const AGGREGATE_FUNCTIONS = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+const AGGREGATE_FUNCTIONS = AGGREGATE_FUNCTION_NAMES;
 
 /**
  * Recursively walks a raw column `DEFAULT` AST expression and rejects constructs

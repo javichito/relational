@@ -28,7 +28,7 @@ import {
     TimestampValue, TimestampTZValue, IntervalValue,
     UuidValue, ByteaValue, JsonValue, JsonbValue, ArrayValue,
     isDate, isTime, isTimestamp, isTimestampTZ, isInterval, isTemporal,
-    isUuid, isBytea, isJsonOrJsonb, isArrayValue,
+    isUuid, isBytea, isJsonOrJsonb, isArrayValue, isEnumValue,
     parseDate, parseTime, parseTimestamp, parseTimestampTZ, parseBytea, parseJson, parseJsonb,
     getCurrentDate, toDateFromFormat, toTimestampFromFormat,
     getSessionTimeZone, formatTimestampTZ, formatArrayText,
@@ -351,14 +351,14 @@ export function valueToString(val, session = null) {
  * @param {Object|null} [session=null] - Active session for timezone formatting
  * @returns {*} JSON-compatible JavaScript value
  */
-function sqlValueToJsonCompatible(val, session = null) {
+export function sqlValueToJsonCompatible(val, session = null) {
     if (val === null || val === undefined) return null;
     if (isJsonOrJsonb(val)) return val.parsed;
     if (isArrayValue(val)) return val.elements.map(el => sqlValueToJsonCompatible(el, session));
     if (isDecimal(val)) return Number(val.toString());
     if (typeof val === 'bigint') return Number.isSafeInteger(Number(val)) ? Number(val) : val.toString();
     if (isTimestampTZ(val)) return formatTimestampTZ(val, getSessionTimeZone(session));
-    if (isTemporal(val) || isUuid(val) || isBytea(val)) return val.toString();
+    if (isTemporal(val) || isUuid(val) || isBytea(val) || isEnumValue(val)) return val.toString();
     return val;
 }
 
@@ -869,6 +869,14 @@ function resolveSerialSequenceName(tableNameArg, colNameArg, catalog, searchPath
  * @returns {{ schemaName: string, schema: Object, table: Object }|null}
  */
 function findSequenceOwnerTable(catalog, seqKey) {
+    const seqRec = catalog?.sequences?.get?.(seqKey);
+    if (seqRec?.ownedBy && catalog?.resolveTable) {
+        const sName = seqRec.ownedBy.schema ?? 'public';
+        const tbl = catalog.resolveTable(sName, seqRec.ownedBy.table);
+        if (tbl) {
+            return { schemaName: sName, schema: catalog.getSchema?.(sName) ?? null, table: tbl };
+        }
+    }
     if (!catalog?.schemas) {
         return null;
     }
@@ -921,13 +929,15 @@ function assertSequencePrivilege(catalog, seqKey, seqName, session, requiredPriv
         }
         return;
     }
+    const seqRec = catalog?.sequences?.get?.(seqKey);
     const dotIdx = seqKey.indexOf('.');
     const schemaName = dotIdx !== -1 ? seqKey.slice(0, dotIdx) : 'public';
     const schema = typeof catalog.getSchema === 'function' ? catalog.getSchema(schemaName) : null;
     if (schema && !hasSchemaPrivilege(roleLookup, schema, activeRole, 'USAGE')) {
         throw new ValidationError(`permission denied for schema ${schema.name}`, '42501');
     }
-    if (!schema || !isObjectOwner(roleLookup, activeRole, schema.owner)) {
+    const seqOwner = seqRec?.owner || schema?.owner;
+    if (!schema || !isObjectOwner(roleLookup, activeRole, seqOwner)) {
         throw new ValidationError(`permission denied for sequence ${seqName}`, '42501');
     }
 }
@@ -1427,6 +1437,28 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             }
             return { handled: true, value: seq.value };
         }
+        case 'LASTVAL': {
+            if (args.length !== 0) {
+                throw new ValidationError(`lastval takes 0 arguments, got ${args.length}`, '42883');
+            }
+            if (session?.lastSequenceValue == null) {
+                throw new ValidationError('lastval is not yet defined in this session', '55000');
+            }
+            return { handled: true, value: session.lastSequenceValue };
+        }
+        case 'PG_NOTIFY': {
+            if (args.length !== 2) {
+                throw new ValidationError(`pg_notify takes 2 arguments, got ${args.length}`, '42883');
+            }
+            if (catalog?.getReplicationManager?.()?.isStandby?.() || session?.databaseManager?.isStandby?.()) {
+                throw new ValidationError('cannot execute pg_notify() in a read-only transaction', '25006');
+            }
+            const channel = args[0] === null || args[0] === undefined ? '' : valueToString(args[0], session);
+            const payload = args[1] === null || args[1] === undefined ? '' : valueToString(args[1], session);
+            const dbName = session?.currentDatabase || catalog?.getDatabaseName?.() || 'relational';
+            getSessionRegistry().queueOrPublishNotification(session, channel, payload, dbName);
+            return { handled: true, value: '' };
+        }
 
         // ==================== UUID Functions ====================
         case 'GEN_RANDOM_UUID': {
@@ -1796,6 +1828,16 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             }
             const typeOid = requireInteger(args[0], 'FORMAT_TYPE');
             const typmod = (args[1] === null || args[1] === undefined) ? -1 : requireInteger(args[1], 'FORMAT_TYPE');
+            if (catalog) {
+                const customObj = catalog.getObjectByOid?.(typeOid);
+                if (customObj?.type === 'type' && customObj.descriptor) {
+                    const desc = customObj.descriptor;
+                    return {
+                        handled: true,
+                        value: desc.schema === 'public' ? desc.name : `${desc.schema}.${desc.name}`
+                    };
+                }
+            }
             return { handled: true, value: formatPgType(typeOid, typmod) };
         }
         case 'PG_GET_EXPR': {
@@ -1847,7 +1889,11 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
             if (obj?.type === 'index') {
                 const idx = obj.descriptor;
                 if (colNo > 0) {
-                    return { handled: true, value: idx.columns[colNo - 1] ?? null };
+                    const colName = idx.columns[colNo - 1];
+                    if (colName !== null && colName !== undefined) {
+                        return { handled: true, value: colName };
+                    }
+                    return { handled: true, value: idx.expressions?.[colNo - 1]?.sql ?? null };
                 }
                 return {
                     handled: true,
@@ -2150,6 +2196,7 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
             if (session) {
                 if (!session.sequenceValues) session.sequenceValues = new Map();
                 session.sequenceValues.set(key, value);
+                session.lastSequenceValue = value;
             }
             return value;
         }
@@ -2184,6 +2231,7 @@ export async function evaluateAsyncScalarFunction(functionName, args, ctx = {}) 
             if (session && isCalled) {
                 if (!session.sequenceValues) session.sequenceValues = new Map();
                 session.sequenceValues.set(key, value);
+                session.lastSequenceValue = value;
             }
             return value;
         }

@@ -1,0 +1,507 @@
+# ==============================================================================
+# Issue #278: Aggregates + FILTER, Sequences, ENUM Types, Partial/Expr Indexes, LISTEN/NOTIFY
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. New Aggregates & FILTER (WHERE ...) & ORDER BY inside aggregates
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE agg_adv (
+    id INT PRIMARY KEY,
+    grp TEXT,
+    name TEXT,
+    val NUMERIC,
+    flag BOOLEAN
+);
+
+statement ok
+INSERT INTO agg_adv VALUES
+    (1, 'a', 'zoe', 10, true),
+    (2, 'a', 'amy', 20, true),
+    (3, 'a', 'amy', 30, false),
+    (4, 'b', 'bob', 10, true),
+    (5, 'b', NULL, NULL, true);
+
+query T
+SELECT STRING_AGG(name, ',') FROM agg_adv WHERE grp = 'b';
+----
+bob
+
+query TT
+SELECT grp, STRING_AGG(name, '-' ORDER BY name ASC) FROM agg_adv GROUP BY grp ORDER BY grp;
+----
+a amy-amy-zoe
+b bob
+
+query TT
+SELECT grp, STRING_AGG(DISTINCT name, '|' ORDER BY name DESC) FROM agg_adv GROUP BY grp ORDER BY grp;
+----
+a zoe|amy
+b bob
+
+query TT
+SELECT grp, ARRAY_AGG(name ORDER BY id ASC) FROM agg_adv WHERE name IS NOT NULL GROUP BY grp ORDER BY grp;
+----
+a {zoe,amy,amy}
+b {bob}
+
+query TT
+SELECT grp, JSON_AGG(name ORDER BY id ASC) FROM agg_adv WHERE name IS NOT NULL GROUP BY grp ORDER BY grp;
+----
+a ["zoe","amy","amy"]
+b ["bob"]
+
+query TT
+SELECT grp, JSONB_AGG(DISTINCT name ORDER BY name ASC) FROM agg_adv WHERE name IS NOT NULL GROUP BY grp ORDER BY grp;
+----
+a ["amy","zoe"]
+b ["bob"]
+
+query T
+SELECT JSONB_OBJECT_AGG(id::text, name ORDER BY id) FROM agg_adv WHERE grp = 'b' AND name IS NOT NULL;
+----
+{"4":"bob"}
+
+query T
+SELECT JSON_OBJECT_AGG(name, id) FROM agg_adv WHERE grp = 'b' AND name IS NOT NULL;
+----
+{"bob":4}
+
+query TTTT
+SELECT grp, BOOL_AND(flag), EVERY(flag), BOOL_OR(flag) FROM agg_adv GROUP BY grp ORDER BY grp;
+----
+a false false true
+b true true true
+
+query IRRR
+SELECT grp, COUNT(*), ROUND(STDDEV_POP(val), 4), ROUND(VAR_POP(val), 4) FROM agg_adv WHERE grp = 'a' GROUP BY grp;
+----
+a 3 8.165 66.6667
+
+query RR
+SELECT ROUND(STDDEV(val), 4), ROUND(VARIANCE(val), 4) FROM agg_adv WHERE grp = 'a';
+----
+10 100
+
+# Single-sample population vs sample stddev/variance
+query RR
+SELECT STDDEV_SAMP(val), ROUND(STDDEV_POP(val), 2) FROM agg_adv WHERE grp = 'b';
+----
+NULL 0
+
+# Ungrouped & grouped FILTER (WHERE ...)
+query IIRT
+SELECT
+    COUNT(*) FILTER (WHERE flag = true),
+    SUM(val) FILTER (WHERE grp = 'a' AND flag = true),
+    ROUND(AVG(val) FILTER (WHERE val >= 20), 2),
+    STRING_AGG(name, ',' ORDER BY id) FILTER (WHERE flag = true AND name IS NOT NULL)
+FROM agg_adv;
+----
+4 30 25 zoe,amy,bob
+
+query TII
+SELECT
+    grp,
+    COUNT(*) FILTER (WHERE flag = true),
+    COALESCE(SUM(val) FILTER (WHERE flag = false), 0)
+FROM agg_adv
+GROUP BY grp
+ORDER BY grp;
+----
+a 2 30
+b 2 0
+
+# Verify work_mem spill preserves FILTER and aggregate ORDER BY
+statement ok
+SET work_mem = '64kB';
+
+query TT
+SELECT grp, STRING_AGG(name, ',' ORDER BY id) FILTER (WHERE flag = true AND name IS NOT NULL)
+FROM agg_adv
+GROUP BY grp
+ORDER BY grp;
+----
+a zoe,amy
+b bob
+
+statement ok
+RESET work_mem;
+
+# ------------------------------------------------------------------------------
+# 2. Standalone Sequence DDL + nextval/currval/setval/lastval + introspection
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE SEQUENCE seq_basic;
+
+statement ok
+CREATE SEQUENCE IF NOT EXISTS seq_basic;
+
+statement error
+CREATE SEQUENCE seq_basic;
+
+query I
+SELECT nextval('seq_basic');
+----
+1
+
+query I
+SELECT currval('seq_basic');
+----
+1
+
+query I
+SELECT lastval();
+----
+1
+
+query I
+SELECT setval('seq_basic', 10);
+----
+10
+
+query I
+SELECT nextval('seq_basic');
+----
+11
+
+query I
+SELECT setval('seq_basic', 25, false);
+----
+25
+
+query I
+SELECT nextval('seq_basic');
+----
+25
+
+statement error
+SELECT setval('seq_basic', 0);
+
+# Descending + cycling bounded sequence
+statement ok
+CREATE SEQUENCE seq_desc INCREMENT BY -2 MINVALUE 1 MAXVALUE 5 START 5 CYCLE;
+
+query IIIII
+SELECT nextval('seq_desc'), nextval('seq_desc'), nextval('seq_desc'), nextval('seq_desc'), nextval('seq_desc');
+----
+5 3 1 5 3
+
+# Non-cycling exhaustion throws 2200H
+statement ok
+CREATE SEQUENCE seq_cap MAXVALUE 2;
+
+query II
+SELECT nextval('seq_cap'), nextval('seq_cap');
+----
+1 2
+
+statement error
+SELECT nextval('seq_cap');
+
+statement ok
+ALTER SEQUENCE seq_cap INCREMENT BY 5 MAXVALUE 100 RESTART WITH 50;
+
+query II
+SELECT nextval('seq_cap'), nextval('seq_cap');
+----
+50 55
+
+# Catalog introspection for sequences
+query TTIIIB
+SELECT schemaname, sequencename, start_value, min_value, increment_by, cycle
+FROM pg_catalog.pg_sequences
+WHERE sequencename IN ('seq_basic', 'seq_desc', 'seq_cap')
+ORDER BY sequencename;
+----
+public seq_basic 1 1 1 false
+public seq_cap 1 1 5 false
+public seq_desc 5 1 -2 true
+
+query TTTT
+SELECT sequence_name, start_value, increment, cycle_option
+FROM information_schema.sequences
+WHERE sequence_name IN ('seq_basic', 'seq_desc')
+ORDER BY sequence_name;
+----
+seq_basic 1 1 NO
+seq_desc 5 -2 YES
+
+query TT
+SELECT relname, relkind FROM pg_catalog.pg_class WHERE relname = 'seq_basic';
+----
+seq_basic S
+
+# OWNED BY dependency checks
+statement ok
+CREATE TABLE seq_owner_tbl (id INT PRIMARY KEY);
+
+statement ok
+CREATE SEQUENCE seq_owned OWNED BY seq_owner_tbl.id;
+
+statement error
+DROP SEQUENCE seq_owned;
+
+statement ok
+DROP SEQUENCE seq_owned CASCADE;
+
+# Transactional sequence DDL rollback
+statement ok
+BEGIN;
+
+statement ok
+CREATE SEQUENCE seq_tx_rolled;
+
+query I
+SELECT nextval('seq_tx_rolled');
+----
+1
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT nextval('seq_tx_rolled');
+
+# ------------------------------------------------------------------------------
+# 3. CREATE TYPE ... AS ENUM & ordering + casts + index + introspection
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+
+statement error
+CREATE TYPE mood AS ENUM ('a');
+
+statement error
+CREATE TYPE bad_dup AS ENUM ('a', 'a');
+
+query TT
+SELECT typname, typtype FROM pg_catalog.pg_type WHERE typname = 'mood';
+----
+mood e
+
+query TR
+SELECT e.enumlabel, e.enumsortorder
+FROM pg_catalog.pg_enum e
+JOIN pg_catalog.pg_type t ON e.enumtypid = t.oid
+WHERE t.typname = 'mood'
+ORDER BY e.enumsortorder;
+----
+sad 1
+ok 2
+happy 3
+
+statement ok
+CREATE TABLE person (
+    id INT PRIMARY KEY,
+    name TEXT,
+    m mood DEFAULT 'ok'
+);
+
+statement ok
+CREATE INDEX idx_person_mood ON person (m);
+
+statement ok
+INSERT INTO person (id, name, m) VALUES (1, 'Alice', 'happy'), (2, 'Bob', 'sad'), (3, 'Carol', DEFAULT);
+
+statement error
+INSERT INTO person (id, name, m) VALUES (4, 'Dave', 'ecstatic');
+
+# Definition-order comparison: 'sad' (1) < 'ok' (2) < 'happy' (3), NOT alphabetical!
+query BBB
+SELECT 'sad'::mood < 'ok'::mood, 'ok'::mood < 'happy'::mood, 'happy'::mood > 'sad'::mood;
+----
+true true true
+
+query IT
+SELECT id, m FROM person ORDER BY m ASC;
+----
+2 sad
+3 ok
+1 happy
+
+query TT
+SELECT MIN(m), MAX(m) FROM person;
+----
+sad happy
+
+query IT
+SELECT id, m::text FROM person WHERE m > 'sad' ORDER BY m ASC;
+----
+3 ok
+1 happy
+
+statement error
+SELECT id FROM person WHERE m = 'invalid';
+
+# DROP TYPE dependency guard
+statement error
+DROP TYPE mood;
+
+statement ok
+DROP TABLE person;
+
+statement ok
+DROP TYPE mood;
+
+statement ok
+DROP TYPE IF EXISTS missing_enum_type;
+
+# ------------------------------------------------------------------------------
+# 4. Partial Indexes & Expression Indexes & ON CONFLICT (...) WHERE ...
+# ------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE orders (
+    id INT PRIMARY KEY,
+    email TEXT,
+    status TEXT,
+    total INT
+);
+
+statement ok
+INSERT INTO orders VALUES
+    (1, 'Alice@Example.com', 'active', 100),
+    (2, 'Bob@Example.com', 'archived', 200),
+    (3, 'Carol@Example.com', 'active', 300);
+
+statement ok
+CREATE INDEX idx_orders_active_total ON orders (total) WHERE status = 'active';
+
+statement ok
+CREATE INDEX idx_orders_lower_email ON orders ((LOWER(email)));
+
+statement ok
+CREATE UNIQUE INDEX uq_active_email ON orders (email) WHERE status = 'active';
+
+# Introspection shows expression and WHERE clause
+query T
+SELECT indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'orders' AND indexname = 'idx_orders_active_total';
+----
+CREATE INDEX idx_orders_active_total ON public.orders USING btree (total) WHERE (status = 'active')
+
+query T
+SELECT indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'orders' AND indexname = 'idx_orders_lower_email';
+----
+CREATE INDEX idx_orders_lower_email ON public.orders USING btree ((lower(email)))
+
+# Planner chooses partial index ONLY when WHERE implies the index predicate
+query I
+SELECT id FROM orders WHERE status = 'active' AND total = 300;
+----
+3
+
+query T
+EXPLAIN SELECT id FROM orders WHERE status = 'active' AND total = 300;
+----
+Project (cost=0.46)
+  Filter (cost=0.46)
+    IndexScan [orders USE INDEX idx_orders_active_total (total) WHERE (status = 'active')] (cost=0.45)
+
+query T
+EXPLAIN SELECT id FROM orders WHERE status = 'archived' AND total = 200;
+----
+Project (cost=3.04)
+  Filter (cost=3.04)
+    SeqScan [orders] (cost=3.03)
+
+# Expression index match in planner + runtime
+query I
+SELECT id FROM orders WHERE LOWER(email) = 'alice@example.com';
+----
+1
+
+query T
+EXPLAIN SELECT id FROM orders WHERE LOWER(email) = 'alice@example.com';
+----
+Project (cost=0.23)
+  Index Only Scan using idx_orders_lower_email on orders ((lower(email))) (cost=0.23)
+
+# DML maintenance on partial and expression indexes
+statement ok
+UPDATE orders SET status = 'archived', email = 'AliceNew@Example.com' WHERE id = 1;
+
+query I
+SELECT id FROM orders WHERE status = 'active' AND total = 100;
+----
+
+query I
+SELECT id FROM orders WHERE LOWER(email) = 'alicenew@example.com';
+----
+1
+
+# Partial unique index allows duplicate archived rows, blocks duplicate active row, and works with ON CONFLICT ... WHERE
+statement ok
+INSERT INTO orders VALUES (4, 'dup@example.com', 'archived', 50), (5, 'dup@example.com', 'archived', 60);
+
+statement ok
+INSERT INTO orders VALUES (6, 'dup@example.com', 'active', 70);
+
+statement error
+INSERT INTO orders VALUES (7, 'dup@example.com', 'active', 80);
+
+statement ok
+INSERT INTO orders VALUES (8, 'dup@example.com', 'active', 999)
+ON CONFLICT (email) WHERE status = 'active' DO UPDATE SET total = EXCLUDED.total;
+
+query II
+SELECT id, total FROM orders WHERE email = 'dup@example.com' AND status = 'active';
+----
+6 999
+
+statement ok
+DELETE FROM orders WHERE id = 6;
+
+query I
+SELECT COUNT(*) FROM orders WHERE email = 'dup@example.com';
+----
+2
+
+# ------------------------------------------------------------------------------
+# 5. LISTEN / NOTIFY / UNLISTEN SQL syntax
+# ------------------------------------------------------------------------------
+
+statement ok
+LISTEN adv_ch;
+
+statement ok
+NOTIFY adv_ch;
+
+statement ok
+NOTIFY adv_ch, 'hello';
+
+query T
+SELECT pg_notify('adv_ch', 'world');
+----
+(empty)
+
+statement ok
+UNLISTEN adv_ch;
+
+statement ok
+UNLISTEN *;
+
+# ------------------------------------------------------------------------------
+# Cleanup all created objects so sibling .slt files start clean
+# ------------------------------------------------------------------------------
+
+statement ok
+DROP TABLE orders;
+
+statement ok
+DROP TABLE seq_owner_tbl;
+
+statement ok
+DROP TABLE agg_adv;
+
+statement ok
+DROP SEQUENCE seq_basic;
+
+statement ok
+DROP SEQUENCE seq_desc;
+
+statement ok
+DROP SEQUENCE seq_cap;

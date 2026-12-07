@@ -30,12 +30,19 @@ export class PhysicalIndexScan extends PhysicalNode {
         const display = this.alias && this.alias !== this.tableName
             ? `${this.tableName} AS ${this.alias}`
             : this.tableName;
-        const cols = this.indexDescriptor.columns.join(', ');
+        const cols = this.indexDescriptor.columns.map((c, i) => {
+            if (c !== null && c !== undefined) return c;
+            const sql = this.indexDescriptor.expressions?.[i]?.sql;
+            return sql ? `(${sql})` : `expr_${i}`;
+        }).join(', ');
+        const wherePart = this.indexDescriptor.whereClause?.sql
+            ? ` WHERE ${this.indexDescriptor.whereClause.sql}`
+            : '';
         const dirLabel = this.reverse ? ' Backward' : '';
         if (this.indexOnly) {
-            return `Index Only Scan${dirLabel} using ${this.indexDescriptor.name} on ${display} (${cols})`;
+            return `Index Only Scan${dirLabel} using ${this.indexDescriptor.name} on ${display} (${cols})${wherePart}`;
         }
-        return `IndexScan${dirLabel} [${display} USE INDEX ${this.indexDescriptor.name} (${cols})]`;
+        return `IndexScan${dirLabel} [${display} USE INDEX ${this.indexDescriptor.name} (${cols})${wherePart}]`;
     }
 
     /**
@@ -158,6 +165,9 @@ export class PhysicalIndexScan extends PhysicalNode {
 
         const overlayIndexEntries = [];
         for (const { rowKey, entry } of overlayPuts) {
+            if (!secondaryIndex.matchesWherePredicate(entry.row, table)) {
+                continue;
+            }
             const idxKey = secondaryIndex.buildIndexKey(entry.row, entry.encodedPk, table);
             if (idxKey >= idxStartKey && idxKey < idxEndKey) {
                 overlayIndexEntries.push({ idxKey, rowKey, entry });

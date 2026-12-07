@@ -1,5 +1,8 @@
 
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
+import { EnumValue, compareValues } from '../../execution-engine/ValueUtils.js';
+import { resolveParameterValue } from '../../execution-engine/ParameterUtils.js';
+import { AGGREGATE_FUNCTION_NAMES } from '../../execution-engine/AggregateUtils.js';
 import * as TypeSystem from './TypeSystem.js';
 
 const RANKING_WINDOW_FUNCTIONS = new Set(['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE']);
@@ -54,24 +57,41 @@ export class ExpressionBinder {
     }
 
     /**
+     * Resolves a user-defined enum type descriptor from the binder's catalog and search path.
+     * @param {string|null|undefined} typeName - Raw or canonical type name
+     * @returns {Object|null}
+     */
+    _resolveEnumType(typeName) {
+        if (!typeName || TypeSystem.isBuiltinType(typeName)) return null;
+        return this.binder.catalog?.resolveEnumType?.(typeName, this.binder.searchPath) ?? null;
+    }
+
+    /**
      * Coerces an untyped SQL string literal to match a sibling temporal or extended
-     * core type (UUID, BYTEA, JSON/JSONB, or ARRAY), without coercing typed text columns.
+     * core type (UUID, BYTEA, JSON/JSONB, ENUM, or ARRAY), without coercing typed text columns.
      * @param {Object} node - Bound operand expression node
      * @param {string|null|undefined} targetType - Sibling SQL type
      */
     _coerceUntypedStringLiteral(node, targetType) {
+        if (!node || node.type !== 'BoundLiteral' || node.dataType !== 'STRING' || !targetType) {
+            return;
+        }
+        const enumRec = this._resolveEnumType(targetType);
+        if (enumRec && !TypeSystem.isArrayType(targetType)) {
+            const idx = enumRec.labels.indexOf(node.value);
+            if (idx === -1) {
+                throw new ValidationError(`invalid input value for enum ${enumRec.typeName}: "${node.value}"`, '22P02');
+            }
+            node.dataType = enumRec.typeName;
+            node.value = new EnumValue(node.value, idx + 1, enumRec.typeName, enumRec.oid ?? null);
+            return;
+        }
         if (
-            node &&
-            node.type === 'BoundLiteral' &&
-            node.dataType === 'STRING' &&
-            targetType &&
-            (
-                TypeSystem.isTemporal(targetType) ||
-                TypeSystem.isUuid(targetType) ||
-                TypeSystem.isBytea(targetType) ||
-                TypeSystem.isJson(targetType) ||
-                TypeSystem.isArrayType(targetType)
-            )
+            TypeSystem.isTemporal(targetType) ||
+            TypeSystem.isUuid(targetType) ||
+            TypeSystem.isBytea(targetType) ||
+            TypeSystem.isJson(targetType) ||
+            TypeSystem.isArrayType(targetType)
         ) {
             node.dataType = targetType.toUpperCase();
         }
@@ -269,6 +289,12 @@ export class ExpressionBinder {
                     this._coerceUntypedStringLiteral(o, firstTemporal.dataType);
                 }
             }
+            const firstEnum = operands.find(o => TypeSystem.isEnumTypeName(o.dataType));
+            if (firstEnum) {
+                for (const o of operands) {
+                    this._coerceUntypedStringLiteral(o, firstEnum.dataType);
+                }
+            }
             const firstChar = operands.find(o => this._isFixedCharNode(o));
             if (firstChar) {
                 for (const o of operands) {
@@ -442,6 +468,7 @@ export class ExpressionBinder {
                 TypeSystem.isUuid(dt) ||
                 TypeSystem.isBytea(dt) ||
                 TypeSystem.isJson(dt) ||
+                TypeSystem.isEnumTypeName(dt) ||
                 TypeSystem.isArrayType(dt);
             if (isLiteralCoercibleTarget(left.dataType)) {
                 this._coerceUntypedStringLiteral(right, left.dataType);
@@ -542,7 +569,7 @@ export class ExpressionBinder {
                     throw new ValidationError(`Cannot compare ${left.dataType} with ${right.dataType}`, '42804');
                 }
                 dataType = 'BOOLEAN';
-            } else if (left.dataType === right.dataType) {
+            } else if (left.dataType?.toLowerCase() === right.dataType?.toLowerCase()) {
                 dataType = 'BOOLEAN';
             } else if (TypeSystem.isJson(left.dataType) && TypeSystem.isJson(right.dataType)) {
                 dataType = 'BOOLEAN';
@@ -602,10 +629,20 @@ export class ExpressionBinder {
         const funcName = expr.functionName.toUpperCase();
         const args = expr.arguments.map((arg, idx) => {
             let argHint = null;
-            if (['ABS', 'SUM', 'AVG', 'CEIL', 'CEILING', 'FLOOR', 'SQRT', 'SIGN', 'LN', 'LOG', 'POWER', 'POW', 'SLEEP', 'PG_SLEEP'].includes(funcName)) {
+            if ([
+                'ABS', 'SUM', 'AVG', 'STDDEV', 'STDDEV_SAMP', 'STDDEV_POP',
+                'VARIANCE', 'VAR_SAMP', 'VAR_POP',
+                'CEIL', 'CEILING', 'FLOOR', 'SQRT', 'SIGN', 'LN', 'LOG', 'POWER', 'POW', 'SLEEP', 'PG_SLEEP'
+            ].includes(funcName)) {
                 argHint = TypeSystem.isNumeric(expectedType) ? expectedType : 'NUMERIC';
             } else if (['ROUND', 'TRUNC', 'TRUNCATE'].includes(funcName)) {
                 argHint = idx === 0 ? 'NUMERIC' : 'INTEGER';
+            } else if (['BOOL_AND', 'EVERY', 'BOOL_OR'].includes(funcName)) {
+                argHint = 'BOOLEAN';
+            } else if (funcName === 'STRING_AGG') {
+                argHint = 'TEXT';
+            } else if (funcName === 'JSON_OBJECT_AGG' || funcName === 'JSONB_OBJECT_AGG') {
+                argHint = idx === 0 ? 'TEXT' : null;
             } else if ([
                 'ASCII', 'LENGTH', 'CHAR_LENGTH', 'CHARACTER_LENGTH', 'UPPER', 'LOWER',
                 'MD5', 'TRIM', 'BTRIM', 'LTRIM', 'RTRIM', 'REPLACE', 'POSITION', 'STRPOS',
@@ -672,7 +709,7 @@ export class ExpressionBinder {
             }
             dataType = this.inferCommonType(argTypes);
         }
-        const isAgg = AGGREGATE_WINDOW_FUNCTIONS.has(funcName);
+        const isAgg = AGGREGATE_FUNCTION_NAMES.has(funcName);
         const distinct = Boolean(expr.distinct);
 
         if (WINDOW_ONLY_FUNCTIONS.has(funcName)) {
@@ -682,15 +719,26 @@ export class ExpressionBinder {
         if (distinct && !isAgg) {
             throw new ValidationError(`DISTINCT specified, but ${expr.functionName} is not an aggregate function`, '42809');
         }
+        if (expr.orderBy && !isAgg) {
+            throw new ValidationError(`ORDER BY specified, but ${expr.functionName} is not an aggregate function`, '42809');
+        }
+        if (expr.filter && !isAgg) {
+            throw new ValidationError(`FILTER specified, but ${expr.functionName} is not an aggregate function`, '42809');
+        }
 
+        let boundOrderBy = null;
         let boundFilter = null;
+
         if (expr.filter) {
-            if (!isAgg) {
-                throw new ValidationError(`FILTER specified, but ${expr.functionName} is not an aggregate function`, '42809');
-            }
             boundFilter = this.bindExpression(expr.filter, context, aliases, 'BOOLEAN');
-            if (!TypeSystem.isBoolean(boundFilter.dataType) && boundFilter.dataType !== 'NULL' && boundFilter.dataType !== 'UNKNOWN') {
-                throw new ValidationError(`FILTER clause must be a boolean expression, but got ${boundFilter.dataType}`, '42804');
+            if (
+                boundFilter.dataType &&
+                boundFilter.dataType !== 'NULL' &&
+                boundFilter.dataType !== 'UNKNOWN' &&
+                boundFilter.dataType !== 'ANY' &&
+                !TypeSystem.isBoolean(boundFilter.dataType)
+            ) {
+                throw new ValidationError(`argument of FILTER must be type boolean, not type ${boundFilter.dataType}`, '42804');
             }
             if (this.hasAggregates(boundFilter)) {
                 throw new ValidationError('FILTER clause cannot contain aggregate functions', '42803');
@@ -708,24 +756,62 @@ export class ExpressionBinder {
                 throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain window function calls`, '42803');
             }
 
-            if (args.length !== 1) {
+            const twoArgAggs = ['STRING_AGG', 'JSON_OBJECT_AGG', 'JSONB_OBJECT_AGG'];
+            if (twoArgAggs.includes(funcName)) {
+                if (args.length !== 2) {
+                    throw new ValidationError(`${funcName} takes exactly two arguments`, '42883');
+                }
+            } else if (args.length !== 1) {
                 throw new ValidationError(`${funcName} takes exactly one argument`, '42883');
             }
 
-            if (distinct && args[0].type === 'BoundStar') {
+            if (distinct && args[0]?.type === 'BoundStar') {
                 throw new ValidationError(`DISTINCT cannot be used with * in ${funcName}`, '42601');
             }
 
-            if (funcName !== 'COUNT' && args[0].type === 'BoundStar') {
+            if (funcName !== 'COUNT' && args.some(a => a.type === 'BoundStar')) {
                 throw new ValidationError(`${funcName} does not accept * as an argument`, '42883');
             }
 
-            // SUM and AVG require numeric arguments per PostgreSQL spec
-            if (['SUM', 'AVG'].includes(funcName) && args[0].type !== 'BoundStar') {
+            if (['SUM', 'AVG', 'STDDEV', 'STDDEV_SAMP', 'STDDEV_POP', 'VARIANCE', 'VAR_SAMP', 'VAR_POP'].includes(funcName) && args[0].type !== 'BoundStar') {
                 const argType = argTypes[0];
-                if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && !TypeSystem.isNumeric(argType)) {
+                if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && argType !== 'ANY' && !TypeSystem.isNumeric(argType)) {
                     throw new ValidationError(`Function ${funcName} requires numeric argument, got ${argType}`, '42883');
                 }
+            }
+
+            if (['BOOL_AND', 'EVERY', 'BOOL_OR'].includes(funcName)) {
+                const argType = argTypes[0];
+                if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && argType !== 'ANY' && !TypeSystem.isBoolean(argType)) {
+                    throw new ValidationError(`Function ${funcName} requires boolean argument, got ${argType}`, '42883');
+                }
+            }
+
+            if (funcName === 'STRING_AGG') {
+                for (let i = 0; i < 2; i++) {
+                    const argType = argTypes[i];
+                    if (argType && argType !== 'NULL' && argType !== 'UNKNOWN' && argType !== 'ANY' && !TypeSystem.isText(argType)) {
+                        throw new ValidationError(`Function STRING_AGG requires text arguments, got ${argType}`, '42883');
+                    }
+                }
+            }
+
+            if (Array.isArray(expr.orderBy) && expr.orderBy.length > 0) {
+                boundOrderBy = expr.orderBy.map(item => {
+                    const boundOrderExpr = this.bindExpression(item.expression, context, aliases);
+                    if (this.hasAggregates(boundOrderExpr)) {
+                        throw new ValidationError(`Aggregate function ${expr.functionName} cannot contain aggregate function calls in ORDER BY`, '42803');
+                    }
+                    const direction = (item.direction || item.order || 'ASC').toUpperCase();
+                    const nullsOrder = item.nullsOrder
+                        ? item.nullsOrder.toUpperCase()
+                        : (direction === 'DESC' ? 'FIRST' : 'LAST');
+                    return {
+                        expression: boundOrderExpr,
+                        direction,
+                        nullsOrder
+                    };
+                });
             }
         }
 
@@ -766,6 +852,7 @@ export class ExpressionBinder {
             dataType,
             isAggregate: isAgg,
             ...(distinct && { distinct: true }),
+            ...(boundOrderBy && { orderBy: boundOrderBy }),
             ...(boundFilter && { filter: boundFilter })
         };
     }
@@ -1128,6 +1215,12 @@ export class ExpressionBinder {
                 this._coerceUntypedStringLiteral(o, firstTemporal.dataType);
             }
         }
+        const firstEnum = operands.find(o => TypeSystem.isEnumTypeName(o.dataType));
+        if (firstEnum) {
+            for (const o of operands) {
+                this._coerceUntypedStringLiteral(o, firstEnum.dataType);
+            }
+        }
         const firstChar = operands.find(o => this._isFixedCharNode(o));
         if (firstChar) {
             for (const o of operands) {
@@ -1224,6 +1317,7 @@ export class ExpressionBinder {
             TypeSystem.isUuid(dt) ||
             TypeSystem.isBytea(dt) ||
             TypeSystem.isJson(dt) ||
+            TypeSystem.isEnumTypeName(dt) ||
             TypeSystem.isArrayType(dt);
 
         if (isLiteralCoercibleTarget(left.dataType)) {
@@ -1386,7 +1480,11 @@ export class ExpressionBinder {
                     throw new ValidationError(`CASE WHEN condition must be BOOLEAN, got ${condition.dataType}`, '42804');
                 }
             } else {
-                if (this._isFixedCharNode(baseExpression)) {
+                if (TypeSystem.isEnumTypeName(baseExpression.dataType)) {
+                    this._coerceUntypedStringLiteral(condition, baseExpression.dataType);
+                } else if (TypeSystem.isEnumTypeName(condition.dataType)) {
+                    this._coerceUntypedStringLiteral(baseExpression, condition.dataType);
+                } else if (this._isFixedCharNode(baseExpression)) {
                     this._coerceUntypedStringLiteralForChar(condition, baseExpression);
                 } else if (this._isFixedCharNode(condition)) {
                     this._coerceUntypedStringLiteralForChar(baseExpression, condition);
@@ -1570,7 +1668,22 @@ export class ExpressionBinder {
      * @returns {Object} BoundCastExpression node.
      */
     bindCastExpression(expr, context, aliases) {
-        const targetType = expr.targetType.dataType;
+        let targetType = expr.targetType.dataType;
+        let boundTargetType = expr.targetType;
+        if (!TypeSystem.isBuiltinType(targetType)) {
+            const isArr = TypeSystem.isArrayType(targetType);
+            const enumRec = this._resolveEnumType(targetType);
+            if (!enumRec) {
+                throw new ValidationError(`type "${targetType}" does not exist`, '42704');
+            }
+            targetType = isArr ? `${enumRec.typeName}[]` : enumRec.typeName;
+            boundTargetType = {
+                ...expr.targetType,
+                dataType: targetType,
+                enumLabels: [...enumRec.labels],
+                enumOid: enumRec.oid ?? null
+            };
+        }
         const boundExpr = this.bindExpression(expr.expression, context, aliases, targetType);
         const sourceType = boundExpr.dataType;
 
@@ -1585,7 +1698,7 @@ export class ExpressionBinder {
         return {
             type: 'BoundCastExpression',
             expression: boundExpr,
-            targetType: expr.targetType,
+            targetType: boundTargetType,
             dataType: targetType
         };
     }
@@ -1942,11 +2055,20 @@ export class ExpressionBinder {
                 this.areBoundExpressionsEqual(a.right, b.right);
         }
         if (a.type === 'BoundFunction') {
+            const aOrder = a.orderBy || [];
+            const bOrder = b.orderBy || [];
             return a.name?.toUpperCase() === b.name?.toUpperCase() &&
                 Boolean(a.distinct) === Boolean(b.distinct) &&
                 this.areBoundExpressionsEqual(a.filter || null, b.filter || null) &&
                 a.args.length === b.args.length &&
-                a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i]));
+                a.args.every((arg, i) => this.areBoundExpressionsEqual(arg, b.args[i])) &&
+                aOrder.length === bOrder.length &&
+                aOrder.every((o, i) =>
+                    (o.direction || o.order || 'ASC') === (bOrder[i].direction || bOrder[i].order || 'ASC') &&
+                    (o.nullsOrder ?? null) === (bOrder[i].nullsOrder ?? null) &&
+                    this.areBoundExpressionsEqual(o.expression, bOrder[i].expression)
+                ) &&
+                this.areBoundExpressionsEqual(a.filter || null, b.filter || null);
         }
         if (a.type === 'BoundWindowFunction') {
             if (a.name?.toUpperCase() !== b.name?.toUpperCase()) return false;
@@ -2132,4 +2254,326 @@ export class ExpressionBinder {
         }
         return false;
     }
+}
+
+const OP_CANONICAL_MAP = new Map([
+    ['=', '='], ['EQUAL', '='],
+    ['<>', '<>'], ['!=', '<>'], ['NOT_EQUAL', '<>'],
+    ['<', '<'], ['LESS_THAN', '<'],
+    ['<=', '<='], ['LESS_THAN_OR_EQUAL', '<='],
+    ['>', '>'], ['MORE_THAN', '>'], ['GREATER_THAN', '>'],
+    ['>=', '>='], ['GREATER_THAN_OR_EQUAL', '>=']
+]);
+
+function normalizeBinaryOp(op) {
+    return OP_CANONICAL_MAP.get(op) || op;
+}
+
+/**
+ * Compares two bound expression trees for structural equivalence within a single-table
+ * context, ignoring table/alias qualifiers on `BoundColumn` nodes and normalizing operator aliases.
+ * @param {Object|null} a - First bound expression
+ * @param {Object|null} b - Second bound expression
+ * @returns {boolean}
+ */
+export function areBoundExpressionsEquivalentForTable(a, b) {
+    if (!a || !b) return a === b;
+    if (a.type !== b.type) return false;
+
+    if (a.type === 'BoundColumn') {
+        return a.column?.toLowerCase() === b.column?.toLowerCase();
+    }
+    if (a.type === 'BoundLiteral') {
+        if (a.dataType?.toLowerCase() !== b.dataType?.toLowerCase()) return false;
+        if (a.value === b.value) return true;
+        if (a.value !== null && b.value !== null && a.value !== undefined && b.value !== undefined) {
+            try {
+                return compareValues(a.value, b.value) === 0;
+            } catch {
+                return false;
+            }
+        }
+        return false;
+    }
+    if (a.type === 'BoundParameter') {
+        return a.index === b.index;
+    }
+    if (a.type === 'BoundBinaryExpression') {
+        const opA = normalizeBinaryOp(a.operator);
+        const opB = normalizeBinaryOp(b.operator);
+        if (opA !== opB) return false;
+        return areBoundExpressionsEquivalentForTable(a.left, b.left) &&
+            areBoundExpressionsEquivalentForTable(a.right, b.right);
+    }
+    if (a.type === 'BoundUnaryExpression') {
+        return a.operator === b.operator &&
+            areBoundExpressionsEquivalentForTable(a.right || a.operand, b.right || b.operand);
+    }
+    if (a.type === 'BoundFunction') {
+        const argsA = a.args || [];
+        const argsB = b.args || [];
+        return a.name?.toUpperCase() === b.name?.toUpperCase() &&
+            Boolean(a.distinct) === Boolean(b.distinct) &&
+            argsA.length === argsB.length &&
+            argsA.every((arg, i) => areBoundExpressionsEquivalentForTable(arg, argsB[i])) &&
+            areBoundExpressionsEquivalentForTable(a.filter || null, b.filter || null);
+    }
+    if (a.type === 'BoundCastExpression') {
+        return a.targetType?.dataType?.toLowerCase() === b.targetType?.dataType?.toLowerCase() &&
+            areBoundExpressionsEquivalentForTable(a.expression, b.expression);
+    }
+    if (a.type === 'BoundCoalesceExpression') {
+        const argsA = a.arguments || [];
+        const argsB = b.arguments || [];
+        return argsA.length === argsB.length &&
+            argsA.every((arg, i) => areBoundExpressionsEquivalentForTable(arg, argsB[i]));
+    }
+    if (a.type === 'BoundNullIfExpression') {
+        return areBoundExpressionsEquivalentForTable(a.left, b.left) &&
+            areBoundExpressionsEquivalentForTable(a.right, b.right);
+    }
+    if (a.type === 'BoundIsNullExpression' || a.type === 'BoundIsBooleanTestExpression') {
+        return Boolean(a.isNot) === Boolean(b.isNot) &&
+            a.target === b.target &&
+            areBoundExpressionsEquivalentForTable(a.left, b.left);
+    }
+    if (a.type === 'BoundIsDistinctFromExpression') {
+        return Boolean(a.isNot) === Boolean(b.isNot) &&
+            areBoundExpressionsEquivalentForTable(a.left, b.left) &&
+            areBoundExpressionsEquivalentForTable(a.right, b.right);
+    }
+    if (a.type === 'BoundBetweenExpression') {
+        return Boolean(a.negated) === Boolean(b.negated) &&
+            areBoundExpressionsEquivalentForTable(a.left, b.left) &&
+            areBoundExpressionsEquivalentForTable(a.lowerBound, b.lowerBound) &&
+            areBoundExpressionsEquivalentForTable(a.upperBound, b.upperBound);
+    }
+    if (a.type === 'BoundInListExpression') {
+        const va = a.values || [];
+        const vb = b.values || [];
+        return Boolean(a.negated) === Boolean(b.negated) &&
+            areBoundExpressionsEquivalentForTable(a.left, b.left) &&
+            va.length === vb.length &&
+            va.every((v, i) => areBoundExpressionsEquivalentForTable(v, vb[i]));
+    }
+    if (a.type === 'BoundCaseExpression') {
+        const ca = a.cases || [];
+        const cb = b.cases || [];
+        return areBoundExpressionsEquivalentForTable(a.baseExpression || null, b.baseExpression || null) &&
+            areBoundExpressionsEquivalentForTable(a.elseResult || null, b.elseResult || null) &&
+            ca.length === cb.length &&
+            ca.every((c, i) =>
+                areBoundExpressionsEquivalentForTable(c.condition, cb[i].condition) &&
+                areBoundExpressionsEquivalentForTable(c.result, cb[i].result)
+            );
+    }
+    if (a.type === 'BoundSubscriptExpression') {
+        return areBoundExpressionsEquivalentForTable(a.target, b.target) &&
+            areBoundExpressionsEquivalentForTable(a.index, b.index);
+    }
+    if (a.type === 'BoundAtTimeZoneExpression') {
+        return areBoundExpressionsEquivalentForTable(a.expression, b.expression) &&
+            areBoundExpressionsEquivalentForTable(a.timezone, b.timezone);
+    }
+    if (a.type === 'BoundLikeExpression') {
+        return a.operator === b.operator &&
+            areBoundExpressionsEquivalentForTable(a.left || a.expression, b.left || b.expression) &&
+            areBoundExpressionsEquivalentForTable(a.right || a.pattern, b.right || b.pattern);
+    }
+    return false;
+}
+
+function splitAndConjunctsLocal(expr, out = []) {
+    if (!expr) return out;
+    if (expr.type === 'BoundBinaryExpression' && expr.operator === 'AND') {
+        splitAndConjunctsLocal(expr.left, out);
+        splitAndConjunctsLocal(expr.right, out);
+    } else {
+        out.push(expr);
+    }
+    return out;
+}
+
+function resolveConstValueForImplication(node, params) {
+    if (!node) return { ok: false };
+    if (node.type === 'BoundLiteral') {
+        return { ok: true, value: node.value };
+    }
+    if (node.type === 'BoundParameter') {
+        if (!Array.isArray(params)) return { ok: false };
+        try {
+            return { ok: true, value: resolveParameterValue(node, params) };
+        } catch {
+            return { ok: false };
+        }
+    }
+    if (node.type === 'BoundUnaryExpression' && ['-', '+', 'MINUS', 'PLUS'].includes(node.operator) && node.right?.type === 'BoundLiteral') {
+        const v = node.right.value;
+        if (typeof v === 'number' || typeof v === 'bigint') {
+            const neg = node.operator === '-' || node.operator === 'MINUS';
+            return { ok: true, value: neg ? -v : v };
+        }
+    }
+    return { ok: false };
+}
+
+function extractSimpleTargetPredicate(expr, params) {
+    if (!expr) return null;
+    if (expr.type === 'BoundColumn' && TypeSystem.isBoolean(expr.dataType)) {
+        return { target: expr, op: '=', value: true, hasValue: true };
+    }
+    if (expr.type === 'BoundUnaryExpression' && expr.operator === 'NOT' && expr.right?.type === 'BoundColumn' && TypeSystem.isBoolean(expr.right.dataType)) {
+        return { target: expr.right, op: '=', value: false, hasValue: true };
+    }
+    if (expr.type === 'BoundIsBooleanTestExpression') {
+        if (expr.target === 'TRUE' && !expr.isNot) {
+            return { target: expr.left, op: '=', value: true, hasValue: true };
+        }
+        if (expr.target === 'FALSE' && !expr.isNot) {
+            return { target: expr.left, op: '=', value: false, hasValue: true };
+        }
+        if (expr.target === 'UNKNOWN' && expr.isNot) {
+            return { target: expr.left, op: 'IS_NOT_NULL', hasValue: false };
+        }
+        return null;
+    }
+    if (expr.type === 'BoundIsNullExpression') {
+        return { target: expr.left, op: expr.isNot ? 'IS_NOT_NULL' : 'IS_NULL', hasValue: false };
+    }
+    if (expr.type === 'BoundBetweenExpression' && !expr.negated) {
+        const lo = resolveConstValueForImplication(expr.lowerBound, params);
+        const hi = resolveConstValueForImplication(expr.upperBound, params);
+        if (lo.ok && hi.ok && lo.value !== null && hi.value !== null) {
+            return { target: expr.left, op: 'BETWEEN', lo: lo.value, hi: hi.value, hasValue: true };
+        }
+        return null;
+    }
+    if (expr.type === 'BoundInListExpression' && !expr.negated && Array.isArray(expr.values) && expr.values.length > 0) {
+        const vals = [];
+        for (const item of expr.values) {
+            const r = resolveConstValueForImplication(item, params);
+            if (!r.ok) return null;
+            if (r.value !== null && r.value !== undefined) vals.push(r.value);
+        }
+        if (vals.length === 0) return null;
+        return { target: expr.left, op: 'IN', values: vals, hasValue: true };
+    }
+    if (expr.type === 'BoundBinaryExpression') {
+        const op = normalizeBinaryOp(expr.operator);
+        if (!['=', '<>', '<', '<=', '>', '>='].includes(op)) return null;
+        const rRight = resolveConstValueForImplication(expr.right, params);
+        if (rRight.ok && rRight.value !== null && rRight.value !== undefined) {
+            return { target: expr.left, op, value: rRight.value, hasValue: true };
+        }
+        const rLeft = resolveConstValueForImplication(expr.left, params);
+        if (rLeft.ok && rLeft.value !== null && rLeft.value !== undefined) {
+            const flipMap = { '=': '=', '<>': '<>', '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
+            return { target: expr.right, op: flipMap[op], value: rLeft.value, hasValue: true };
+        }
+    }
+    return null;
+}
+
+function doesSimpleAtomImply(qAtom, wAtom) {
+    if (!qAtom || !wAtom) return false;
+    if (!areBoundExpressionsEquivalentForTable(qAtom.target, wAtom.target)) return false;
+
+    if (wAtom.op === 'IS_NOT_NULL') {
+        return ['IS_NOT_NULL', '=', '<', '<=', '>', '>=', 'BETWEEN', 'IN'].includes(qAtom.op);
+    }
+    if (wAtom.op === 'IS_NULL') {
+        return qAtom.op === 'IS_NULL';
+    }
+    if (qAtom.op === 'BETWEEN') {
+        return doesSimpleAtomImply({ target: qAtom.target, op: '>=', value: qAtom.lo, hasValue: true }, wAtom) ||
+            doesSimpleAtomImply({ target: qAtom.target, op: '<=', value: qAtom.hi, hasValue: true }, wAtom);
+    }
+    if (qAtom.op === 'IN') {
+        return qAtom.values.every(v => doesSimpleAtomImply({ target: qAtom.target, op: '=', value: v, hasValue: true }, wAtom));
+    }
+    if (!qAtom.hasValue || !wAtom.hasValue) return false;
+
+    let cmp;
+    try {
+        cmp = compareValues(qAtom.value, wAtom.value);
+    } catch {
+        return false;
+    }
+
+    if (qAtom.op === '=') {
+        if (wAtom.op === '=') return cmp === 0;
+        if (wAtom.op === '<>') return cmp !== 0;
+        if (wAtom.op === '>') return cmp > 0;
+        if (wAtom.op === '>=') return cmp >= 0;
+        if (wAtom.op === '<') return cmp < 0;
+        if (wAtom.op === '<=') return cmp <= 0;
+    }
+    if (qAtom.op === '>') {
+        if (wAtom.op === '>' || wAtom.op === '>=') return cmp >= 0;
+        if (wAtom.op === '<>') return cmp >= 0;
+    }
+    if (qAtom.op === '>=') {
+        if (wAtom.op === '>=') return cmp >= 0;
+        if (wAtom.op === '>' || wAtom.op === '<>') return cmp > 0;
+    }
+    if (qAtom.op === '<') {
+        if (wAtom.op === '<' || wAtom.op === '<=') return cmp <= 0;
+        if (wAtom.op === '<>') return cmp <= 0;
+    }
+    if (qAtom.op === '<=') {
+        if (wAtom.op === '<=') return cmp <= 0;
+        if (wAtom.op === '<' || wAtom.op === '<>') return cmp < 0;
+    }
+    if (qAtom.op === '<>' && wAtom.op === '<>') {
+        return cmp === 0;
+    }
+    return false;
+}
+
+/**
+ * Checks whether a query `WHERE` condition logically implies a partial index's `WHERE` predicate.
+ * Used by both `Optimizer` (partial index scan eligibility) and `Binder` (`ON CONFLICT (...) WHERE ...` inference).
+ * @param {Object|null} condition - Query filter / ON CONFLICT target WHERE predicate
+ * @param {Object|null} indexPredicate - Bound partial index `whereClause.bound`
+ * @param {Array<*>|null} [params=null] - Optional query parameters
+ * @returns {boolean}
+ */
+export function doesConditionImplyIndexPredicate(condition, indexPredicate, params = null) {
+    if (!indexPredicate) return true;
+    if (!condition) return false;
+
+    // Handle top-level OR in query condition: (A OR B) implies W iff both A and B imply W
+    if (condition.type === 'BoundBinaryExpression' && condition.operator === 'OR') {
+        return doesConditionImplyIndexPredicate(condition.left, indexPredicate, params) &&
+            doesConditionImplyIndexPredicate(condition.right, indexPredicate, params);
+    }
+
+    const requiredConjuncts = splitAndConjunctsLocal(indexPredicate);
+    const queryConjuncts = splitAndConjunctsLocal(condition);
+
+    for (const wConj of requiredConjuncts) {
+        let satisfied = false;
+        const wAtom = extractSimpleTargetPredicate(wConj, null);
+        for (const qConj of queryConjuncts) {
+            if (areBoundExpressionsEquivalentForTable(qConj, wConj)) {
+                satisfied = true;
+                break;
+            }
+            if (qConj.type === 'BoundBinaryExpression' && qConj.operator === 'OR') {
+                if (doesConditionImplyIndexPredicate(qConj, wConj, params)) {
+                    satisfied = true;
+                    break;
+                }
+            }
+            if (wAtom) {
+                const qAtom = extractSimpleTargetPredicate(qConj, params);
+                if (qAtom && doesSimpleAtomImply(qAtom, wAtom)) {
+                    satisfied = true;
+                    break;
+                }
+            }
+        }
+        if (!satisfied) return false;
+    }
+    return true;
 }

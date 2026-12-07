@@ -1,3 +1,5 @@
+import ValidationError from './errors/ValidationError.js';
+
 /**
  * Tracks active backend sessions and their execution state for `pg_stat_activity`
  * and Prometheus connection/state gauges.
@@ -6,6 +8,8 @@ export class SessionRegistry {
     constructor() {
         /** @type {Map<number, { pid: number, session: Object, clientAddr: string|null, clientPort: number|null, backendStart: Date, xactStart: Date|null, queryStart: Date|null, stateChange: Date, state: string, query: string, waitEventType: string|null, waitEvent: string|null, backendType: string, onTerminate: Function|null }>} */
         this.sessions = new Map();
+        /** @type {Map<string, Set<Object>>} */
+        this.listenersByChannel = new Map();
         /** @type {((session: Object) => void)|null} */
         this._defaultTerminator = null;
     }
@@ -102,8 +106,11 @@ export class SessionRegistry {
             return;
         }
         const existing = this.sessions.get(pid);
-        if (existing?.session && existing.session._activity === existing) {
-            existing.session._activity = null;
+        if (existing?.session) {
+            this.unsubscribeAll(existing.session);
+            if (existing.session._activity === existing) {
+                existing.session._activity = null;
+            }
         }
         this.sessions.delete(pid);
     }
@@ -252,10 +259,129 @@ export class SessionRegistry {
     }
 
     /**
+     * Subscribes `session` to `channel` notifications within its current database.
+     * @param {Object|null|undefined} session - Listening client session
+     * @param {string} channel - Channel name
+     */
+    subscribeChannel(session, channel) {
+        if (!session || !channel) return;
+        const ch = String(channel);
+        if (!(session.listeningChannels instanceof Set)) {
+            session.listeningChannels = new Set();
+        }
+        session.listeningChannels.add(ch);
+        let subs = this.listenersByChannel.get(ch);
+        if (!subs) {
+            subs = new Set();
+            this.listenersByChannel.set(ch, subs);
+        }
+        subs.add(session);
+    }
+
+    /**
+     * Unsubscribes `session` from a single `channel`.
+     * @param {Object|null|undefined} session - Client session
+     * @param {string} channel - Channel name
+     */
+    unsubscribeChannel(session, channel) {
+        if (!session || !channel) return;
+        const ch = String(channel);
+        session.listeningChannels?.delete(ch);
+        const subs = this.listenersByChannel.get(ch);
+        if (subs) {
+            subs.delete(session);
+            if (subs.size === 0) {
+                this.listenersByChannel.delete(ch);
+            }
+        }
+    }
+
+    /**
+     * Unsubscribes `session` from all `LISTEN` channels (`UNLISTEN *` / `DISCARD ALL` / disconnect).
+     * @param {Object|null|undefined} session - Client session
+     */
+    unsubscribeAll(session) {
+        if (!session) return;
+        if (session.listeningChannels instanceof Set) {
+            for (const ch of session.listeningChannels) {
+                const subs = this.listenersByChannel.get(ch);
+                if (subs) {
+                    subs.delete(session);
+                    if (subs.size === 0) {
+                        this.listenersByChannel.delete(ch);
+                    }
+                }
+            }
+            session.listeningChannels.clear();
+        }
+    }
+
+    /**
+     * Delivers a committed notification to every session subscribed to `channel` in `dbName`.
+     * @param {number} senderPid - Backend PID of the notifying session
+     * @param {string} channel - Channel name
+     * @param {string} [payload=''] - Notification payload
+     * @param {string} [dbName='relational'] - Database scope
+     */
+    publishNotification(senderPid, channel, payload = '', dbName = 'relational') {
+        const subs = this.listenersByChannel.get(String(channel));
+        if (!subs || subs.size === 0) return;
+        const targetDb = dbName || 'relational';
+        const textPayload = payload === null || payload === undefined ? '' : String(payload);
+        for (const listenerSession of [...subs]) {
+            const listenerDb = listenerSession.currentDatabase || 'relational';
+            if (listenerDb !== targetDb) continue;
+            if (typeof listenerSession._onNotification === 'function') {
+                try {
+                    listenerSession._onNotification({
+                        pid: senderPid,
+                        channel: String(channel),
+                        payload: textPayload
+                    });
+                } catch {
+                    // Ignore broken listener transports so remaining subscribers still receive the event
+                }
+            }
+        }
+    }
+
+    /**
+     * Queues a notification on `session.transaction` (deduplicated in FIFO order for `COMMIT`)
+     * or publishes it immediately when running in autocommit mode.
+     * @param {Object|null} session - Active client session
+     * @param {string} channel - Notification channel name
+     * @param {string|null|undefined} payload - Optional payload text
+     * @param {string} [dbName='relational'] - Database name
+     */
+    queueOrPublishNotification(session, channel, payload = '', dbName = 'relational') {
+        const cleanChannel = channel === null || channel === undefined ? '' : String(channel).trim();
+        if (!cleanChannel) {
+            throw new ValidationError('channel name cannot be empty', '22023');
+        }
+        const textPayload = payload === null || payload === undefined ? '' : String(payload);
+        const tx = session?.transaction || null;
+        if (tx) {
+            if (!Array.isArray(tx.pendingNotifications)) {
+                tx.pendingNotifications = [];
+            }
+            const alreadyQueued = tx.pendingNotifications.some(
+                n => n.channel === cleanChannel && n.payload === textPayload
+            );
+            if (!alreadyQueued) {
+                tx.pendingNotifications.push({ channel: cleanChannel, payload: textPayload });
+            }
+            return;
+        }
+        const senderPid = session?.backendPid ?? session?._activity?.pid ?? process.pid;
+        this.publishNotification(senderPid, cleanChannel, textPayload, dbName);
+    }
+
+    /**
      * Clears all tracked sessions (primarily for unit test isolation).
      */
     clear() {
         this.sessions.clear();
+        this.listenersByChannel.clear();
     }
 }
 

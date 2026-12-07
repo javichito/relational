@@ -3,7 +3,7 @@ import path from 'path';
 import { TableDescriptor } from './TableDescriptor.js';
 import { ViewDescriptor } from './ViewDescriptor.js';
 import { ColumnDescriptor, serializeDefaultExpr, deserializeDefaultExpr } from './ColumnDescriptor.js';
-import { IndexDescriptor } from './IndexDescriptor.js';
+import { IndexDescriptor, renameColumnInIndexDef, renameTableInIndexDef } from './IndexDescriptor.js';
 import { renameColumnInExpr, renameTableInExpr } from './ExprAstUtils.js';
 import { Statistics } from './Statistics.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
@@ -38,6 +38,237 @@ function catalogError(message, sqlState) {
 
 const DEFAULT_CATALOG_MANIFEST_COMPACT_THRESHOLD = 1000;
 
+export const PG_SEQ_MIN_VALUE = -9223372036854775808n;
+export const PG_SEQ_MAX_VALUE = 9223372036854775807n;
+
+/**
+ * Normalizes and constructs an enum type descriptor record for Catalog `types`.
+ * @param {string} schemaName - Owning schema name
+ * @param {string} typeName - Unqualified enum type name
+ * @param {string[]} labels - Ordered enum label strings
+ * @param {Object} [opts={}] - Optional metadata (`oid`, `owner`)
+ * @returns {Object} Normalized enum type descriptor
+ */
+export function buildEnumTypeRecord(schemaName, typeName, labels, opts = {}) {
+    if (!Array.isArray(labels)) {
+        throw catalogError('ENUM labels must be an array', '22023');
+    }
+    const seen = new Set();
+    const cleanLabels = labels.map(lbl => {
+        const s = String(lbl);
+        if (seen.has(s)) {
+            throw catalogError(`enum label "${s}" specified more than once`, '42710');
+        }
+        seen.add(s);
+        return s;
+    });
+    return {
+        schema: schemaName,
+        name: typeName,
+        typeName: `${schemaName}.${typeName}`,
+        kind: 'enum',
+        labels: Object.freeze(cleanLabels),
+        oid: opts.oid ?? null,
+        owner: opts.owner || 'postgres'
+    };
+}
+
+/**
+ * Normalizes and validates a PostgreSQL sequence definition record, applying ascending/descending
+ * bounds defaults (`[1, 2^63-1]` vs `[-2^63, -1]`) and checking invariant constraints (`22023`).
+ * @param {string} schemaName - Schema name
+ * @param {string} seqName - Unqualified sequence name
+ * @param {Object} [opts={}] - Sequence options
+ * @returns {Object} Normalized sequence record
+ */
+export function buildSequenceRecord(schemaName, seqName, opts = {}) {
+    const increment = opts.increment !== undefined ? BigInt(opts.increment) : 1n;
+    if (increment === 0n) {
+        throw catalogError('INCREMENT must not be zero', '22023');
+    }
+    const isAsc = increment > 0n;
+    const minValue = opts.minValue !== undefined && opts.minValue !== null
+        ? BigInt(opts.minValue)
+        : (isAsc ? 1n : PG_SEQ_MIN_VALUE);
+    const maxValue = opts.maxValue !== undefined && opts.maxValue !== null
+        ? BigInt(opts.maxValue)
+        : (isAsc ? PG_SEQ_MAX_VALUE : -1n);
+    if (minValue >= maxValue) {
+        throw catalogError(`MINVALUE (${minValue}) must be less than MAXVALUE (${maxValue})`, '22023');
+    }
+    const startValue = opts.startValue !== undefined && opts.startValue !== null
+        ? BigInt(opts.startValue)
+        : (isAsc ? minValue : maxValue);
+    if (startValue < minValue || startValue > maxValue) {
+        throw catalogError(`START value (${startValue}) must be between MINVALUE (${minValue}) and MAXVALUE (${maxValue})`, '22023');
+    }
+    const cache = opts.cache !== undefined && opts.cache !== null ? BigInt(opts.cache) : 1n;
+    if (cache < 1n) {
+        throw catalogError(`CACHE (${cache}) must be at least 1`, '22023');
+    }
+    const value = opts.value !== undefined && opts.value !== null ? BigInt(opts.value) : startValue;
+    return {
+        schema: schemaName,
+        name: seqName,
+        value,
+        isCalled: Boolean(opts.isCalled),
+        increment,
+        minValue,
+        maxValue,
+        startValue,
+        cache,
+        cycle: Boolean(opts.cycle),
+        ownedBy: opts.ownedBy ?? null,
+        owner: opts.owner || 'postgres',
+        oid: opts.oid ?? null
+    };
+}
+
+/**
+ * Applies `ALTER SEQUENCE` option updates to an existing sequence record and validates bounds.
+ * @param {Object} existing - Current sequence record
+ * @param {Object} opts - Parsed ALTER SEQUENCE options
+ * @returns {Object} Updated sequence record
+ */
+export function alterSequenceRecord(existing, opts = {}) {
+    const increment = opts.increment !== undefined ? BigInt(opts.increment) : (existing.increment ?? 1n);
+    if (increment === 0n) {
+        throw catalogError('INCREMENT must not be zero', '22023');
+    }
+    const isAsc = increment > 0n;
+    let minValue = existing.minValue ?? 1n;
+    if (opts.noMinValue) {
+        minValue = isAsc ? 1n : PG_SEQ_MIN_VALUE;
+    } else if (opts.minValue !== undefined) {
+        minValue = BigInt(opts.minValue);
+    }
+    let maxValue = existing.maxValue ?? PG_SEQ_MAX_VALUE;
+    if (opts.noMaxValue) {
+        maxValue = isAsc ? PG_SEQ_MAX_VALUE : -1n;
+    } else if (opts.maxValue !== undefined) {
+        maxValue = BigInt(opts.maxValue);
+    }
+    if (minValue >= maxValue) {
+        throw catalogError(`MINVALUE (${minValue}) must be less than MAXVALUE (${maxValue})`, '22023');
+    }
+    const startValue = opts.startValue !== undefined ? BigInt(opts.startValue) : (existing.startValue ?? (isAsc ? minValue : maxValue));
+    if (startValue < minValue || startValue > maxValue) {
+        throw catalogError(`START value (${startValue}) must be between MINVALUE (${minValue}) and MAXVALUE (${maxValue})`, '22023');
+    }
+    const cache = opts.cache !== undefined ? BigInt(opts.cache) : (existing.cache ?? 1n);
+    if (cache < 1n) {
+        throw catalogError(`CACHE (${cache}) must be at least 1`, '22023');
+    }
+    let value = existing.value;
+    let isCalled = Boolean(existing.isCalled);
+    if (opts.restartValue !== undefined) {
+        const rv = BigInt(opts.restartValue);
+        if (rv < minValue || rv > maxValue) {
+            throw catalogError(`RESTART value (${rv}) must be between MINVALUE (${minValue}) and MAXVALUE (${maxValue})`, '22023');
+        }
+        value = rv;
+        isCalled = false;
+    } else if (opts.restart) {
+        value = startValue;
+        isCalled = false;
+    } else if (value < minValue || value > maxValue) {
+        throw catalogError(`current value (${value}) is outside new bounds [${minValue}, ${maxValue}]; use RESTART`, '22023');
+    }
+    const ownedBy = opts.hasOwnedBy ? (opts.ownedBy ?? null) : (existing.ownedBy ?? null);
+    return {
+        ...existing,
+        value,
+        isCalled,
+        increment,
+        minValue,
+        maxValue,
+        startValue,
+        cache,
+        cycle: opts.cycle !== undefined ? Boolean(opts.cycle) : Boolean(existing.cycle),
+        ownedBy,
+        owner: opts.owner || existing.owner || 'postgres'
+    };
+}
+
+/**
+ * Computes the next value for a sequence according to `increment`, `minValue`, `maxValue`,
+ * and `cycle`, throwing SQLSTATE `2200H` when an uncapped non-cycling sequence is exhausted.
+ * @param {Object} seq - Sequence record
+ * @param {string} seqName - Display sequence name for diagnostics
+ * @returns {{ value: bigint, isCalled: boolean }}
+ */
+export function advanceSequenceState(seq, seqName) {
+    const inc = seq.increment ?? 1n;
+    const minVal = seq.minValue ?? (inc > 0n ? 1n : PG_SEQ_MIN_VALUE);
+    const maxVal = seq.maxValue ?? (inc > 0n ? PG_SEQ_MAX_VALUE : -1n);
+    if (!seq.isCalled) {
+        if (seq.value < minVal || seq.value > maxVal) {
+            throw catalogError(`nextval: reached limit of sequence "${seqName}"`, '2200H');
+        }
+        return { value: seq.value, isCalled: true };
+    }
+    let nextValue = seq.value + inc;
+    if (inc > 0n && nextValue > maxVal) {
+        if (seq.cycle) {
+            nextValue = minVal;
+        } else {
+            throw catalogError(`nextval: reached maximum value of sequence "${seqName}" (${maxVal})`, '2200H');
+        }
+    } else if (inc < 0n && nextValue < minVal) {
+        if (seq.cycle) {
+            nextValue = maxVal;
+        } else {
+            throw catalogError(`nextval: reached minimum value of sequence "${seqName}" (${minVal})`, '2200H');
+        }
+    }
+    return { value: nextValue, isCalled: true };
+}
+
+/**
+ * Validates that a `setval()` target value lies within `[minValue, maxValue]` (`22023`).
+ * @param {Object} seq - Sequence record
+ * @param {bigint} valBigInt - Target value
+ * @param {string} seqName - Display sequence name for diagnostics
+ */
+export function validateSequenceSetval(seq, valBigInt, seqName) {
+    const inc = seq.increment ?? 1n;
+    const minVal = seq.minValue ?? (inc > 0n ? 1n : PG_SEQ_MIN_VALUE);
+    const maxVal = seq.maxValue ?? (inc > 0n ? PG_SEQ_MAX_VALUE : -1n);
+    if (valBigInt < minVal || valBigInt > maxVal) {
+        throw catalogError(
+            `setval: value ${valBigInt} is out of bounds for sequence "${seqName}" (${minVal}..${maxVal})`,
+            '22023'
+        );
+    }
+}
+
+/**
+ * Serializes a sequence record into a JSON-safe MANIFEST edit payload.
+ * @param {string} type - Edit type (`CREATE_SEQUENCE` or `ALTER_SEQUENCE`)
+ * @param {string} schemaName - Owning schema name
+ * @param {string} name - Sequence name
+ * @param {Object} seq - Normalized sequence record
+ * @returns {Object}
+ */
+export function serializeSequenceEdit(type, schemaName, name, seq) {
+    return {
+        type,
+        schema: schemaName,
+        name,
+        ...(seq.oid != null ? { oid: seq.oid } : {}),
+        owner: seq.owner || 'postgres',
+        value: seq.value.toString(),
+        isCalled: Boolean(seq.isCalled),
+        increment: (seq.increment ?? 1n).toString(),
+        minValue: (seq.minValue ?? 1n).toString(),
+        maxValue: (seq.maxValue ?? PG_SEQ_MAX_VALUE).toString(),
+        startValue: (seq.startValue ?? 1n).toString(),
+        cache: (seq.cache ?? 1n).toString(),
+        cycle: Boolean(seq.cycle),
+        ownedBy: seq.ownedBy ?? null
+    };
+}
+
 /**
  * Catalog - Central registry for all database metadata.
  * 
@@ -67,6 +298,7 @@ export class Catalog {
         this.tables = this.getTablesView();
         this.indexes = new Map();
         this.sequences = new Map();
+        this.types = new Map();
         this.oidToObject = new Map();
         this.nextOid = FIRST_NORMAL_OID;
         this.pendingOps = new Map();  // Track incomplete DDL operations
@@ -182,6 +414,7 @@ export class Catalog {
         this.schemas.clear();
         this.indexes.clear();
         this.sequences.clear();
+        this.types.clear();
         this.oidToObject.clear();
         this.pendingOps.clear();
         this._incompleteTxDdls = [];
@@ -375,7 +608,20 @@ export class Catalog {
                         }
                         for (const col of table.columns) {
                             if (col.isSerial) {
-                                this.sequences.delete(col.sequenceName || `${edit.name}.${table.name}_${col.name}_seq`);
+                                const sKey = col.sequenceName || `${edit.name}.${table.name}_${col.name}_seq`;
+                                const sObj = this.sequences.get(sKey);
+                                if (sObj?.oid != null) this.oidToObject.delete(sObj.oid);
+                                this.sequences.delete(sKey);
+                            }
+                        }
+                        for (const [seqKey, seqRec] of [...this.sequences.entries()]) {
+                            if (
+                                seqRec?.ownedBy &&
+                                (seqRec.ownedBy.schema ?? 'public') === edit.name &&
+                                seqRec.ownedBy.table === table.name
+                            ) {
+                                if (seqRec.oid != null) this.oidToObject.delete(seqRec.oid);
+                                this.sequences.delete(seqKey);
                             }
                         }
                         this.stats.dropTable(`${edit.name}.${table.name}`);
@@ -383,6 +629,22 @@ export class Catalog {
                     for (const view of schema.views.values()) {
                         if (view.oid !== null && view.oid !== undefined) {
                             this.oidToObject.delete(view.oid);
+                        }
+                    }
+                    for (const [seqKey, seq] of [...this.sequences.entries()]) {
+                        if (seqKey.startsWith(`${edit.name}.`)) {
+                            if (seq?.oid != null) {
+                                this.oidToObject.delete(seq.oid);
+                            }
+                            this.sequences.delete(seqKey);
+                        }
+                    }
+                    for (const [typeKey, typeRec] of [...this.types.entries()]) {
+                        if (typeKey.startsWith(`${edit.name}.`)) {
+                            if (typeRec?.oid != null) {
+                                this.oidToObject.delete(typeRec.oid);
+                            }
+                            this.types.delete(typeKey);
                         }
                     }
                     if (schema.oid !== null && schema.oid !== undefined) {
@@ -421,14 +683,18 @@ export class Catalog {
                 });
                 schema.tables.set(edit.name, table);
                 this._recordOid(oid, 'table', table);
-                for (const col of columns) {
-                    if (col.isSerial) {
-                        const seqKey = col.sequenceName || `${schemaName}.${edit.name}_${col.name}_seq`;
-                        if (!this.sequences.has(seqKey)) {
-                            this.sequences.set(seqKey, { value: 1n, isCalled: false });
+                    for (const col of columns) {
+                        if (col.isSerial) {
+                            const seqKey = col.sequenceName || `${schemaName}.${edit.name}_${col.name}_seq`;
+                            if (!this.sequences.has(seqKey)) {
+                                const serialName = seqKey.includes('.') ? seqKey.split('.')[1] : seqKey;
+                                this.sequences.set(seqKey, buildSequenceRecord(schemaName, serialName, {
+                                    ownedBy: { schema: schemaName, table: edit.name, column: col.name },
+                                    owner: edit.owner || 'postgres'
+                                }));
+                            }
                         }
                     }
-                }
                 this.stats.initTable(`${schemaName}.${edit.name}`);
                 break;
             }
@@ -475,11 +741,96 @@ export class Catalog {
                 }
                 break;
             }
-            case 'SET_SEQUENCE': {
-                this.sequences.set(edit.name, {
-                    value: BigInt(edit.value),
-                    isCalled: Boolean(edit.isCalled)
+            case 'CREATE_SEQUENCE': {
+                const schemaName = edit.schema ?? 'public';
+                let schema = this.schemas.get(schemaName);
+                if (!schema) {
+                    const schemaOid = getWellKnownSchemaOid(schemaName) ?? this._allocateOid();
+                    schema = new SchemaDescriptor(schemaName, new Map(), schemaOid);
+                    this.schemas.set(schemaName, schema);
+                    this._recordOid(schemaOid, 'schema', schema);
+                }
+                const seqKey = `${schemaName}.${edit.name}`;
+                const existing = this.sequences.get(seqKey);
+                const oid = edit.oid ?? existing?.oid ?? this._allocateOid();
+                const seqRec = buildSequenceRecord(schemaName, edit.name, {
+                    ...edit,
+                    oid
                 });
+                this.sequences.set(seqKey, seqRec);
+                this._recordOid(oid, 'sequence', seqRec);
+                break;
+            }
+            case 'ALTER_SEQUENCE': {
+                const schemaName = edit.schema ?? 'public';
+                const seqKey = `${schemaName}.${edit.name}`;
+                const existing = this.sequences.get(seqKey);
+                const oid = edit.oid ?? existing?.oid ?? null;
+                const seqRec = buildSequenceRecord(schemaName, edit.name, {
+                    ...(existing || {}),
+                    ...edit,
+                    oid
+                });
+                this.sequences.set(seqKey, seqRec);
+                if (oid !== null && oid !== undefined) {
+                    this._recordOid(oid, 'sequence', seqRec);
+                }
+                break;
+            }
+            case 'DROP_SEQUENCE': {
+                const schemaName = edit.schema ?? 'public';
+                const seqKey = `${schemaName}.${edit.name}`;
+                const seq = this.sequences.get(seqKey);
+                if (seq?.oid != null) {
+                    this.oidToObject.delete(seq.oid);
+                }
+                this.sequences.delete(seqKey);
+                break;
+            }
+            case 'CREATE_TYPE': {
+                const schemaName = edit.schema ?? 'public';
+                let schema = this.schemas.get(schemaName);
+                if (!schema) {
+                    const schemaOid = getWellKnownSchemaOid(schemaName) ?? this._allocateOid();
+                    schema = new SchemaDescriptor(schemaName, new Map(), schemaOid);
+                    this.schemas.set(schemaName, schema);
+                    this._recordOid(schemaOid, 'schema', schema);
+                }
+                const key = `${schemaName}.${edit.name}`;
+                const existing = this.types.get(key);
+                const oid = edit.oid ?? existing?.oid ?? this._allocateOid();
+                const typeRec = buildEnumTypeRecord(schemaName, edit.name, edit.labels || [], {
+                    oid,
+                    owner: edit.owner || existing?.owner || 'postgres'
+                });
+                this.types.set(key, typeRec);
+                this._recordOid(oid, 'type', typeRec);
+                break;
+            }
+            case 'DROP_TYPE': {
+                const schemaName = edit.schema ?? 'public';
+                const key = `${schemaName}.${edit.name}`;
+                const typeRec = this.types.get(key);
+                if (typeRec?.oid != null) {
+                    this.oidToObject.delete(typeRec.oid);
+                }
+                this.types.delete(key);
+                break;
+            }
+            case 'SET_SEQUENCE': {
+                const existing = this.sequences.get(edit.name);
+                if (existing) {
+                    existing.value = BigInt(edit.value);
+                    existing.isCalled = Boolean(edit.isCalled);
+                } else {
+                    const dotIdx = edit.name.indexOf('.');
+                    const schemaName = dotIdx !== -1 ? edit.name.slice(0, dotIdx) : 'public';
+                    const seqName = dotIdx !== -1 ? edit.name.slice(dotIdx + 1) : edit.name;
+                    this.sequences.set(edit.name, buildSequenceRecord(schemaName, seqName, {
+                        value: BigInt(edit.value),
+                        isCalled: Boolean(edit.isCalled)
+                    }));
+                }
                 break;
             }
             case 'UPDATE_TABLE_CONSTRAINTS': {
@@ -541,7 +892,11 @@ export class Catalog {
                     if (col.isSerial) {
                         const seqKey = col.sequenceName || `${schemaName}.${table.name}_${col.name}_seq`;
                         if (!this.sequences.has(seqKey)) {
-                            this.sequences.set(seqKey, { value: 1n, isCalled: false });
+                            const serialName = seqKey.includes('.') ? seqKey.split('.')[1] : seqKey;
+                            this.sequences.set(seqKey, buildSequenceRecord(schemaName, serialName, {
+                                ownedBy: { schema: schemaName, table: table.name, column: col.name },
+                                owner: table.owner || 'postgres'
+                            }));
                         }
                     }
                 }
@@ -554,9 +909,21 @@ export class Catalog {
                     const droppedCol = table.getColumn(edit.columnName);
                     if (droppedCol) {
                         if (droppedCol.isSerial) {
-                            this.sequences.delete(
-                                droppedCol.sequenceName || `${schemaName}.${table.name}_${droppedCol.name}_seq`
-                            );
+                            const sKey = droppedCol.sequenceName || `${schemaName}.${table.name}_${droppedCol.name}_seq`;
+                            const sObj = this.sequences.get(sKey);
+                            if (sObj?.oid != null) this.oidToObject.delete(sObj.oid);
+                            this.sequences.delete(sKey);
+                        }
+                        for (const [seqKey, seqRec] of [...this.sequences.entries()]) {
+                            if (
+                                seqRec?.ownedBy &&
+                                (seqRec.ownedBy.schema ?? 'public') === schemaName &&
+                                seqRec.ownedBy.table === table.name &&
+                                seqRec.ownedBy.column === edit.columnName
+                            ) {
+                                if (seqRec.oid != null) this.oidToObject.delete(seqRec.oid);
+                                this.sequences.delete(seqKey);
+                            }
                         }
                         table.columns = table.columns.filter(c => c.name !== edit.columnName);
                         // Rebuild check constraint objects without cached bound expressions because column indices shifted
@@ -669,14 +1036,22 @@ export class Catalog {
                         expression: renameColumnInExpr(cc.expression, oldColumnName, newColumnName)
                     }));
                     for (const [idxName, idxDesc] of table.indexes.entries()) {
-                        const updatedIdx = new IndexDescriptor({
-                            ...idxDesc.toJSON(),
-                            columns: idxDesc.columns.map(c => (c === oldColumnName ? newColumnName : c)),
-                            includeColumns: (idxDesc.includeColumns || []).map(c => (c === oldColumnName ? newColumnName : c))
-                        });
+                        const updatedIdx = new IndexDescriptor(
+                            renameColumnInIndexDef(idxDesc.toJSON(), oldColumnName, newColumnName)
+                        );
                         table.indexes.set(idxName, updatedIdx);
                         this.indexes.set(this._indexKey(idxName, schemaName), updatedIdx);
                         this._recordOid(updatedIdx.oid, 'index', updatedIdx);
+                    }
+                    for (const seqRec of this.sequences.values()) {
+                        if (
+                            seqRec?.ownedBy &&
+                            (seqRec.ownedBy.schema ?? 'public') === schemaName &&
+                            seqRec.ownedBy.table === table.name &&
+                            seqRec.ownedBy.column === oldColumnName
+                        ) {
+                            seqRec.ownedBy = { ...seqRec.ownedBy, column: newColumnName };
+                        }
                     }
                 }
                 break;
@@ -692,10 +1067,9 @@ export class Catalog {
                     schema.tables.set(newName, table);
                     this._recordOid(table.oid, 'table', table);
                     for (const [idxName, idxDesc] of table.indexes.entries()) {
-                        const updatedIdx = new IndexDescriptor({
-                            ...idxDesc.toJSON(),
-                            tableName: newName
-                        });
+                        const updatedIdx = new IndexDescriptor(
+                            renameTableInIndexDef(idxDesc.toJSON(), oldName, newName)
+                        );
                         table.indexes.set(idxName, updatedIdx);
                         this.indexes.set(this._indexKey(idxName, schemaName), updatedIdx);
                         this._recordOid(updatedIdx.oid, 'index', updatedIdx);
@@ -721,6 +1095,15 @@ export class Catalog {
                         name: cc.name,
                         expression: renameTableInExpr(cc.expression, oldName, newName)
                     }));
+                    for (const seqRec of this.sequences.values()) {
+                        if (
+                            seqRec?.ownedBy &&
+                            (seqRec.ownedBy.schema ?? 'public') === schemaName &&
+                            seqRec.ownedBy.table === oldName
+                        ) {
+                            seqRec.ownedBy = { ...seqRec.ownedBy, table: newName };
+                        }
+                    }
                     this.stats.renameTable(`${schemaName}.${oldName}`, `${schemaName}.${newName}`);
                 }
                 break;
@@ -799,7 +1182,24 @@ export class Catalog {
                         }
                         for (const col of table.columns) {
                             if (col.isSerial) {
-                                this.sequences.delete(col.sequenceName || `${schemaName}.${table.name}_${col.name}_seq`);
+                                const serialKey = col.sequenceName || `${schemaName}.${table.name}_${col.name}_seq`;
+                                const serialSeq = this.sequences.get(serialKey);
+                                if (serialSeq?.oid != null) {
+                                    this.oidToObject.delete(serialSeq.oid);
+                                }
+                                this.sequences.delete(serialKey);
+                            }
+                        }
+                        for (const [seqKey, seqRec] of [...this.sequences.entries()]) {
+                            if (
+                                seqRec?.ownedBy &&
+                                (seqRec.ownedBy.schema ?? 'public') === schemaName &&
+                                seqRec.ownedBy.table === edit.name
+                            ) {
+                                if (seqRec.oid != null) {
+                                    this.oidToObject.delete(seqRec.oid);
+                                }
+                                this.sequences.delete(seqKey);
                             }
                         }
                         schema.tables.delete(edit.name);
@@ -1089,6 +1489,34 @@ export class Catalog {
                 const schemaName = edit.schema ?? 'public';
                 return !this.resolveView(schemaName, edit.name);
             }
+            case 'CREATE_SEQUENCE': {
+                const schemaName = edit.schema ?? 'public';
+                return this.sequences.has(`${schemaName}.${edit.name}`);
+            }
+            case 'ALTER_SEQUENCE': {
+                const schemaName = edit.schema ?? 'public';
+                const seq = this.sequences.get(`${schemaName}.${edit.name}`);
+                if (!seq) return false;
+                return seq.value === BigInt(edit.value) &&
+                    seq.isCalled === Boolean(edit.isCalled) &&
+                    (seq.increment ?? 1n) === BigInt(edit.increment ?? 1) &&
+                    (seq.minValue ?? 1n) === BigInt(edit.minValue ?? 1) &&
+                    (seq.maxValue ?? PG_SEQ_MAX_VALUE) === BigInt(edit.maxValue ?? PG_SEQ_MAX_VALUE) &&
+                    Boolean(seq.cycle) === Boolean(edit.cycle) &&
+                    JSON.stringify(seq.ownedBy ?? null) === JSON.stringify(edit.ownedBy ?? null);
+            }
+            case 'DROP_SEQUENCE': {
+                const schemaName = edit.schema ?? 'public';
+                return !this.sequences.has(`${schemaName}.${edit.name}`);
+            }
+            case 'CREATE_TYPE': {
+                const schemaName = edit.schema ?? 'public';
+                return this.types.has(`${schemaName}.${edit.name}`);
+            }
+            case 'DROP_TYPE': {
+                const schemaName = edit.schema ?? 'public';
+                return !this.types.has(`${schemaName}.${edit.name}`);
+            }
             case 'SET_SEQUENCE': {
                 const seq = this.sequences.get(edit.name);
                 if (!seq) return false;
@@ -1300,6 +1728,18 @@ export class Catalog {
             edits.push({ type: 'REPL_LSN', lsn: this.lastReplicatedLsn.toString() });
         }
 
+        for (const typeRec of this.types.values()) {
+            edits.push({
+                type: 'CREATE_TYPE',
+                schema: typeRec.schema,
+                name: typeRec.name,
+                kind: typeRec.kind || 'enum',
+                labels: [...typeRec.labels],
+                ...(typeRec.oid != null ? { oid: typeRec.oid } : {}),
+                owner: typeRec.owner || 'postgres'
+            });
+        }
+
         for (const schema of this.schemas.values()) {
             if (schema.isVirtual) continue;
             edits.push({
@@ -1358,13 +1798,11 @@ export class Catalog {
             });
         }
 
-        for (const [seqName, seq] of this.sequences.entries()) {
-            edits.push({
-                type: 'SET_SEQUENCE',
-                name: seqName,
-                value: seq.value.toString(),
-                isCalled: seq.isCalled
-            });
+        for (const [seqKey, seq] of this.sequences.entries()) {
+            const dotIdx = seqKey.indexOf('.');
+            const sName = dotIdx !== -1 ? seqKey.slice(0, dotIdx) : (seq.schema ?? 'public');
+            const bareSeqName = dotIdx !== -1 ? seqKey.slice(dotIdx + 1) : seq.name;
+            edits.push(serializeSequenceEdit('CREATE_SEQUENCE', sName, bareSeqName, seq));
         }
 
         const counts = this.stats.getSnapshot();
@@ -2271,15 +2709,127 @@ export class Catalog {
     }
 
     /**
+     * Resolves an explicit schema-qualified or schema-given sequence record.
+     * @param {string} schema - Schema name
+     * @param {string} name - Sequence name
+     * @returns {{ key: string, seq: Object } | null}
+     */
+    resolveSequence(schema, name) {
+        const key = `${schema}.${name}`;
+        const seq = this.sequences.get(key);
+        return seq ? { key, seq } : null;
+    }
+
+    /**
+     * Resolves an unqualified sequence name across the current search path.
+     * @param {string} name - Unqualified sequence name
+     * @param {string[]} [searchPath=['public']] - Ordered schema search path
+     * @returns {{ schema: string, key: string, seq: Object } | null}
+     */
+    resolveSequenceBySearchPath(name, searchPath = ['public']) {
+        for (const schema of searchPath) {
+            const key = `${schema}.${name}`;
+            const seq = this.sequences.get(key);
+            if (seq) {
+                return { schema, key, seq };
+            }
+        }
+        return null;
+    }
+
+    /**
      * Returns the current sequence metadata without advancing it.
      * @param {string} seqName - Sequence name
      * @param {string[]} [searchPath=['public']] - Schema search path
-     * @returns {{ key: string, value: bigint, isCalled: boolean } | null}
+     * @returns {Object | null}
      */
     getSequence(seqName, searchPath = ['public']) {
         const resolved = this.resolveSequenceKey(seqName, searchPath);
         if (!resolved) return null;
-        return { key: resolved.key, value: resolved.seq.value, isCalled: resolved.seq.isCalled };
+        return { key: resolved.key, ...resolved.seq };
+    }
+
+    /**
+     * Creates a standalone sequence in the specified schema and persists it to MANIFEST.
+     * @param {Object} def - Sequence definition (`schema`, `name`, `ifNotExists`, `increment`, `minValue`, `maxValue`, `startValue`, `cache`, `cycle`, `ownedBy`, `owner`, `oid`)
+     * @returns {Promise<{ key: string, seq: Object }>}
+     */
+    async createSequence(def) {
+        const schema = def.schema ?? 'public';
+        if (isVirtualSchemaName(schema)) {
+            throw catalogError(`Cannot create sequence in system schema ${schema}`, '42501');
+        }
+        const s = this.schemas.get(schema);
+        if (!s) {
+            throw catalogError(`Schema ${schema} doesn't exist`, '3F000');
+        }
+        if (s.tables.has(def.name) || s.views.has(def.name)) {
+            if (def.ifNotExists) return null;
+            throw catalogError(`relation "${def.name}" already exists`, '42P07');
+        }
+        const key = `${schema}.${def.name}`;
+        if (this.sequences.has(key)) {
+            if (def.ifNotExists) {
+                return { key, seq: this.sequences.get(key) };
+            }
+            throw catalogError(`relation "${def.name}" already exists`, '42P07');
+        }
+        const oid = def.oid ?? this._allocateOid();
+        const seqRec = buildSequenceRecord(schema, def.name, { ...def, oid });
+        const edit = serializeSequenceEdit('CREATE_SEQUENCE', schema, def.name, seqRec);
+        await this._commitEdit(edit);
+        return { key, seq: this.sequences.get(key) };
+    }
+
+    /**
+     * Alters an existing sequence's increment, bounds, cycle flag, restart position, or ownership.
+     * @param {string} schema - Schema name
+     * @param {string} name - Sequence name
+     * @param {Object} opts - Parsed ALTER SEQUENCE options
+     * @param {boolean} [ifExists=false] - Suppress 42P01 if the sequence does not exist
+     * @returns {Promise<Object|null>}
+     */
+    async alterSequence(schema, name, opts = {}, ifExists = false) {
+        const key = `${schema}.${name}`;
+        const existing = this.sequences.get(key);
+        if (!existing) {
+            if (ifExists) return null;
+            throw catalogError(`relation "${name}" does not exist`, '42P01');
+        }
+        const updated = alterSequenceRecord(existing, opts);
+        const edit = serializeSequenceEdit('ALTER_SEQUENCE', schema, name, updated);
+        await this._commitEdit(edit);
+        return this.sequences.get(key);
+    }
+
+    /**
+     * Drops a standalone sequence, checking `OWNED BY` dependencies unless `CASCADE` is set.
+     * @param {string} schema - Schema name
+     * @param {string} name - Sequence name
+     * @param {boolean} [ifExists=false] - Suppress 42P01 if absent
+     * @param {boolean} [cascade=false] - Allow dropping even if owned by a table column
+     */
+    async dropSequence(schema, name, ifExists = false, cascade = false) {
+        if (isVirtualSchemaName(schema)) {
+            throw catalogError(`Cannot drop sequence in system schema ${schema}`, '42501');
+        }
+        const key = `${schema}.${name}`;
+        const seq = this.sequences.get(key);
+        if (!seq) {
+            if (ifExists) return;
+            throw catalogError(`sequence "${name}" does not exist`, '42P01');
+        }
+        if (seq.ownedBy && !cascade) {
+            const ownerSchema = seq.ownedBy.schema ?? 'public';
+            const ownerTable = this.resolveTable(ownerSchema, seq.ownedBy.table);
+            if (ownerTable && ownerTable.getColumn(seq.ownedBy.column)) {
+                throw catalogError(
+                    `cannot drop sequence ${name} because column ${seq.ownedBy.table}.${seq.ownedBy.column} requires it`,
+                    '2BP01'
+                );
+            }
+        }
+        await this._commitEdit({ type: 'DROP_SEQUENCE', schema, name });
     }
 
     /**
@@ -2296,15 +2846,15 @@ export class Catalog {
                 throw catalogError(`relation "${seqName}" does not exist`, '42P01');
             }
             const { key, seq } = resolved;
-            const nextValue = seq.isCalled ? seq.value + 1n : seq.value;
+            const nextState = advanceSequenceState(seq, seqName);
             const edit = {
                 type: 'SET_SEQUENCE',
                 name: key,
-                value: nextValue.toString(),
-                isCalled: true
+                value: nextState.value.toString(),
+                isCalled: nextState.isCalled
             };
             await this._commitEdit(edit);
-            return { key, value: nextValue };
+            return { key, value: nextState.value };
         });
     }
 
@@ -2322,8 +2872,9 @@ export class Catalog {
             if (!resolved) {
                 throw catalogError(`relation "${seqName}" does not exist`, '42P01');
             }
-            const { key } = resolved;
+            const { key, seq } = resolved;
             const valBigInt = typeof nextVal === 'bigint' ? nextVal : BigInt(Math.trunc(Number(nextVal)));
+            validateSequenceSetval(seq, valBigInt, seqName);
             const edit = {
                 type: 'SET_SEQUENCE',
                 name: key,
@@ -2333,6 +2884,144 @@ export class Catalog {
             await this._commitEdit(edit);
             return { key, value: valBigInt };
         });
+    }
+
+    // ==================== User-Defined Enum Types ====================
+
+    /**
+     * Resolves an enum type by bare or schema-qualified SQL type name (strips `[]` if array suffix given).
+     * @param {string} typeName - Raw or canonical type name
+     * @param {string[]} [searchPath=['public']] - Ordered schema search path
+     * @returns {Object|null} Enum type descriptor or null
+     */
+    resolveEnumType(typeName, searchPath = ['public']) {
+        if (!typeName || typeof typeName !== 'string') return null;
+        let clean = typeName.trim();
+        if (clean.endsWith('[]')) {
+            clean = clean.slice(0, -2).trim();
+        }
+        const stripQuotes = (part) => part.replace(/^"(.+)"$/, '$1').toLowerCase();
+        if (clean.includes('.')) {
+            const dotIdx = clean.indexOf('.');
+            const schemaPart = stripQuotes(clean.slice(0, dotIdx).trim());
+            const namePart = stripQuotes(clean.slice(dotIdx + 1).trim());
+            return this.types.get(`${schemaPart}.${namePart}`) ?? null;
+        }
+        const bare = stripQuotes(clean);
+        for (const schema of searchPath) {
+            const found = this.types.get(`${schema}.${bare}`);
+            if (found) return found;
+        }
+        return null;
+    }
+
+    /**
+     * Fetches an enum type from an explicit schema.
+     * @param {string} schema - Schema name
+     * @param {string} name - Enum type name
+     * @returns {Object|null}
+     */
+    getEnumType(schema, name) {
+        return this.types.get(`${schema}.${name}`) ?? null;
+    }
+
+    /**
+     * Lists schema-qualified dependents (tables/views) referencing an enum type.
+     * @param {string} schema - Schema name
+     * @param {string} name - Enum type name
+     * @returns {Array<{ kind: 'table'|'view', schema: string, name: string, column: string }>}
+     */
+    findEnumTypeDependents(schema, name) {
+        const canonical = `${schema}.${name}`.toLowerCase();
+        const canonicalArr = `${canonical}[]`;
+        const deps = [];
+        for (const s of this.schemas.values()) {
+            if (s.isVirtual) continue;
+            for (const tbl of s.tables.values()) {
+                for (const col of tbl.columns || []) {
+                    const dt = String(col.dataType || '').toLowerCase();
+                    if (dt === canonical || dt === canonicalArr) {
+                        deps.push({ kind: 'table', schema: s.name, name: tbl.name, column: col.name });
+                    }
+                }
+            }
+            for (const view of (s.views?.values() || [])) {
+                for (const col of view.columns || []) {
+                    const dt = String(col.dataType || '').toLowerCase();
+                    if (dt === canonical || dt === canonicalArr) {
+                        deps.push({ kind: 'view', schema: s.name, name: view.name, column: col.name });
+                    }
+                }
+            }
+        }
+        return deps;
+    }
+
+    /**
+     * Creates a user-defined `ENUM` type in the specified schema and persists it to MANIFEST.
+     * @param {Object} def - Enum definition (`schema`, `name`, `labels`, `owner`, `oid`, `ifNotExists`)
+     * @returns {Promise<Object>} Created enum type descriptor
+     */
+    async createEnumType(def) {
+        const schema = def.schema ?? 'public';
+        if (isVirtualSchemaName(schema)) {
+            throw catalogError(`Cannot create type in system schema ${schema}`, '42501');
+        }
+        const s = this.schemas.get(schema);
+        if (!s) {
+            throw catalogError(`Schema ${schema} doesn't exist`, '3F000');
+        }
+        const key = `${schema}.${def.name}`;
+        if (this.types.has(key) || s.tables.has(def.name) || s.views.has(def.name) || this.sequences.has(key)) {
+            if (def.ifNotExists && this.types.has(key)) {
+                return this.types.get(key);
+            }
+            throw catalogError(`type "${def.name}" already exists`, '42710');
+        }
+        const oid = def.oid ?? this._allocateOid();
+        const rec = buildEnumTypeRecord(schema, def.name, def.labels || [], {
+            oid,
+            owner: def.owner || 'postgres'
+        });
+        await this._commitEdit({
+            type: 'CREATE_TYPE',
+            schema,
+            name: def.name,
+            kind: 'enum',
+            labels: [...rec.labels],
+            oid,
+            owner: rec.owner
+        });
+        return this.types.get(key);
+    }
+
+    /**
+     * Drops a user-defined `ENUM` type from the catalog and MANIFEST.
+     * @param {string} schema - Schema name
+     * @param {string} name - Enum type name
+     * @param {boolean} [ifExists=false] - Suppress `42704` if missing
+     * @param {boolean} [cascade=false] - Allow dropping when dependent columns exist
+     */
+    async dropEnumType(schema, name, ifExists = false, cascade = false) {
+        if (isVirtualSchemaName(schema)) {
+            throw catalogError(`Cannot drop type in system schema ${schema}`, '42501');
+        }
+        const key = `${schema}.${name}`;
+        const existing = this.types.get(key);
+        if (!existing) {
+            if (ifExists) return;
+            throw catalogError(`type "${name}" does not exist`, '42704');
+        }
+        if (!cascade) {
+            const deps = this.findEnumTypeDependents(schema, name);
+            if (deps.length > 0) {
+                throw catalogError(
+                    `cannot drop type ${name} because ${deps[0].kind} ${deps[0].name} column ${deps[0].column} depends on it`,
+                    '2BP01'
+                );
+            }
+        }
+        await this._commitEdit({ type: 'DROP_TYPE', schema, name });
     }
 
     // ==================== Index Operations ====================
@@ -2593,6 +3282,12 @@ export class Catalog {
                 }
                 if (edit.type === 'CREATE_INDEX' && edit.index && (edit.index.oid === undefined || edit.index.oid === null)) {
                     return { ...edit, index: { ...edit.index, oid: this._allocateOid() } };
+                }
+                if (edit.type === 'CREATE_SEQUENCE' && (edit.oid === undefined || edit.oid === null)) {
+                    return { ...edit, oid: this._allocateOid() };
+                }
+                if (edit.type === 'CREATE_TYPE' && (edit.oid === undefined || edit.oid === null)) {
+                    return { ...edit, oid: this._allocateOid() };
                 }
                 return edit;
             });

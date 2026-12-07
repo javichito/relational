@@ -1,4 +1,5 @@
 import { SecondaryIndex } from './SecondaryIndex.js';
+import { renameColumnInIndexDef, renameTableInIndexDef } from '../../catalog/IndexDescriptor.js';
 import { buildRowKey, buildRowScanRange, resolveSchemaAndName } from './keyUtils.js';
 import { encodeCompositePrimaryKey, fromStorageRow, serializeKeyValue } from '../../execution-engine/ValueUtils.js';
 import { checkCancellation, checkCancellationAndYield } from '../../execution-engine/QueryCancellation.js';
@@ -164,8 +165,9 @@ export class IndexManager {
             session = null
         } = options;
 
-        // Validate columns exist
+        // Validate plain key columns exist
         for (const colName of indexDef.columns) {
+            if (!colName) continue;
             const col = table.columns.find(c => c.name === colName);
             if (!col) {
                 throw new Error(`Column ${colName} does not exist in table ${indexDef.tableName}`);
@@ -217,11 +219,11 @@ export class IndexManager {
             let batch = [];
 
             const appendRowToIndex = async (row, encodedPK) => {
+                if (!index.matchesWherePredicate(row, table)) {
+                    return;
+                }
                 if (normalizedDef.unique) {
-                    const indexedValues = normalizedDef.columns.map(colName => {
-                        const colIdx = table.columns.findIndex(c => c.name === colName);
-                        return colIdx >= 0 ? row[colIdx] : null;
-                    });
+                    const { values: indexedValues } = index.extractIndexValuesAndColumnDefs(row, table);
 
                     // Skip NULL values for unique check (SQL semantics)
                     const hasNull = indexedValues.some(v => v === null || v === undefined);
@@ -235,6 +237,9 @@ export class IndexManager {
                 }
 
                 const indexEntry = index.buildInsertEntry(row, encodedPK, table, commitTs);
+                if (!indexEntry) {
+                    return;
+                }
                 batch.push(indexEntry);
 
                 if (batch.length >= BATCH_SIZE) {
@@ -376,7 +381,7 @@ export class IndexManager {
             targetSet.add(qualifiedIdxName);
             const idx = this.indexes.get(qualifiedIdxName);
             if (idx) {
-                idx.indexDef = { ...idx.indexDef, tableName: newTableName };
+                idx.indexDef = renameTableInIndexDef(idx.indexDef, oldTableName, newTableName);
             }
         }
     }
@@ -391,9 +396,7 @@ export class IndexManager {
     renameColumn(schemaName, tableName, oldColumnName, newColumnName) {
         if (oldColumnName === newColumnName) return;
         for (const idx of this.getIndexesForTable(tableName, schemaName)) {
-            const cols = (idx.indexDef.columns || []).map(c => (c === oldColumnName ? newColumnName : c));
-            const incCols = (idx.indexDef.includeColumns || []).map(c => (c === oldColumnName ? newColumnName : c));
-            idx.indexDef = { ...idx.indexDef, columns: cols, includeColumns: incCols };
+            idx.indexDef = renameColumnInIndexDef(idx.indexDef, oldColumnName, newColumnName);
         }
     }
 
@@ -446,7 +449,8 @@ export class IndexManager {
     buildInsertEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const entries = [];
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            entries.push(index.buildInsertEntry(row, encodedPK, table, commitTs));
+            const entry = index.buildInsertEntry(row, encodedPK, table, commitTs);
+            if (entry) entries.push(entry);
         }
         return entries;
     }
@@ -465,6 +469,7 @@ export class IndexManager {
         const grouped = new Map();
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
             const entry = index.buildInsertEntry(row, encodedPK, table, commitTs);
+            if (!entry) continue;
             const idxSchema = index.indexDef.schema ?? 'public';
             const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);
@@ -486,7 +491,8 @@ export class IndexManager {
     buildDeleteEntries(row, encodedPK, table, tableName, schemaName = table?.schema ?? 'public', commitTs = null) {
         const entries = [];
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
-            entries.push(index.buildDeleteEntry(row, encodedPK, table, commitTs));
+            const entry = index.buildDeleteEntry(row, encodedPK, table, commitTs);
+            if (entry) entries.push(entry);
         }
         return entries;
     }
@@ -505,6 +511,7 @@ export class IndexManager {
         const grouped = new Map();
         for (const index of this.getIndexesForTable(tableName, schemaName)) {
             const entry = index.buildDeleteEntry(row, encodedPK, table, commitTs);
+            if (!entry) continue;
             const idxSchema = index.indexDef.schema ?? 'public';
             const key = `idx:${idxSchema}.${index.indexDef.name}`;
             if (!grouped.has(key)) grouped.set(key, []);

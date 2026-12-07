@@ -452,4 +452,28 @@ export class MessageBuilder {
         buf.writeUInt32BE(4, 1);
         return buf;
     }
+
+    /**
+     * Builds a NotificationResponse message (`'A'`) delivering an asynchronous `NOTIFY` event.
+     * Format: `'A'` + Int32 len + Int32 backendPid + CString channel + CString payload.
+     * @param {number} backendPid - Backend process/connection identifier of sender
+     * @param {string} channel - Notification channel name
+     * @param {string} [payload=''] - Optional notification payload text
+     * @returns {Buffer}
+     */
+    static notificationResponse(backendPid, channel, payload = '') {
+        const chBuf = Buffer.from(String(channel ?? ''), 'utf8');
+        const plBuf = Buffer.from(String(payload ?? ''), 'utf8');
+        const len = 4 + 4 + chBuf.length + 1 + plBuf.length + 1;
+        const buf = Buffer.alloc(1 + len);
+        buf.write('A', 0);
+        buf.writeUInt32BE(len, 1);
+        buf.writeInt32BE(backendPid | 0, 5);
+        chBuf.copy(buf, 9);
+        buf[9 + chBuf.length] = 0;
+        const payloadOffset = 9 + chBuf.length + 1;
+        plBuf.copy(buf, payloadOffset);
+        buf[payloadOffset + plBuf.length] = 0;
+        return buf;
+    }
 }

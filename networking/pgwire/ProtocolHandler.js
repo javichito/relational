@@ -355,6 +355,9 @@ export class ProtocolHandler {
         this.remoteAddress = options.remoteAddress || socket?.remoteAddress || 'unknown';
         this.acquireRoleSlot = typeof options.acquireRoleSlot === 'function' ? options.acquireRoleSlot : null;
         this.backendPid = options.backendPid ?? process.pid;
+        if (this.session && this.session.backendPid === undefined) {
+            this.session.backendPid = this.backendPid;
+        }
         this.secretKey = options.secretKey ?? crypto.randomInt(1, 2 ** 31);
         this.onRegisterBackend = typeof options.onRegisterBackend === 'function' ? options.onRegisterBackend : null;
         this.onCancelRequest = typeof options.onCancelRequest === 'function' ? options.onCancelRequest : null;
@@ -395,6 +398,8 @@ export class ProtocolHandler {
         this.portals = new Map();
         /** @type {Map<string, string>} */
         this._reportedParams = new Map();
+        /** @type {Buffer[]} */
+        this._pendingNotifications = [];
         this.discardUntilSync = false;
         this.pendingExecute = false;
         this._activeCopyIn = null;
@@ -402,6 +407,19 @@ export class ProtocolHandler {
         this._terminatedForShutdown = false;
         this._shutdownController = new AbortController();
         this._socketPaused = false;
+        if (this.session) {
+            this.session._onNotification = ({ pid, channel, payload }) => {
+                if (!this.socket || this.socket.destroyed || this._terminatedForShutdown) {
+                    return;
+                }
+                const frame = MessageBuilder.notificationResponse(pid, channel, payload);
+                if (this.pendingExecute || this.state !== STATE_READY) {
+                    this._pendingNotifications.push(frame);
+                } else {
+                    this.socket.write(frame);
+                }
+            };
+        }
         this._copyInHighWaterFrames = options.copyInHighWaterFrames ?? COPY_IN_HIGH_WATER_FRAMES;
         this._copyInHighWaterBytes = options.copyInHighWaterBytes ?? COPY_IN_HIGH_WATER_BYTES;
         this._copyInLowWaterFrames = options.copyInLowWaterFrames ?? Math.max(1, Math.floor(this._copyInHighWaterFrames / 4));
@@ -542,6 +560,41 @@ export class ProtocolHandler {
             }
         }
         return frames;
+    }
+
+    /**
+     * Flushes any queued `NotificationResponse` (`'A'`) frames immediately before `ReadyForQuery`.
+     * @param {AbortSignal|null} signal
+     * @returns {Promise<void>}
+     * @private
+     */
+    async _flushPendingNotifications(signal) {
+        if (!this._pendingNotifications || this._pendingNotifications.length === 0) return;
+        if (!this.socket || this.socket.destroyed || this._terminatedForShutdown) {
+            this._pendingNotifications.length = 0;
+            return;
+        }
+        const frames = this._pendingNotifications.splice(0, this._pendingNotifications.length);
+        for (const frame of frames) {
+            // eslint-disable-next-line no-await-in-loop
+            await writeWithBackpressure(this.socket, frame, signal);
+        }
+    }
+
+    /**
+     * Synchronously drains queued `NotificationResponse` frames before synchronous `ReadyForQuery`.
+     * @private
+     */
+    _flushPendingNotificationsSync() {
+        if (!this._pendingNotifications || this._pendingNotifications.length === 0) return;
+        if (!this.socket || this.socket.destroyed || this._terminatedForShutdown) {
+            this._pendingNotifications.length = 0;
+            return;
+        }
+        const frames = this._pendingNotifications.splice(0, this._pendingNotifications.length);
+        for (const frame of frames) {
+            this.socket.write(frame);
+        }
     }
 
     /**
@@ -1551,6 +1604,7 @@ export class ProtocolHandler {
                                         MessageBuilder.errorResponse('ERROR', errCode, error.message, extractErrorDetails(error)),
                                         signal
                                     );
+                                    await this._flushPendingNotifications(signal);
                                     await writeWithBackpressure(this.socket, MessageBuilder.readyForQuery(this.getTransactionStatus()), signal);
                                 } else {
                                     await this.sendResult(result);
@@ -1580,6 +1634,7 @@ export class ProtocolHandler {
                     this.markTransactionFailed();
                     if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
                         this.socket.write(MessageBuilder.errorResponse('ERROR', 'XX000', e.message || 'Internal server error'));
+                        this._flushPendingNotificationsSync();
                         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
                         this._armIdleInTxTimer();
                     }
@@ -2218,6 +2273,7 @@ export class ProtocolHandler {
      */
     handleSync() {
         this.discardUntilSync = false;
+        this._flushPendingNotificationsSync();
         this.socket.write(MessageBuilder.readyForQuery(this.getTransactionStatus()));
         this._armIdleInTxTimer();
     }
@@ -2451,6 +2507,7 @@ export class ProtocolHandler {
                                         MessageBuilder.errorResponse('ERROR', errCode, commitErr.message, extractErrorDetails(commitErr)),
                                         signal
                                     );
+                                    await this._flushPendingNotifications(signal);
                                     await writeWithBackpressure(
                                         this.socket,
                                         MessageBuilder.readyForQuery(this.getTransactionStatus()),
@@ -2462,6 +2519,7 @@ export class ProtocolHandler {
                         }
                         if (this.socket && !this.socket.destroyed && !this._terminatedForShutdown) {
                             await this._emitChangedParameterStatuses(signal);
+                            await this._flushPendingNotifications(signal);
                             await writeWithBackpressure(
                                 this.socket,
                                 MessageBuilder.readyForQuery(this.getTransactionStatus()),
@@ -2810,6 +2868,7 @@ export class ProtocolHandler {
     async sendResult(result) {
         await this.sendSingleStatementResult(result);
         const signal = this._getWriteSignal();
+        await this._flushPendingNotifications(signal);
         await writeWithBackpressure(this.socket, MessageBuilder.readyForQuery(this.getTransactionStatus()), signal);
     }
 }
