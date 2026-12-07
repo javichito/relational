@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import Mutex from '../../utils/Mutex.js';
-import { fsyncDirectory } from './VersionSet.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
+import { fsyncDirectory, writeAll } from './VersionSet.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,6 +17,25 @@ export const CLUSTER_ARCHIVE_DIRNAME = '_cluster';
 export const CLUSTER_DDL_ARCHIVE_FILENAME = 'CLUSTER_DDL_ARCHIVE.jsonl';
 
 const clusterArchiveStateByRoot = new Map();
+const simulatedClusterArchiveStates = new WeakMap();
+
+/**
+ * Resolve cluster archive coordination state isolated per simulated `env` or host root path.
+ * @param {string} resolvedRoot
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} runtime
+ * @returns {Map<string, Object>}
+ */
+function getClusterArchiveMap(runtime) {
+    if (!runtime?.isSimulated) {
+        return clusterArchiveStateByRoot;
+    }
+    let map = simulatedClusterArchiveStates.get(runtime);
+    if (!map) {
+        map = new Map();
+        simulatedClusterArchiveStates.set(runtime, map);
+    }
+    return map;
+}
 
 /**
  * Format a numeric archive sequence into its canonical WAL segment filename.
@@ -62,10 +81,11 @@ function computeJsonSha256(payload) {
  * @param {(parsed: Object) => Object} options.buildCanonicalPayload - Extracts canonical payload for hashing
  * @returns {Promise<Array<Object>>}
  */
-async function readDdlJsonl(filePath, { verify, buildCanonicalPayload }) {
+async function readDdlJsonl(filePath, { verify, buildCanonicalPayload, env = defaultRealEnv }) {
+    const runtime = env || defaultRealEnv;
     let content;
     try {
-        content = await fs.readFile(filePath, 'utf8');
+        content = await runtime.fs.readFile(filePath, 'utf8');
     } catch (err) {
         if (err.code === 'ENOENT') {
             return [];
@@ -122,10 +142,12 @@ export function shellEscapePosix(value) {
 /**
  * Flush dirty file pages to disk for crash-safe durability.
  * @param {string} filePath - Path to an existing file
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<void>}
  */
-export async function fsyncFile(filePath) {
-    const handle = await fs.open(filePath, 'r+');
+export async function fsyncFile(filePath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
+    const handle = await runtime.fs.open(filePath, 'r+');
     try {
         await handle.sync();
     } finally {
@@ -136,9 +158,19 @@ export async function fsyncFile(filePath) {
 /**
  * Compute the streaming SHA-256 digest and exact byte size of a file without buffering it in RAM.
  * @param {string} filePath - File to inspect
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<{ sha256: string, sizeBytes: number }>}
  */
-export async function computeFileSha256(filePath) {
+export async function computeFileSha256(filePath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
+    if (runtime.isSimulated) {
+        const data = await runtime.fs.readFile(filePath);
+        return {
+            sha256: crypto.createHash('sha256').update(data).digest('hex'),
+            sizeBytes: data.length
+        };
+    }
+
     const hash = crypto.createHash('sha256');
     let sizeBytes = 0;
 
@@ -163,10 +195,39 @@ export async function computeFileSha256(filePath) {
  * while streaming its SHA-256 digest and byte length.
  * @param {string} srcPath - Source file path
  * @param {string} destPath - Final destination file path
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<{ sha256: string, sizeBytes: number }>}
  */
-export async function copyFileAtomicWithSha256(srcPath, destPath) {
+export async function copyFileAtomicWithSha256(srcPath, destPath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     const tmpPath = `${destPath}.tmp`;
+
+    if (runtime.isSimulated) {
+        const buf = await runtime.fs.readFile(srcPath);
+        let handle = null;
+        try {
+            handle = await runtime.fs.open(tmpPath, 'w');
+            if (buf.length > 0) {
+                await writeAll(handle, buf, tmpPath);
+            }
+            await handle.sync();
+            await handle.close();
+            handle = null;
+            await runtime.fs.rename(tmpPath, destPath);
+            await fsyncDirectory(path.dirname(destPath), runtime);
+            return {
+                sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+                sizeBytes: buf.length
+            };
+        } catch (err) {
+            if (handle) {
+                await handle.close().catch(() => {});
+            }
+            await runtime.fs.unlink(tmpPath).catch(() => {});
+            throw err;
+        }
+    }
+
     const hash = crypto.createHash('sha256');
     let sizeBytes = 0;
 
@@ -180,15 +241,15 @@ export async function copyFileAtomicWithSha256(srcPath, destPath) {
 
     try {
         await pipeline(createReadStream(srcPath), hasher, createWriteStream(tmpPath));
-        await fsyncFile(tmpPath);
-        await fs.rename(tmpPath, destPath);
-        await fsyncDirectory(path.dirname(destPath));
+        await fsyncFile(tmpPath, runtime);
+        await runtime.fs.rename(tmpPath, destPath);
+        await fsyncDirectory(path.dirname(destPath), runtime);
         return {
             sha256: hash.digest('hex'),
             sizeBytes
         };
     } catch (err) {
-        await fs.unlink(tmpPath).catch(() => {});
+        await runtime.fs.unlink(tmpPath).catch(() => {});
         throw err;
     }
 }
@@ -197,21 +258,25 @@ export async function copyFileAtomicWithSha256(srcPath, destPath) {
  * Atomically write UTF-8 content to `destPath` using temp-file + fsync + rename + dir fsync.
  * @param {string} destPath - Target file path
  * @param {string|Buffer} content - File payload
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<{ sha256: string, sizeBytes: number }>}
  */
-export async function writeFileAtomicWithSha256(destPath, content) {
+export async function writeFileAtomicWithSha256(destPath, content, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
     const tmpPath = `${destPath}.tmp`;
     let handle = null;
     try {
-        handle = await fs.open(tmpPath, 'w');
-        await handle.writeFile(buf);
+        handle = await runtime.fs.open(tmpPath, 'w');
+        if (buf.length > 0) {
+            await writeAll(handle, buf, tmpPath);
+        }
         await handle.sync();
         await handle.close();
         handle = null;
 
-        await fs.rename(tmpPath, destPath);
-        await fsyncDirectory(path.dirname(destPath));
+        await runtime.fs.rename(tmpPath, destPath);
+        await fsyncDirectory(path.dirname(destPath), runtime);
         return {
             sha256: crypto.createHash('sha256').update(buf).digest('hex'),
             sizeBytes: buf.length
@@ -220,7 +285,7 @@ export async function writeFileAtomicWithSha256(destPath, content) {
         if (handle) {
             await handle.close().catch(() => {});
         }
-        await fs.unlink(tmpPath).catch(() => {});
+        await runtime.fs.unlink(tmpPath).catch(() => {});
         throw err;
     }
 }
@@ -238,9 +303,11 @@ export class WalArchive {
      * @param {Object} [options]
      * @param {string|null} [options.archiveCommand=null] - Optional shell command supporting `%p` (full path) and `%f` (filename)
      * @param {number} [options.commandTimeoutMs=60000] - Execution timeout for `archiveCommand`
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
      */
     constructor(archiveRootDir, databaseName = 'relational', options = {}) {
         this.archiveRootDir = path.resolve(archiveRootDir);
+        this.env = options.env || defaultRealEnv;
         this.databaseName = databaseName;
         this.dbArchiveDir = path.join(this.archiveRootDir, databaseName);
         this.indexPath = path.join(this.dbArchiveDir, ARCHIVE_INDEX_FILENAME);
@@ -262,8 +329,9 @@ export class WalArchive {
      * @returns {Promise<void>}
      */
     async open() {
-        await fs.mkdir(this.dbArchiveDir, { recursive: true });
-        const entries = await WalArchive.readIndex(this.archiveRootDir, this.databaseName);
+        await this.env.fs.mkdir(this.dbArchiveDir, { recursive: true });
+        await fsyncDirectory(path.dirname(this.dbArchiveDir), this.env).catch(() => {});
+        const entries = await WalArchive.readIndex(this.archiveRootDir, this.databaseName, this.env);
         let maxSeq = 0;
         for (const entry of entries) {
             if (Number.isSafeInteger(entry.seq) && entry.seq > maxSeq) {
@@ -273,7 +341,10 @@ export class WalArchive {
         this.lastArchivedSeq = maxSeq;
         this.nextSeq = maxSeq + 1;
 
-        const ddlEntries = await WalArchive.readDdlArchive(this.archiveRootDir, this.databaseName, { verify: false });
+        const ddlEntries = await WalArchive.readDdlArchive(this.archiveRootDir, this.databaseName, {
+            verify: false,
+            env: this.env
+        });
         let maxDdlSeq = 0;
         let maxDdlTimeMs = 0;
         for (const entry of ddlEntries) {
@@ -308,25 +379,25 @@ export class WalArchive {
      */
     async archiveDdlEdit(edit, metadata = {}) {
         return this._ddlMutex.runExclusive(async () => {
-            await fs.mkdir(this.dbArchiveDir, { recursive: true });
+            await this.env.fs.mkdir(this.dbArchiveDir, { recursive: true });
             const seq = this.nextDdlSeq;
             const afterTxId = Number.isSafeInteger(metadata.afterTxId) && metadata.afterTxId >= 0
                 ? metadata.afterTxId
                 : 0;
-            const rawTimeMs = Number.isFinite(metadata.timeMs) ? metadata.timeMs : Date.now();
+            const rawTimeMs = Number.isFinite(metadata.timeMs) ? metadata.timeMs : this.env.clock.now();
             const timeMs = Math.max(this._lastDdlTimeMs, rawTimeMs);
             const payload = { seq, afterTxId, timeMs, edit };
             const sha256 = computeJsonSha256(payload);
             const record = { ...payload, sha256 };
 
-            const handle = await fs.open(this.ddlArchivePath, 'a+');
+            const handle = await this.env.fs.open(this.ddlArchivePath, 'a+');
             try {
                 await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
                 await handle.sync();
             } finally {
                 await handle.close();
             }
-            await fsyncDirectory(this.dbArchiveDir);
+            await fsyncDirectory(this.dbArchiveDir, this.env);
 
             this.lastDdlSeq = seq;
             this.nextDdlSeq = seq + 1;
@@ -351,7 +422,7 @@ export class WalArchive {
         return this._mutex.runExclusive(async () => {
             let stat;
             try {
-                stat = await fs.stat(sourceWalPath);
+                stat = await this.env.fs.stat(sourceWalPath);
             } catch (err) {
                 if (err.code === 'ENOENT') {
                     return null;
@@ -370,15 +441,15 @@ export class WalArchive {
             const metaPath = path.join(this.dbArchiveDir, metaFilename);
             const manifestPath = path.join(this.dbArchiveDir, manifestFilename);
 
-            const { sha256, sizeBytes } = await copyFileAtomicWithSha256(sourceWalPath, destPath);
-            const archivedAtMs = Date.now();
+            const { sha256, sizeBytes } = await copyFileAtomicWithSha256(sourceWalPath, destPath, this.env);
+            const archivedAtMs = this.env.clock.now();
             const archivedAt = new Date(archivedAtMs).toISOString();
 
             let catalogManifestMeta = {};
             let wroteManifest = false;
             try {
                 if (metadata.catalogManifestBytes !== undefined && metadata.catalogManifestBytes !== null) {
-                    const manifestHash = await writeFileAtomicWithSha256(manifestPath, metadata.catalogManifestBytes);
+                    const manifestHash = await writeFileAtomicWithSha256(manifestPath, metadata.catalogManifestBytes, this.env);
                     wroteManifest = true;
                     catalogManifestMeta = {
                         catalogManifestFile: manifestFilename,
@@ -407,7 +478,7 @@ export class WalArchive {
                     txCommitTimes: Array.isArray(metadata.txCommitTimes) ? metadata.txCommitTimes : []
                 };
 
-                await writeFileAtomicWithSha256(metaPath, `${JSON.stringify(sidecar, null, 2)}\n`);
+                await writeFileAtomicWithSha256(metaPath, `${JSON.stringify(sidecar, null, 2)}\n`, this.env);
 
                 if (this.archiveCommand) {
                     const replacements = {
@@ -421,14 +492,14 @@ export class WalArchive {
                     });
                 }
 
-                const handle = await fs.open(this.indexPath, 'a+');
+                const handle = await this.env.fs.open(this.indexPath, 'a+');
                 try {
                     await handle.writeFile(`${JSON.stringify(indexEntry)}\n`, 'utf8');
                     await handle.sync();
                 } finally {
                     await handle.close();
                 }
-                await fsyncDirectory(this.dbArchiveDir);
+                await fsyncDirectory(this.dbArchiveDir, this.env);
 
                 this.lastArchivedSeq = seq;
                 this.nextSeq = seq + 1;
@@ -437,10 +508,10 @@ export class WalArchive {
                     filePath: destPath
                 };
             } catch (err) {
-                await fs.unlink(destPath).catch(() => {});
-                await fs.unlink(metaPath).catch(() => {});
+                await this.env.fs.unlink(destPath).catch(() => {});
+                await this.env.fs.unlink(metaPath).catch(() => {});
                 if (wroteManifest) {
-                    await fs.unlink(manifestPath).catch(() => {});
+                    await this.env.fs.unlink(manifestPath).catch(() => {});
                 }
                 throw new Error(`WAL archive failed for segment ${filename}: ${err.message}`, { cause: err });
             }
@@ -453,11 +524,12 @@ export class WalArchive {
      * @param {string} [databaseName='relational'] - Database name
      * @returns {Promise<Array<Object>>}
      */
-    static async readIndex(archiveRootDir, databaseName = 'relational') {
+    static async readIndex(archiveRootDir, databaseName = 'relational', env = defaultRealEnv) {
+        const runtime = env || defaultRealEnv;
         const indexPath = path.join(path.resolve(archiveRootDir), databaseName, ARCHIVE_INDEX_FILENAME);
         let content;
         try {
-            content = await fs.readFile(indexPath, 'utf8');
+            content = await runtime.fs.readFile(indexPath, 'utf8');
         } catch (err) {
             if (err.code === 'ENOENT') {
                 return [];
@@ -489,14 +561,15 @@ export class WalArchive {
      * @param {number} seq - Segment sequence number
      * @returns {Promise<Object|null>}
      */
-    static async readSegmentMeta(archiveRootDir, databaseName, seq) {
+    static async readSegmentMeta(archiveRootDir, databaseName, seq, env = defaultRealEnv) {
+        const runtime = env || defaultRealEnv;
         const metaPath = path.join(
             path.resolve(archiveRootDir),
             databaseName,
             formatWalMetaFilename(seq)
         );
         try {
-            const raw = await fs.readFile(metaPath, 'utf8');
+            const raw = await runtime.fs.readFile(metaPath, 'utf8');
             return JSON.parse(raw);
         } catch (err) {
             if (err.code === 'ENOENT') {
@@ -510,10 +583,11 @@ export class WalArchive {
      * Verify that an archived WAL segment file exists and matches its recorded SHA-256 checksum.
      * @param {string} segmentPath - Path to `.wal` segment file
      * @param {string} expectedSha256 - Expected lowercase hex SHA-256 digest
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
      * @returns {Promise<{ sha256: string, sizeBytes: number }>}
      */
-    static async verifySegment(segmentPath, expectedSha256) {
-        const { sha256, sizeBytes } = await computeFileSha256(segmentPath);
+    static async verifySegment(segmentPath, expectedSha256, env = defaultRealEnv) {
+        const { sha256, sizeBytes } = await computeFileSha256(segmentPath, env);
         if (sha256 !== expectedSha256) {
             throw new Error(
                 `WAL archive segment checksum mismatch for ${segmentPath}: expected ${expectedSha256}, got ${sha256}`
@@ -528,13 +602,16 @@ export class WalArchive {
      * @param {string} [databaseName='relational'] - Database name
      * @param {Object} [options]
      * @param {boolean} [options.verify=true] - Throw on malformed lines or SHA-256 mismatch
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
      * @returns {Promise<Array<Object>>}
      */
     static async readDdlArchive(archiveRootDir, databaseName = 'relational', options = {}) {
         const verify = options.verify !== false;
+        const runtime = options.env || defaultRealEnv;
         const ddlPath = path.join(path.resolve(archiveRootDir), databaseName, DDL_ARCHIVE_FILENAME);
         return readDdlJsonl(ddlPath, {
             verify,
+            env: runtime,
             buildCanonicalPayload: (parsed) => ({
                 seq: parsed.seq,
                 afterTxId: parsed.afterTxId,
@@ -552,11 +629,14 @@ export class WalArchive {
      * @param {Object} [metadata]
      * @param {number} [metadata.timeMs] - Wall-clock timestamp (ms)
      * @param {Object<string, number>} [metadata.dbWatermarks={}] - Per-database MVCC watermark at edit time
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [metadata.env=defaultRealEnv]
      * @returns {Promise<Object>}
      */
     static async archiveClusterDdlEdit(archiveRootDir, edit, metadata = {}) {
+        const runtime = metadata.env || defaultRealEnv;
         const resolvedRoot = path.resolve(archiveRootDir);
-        let state = clusterArchiveStateByRoot.get(resolvedRoot);
+        const stateMap = getClusterArchiveMap(runtime);
+        let state = stateMap.get(resolvedRoot);
         if (!state) {
             state = {
                 mutex: new Mutex(),
@@ -564,16 +644,16 @@ export class WalArchive {
                 nextSeq: 1,
                 lastTimeMs: 0
             };
-            clusterArchiveStateByRoot.set(resolvedRoot, state);
+            stateMap.set(resolvedRoot, state);
         }
 
         return state.mutex.runExclusive(async () => {
             const clusterDir = path.join(resolvedRoot, CLUSTER_ARCHIVE_DIRNAME);
             const clusterDdlPath = path.join(clusterDir, CLUSTER_DDL_ARCHIVE_FILENAME);
-            await fs.mkdir(clusterDir, { recursive: true });
+            await runtime.fs.mkdir(clusterDir, { recursive: true });
 
             if (!state.initialized) {
-                const existing = await WalArchive.readClusterDdlArchive(resolvedRoot, { verify: false });
+                const existing = await WalArchive.readClusterDdlArchive(resolvedRoot, { verify: false, env: runtime });
                 let maxSeq = 0;
                 let maxTimeMs = 0;
                 for (const item of existing) {
@@ -586,7 +666,7 @@ export class WalArchive {
             } else {
                 // Handle test/admin teardown and recreation at the same archive directory path
                 try {
-                    await fs.stat(clusterDdlPath);
+                    await runtime.fs.stat(clusterDdlPath);
                 } catch (err) {
                     if (err.code === 'ENOENT') {
                         state.nextSeq = 1;
@@ -598,7 +678,7 @@ export class WalArchive {
             }
 
             const seq = state.nextSeq;
-            const rawTimeMs = Number.isFinite(metadata.timeMs) ? metadata.timeMs : Date.now();
+            const rawTimeMs = Number.isFinite(metadata.timeMs) ? metadata.timeMs : runtime.clock.now();
             const timeMs = Math.max(state.lastTimeMs, rawTimeMs);
             const dbWatermarks = metadata.dbWatermarks && typeof metadata.dbWatermarks === 'object'
                 ? { ...metadata.dbWatermarks }
@@ -607,14 +687,14 @@ export class WalArchive {
             const sha256 = computeJsonSha256(payload);
             const record = { ...payload, sha256 };
 
-            const handle = await fs.open(clusterDdlPath, 'a+');
+            const handle = await runtime.fs.open(clusterDdlPath, 'a+');
             try {
                 await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
                 await handle.sync();
             } finally {
                 await handle.close();
             }
-            await fsyncDirectory(clusterDir);
+            await fsyncDirectory(clusterDir, runtime);
 
             state.nextSeq = seq + 1;
             state.lastTimeMs = timeMs;
@@ -627,10 +707,12 @@ export class WalArchive {
      * @param {string} archiveRootDir - Root WAL archive directory
      * @param {Object} [options]
      * @param {boolean} [options.verify=true] - Throw on malformed lines or SHA-256 mismatch
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
      * @returns {Promise<Array<Object>>}
      */
     static async readClusterDdlArchive(archiveRootDir, options = {}) {
         const verify = options.verify !== false;
+        const runtime = options.env || defaultRealEnv;
         const clusterDdlPath = path.join(
             path.resolve(archiveRootDir),
             CLUSTER_ARCHIVE_DIRNAME,
@@ -638,6 +720,7 @@ export class WalArchive {
         );
         return readDdlJsonl(clusterDdlPath, {
             verify,
+            env: runtime,
             buildCanonicalPayload: (parsed) => ({
                 seq: parsed.seq,
                 timeMs: parsed.timeMs,
@@ -650,10 +733,11 @@ export class WalArchive {
     /**
      * Return the highest archived cluster DDL sequence number under `archiveRootDir`, or `0` if none.
      * @param {string} archiveRootDir - Root WAL archive directory
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
      * @returns {Promise<number>}
      */
-    static async getLastClusterDdlSeq(archiveRootDir) {
-        const entries = await WalArchive.readClusterDdlArchive(archiveRootDir, { verify: false });
+    static async getLastClusterDdlSeq(archiveRootDir, env = defaultRealEnv) {
+        const entries = await WalArchive.readClusterDdlArchive(archiveRootDir, { verify: false, env });
         let maxSeq = 0;
         for (const entry of entries) {
             if (entry.seq > maxSeq) {

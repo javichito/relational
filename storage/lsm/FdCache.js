@@ -1,4 +1,4 @@
-import fs from 'node:fs/promises';
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 export const DEFAULT_MAX_OPEN_FILES = 256;
 
@@ -11,14 +11,17 @@ export const DEFAULT_MAX_OPEN_FILES = 256;
 export class FdCache {
     /**
      * @param {number} [maxOpenFiles=DEFAULT_MAX_OPEN_FILES] - Maximum idle+active cached descriptors (>= 1)
+     * @param {Object} [options={}]
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
-    constructor(maxOpenFiles = DEFAULT_MAX_OPEN_FILES) {
+    constructor(maxOpenFiles = DEFAULT_MAX_OPEN_FILES, options = {}) {
         if (typeof maxOpenFiles !== 'number' || !Number.isSafeInteger(maxOpenFiles) || maxOpenFiles < 1) {
             throw new RangeError(
                 `Invalid maxOpenFiles value "${maxOpenFiles}": expected a positive integer >= 1`
             );
         }
         this.maxOpenFiles = maxOpenFiles;
+        this.env = options.env || defaultRealEnv;
         /** @type {Map<string, Object>} Insertion-ordered map acting as LRU (oldest first, MRU last) */
         this._entries = new Map();
         /** @type {Set<Promise<void>>} In-flight descriptor close operations */
@@ -80,7 +83,7 @@ export class FdCache {
         };
         this._entries.set(key, entry);
 
-        entry.openPromise = fs.open(filePath, 'r').then(
+        entry.openPromise = this.env.fs.open(filePath, 'r').then(
             (handle) => {
                 entry.handle = handle;
                 entry.openPromise = null;

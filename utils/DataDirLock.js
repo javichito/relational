@@ -1,9 +1,9 @@
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fsyncDirectory } from '../storage/lsm/VersionSet.js';
+import { defaultRealEnv } from './env/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -160,16 +160,22 @@ export class DataDirLock {
      * @param {string} dataDir - Root cluster data directory to lock
      * @param {Object} [options={}]
      * @param {(pid: number) => Promise<Object>} [options.inspectProcess] - Optional OS process inspector override
+     * @param {import('./env/RealEnv.js').RealEnv|import('./env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
+        this.env = options.env || defaultRealEnv;
         this.lockPath = path.join(dataDir, LOCK_FILENAME);
         this.canonicalPath = null;
         this.acquired = false;
-        this._lockToken = crypto.randomUUID();
+        this._lockToken = this.env.rng.randomUUID();
         this._inspectProcess = typeof options.inspectProcess === 'function'
             ? options.inspectProcess
             : inspectProcessIdentity;
+    }
+
+    _getLockRegistry() {
+        return this.env._activeLocks || activeLockPaths;
     }
 
     /**
@@ -182,10 +188,11 @@ export class DataDirLock {
             return;
         }
 
-        await fs.mkdir(this.dataDir, { recursive: true });
-        const canonicalPath = await fs.realpath(this.dataDir);
+        await this.env.fs.mkdir(this.dataDir, { recursive: true });
+        const canonicalPath = await this.env.fs.realpath(this.dataDir);
+        const lockRegistry = this._getLockRegistry();
 
-        if (activeLockPaths.has(canonicalPath)) {
+        if (lockRegistry.has(canonicalPath)) {
             throw createLockError(
                 `Data directory "${this.dataDir}" is already locked by this process (PID ${process.pid})`
             );
@@ -193,15 +200,21 @@ export class DataDirLock {
 
         // Reserve the canonical path synchronously after resolving realpath so concurrent
         // in-process open() calls cannot race past the check while awaiting filesystem I/O.
-        activeLockPaths.add(canonicalPath);
+        lockRegistry.add(canonicalPath);
 
         try {
-            const processStartedAtMs = Math.round(Date.now() - process.uptime() * 1000);
-            const selfIdentity = await this._inspectProcess(process.pid).catch(() => null);
+            const nowMs = this.env.clock.now();
+            const processStartedAtMs = this.env.isSimulated
+                ? nowMs
+                : Math.round(nowMs - process.uptime() * 1000);
+            const selfIdentity = this.env.isSimulated
+                ? null
+                : await this._inspectProcess(process.pid).catch(() => null);
             const payload = JSON.stringify({
                 pid: process.pid,
-                startedAt: new Date().toISOString(),
+                startedAt: new Date(nowMs).toISOString(),
                 processStartedAtMs,
+                ...(this.env.isSimulated ? { simBootId: this.env.bootId } : {}),
                 ...(selfIdentity?.procStartTicks ? { procStartTicks: selfIdentity.procStartTicks } : {}),
                 ...(selfIdentity?.lstart ? { procLstart: selfIdentity.lstart } : {}),
                 execPath: process.execPath,
@@ -212,7 +225,7 @@ export class DataDirLock {
             for (let attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++) {
                 try {
                     // eslint-disable-next-line no-await-in-loop
-                    const handle = await fs.open(this.lockPath, 'wx', 0o600);
+                    const handle = await this.env.fs.open(this.lockPath, 'wx', 0o600);
                     try {
                         // eslint-disable-next-line no-await-in-loop
                         await handle.writeFile(payload, 'utf8');
@@ -223,7 +236,7 @@ export class DataDirLock {
                         await handle.close();
                     }
                     // eslint-disable-next-line no-await-in-loop
-                    await fsyncDirectory(canonicalPath);
+                    await fsyncDirectory(canonicalPath, this.env);
 
                     this.canonicalPath = canonicalPath;
                     this.acquired = true;
@@ -246,7 +259,7 @@ export class DataDirLock {
                 `Data directory "${this.dataDir}" is locked by a concurrent process (lockfile: ${this.lockPath})`
             );
         } catch (err) {
-            activeLockPaths.delete(canonicalPath);
+            lockRegistry.delete(canonicalPath);
             throw err;
         }
     }
@@ -263,8 +276,8 @@ export class DataDirLock {
         let stat;
         try {
             [raw, stat] = await Promise.all([
-                fs.readFile(this.lockPath, 'utf8'),
-                fs.stat(this.lockPath)
+                this.env.fs.readFile(this.lockPath, 'utf8'),
+                this.env.fs.stat(this.lockPath)
             ]);
         } catch (readErr) {
             if (readErr.code === 'ENOENT') {
@@ -283,7 +296,22 @@ export class DataDirLock {
         }
 
         const existingPid = existing?.pid;
-        if (Number.isSafeInteger(existingPid) && existingPid > 0) {
+        if (this.env.isSimulated) {
+            if (existing && Number.isSafeInteger(existing.simBootId) && existing.simBootId === this.env.bootId) {
+                return createLockError(
+                    `Data directory "${this.dataDir}" is already locked by another simulated instance (bootId ${this.env.bootId}, lockfile: ${this.lockPath})`
+                );
+            }
+            if (existing) {
+                await this.env.fs.unlink(this.lockPath).catch((unlinkErr) => {
+                    if (unlinkErr.code !== 'ENOENT') {
+                        throw unlinkErr;
+                    }
+                });
+                await fsyncDirectory(canonicalPath || this.dataDir, this.env);
+                return 'retry';
+            }
+        } else if (Number.isSafeInteger(existingPid) && existingPid > 0) {
             const ownerStatus = await isLockOwnerAlive(existing, this._inspectProcess);
             if (ownerStatus.alive) {
                 return createLockError(
@@ -294,30 +322,30 @@ export class DataDirLock {
             console.warn(
                 `DataDirLock: reclaiming stale lockfile ${this.lockPath} from PID ${existingPid} (${ownerStatus.reason})`
             );
-            await fs.unlink(this.lockPath).catch((unlinkErr) => {
+            await this.env.fs.unlink(this.lockPath).catch((unlinkErr) => {
                 if (unlinkErr.code !== 'ENOENT') {
                     throw unlinkErr;
                 }
             });
-            await fsyncDirectory(canonicalPath || this.dataDir);
+            await fsyncDirectory(canonicalPath || this.dataDir, this.env);
             return 'retry';
         }
 
         // An empty or half-written lockfile may belong to a sibling process currently inside
         // writeFile() right after 'wx' succeeded; wait briefly before treating it as corrupt.
-        const ageMs = Date.now() - stat.mtimeMs;
+        const ageMs = this.env.clock.now() - stat.mtimeMs;
         if (ageMs < CORRUPT_LOCK_GRACE_MS && attempt === 0) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await new Promise((resolve) => this.env.clock.setTimeout(resolve, 50));
             return 'retry';
         }
 
         console.warn(`DataDirLock: removing corrupt or empty stale lockfile ${this.lockPath}`);
-        await fs.unlink(this.lockPath).catch((unlinkErr) => {
+        await this.env.fs.unlink(this.lockPath).catch((unlinkErr) => {
             if (unlinkErr.code !== 'ENOENT') {
                 throw unlinkErr;
             }
         });
-        await fsyncDirectory(canonicalPath || this.dataDir);
+        await fsyncDirectory(canonicalPath || this.dataDir, this.env);
         return 'retry';
     }
 
@@ -335,11 +363,11 @@ export class DataDirLock {
         this.acquired = false;
         this.canonicalPath = null;
         if (canonicalPath) {
-            activeLockPaths.delete(canonicalPath);
+            this._getLockRegistry().delete(canonicalPath);
         }
 
         try {
-            const raw = await fs.readFile(this.lockPath, 'utf8');
+            const raw = await this.env.fs.readFile(this.lockPath, 'utf8');
             const parsed = JSON.parse(raw.trim());
             if (parsed?.token !== this._lockToken) {
                 return;
@@ -352,12 +380,12 @@ export class DataDirLock {
             return;
         }
 
-        await fs.unlink(this.lockPath).catch((err) => {
+        await this.env.fs.unlink(this.lockPath).catch((err) => {
             if (err.code !== 'ENOENT') {
                 throw err;
             }
         });
-        await fsyncDirectory(canonicalPath || this.dataDir).catch((err) => {
+        await fsyncDirectory(canonicalPath || this.dataDir, this.env).catch((err) => {
             if (err.code !== 'ENOENT') {
                 throw err;
             }

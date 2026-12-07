@@ -20,7 +20,8 @@
     "scripts": {
         "lint": "eslint .",
         "tests": "NODE_OPTIONS=--experimental-vm-modules jest --runInBand",
-        "slt": "./run-tests"
+        "slt": "./run-tests",
+        "dst": "node tests/dst/runner.js"
     },
     "devDependencies": {
         "@eslint/js": "^9.39.1",

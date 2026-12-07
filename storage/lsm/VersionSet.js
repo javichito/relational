@@ -1,6 +1,6 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import Mutex from '../../utils/Mutex.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 export const MANIFEST_FILENAME = 'LSM_MANIFEST';
 const DEFAULT_COMPACT_THRESHOLD = 200;
@@ -51,11 +51,13 @@ export async function writeAll(fd, buf, context = 'file') {
 /**
  * Fsync a directory handle so file renames and creations survive power loss.
  * @param {string} dirPath - Directory path to sync
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv] - Runtime environment
  */
-export async function fsyncDirectory(dirPath) {
+export async function fsyncDirectory(dirPath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     let dirHandle = null;
     try {
-        dirHandle = await fs.open(dirPath, 'r');
+        dirHandle = await runtime.fs.open(dirPath, 'r');
         await dirHandle.sync();
     } catch (err) {
         // Ignore platform-specific error codes where directory fsync is unsupported
@@ -78,9 +80,11 @@ export class VersionSet {
      * @param {string} directory - LSM data directory
      * @param {Object} [options]
      * @param {number} [options.compactThreshold=200] - Manifest edits before rewriting a compact snapshot
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(directory, options = {}) {
         this.directory = directory;
+        this.env = options.env || defaultRealEnv;
         this.manifestPath = path.join(directory, MANIFEST_FILENAME);
         this.compactThreshold = options.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
         this.nextSstId = 1;
@@ -93,8 +97,10 @@ export class VersionSet {
         this.liveBlobIds = new Set();
         this.hasManifest = false;
         this.editCount = 0;
-        /** @type {fs.FileHandle|null} */
+        /** @type {import('node:fs/promises').FileHandle|null} */
         this._handle = null;
+        this._durableSize = 0;
+        this._dirtyTailOffset = null;
         this._mutex = new Mutex();
     }
 
@@ -102,15 +108,15 @@ export class VersionSet {
      * Open and replay `LSM_MANIFEST` if present, cleaning up any leftover `.tmp` file.
      */
     async open() {
-        await fs.mkdir(this.directory, { recursive: true });
+        await this.env.fs.mkdir(this.directory, { recursive: true });
 
         // Discard any incomplete manifest compaction artifact left by a prior crash
-        await fs.unlink(`${this.manifestPath}.tmp`).catch(() => {});
+        await this.env.fs.unlink(`${this.manifestPath}.tmp`).catch(() => {});
 
         let fileExisted = false;
         let existed = false;
         try {
-            const stat = await fs.stat(this.manifestPath);
+            const stat = await this.env.fs.stat(this.manifestPath);
             fileExisted = true;
             existed = stat.size > 0;
         } catch (err) {
@@ -119,10 +125,13 @@ export class VersionSet {
             }
         }
 
-        this._handle = await fs.open(this.manifestPath, 'a+');
+        this._handle = await this.env.fs.open(this.manifestPath, 'a+');
         if (!fileExisted) {
-            await fsyncDirectory(this.directory);
+            await fsyncDirectory(this.directory, this.env);
         }
+        const handleStat = await this._handle.stat();
+        this._durableSize = handleStat.size;
+        this._dirtyTailOffset = null;
         this.liveIds.clear();
         this.fileMeta.clear();
         this.liveBlobIds.clear();
@@ -332,6 +341,13 @@ export class VersionSet {
      */
     async recordAdd(id, blobId = null, meta = null) {
         await this._mutex.runExclusive(async () => {
+            const prevLiveIds = new Set(this.liveIds);
+            const prevFileMeta = new Map(this.fileMeta);
+            const prevLiveBlobIds = new Set(this.liveBlobIds);
+            const prevNextSstId = this.nextSstId;
+            const prevNextBlobId = this.nextBlobId;
+            const prevHasManifest = this.hasManifest;
+
             this.liveIds.add(id);
             const normalized = this._normalizeMeta(id, meta);
             this.fileMeta.set(id, normalized);
@@ -348,7 +364,17 @@ export class VersionSet {
                 nextBlobId: this.nextBlobId,
                 ...(hasBlob ? { blobId } : {})
             };
-            await this._appendUnlocked(edit);
+            try {
+                await this._appendUnlocked(edit);
+            } catch (err) {
+                this.liveIds = prevLiveIds;
+                this.fileMeta = prevFileMeta;
+                this.liveBlobIds = prevLiveBlobIds;
+                this.nextSstId = prevNextSstId;
+                this.nextBlobId = prevNextBlobId;
+                this.hasManifest = prevHasManifest;
+                throw err;
+            }
             this.hasManifest = true;
             await this._maybeCompactUnlocked();
         });
@@ -365,6 +391,13 @@ export class VersionSet {
      */
     async recordCompaction(addedIds, deletedIds, addedBlobIds = [], deletedBlobIds = [], addedMeta = []) {
         await this._mutex.runExclusive(async () => {
+            const prevLiveIds = new Set(this.liveIds);
+            const prevFileMeta = new Map(this.fileMeta);
+            const prevLiveBlobIds = new Set(this.liveBlobIds);
+            const prevNextSstId = this.nextSstId;
+            const prevNextBlobId = this.nextBlobId;
+            const prevHasManifest = this.hasManifest;
+
             for (const id of deletedIds) {
                 this.liveIds.delete(id);
                 this.fileMeta.delete(id);
@@ -404,7 +437,17 @@ export class VersionSet {
                 nextSstId: this.nextSstId,
                 nextBlobId: this.nextBlobId
             };
-            await this._appendUnlocked(edit);
+            try {
+                await this._appendUnlocked(edit);
+            } catch (err) {
+                this.liveIds = prevLiveIds;
+                this.fileMeta = prevFileMeta;
+                this.liveBlobIds = prevLiveBlobIds;
+                this.nextSstId = prevNextSstId;
+                this.nextBlobId = prevNextBlobId;
+                this.hasManifest = prevHasManifest;
+                throw err;
+            }
             this.hasManifest = true;
             await this._maybeCompactUnlocked();
         });
@@ -548,14 +591,43 @@ export class VersionSet {
         }
     }
 
+    async _rewindDirtyTailUnlocked() {
+        if (this._dirtyTailOffset === null) {
+            return;
+        }
+        const targetOffset = this._dirtyTailOffset;
+        if (!this._handle) {
+            this._handle = await this.env.fs.open(this.manifestPath, 'a+');
+        }
+        await this._handle.truncate(targetOffset);
+        await this._handle.sync();
+        const prevHandle = this._handle;
+        this._handle = null;
+        await prevHandle.close();
+        this._handle = await this.env.fs.open(this.manifestPath, 'a+');
+        this._dirtyTailOffset = null;
+    }
+
     async _appendUnlocked(edit) {
         if (!this._handle) {
             throw new Error(`Cannot append to closed LSM_MANIFEST in ${this.directory}`);
         }
+        if (this._dirtyTailOffset !== null) {
+            await this._rewindDirtyTailUnlocked();
+        }
         const payload = Buffer.from(JSON.stringify(edit) + '\n', 'utf8');
-        await writeAll(this._handle, payload, `LSM_MANIFEST in ${this.directory}`);
-        await this._handle.sync();
-        this.editCount += 1;
+        try {
+            await writeAll(this._handle, payload, `LSM_MANIFEST in ${this.directory}`);
+            await this._handle.sync();
+            this._durableSize += payload.length;
+            this.editCount += 1;
+        } catch (err) {
+            if (this._dirtyTailOffset === null) {
+                this._dirtyTailOffset = this._durableSize;
+            }
+            await this._rewindDirtyTailUnlocked().catch(() => {});
+            throw err;
+        }
     }
 
     async _maybeCompactUnlocked() {
@@ -583,7 +655,7 @@ export class VersionSet {
 
         let tmpHandle = null;
         try {
-            tmpHandle = await fs.open(tmpPath, 'w');
+            tmpHandle = await this.env.fs.open(tmpPath, 'w');
             await writeAll(tmpHandle, payload, tmpPath);
             await tmpHandle.sync();
             await tmpHandle.close();
@@ -592,7 +664,7 @@ export class VersionSet {
             if (tmpHandle) {
                 await tmpHandle.close().catch(() => {});
             }
-            await fs.unlink(tmpPath).catch(() => {});
+            await this.env.fs.unlink(tmpPath).catch(() => {});
             throw err;
         }
 
@@ -602,11 +674,13 @@ export class VersionSet {
         await prevHandle.close();
         this._handle = null;
         try {
-            await fs.rename(tmpPath, this.manifestPath);
-            await fsyncDirectory(this.directory);
+            await this.env.fs.rename(tmpPath, this.manifestPath);
+            await fsyncDirectory(this.directory, this.env);
             this.editCount = 1;
+            this._durableSize = payload.length;
+            this._dirtyTailOffset = null;
         } finally {
-            this._handle = await fs.open(this.manifestPath, 'a+');
+            this._handle = await this.env.fs.open(this.manifestPath, 'a+');
         }
     }
 }

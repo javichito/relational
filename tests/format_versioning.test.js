@@ -386,6 +386,14 @@ describe('File-Level Format Versioning for SSTable and WAL (#37)', () => {
             const replayed = await walRecover.replay(() => {});
             expect(replayed).toBe(0);
             expect((await fs.stat(walPath)).size).toBe(0);
+
+            // 3. Torn zero-tailed WAL header ("RWAL\0\0\0\0" from power loss) truncates in recovery mode
+            await fs.writeFile(walPath, Buffer.concat([WAL_HEADER_MAGIC, Buffer.alloc(12)]));
+            const walTornReadOnly = new Wal(dir, 'memtable.log');
+            await expect(walTornReadOnly.replay(() => {}, null, { readOnly: true })).rejects.toThrow(/Truncated WAL/);
+            const walTornRecover = new Wal(dir, 'memtable.log');
+            expect(await walTornRecover.replay(() => {})).toBe(0);
+            expect((await fs.stat(walPath)).size).toBe(0);
         });
     });
 });

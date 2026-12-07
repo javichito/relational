@@ -2,6 +2,7 @@ import { SkipList } from './SkipList.js';
 import { Wal } from './Wal.js';
 import { encode as binaryEncode } from './BinaryCodec.js';
 import { isMvccTombstone } from './mvccUtils.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 /**
  * In-memory sorted write buffer backed by a SkipList and optional local WAL.
@@ -16,6 +17,7 @@ export class MemTable {
      * @param {string} [options.walFilename='memtable.log'] - Standalone WAL filename
      * @param {boolean} [options.stampTombstoneTimestamp=false] - Attach `deletedAt` timestamps to new tombstones
      * @param {(() => number)|null} [options.nowFn=null] - Optional clock function for tombstone timestamps
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(directory, options = {}) {
         const {
@@ -23,15 +25,17 @@ export class MemTable {
             wal = null,
             walFilename = 'memtable.log',
             stampTombstoneTimestamp = false,
-            nowFn = null
+            nowFn = null,
+            env = defaultRealEnv
         } = options;
+        this.env = env || defaultRealEnv;
         this.directory = directory;
-        this.skiplist = new SkipList();
+        this.skiplist = new SkipList(16, 0.5, this.env);
         this.walDisabled = Boolean(disableWal);
-        this.wal = this.walDisabled ? null : (wal || new Wal(directory, walFilename));
+        this.wal = this.walDisabled ? null : (wal || new Wal(directory, walFilename, { env: this.env }));
         this._ownsWal = !this.walDisabled && !wal;
         this.stampTombstoneTimestamp = Boolean(stampTombstoneTimestamp);
-        this._now = typeof nowFn === 'function' ? nowFn : () => Date.now();
+        this._now = typeof nowFn === 'function' ? nowFn : () => this.env.clock.now();
         // Holds a pre-existing local WAL detached when transitioning an open LSM onto UnifiedWal
         // so its entries remain durable until this MemTable is flushed to an SSTable.
         /** @type {Wal|null} */

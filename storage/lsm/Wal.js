@@ -1,8 +1,8 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import { encode as binaryEncode, decode as binaryDecode } from './BinaryCodec.js';
 import Mutex from '../../utils/Mutex.js';
 import { fsyncDirectory, writeAll } from './VersionSet.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import {
     crc32,
     CorruptionError,
@@ -38,10 +38,12 @@ export class Wal {
      * @param {number} [options.groupCommitMaxBatchBytes=4194304] - Maximum buffered bytes per fsync batch
      * @param {number} [options.formatVersion] - WAL format version for newly written files
      * @param {boolean} [options.syncWrites=true] - Whether each WAL batch flush invokes `fsync` for durability
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(directory, filename = 'memtable.log', options = {}) {
         this.directory = directory;
         this.filename = filename;
+        this.env = options.env || defaultRealEnv;
         this.path = path.join(directory, filename);
         if (options.syncWrites !== undefined && typeof options.syncWrites !== 'boolean') {
             throw new TypeError(`Invalid syncWrites "${options.syncWrites}": expected a boolean`);
@@ -65,7 +67,7 @@ export class Wal {
         this.formatVersion = requestedVersion;
         this._headerWritten = (requestedVersion === WAL_FORMAT_V1);
 
-        /** @type {fs.FileHandle|null} */
+        /** @type {import('node:fs/promises').FileHandle|null} */
         this.fd = null;
         this.bytesWritten = 0;
         // Serialize file handle operations so truncate/reopen never races with appends.
@@ -81,6 +83,7 @@ export class Wal {
         this._delayTimer = null;
         this._wakeDelay = null;
         this._forceFlushImmediate = false;
+        this._dirtyTailOffset = null;
 
         this.totalWrites = 0;
         this.syncCount = 0;
@@ -112,19 +115,20 @@ export class Wal {
      * Open (or create) the WAL file in append+read mode and inspect any existing format header.
      */
     async open() {
-        await fs.mkdir(this.directory, { recursive: true });
+        await this.env.fs.mkdir(this.directory, { recursive: true });
         let existed = false;
         try {
-            await fs.stat(this.path);
+            await this.env.fs.stat(this.path);
             existed = true;
         } catch (err) {
             if (err.code !== 'ENOENT') {
                 throw err;
             }
         }
-        this.fd = await fs.open(this.path, 'a+');
+        this.fd = await this.env.fs.open(this.path, 'a+');
+        this._dirtyTailOffset = null;
         if (!existed) {
-            await fsyncDirectory(this.directory);
+            await fsyncDirectory(this.directory, this.env);
         }
         try {
             const stats = await this.fd.stat();
@@ -327,14 +331,14 @@ export class Wal {
                                 if (done) return;
                                 done = true;
                                 if (this._delayTimer) {
-                                    clearTimeout(this._delayTimer);
+                                    this.env.clock.clearTimeout(this._delayTimer);
                                     this._delayTimer = null;
                                 }
                                 this._wakeDelay = null;
                                 resolve();
                             };
                             this._wakeDelay = finish;
-                            this._delayTimer = setTimeout(finish, this.groupCommitDelayMs);
+                            this._delayTimer = this.env.clock.setTimeout(finish, this.groupCommitDelayMs);
                             this._delayTimer.unref?.();
                         });
                     }
@@ -359,6 +363,10 @@ export class Wal {
                     try {
                         if (!this.fd) {
                             throw new Error(`Cannot write to closed WAL: ${this.path}`);
+                        }
+                        if (this._dirtyTailOffset !== null) {
+                            // eslint-disable-next-line no-await-in-loop
+                            await this._rewindDirtyTailUnlocked();
                         }
                         // Defer writing the v2 header until the first append so empty/truncated WALs stay 0 bytes.
                         const prependHeader = !this._headerWritten && this.bytesWritten === 0 && this.formatVersion >= WAL_FORMAT_V2;
@@ -393,6 +401,11 @@ export class Wal {
                             item.resolve();
                         }
                     } catch (err) {
+                        if (this._dirtyTailOffset === null) {
+                            this._dirtyTailOffset = this.bytesWritten;
+                        }
+                        // eslint-disable-next-line no-await-in-loop
+                        await this._rewindDirtyTailUnlocked().catch(() => {});
                         for (const item of batch) {
                             item.reject(err);
                         }
@@ -401,7 +414,7 @@ export class Wal {
             });
         } finally {
             if (this._delayTimer) {
-                clearTimeout(this._delayTimer);
+                this.env.clock.clearTimeout(this._delayTimer);
                 this._delayTimer = null;
             }
             this._wakeDelay = null;
@@ -442,7 +455,7 @@ export class Wal {
         const readOnly = Boolean(options?.readOnly);
         let handle = null;
         try {
-            handle = await fs.open(this.path, readOnly ? 'r' : 'r+');
+            handle = await this.env.fs.open(this.path, readOnly ? 'r' : 'r+');
         } catch (e) {
             if (e.code === 'ENOENT') return 0;
             throw e;
@@ -469,10 +482,8 @@ export class Wal {
             };
 
             const isMidLogCorruption = async (knownRecordLen = null) => {
-                if (knownRecordLen !== null) {
-                    return offset + knownRecordLen < fileSize;
-                }
-                const remainingBytes = fileSize - (offset + 1);
+                const checkOffset = knownRecordLen !== null ? (offset + knownRecordLen) : (offset + 1);
+                const remainingBytes = fileSize - checkOffset;
                 if (remainingBytes <= 0) {
                     return false;
                 }
@@ -484,7 +495,7 @@ export class Wal {
                 let totalRead = 0;
                 while (totalRead < scanLen) {
                     // eslint-disable-next-line no-await-in-loop
-                    const { bytesRead: n } = await handle.read(scanBuf, totalRead, scanLen - totalRead, offset + 1 + totalRead);
+                    const { bytesRead: n } = await handle.read(scanBuf, totalRead, scanLen - totalRead, checkOffset + totalRead);
                     if (n === 0) break;
                     totalRead += n;
                 }
@@ -876,14 +887,31 @@ export class Wal {
         });
     }
 
+    async _rewindDirtyTailUnlocked() {
+        if (this._dirtyTailOffset === null) {
+            return;
+        }
+        const targetOffset = this._dirtyTailOffset;
+        if (!this.fd) {
+            this.fd = await this.env.fs.open(this.path, 'a+');
+        }
+        await this.fd.truncate(targetOffset);
+        await this.fd.sync();
+        if (targetOffset === 0) {
+            this._headerWritten = (this.formatVersion === WAL_FORMAT_V1);
+        }
+        this._dirtyTailOffset = null;
+    }
+
     async _truncateUnlocked() {
         if (this.fd) {
             await this.fd.truncate(0);
             await this.fd.sync();
             // Reopen in append mode so the file offset resets cleanly on all platforms
             await this.fd.close();
-            this.fd = await fs.open(this.path, 'a+');
+            this.fd = await this.env.fs.open(this.path, 'a+');
             this.bytesWritten = 0;
+            this._dirtyTailOffset = null;
             // Allow empty/upgraded WAL to adopt the target format version on its next write.
             this.formatVersion = this._targetFormatVersion;
             this._headerWritten = (this.formatVersion === WAL_FORMAT_V1);

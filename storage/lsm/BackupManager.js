@@ -1,9 +1,8 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import { isProcessAlive, LOCK_FILENAME } from '../../utils/DataDirLock.js';
 import { formatManifestLine } from '../../utils/ManifestIo.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { Catalog } from '../../catalog/Catalog.js';
 import { TransactionManager, TX_EPOCH_FILENAME } from '../../execution-engine/TransactionManager.js';
 import { serializeAclMap, createDefaultDatabaseAcl } from '../../execution-engine/AccessControl.js';
@@ -54,7 +53,8 @@ function isSameOrSubpath(parent, candidate) {
  * @param {string} targetPath - Directory path to canonicalize
  * @returns {Promise<string>}
  */
-async function resolveCanonicalMaybeMissing(targetPath) {
+async function resolveCanonicalMaybeMissing(targetPath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     const resolved = path.resolve(targetPath);
     const missingParts = [];
     let cursor = resolved;
@@ -62,7 +62,7 @@ async function resolveCanonicalMaybeMissing(targetPath) {
     while (true) {
         try {
             // eslint-disable-next-line no-await-in-loop
-            const real = await fs.realpath(cursor);
+            const real = await runtime.fs.realpath(cursor);
             return path.join(real, ...missingParts.reverse());
         } catch (err) {
             if (err.code !== 'ENOENT') {
@@ -81,12 +81,14 @@ async function resolveCanonicalMaybeMissing(targetPath) {
 /**
  * Verify that `dirPath` does not hold a live `postmaster.pid` lockfile from an active instance.
  * @param {string} dirPath - Directory to inspect
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  */
-async function assertNoLiveLockfile(dirPath) {
+async function assertNoLiveLockfile(dirPath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     const lockPath = path.join(dirPath, LOCK_FILENAME);
     let raw;
     try {
-        raw = await fs.readFile(lockPath, 'utf8');
+        raw = await runtime.fs.readFile(lockPath, 'utf8');
     } catch (err) {
         if (err.code === 'ENOENT') {
             return;
@@ -103,6 +105,16 @@ async function assertNoLiveLockfile(dirPath) {
         parsed = null;
     }
 
+    if (runtime.isSimulated) {
+        if (parsed && Number.isSafeInteger(parsed.simBootId) && parsed.simBootId === runtime.bootId) {
+            throw new ValidationError(
+                `Target directory "${dirPath}" is currently locked by an active simulated instance (bootId ${runtime.bootId})`,
+                '55000'
+            );
+        }
+        return;
+    }
+
     if (Number.isSafeInteger(parsed?.pid) && parsed.pid > 0 && isProcessAlive(parsed.pid)) {
         throw new ValidationError(
             `Target directory "${dirPath}" is currently locked by a running database process (PID ${parsed.pid})`,
@@ -115,11 +127,13 @@ async function assertNoLiveLockfile(dirPath) {
  * Prepare an empty or explicitly overwritable target directory for backup or restore output.
  * @param {string} targetDir - Target output directory
  * @param {boolean} overwrite - Whether non-empty directory contents may be replaced
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  */
-async function prepareTargetDirectory(targetDir, overwrite) {
+async function prepareTargetDirectory(targetDir, overwrite, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     let entries = null;
     try {
-        entries = await fs.readdir(targetDir);
+        entries = await runtime.fs.readdir(targetDir);
     } catch (err) {
         if (err.code !== 'ENOENT') {
             throw err;
@@ -127,7 +141,7 @@ async function prepareTargetDirectory(targetDir, overwrite) {
     }
 
     if (entries !== null) {
-        await assertNoLiveLockfile(targetDir);
+        await assertNoLiveLockfile(targetDir, runtime);
         if (entries.length > 0 && !overwrite) {
             throw new ValidationError(
                 `Target directory "${targetDir}" already exists and is not empty`,
@@ -136,24 +150,26 @@ async function prepareTargetDirectory(targetDir, overwrite) {
         }
         if (overwrite) {
             await Promise.all(
-                entries.map((entry) => fs.rm(path.join(targetDir, entry), { recursive: true, force: true }))
+                entries.map((entry) => runtime.fs.rm(path.join(targetDir, entry), { recursive: true, force: true }))
             );
         }
     }
 
-    await fs.mkdir(targetDir, { recursive: true });
+    await runtime.fs.mkdir(targetDir, { recursive: true });
 }
 
 /**
  * Validate a restore target directory BEFORE touching or mutating its contents.
  * @param {string} targetDir - Destination directory path
  * @param {boolean} overwrite - Whether existing non-empty contents may be atomically replaced
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<{ existed: boolean, mode: number|null }>}
  */
-async function validateRestoreTargetDirectory(targetDir, overwrite) {
+async function validateRestoreTargetDirectory(targetDir, overwrite, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     let stat;
     try {
-        stat = await fs.stat(targetDir);
+        stat = await runtime.fs.stat(targetDir);
     } catch (err) {
         if (err.code === 'ENOENT') {
             return { existed: false, mode: null };
@@ -168,8 +184,8 @@ async function validateRestoreTargetDirectory(targetDir, overwrite) {
         );
     }
 
-    await assertNoLiveLockfile(targetDir);
-    const entries = await fs.readdir(targetDir);
+    await assertNoLiveLockfile(targetDir, runtime);
+    const entries = await runtime.fs.readdir(targetDir);
     if (entries.length > 0 && !overwrite) {
         throw new ValidationError(
             `Target directory "${targetDir}" already exists and is not empty`,
@@ -184,17 +200,19 @@ async function validateRestoreTargetDirectory(targetDir, overwrite) {
  * Recursively fsync a directory tree so all staged files and directory entries are durable
  * before an atomic directory swap.
  * @param {string} dirPath - Root directory to fsync
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<void>}
  */
-export async function fsyncDirectoryTree(dirPath) {
-    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+export async function fsyncDirectoryTree(dirPath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
+    const entries = await runtime.fs.readdir(dirPath, { withFileTypes: true });
     for (const entry of entries) {
         if (entry.isDirectory()) {
             // eslint-disable-next-line no-await-in-loop
-            await fsyncDirectoryTree(path.join(dirPath, entry.name));
+            await fsyncDirectoryTree(path.join(dirPath, entry.name), runtime);
         }
     }
-    await fsyncDirectory(dirPath);
+    await fsyncDirectory(dirPath, runtime);
 }
 
 /**
@@ -203,22 +221,24 @@ export async function fsyncDirectoryTree(dirPath) {
  * @param {string} stagingDir - Fully staged and fsynced sibling temporary directory
  * @param {string} targetDir - Final destination directory
  * @param {number|null} targetMode - Optional POSIX mode to apply to `stagingDir`
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<void>}
  */
-async function atomicSwapStagingDir(stagingDir, targetDir, targetMode) {
+async function atomicSwapStagingDir(stagingDir, targetDir, targetMode, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     const parentDir = path.dirname(targetDir);
     const baseName = path.basename(targetDir);
 
-    await fs.chmod(stagingDir, targetMode ?? 0o755);
-    await assertNoLiveLockfile(targetDir);
+    await runtime.fs.chmod(stagingDir, targetMode ?? 0o755);
+    await assertNoLiveLockfile(targetDir, runtime);
 
     const backupOldDir = path.join(
         parentDir,
-        `.${baseName}.restore-old-${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
+        `.${baseName}.restore-old-${runtime.clock.now()}-${process.pid}-${runtime.rng.randomUUID().slice(0, 8)}`
     );
     let movedOld = false;
     try {
-        await fs.rename(targetDir, backupOldDir);
+        await runtime.fs.rename(targetDir, backupOldDir);
         movedOld = true;
     } catch (err) {
         if (err.code !== 'ENOENT') {
@@ -227,28 +247,30 @@ async function atomicSwapStagingDir(stagingDir, targetDir, targetMode) {
     }
 
     try {
-        await fs.rename(stagingDir, targetDir);
+        await runtime.fs.rename(stagingDir, targetDir);
     } catch (swapErr) {
         if (movedOld) {
-            await fs.rename(backupOldDir, targetDir).catch(() => {});
+            await runtime.fs.rename(backupOldDir, targetDir).catch(() => {});
         }
         throw swapErr;
     }
 
-    await fsyncDirectory(parentDir);
+    await fsyncDirectory(parentDir, runtime);
     if (movedOld) {
-        await fs.rm(backupOldDir, { recursive: true, force: true }).catch(() => {});
+        await runtime.fs.rm(backupOldDir, { recursive: true, force: true }).catch(() => {});
     }
 }
 
 /**
  * Read raw file bytes if present, returning `null` if the file does not exist.
  * @param {string} filePath - Path to read
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
  * @returns {Promise<Buffer|null>}
  */
-export async function readOptionalFileBuffer(filePath) {
+export async function readOptionalFileBuffer(filePath, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     try {
-        return await fs.readFile(filePath);
+        return await runtime.fs.readFile(filePath);
     } catch (err) {
         if (err.code === 'ENOENT') {
             return null;
@@ -386,14 +408,15 @@ export async function captureDatabaseSnapshot(ctx) {
             return ctx.unifiedWal._writeMutex.runExclusive(async () => {
                 await ctx.unifiedWal.wal.flushPending();
 
+                const ctxEnv = ctx.lsm?.env || ctx.catalog?.env || defaultRealEnv;
                 const catalogManifestBytes = await ctx.catalog._manifestMutex.runExclusive(async () => {
-                    return await readOptionalFileBuffer(ctx.catalog.manifestPath);
+                    return await readOptionalFileBuffer(ctx.catalog.manifestPath, ctxEnv);
                 });
 
-                const rawEpochBytes = await readOptionalFileBuffer(path.join(ctx.dataDir, TX_EPOCH_FILENAME));
+                const rawEpochBytes = await readOptionalFileBuffer(path.join(ctx.dataDir, TX_EPOCH_FILENAME), ctxEnv);
                 const minEpoch = Math.max(ctx.txManager.persistedCeiling, ctx.txManager.lastCommittedTs);
                 const epochBytes = rawEpochBytes ?? Buffer.from(`${JSON.stringify({ ceiling: minEpoch })}\n`, 'utf8');
-                const walDeltaBytes = await readOptionalFileBuffer(ctx.unifiedWal.wal.path);
+                const walDeltaBytes = await readOptionalFileBuffer(ctx.unifiedWal.wal.path, ctxEnv);
 
                 const primaryPin = pinLsmFiles(ctx.lsm);
                 const indexPins = [];
@@ -439,11 +462,12 @@ export async function captureDatabaseSnapshot(ctx) {
  * @param {Array<{ path: string, sizeBytes: number, sha256: string }>} fileRecords - Accumulator array
  * @returns {Promise<void>}
  */
-async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecords) {
-    await fs.mkdir(targetLsmDir, { recursive: true });
+async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecords, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
+    await runtime.fs.mkdir(targetLsmDir, { recursive: true });
 
     const manifestDest = path.join(targetLsmDir, MANIFEST_FILENAME);
-    const manifestHash = await writeFileAtomicWithSha256(manifestDest, buildLsmSnapshotManifestBuffer(pin));
+    const manifestHash = await writeFileAtomicWithSha256(manifestDest, buildLsmSnapshotManifestBuffer(pin), runtime);
     fileRecords.push({
         path: toPosixRelative(path.relative(backupRootDir, manifestDest)),
         sizeBytes: manifestHash.sizeBytes,
@@ -454,7 +478,7 @@ async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecor
         const filename = formatSstFilename(sst.id);
         const destPath = path.join(targetLsmDir, filename);
         // eslint-disable-next-line no-await-in-loop
-        const { sha256, sizeBytes } = await copyFileAtomicWithSha256(sst.filePath, destPath);
+        const { sha256, sizeBytes } = await copyFileAtomicWithSha256(sst.filePath, destPath, runtime);
         fileRecords.push({
             path: toPosixRelative(path.relative(backupRootDir, destPath)),
             sizeBytes,
@@ -466,7 +490,7 @@ async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecor
         const filename = formatBlobFilename(blob.id);
         const destPath = path.join(targetLsmDir, filename);
         // eslint-disable-next-line no-await-in-loop
-        const { sha256, sizeBytes } = await copyFileAtomicWithSha256(blob.filePath, destPath);
+        const { sha256, sizeBytes } = await copyFileAtomicWithSha256(blob.filePath, destPath, runtime);
         fileRecords.push({
             path: toPosixRelative(path.relative(backupRootDir, destPath)),
             sizeBytes,
@@ -474,7 +498,7 @@ async function copyPinnedLsmToBackup(pin, targetLsmDir, backupRootDir, fileRecor
         });
     }
 
-    await fsyncDirectory(targetLsmDir);
+    await fsyncDirectory(targetLsmDir, runtime);
 }
 
 /**
@@ -583,6 +607,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
         throw new ValidationError('Backup target directory path cannot be empty', '22023');
     }
 
+    const runtime = options.env || databaseManager?.env || defaultRealEnv;
     const scope = options.scope === 'database' ? 'database' : 'cluster';
     const overwrite = Boolean(options.overwrite);
     const requestedDb = options.database ?? null;
@@ -595,8 +620,8 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
 
     const resolvedTarget = path.resolve(targetDir);
     const [canonicalTarget, canonicalRoot] = await Promise.all([
-        resolveCanonicalMaybeMissing(resolvedTarget),
-        resolveCanonicalMaybeMissing(databaseManager.rootDataDir)
+        resolveCanonicalMaybeMissing(resolvedTarget, runtime),
+        resolveCanonicalMaybeMissing(databaseManager.rootDataDir, runtime)
     ]);
 
     if (isSameOrSubpath(canonicalRoot, canonicalTarget) || isSameOrSubpath(canonicalTarget, canonicalRoot)) {
@@ -606,7 +631,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
         );
     }
 
-    await prepareTargetDirectory(resolvedTarget, overwrite);
+    await prepareTargetDirectory(resolvedTarget, overwrite, runtime);
 
     // Phase 1: Flush catalog stats and checkpoint WAL outside per-DB commit locks so heavy I/O
     // completes before taking the brief atomic snapshot of metadata + ref-counted LSM files.
@@ -627,12 +652,12 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
     let baseClusterDdlSeq = 0;
     await databaseManager._ddlMutex.runExclusive(async () => {
         if (databaseManager.walArchiveDir) {
-            baseClusterDdlSeq = await WalArchive.getLastClusterDdlSeq(databaseManager.walArchiveDir);
+            baseClusterDdlSeq = await WalArchive.getLastClusterDdlSeq(databaseManager.walArchiveDir, runtime);
         }
         if (scope === 'cluster') {
             dbNames = databaseManager.listDatabases();
             clusterManifestBytes = await databaseManager._manifestMutex.runExclusive(async () => {
-                return await readOptionalFileBuffer(databaseManager.manifestPath);
+                return await readOptionalFileBuffer(databaseManager.manifestPath, runtime);
             });
         } else {
             if (!databaseManager.hasDatabase(requestedDb)) {
@@ -669,12 +694,12 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
             const relativeDir = dbName === DEFAULT_DB_NAME ? '.' : path.join('databases', dbName);
             const targetDbDir = relativeDir === '.' ? resolvedTarget : path.join(resolvedTarget, relativeDir);
             // eslint-disable-next-line no-await-in-loop
-            await fs.mkdir(targetDbDir, { recursive: true });
+            await runtime.fs.mkdir(targetDbDir, { recursive: true });
 
             if (snapshot.catalogManifestBytes !== null) {
                 const catalogDest = path.join(targetDbDir, 'MANIFEST');
                 // eslint-disable-next-line no-await-in-loop
-                const hashRes = await writeFileAtomicWithSha256(catalogDest, snapshot.catalogManifestBytes);
+                const hashRes = await writeFileAtomicWithSha256(catalogDest, snapshot.catalogManifestBytes, runtime);
                 fileRecords.push({
                     path: toPosixRelative(path.relative(resolvedTarget, catalogDest)),
                     sizeBytes: hashRes.sizeBytes,
@@ -684,7 +709,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
 
             const epochDest = path.join(targetDbDir, TX_EPOCH_FILENAME);
             // eslint-disable-next-line no-await-in-loop
-            const epochHash = await writeFileAtomicWithSha256(epochDest, snapshot.epochBytes);
+            const epochHash = await writeFileAtomicWithSha256(epochDest, snapshot.epochBytes, runtime);
             fileRecords.push({
                 path: toPosixRelative(path.relative(resolvedTarget, epochDest)),
                 sizeBytes: epochHash.sizeBytes,
@@ -695,7 +720,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
             if (hasWalDelta) {
                 const walDest = path.join(targetDbDir, UNIFIED_WAL_FILENAME);
                 // eslint-disable-next-line no-await-in-loop
-                const walHash = await writeFileAtomicWithSha256(walDest, snapshot.walDeltaBytes);
+                const walHash = await writeFileAtomicWithSha256(walDest, snapshot.walDeltaBytes, runtime);
                 fileRecords.push({
                     path: toPosixRelative(path.relative(resolvedTarget, walDest)),
                     sizeBytes: walHash.sizeBytes,
@@ -704,22 +729,22 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
             }
 
             // eslint-disable-next-line no-await-in-loop
-            await copyPinnedLsmToBackup(snapshot.primaryPin, targetDbDir, resolvedTarget, fileRecords);
+            await copyPinnedLsmToBackup(snapshot.primaryPin, targetDbDir, resolvedTarget, fileRecords, runtime);
 
             const targetIndexesDir = path.join(targetDbDir, 'indexes');
             // eslint-disable-next-line no-await-in-loop
-            await fs.mkdir(targetIndexesDir, { recursive: true });
+            await runtime.fs.mkdir(targetIndexesDir, { recursive: true });
             const indexMetaList = [];
             for (const idxEntry of snapshot.indexPins) {
                 const targetIdxDir = path.join(targetIndexesDir, idxEntry.dirBasename);
                 // eslint-disable-next-line no-await-in-loop
-                await copyPinnedLsmToBackup(idxEntry.pin, targetIdxDir, resolvedTarget, fileRecords);
+                await copyPinnedLsmToBackup(idxEntry.pin, targetIdxDir, resolvedTarget, fileRecords, runtime);
                 indexMetaList.push(idxEntry.qualifiedName);
             }
             // eslint-disable-next-line no-await-in-loop
-            await fsyncDirectory(targetIndexesDir);
+            await fsyncDirectory(targetIndexesDir, runtime);
             // eslint-disable-next-line no-await-in-loop
-            await fsyncDirectory(targetDbDir);
+            await fsyncDirectory(targetDbDir, runtime);
 
             databaseSummaries[dbName] = {
                 relativeDir: toPosixRelative(relativeDir),
@@ -737,7 +762,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
 
     if (clusterManifestBytes !== null) {
         const clusterManifestDest = path.join(resolvedTarget, 'DATABASES_MANIFEST');
-        const clusterHash = await writeFileAtomicWithSha256(clusterManifestDest, clusterManifestBytes);
+        const clusterHash = await writeFileAtomicWithSha256(clusterManifestDest, clusterManifestBytes, runtime);
         fileRecords.push({
             path: 'DATABASES_MANIFEST',
             sizeBytes: clusterHash.sizeBytes,
@@ -745,7 +770,7 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
         });
     }
 
-    const createdAtMs = Date.now();
+    const createdAtMs = runtime.clock.now();
     const createdAt = new Date(createdAtMs).toISOString();
     const totalBytes = fileRecords.reduce((acc, f) => acc + f.sizeBytes, 0);
 
@@ -763,8 +788,9 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
     };
 
     const metaDest = path.join(resolvedTarget, BACKUP_META_FILENAME);
-    await writeFileAtomicWithSha256(metaDest, `${JSON.stringify(backupMeta, null, 2)}\n`);
-    await fsyncDirectory(resolvedTarget);
+    await writeFileAtomicWithSha256(metaDest, `${JSON.stringify(backupMeta, null, 2)}\n`, runtime);
+    await fsyncDirectory(resolvedTarget, runtime);
+    await fsyncDirectory(path.dirname(resolvedTarget), runtime).catch(() => {});
 
     return {
         backupDir: resolvedTarget,
@@ -782,7 +808,8 @@ export async function createBackup(databaseManager, targetDir, options = {}) {
  * @param {string} backupDir - Backup directory path
  * @returns {Promise<{ resolvedBackupDir: string, meta: Object }>}
  */
-async function loadBackupMetadata(backupDir) {
+async function loadBackupMetadata(backupDir, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     if (typeof backupDir !== 'string' || backupDir.trim().length === 0) {
         throw new ValidationError('Backup directory path cannot be empty', '22023');
     }
@@ -791,7 +818,7 @@ async function loadBackupMetadata(backupDir) {
 
     let raw;
     try {
-        raw = await fs.readFile(metaPath, 'utf8');
+        raw = await runtime.fs.readFile(metaPath, 'utf8');
     } catch (err) {
         if (err.code === 'ENOENT') {
             throw new Error(`Invalid backup directory "${resolvedBackupDir}": missing ${BACKUP_META_FILENAME}`, { cause: err });
@@ -834,8 +861,9 @@ async function loadBackupMetadata(backupDir) {
  * @param {string} backupDir - Path to an existing backup directory
  * @returns {Promise<{ valid: true, meta: Object, fileCount: number, totalBytes: number }>}
  */
-export async function verifyBackup(backupDir) {
-    const { resolvedBackupDir, meta } = await loadBackupMetadata(backupDir);
+export async function verifyBackup(backupDir, options = {}) {
+    const runtime = options?.env || defaultRealEnv;
+    const { resolvedBackupDir, meta } = await loadBackupMetadata(backupDir, runtime);
     let totalBytes = 0;
 
     for (const fileEntry of meta.files) {
@@ -848,7 +876,7 @@ export async function verifyBackup(backupDir) {
         }
 
         // eslint-disable-next-line no-await-in-loop
-        const { sha256, sizeBytes } = await computeFileSha256(resolvedFile);
+        const { sha256, sizeBytes } = await computeFileSha256(resolvedFile, runtime);
         if (sizeBytes !== fileEntry.sizeBytes) {
             throw new Error(
                 `Backup file size mismatch for ${fileEntry.path}: expected ${fileEntry.sizeBytes}, got ${sizeBytes}`
@@ -907,8 +935,10 @@ async function replayArchivedSegmentsForDatabase(
 ) {
     const {
         ddlEntries = [],
-        targetTimeMs = null
+        targetTimeMs = null,
+        env = defaultRealEnv
     } = options;
+    const runtime = env || defaultRealEnv;
 
     let txManager = null;
     let lsm = null;
@@ -960,12 +990,12 @@ async function replayArchivedSegmentsForDatabase(
                 fallbackSegment.catalogManifestFile || formatWalManifestFilename(fallbackSegment.seq)
             );
             const manifestDest = path.join(dbDir, 'MANIFEST');
-            await copyFileAtomicWithSha256(manifestSrc, manifestDest);
+            await copyFileAtomicWithSha256(manifestSrc, manifestDest, runtime);
         }
     }
 
     try {
-        txManager = new TransactionManager(dbDir);
+        txManager = new TransactionManager(dbDir, { env: runtime });
         await txManager.open();
         const getSafeGcTs = () => txManager.getSafeGcTs();
         const isCommitInvisible = (txId) => txManager.isCommitInvisible(txId);
@@ -973,6 +1003,7 @@ async function replayArchivedSegmentsForDatabase(
         const getAbortedCommitTs = () => txManager.getAbortedCommitTs();
 
         lsm = new LSMTree(dbDir, {
+            env: runtime,
             externalWal: true,
             getSafeGcTs,
             isCommitInvisible,
@@ -981,10 +1012,11 @@ async function replayArchivedSegmentsForDatabase(
         });
         await lsm.open();
 
-        catalog = new Catalog(dbDir);
+        catalog = new Catalog(dbDir, { env: runtime });
         await catalog.open();
 
         unifiedWal = new UnifiedWal(dbDir, {
+            env: runtime,
             isCommitAborted,
             getAbortedCommitTs,
             onReplayEntry: (entry) => {
@@ -997,6 +1029,7 @@ async function replayArchivedSegmentsForDatabase(
         unifiedWal.register('primary', lsm);
 
         indexManager = new IndexManager(dbDir, {
+            env: runtime,
             getSafeGcTs,
             isCommitInvisible,
             isCommitAborted,
@@ -1207,12 +1240,12 @@ async function replayArchivedSegmentsForDatabase(
 
         // Replay the base backup's own `unified.log` delta with the exact same targetTxId/schema checks
         // instead of letting `unifiedWal.open()` replay unconditionally past the PITR cutoff.
-        const deltaWalStat = await fs.stat(path.join(dbDir, UNIFIED_WAL_FILENAME)).catch((err) => {
+        const deltaWalStat = await runtime.fs.stat(path.join(dbDir, UNIFIED_WAL_FILENAME)).catch((err) => {
             if (err.code === 'ENOENT') return null;
             throw err;
         });
         if (deltaWalStat && deltaWalStat.size > 0) {
-            const deltaWal = new Wal(dbDir, UNIFIED_WAL_FILENAME);
+            const deltaWal = new Wal(dbDir, UNIFIED_WAL_FILENAME, { env: runtime });
             await deltaWal.replay(
                 async (entry) => applyWalEntry('primary', entry),
                 async (lsmName, entry) => applyWalEntry(lsmName, entry),
@@ -1225,7 +1258,7 @@ async function replayArchivedSegmentsForDatabase(
                 break;
             }
 
-            const segWal = new Wal(dbArchiveDir, seg.filename);
+            const segWal = new Wal(dbArchiveDir, seg.filename, { env: runtime });
             // eslint-disable-next-line no-await-in-loop
             await segWal.replay(
                 async (entry) => applyWalEntry('primary', entry),
@@ -1321,7 +1354,8 @@ async function resolvePitrTargetTxId(
     segments,
     walArchiveDir,
     targetTxId,
-    targetTimeMs
+    targetTimeMs,
+    env = defaultRealEnv
 ) {
     if (targetTxId !== undefined) {
         if (targetTxId < (dbMeta.lastCommittedTs ?? 0)) {
@@ -1344,7 +1378,7 @@ async function resolvePitrTargetTxId(
         let resolvedTxId = dbMeta.lastCommittedTs ?? 0;
         for (const seg of segments) {
             // eslint-disable-next-line no-await-in-loop
-            const segMeta = await WalArchive.readSegmentMeta(walArchiveDir, dbName, seg.seq);
+            const segMeta = await WalArchive.readSegmentMeta(walArchiveDir, dbName, seg.seq, env);
             if (Array.isArray(segMeta?.txCommitTimes) && segMeta.txCommitTimes.length > 0) {
                 for (const [txId, commitMs] of segMeta.txCommitTimes) {
                     if (commitMs <= targetTimeMs && txId > resolvedTxId) {
@@ -1385,8 +1419,10 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
         targetTxId = undefined,
         targetTime = undefined,
         overwrite = false,
-        verify = true
+        verify = true,
+        env = defaultRealEnv
     } = options;
+    const runtime = env || defaultRealEnv;
 
     if (targetTxId !== undefined && targetTime !== undefined) {
         throw new ValidationError('Cannot specify both targetTxId and targetTime for restore', '22023');
@@ -1421,11 +1457,11 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
 
     // Preflight 1: Verify backup metadata & file checksums BEFORE touching targetDataDir.
     const { resolvedBackupDir, meta } = verify
-        ? { resolvedBackupDir: path.resolve(backupDir), meta: (await verifyBackup(backupDir)).meta }
-        : await loadBackupMetadata(backupDir);
+        ? { resolvedBackupDir: path.resolve(backupDir), meta: (await verifyBackup(backupDir, { env: runtime })).meta }
+        : await loadBackupMetadata(backupDir, runtime);
 
-    const canonicalBackup = await resolveCanonicalMaybeMissing(resolvedBackupDir);
-    const canonicalTarget = await resolveCanonicalMaybeMissing(resolvedTargetDir);
+    const canonicalBackup = await resolveCanonicalMaybeMissing(resolvedBackupDir, runtime);
+    const canonicalTarget = await resolveCanonicalMaybeMissing(resolvedTargetDir, runtime);
     if (isSameOrSubpath(canonicalBackup, canonicalTarget) || isSameOrSubpath(canonicalTarget, canonicalBackup)) {
         throw new ValidationError(
             'Restore target directory cannot match or overlap source backup directory',
@@ -1434,7 +1470,7 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
     }
 
     if (walArchiveDir) {
-        const canonicalArchive = await resolveCanonicalMaybeMissing(path.resolve(walArchiveDir));
+        const canonicalArchive = await resolveCanonicalMaybeMissing(path.resolve(walArchiveDir), runtime);
         if (isSameOrSubpath(canonicalTarget, canonicalArchive)) {
             throw new ValidationError(
                 'Restore target directory cannot enclose walArchiveDir',
@@ -1444,7 +1480,7 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
     }
 
     // Preflight 2: Validate target directory state (existence, lockfile, overwrite) without mutating it.
-    const targetState = await validateRestoreTargetDirectory(resolvedTargetDir, overwrite);
+    const targetState = await validateRestoreTargetDirectory(resolvedTargetDir, overwrite, runtime);
 
     // Preflight 3: Verify cluster/per-DB DDL archives, WAL segment checksums, and PITR stop targets
     // BEFORE creating staging or touching targetDataDir.
@@ -1464,7 +1500,7 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
             );
         }
 
-        const allClusterDdl = await WalArchive.readClusterDdlArchive(walArchiveDir, { verify: true });
+        const allClusterDdl = await WalArchive.readClusterDdlArchive(walArchiveDir, { verify: true, env: runtime });
         const baseClusterDdlSeq = meta.baseClusterDdlSeq ?? 0;
         const candidateClusterDdl = allClusterDdl.filter((entry) => entry.seq > baseClusterDdlSeq);
 
@@ -1513,22 +1549,22 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
 
         for (const [dbName, dbMeta] of Object.entries(databasesToRestore)) {
             // eslint-disable-next-line no-await-in-loop
-            const allSegments = await WalArchive.readIndex(walArchiveDir, dbName);
+            const allSegments = await WalArchive.readIndex(walArchiveDir, dbName, runtime);
             const candidateSegments = allSegments.filter((seg) => seg.seq > (dbMeta.baseArchiveSeq ?? 0));
 
             for (const seg of candidateSegments) {
                 const segPath = path.join(path.resolve(walArchiveDir), dbName, seg.filename);
                 // eslint-disable-next-line no-await-in-loop
-                await WalArchive.verifySegment(segPath, seg.sha256);
+                await WalArchive.verifySegment(segPath, seg.sha256, runtime);
                 if (seg.catalogManifestFile && seg.catalogManifestSha256) {
                     const manifestPath = path.join(path.resolve(walArchiveDir), dbName, seg.catalogManifestFile);
                     // eslint-disable-next-line no-await-in-loop
-                    await WalArchive.verifySegment(manifestPath, seg.catalogManifestSha256);
+                    await WalArchive.verifySegment(manifestPath, seg.catalogManifestSha256, runtime);
                 }
             }
 
             // eslint-disable-next-line no-await-in-loop
-            const allDdl = await WalArchive.readDdlArchive(walArchiveDir, dbName, { verify: true });
+            const allDdl = await WalArchive.readDdlArchive(walArchiveDir, dbName, { verify: true, env: runtime });
             const ddlEntries = allDdl.filter((entry) => entry.seq > (dbMeta.baseDdlSeq ?? 0));
 
             // eslint-disable-next-line no-await-in-loop
@@ -1539,7 +1575,8 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
                 candidateSegments,
                 walArchiveDir,
                 targetTxId,
-                targetTimeMs
+                targetTimeMs,
+                runtime
             );
 
             pitrPlanByDb.set(dbName, {
@@ -1552,8 +1589,8 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
     }
 
     // Stage into a sibling temp directory so any failure leaves `resolvedTargetDir` completely intact.
-    await fs.mkdir(parentDir, { recursive: true });
-    const stagingDir = await fs.mkdtemp(path.join(parentDir, `.${path.basename(resolvedTargetDir)}.restore-staging-`));
+    await runtime.fs.mkdir(parentDir, { recursive: true });
+    const stagingDir = await runtime.fs.mkdtemp(path.join(parentDir, `.${path.basename(resolvedTargetDir)}.restore-staging-`));
     let swapSucceeded = false;
 
     try {
@@ -1568,16 +1605,16 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
             const destDir = path.dirname(destPath);
             if (!createdDirs.has(destDir)) {
                 // eslint-disable-next-line no-await-in-loop
-                await fs.mkdir(destDir, { recursive: true });
+                await runtime.fs.mkdir(destDir, { recursive: true });
                 createdDirs.add(destDir);
             }
             // eslint-disable-next-line no-await-in-loop
-            const copied = await copyFileAtomicWithSha256(srcPath, destPath);
+            const copied = await copyFileAtomicWithSha256(srcPath, destPath, runtime);
             if (copied.sha256 !== fileEntry.sha256) {
                 throw new Error(`Checksum verification failed while copying ${fileEntry.path}`);
             }
         }
-        await fs.mkdir(path.join(stagingDir, 'databases'), { recursive: true });
+        await runtime.fs.mkdir(path.join(stagingDir, 'databases'), { recursive: true });
 
         // Stage 2: Replay cluster DDL edits and per-database WAL/DDL archives inside stagingDir.
         const perDbRecoverySummary = {};
@@ -1600,7 +1637,7 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
             if (clusterEditsToAppend.length > 0) {
                 const clusterManifestPath = path.join(stagingDir, 'DATABASES_MANIFEST');
                 const appendPayload = Buffer.concat(clusterEditsToAppend.map((e) => formatManifestLine(e)));
-                const handle = await fs.open(clusterManifestPath, 'a+');
+                const handle = await runtime.fs.open(clusterManifestPath, 'a+');
                 try {
                     await writeAll(handle, appendPayload, clusterManifestPath);
                     await handle.sync();
@@ -1613,7 +1650,7 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
                 for (const droppedDb of droppedDatabases) {
                     if (droppedDb === DEFAULT_DB_NAME) continue;
                     // eslint-disable-next-line no-await-in-loop
-                    await fs.rm(path.join(stagingDir, 'databases', droppedDb), { recursive: true, force: true });
+                    await runtime.fs.rm(path.join(stagingDir, 'databases', droppedDb), { recursive: true, force: true });
                 }
             }
 
@@ -1622,7 +1659,7 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
                     ? stagingDir
                     : path.join(stagingDir, plan.dbMeta.relativeDir);
                 // eslint-disable-next-line no-await-in-loop
-                await fs.mkdir(dbDir, { recursive: true });
+                await runtime.fs.mkdir(dbDir, { recursive: true });
 
                 // eslint-disable-next-line no-await-in-loop
                 perDbRecoverySummary[dbName] = await replayArchivedSegmentsForDatabase(
@@ -1634,14 +1671,15 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
                     plan.effectiveTargetTxId,
                     {
                         ddlEntries: plan.ddlEntries,
-                        targetTimeMs
+                        targetTimeMs,
+                        env: runtime
                     }
                 );
             }
         }
 
-        await fsyncDirectoryTree(stagingDir);
-        await atomicSwapStagingDir(stagingDir, resolvedTargetDir, targetState.mode);
+        await fsyncDirectoryTree(stagingDir, runtime);
+        await atomicSwapStagingDir(stagingDir, resolvedTargetDir, targetState.mode, runtime);
         swapSucceeded = true;
 
         return {
@@ -1652,7 +1690,7 @@ export async function restoreBackup(backupDir, targetDataDir, options = {}) {
         };
     } finally {
         if (!swapSucceeded) {
-            await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+            await runtime.fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         }
     }
 }

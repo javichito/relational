@@ -1,10 +1,9 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { encode as binaryEncode, decode as binaryDecode } from '../lsm/BinaryCodec.js';
 import { CorruptionError } from '../lsm/FormatVersion.js';
 import { fsyncDirectory, writeAll } from '../lsm/VersionSet.js';
 import Mutex from '../../utils/Mutex.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { ZERO_LSN } from './lsn.js';
 
 export const REPLICATION_DIRNAME = 'replication';
@@ -306,9 +305,11 @@ export class ReplicationLog {
      * @param {number} [options.maxReplLogBytes=0] - Optional soft ceiling in bytes for unpinned replication log retention (0 disables)
      * @param {number} [options.sparseIndexStride=64] - Frame interval for sealed-segment sparse LSN index entries
      * @param {(() => bigint|null)|null} [options.getMinSlotRestartLsn=null] - Provider returning lowest active/persistent slot restart LSN
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
      */
     constructor(rootDataDir, options = {}) {
         this.rootDataDir = rootDataDir;
+        this.env = options.env || defaultRealEnv;
         this.replDir = path.join(rootDataDir, REPLICATION_DIRNAME);
         this.logPath = path.join(this.replDir, REPLICATION_LOG_FILENAME);
         this.statePath = path.join(this.replDir, REPLICATION_STATE_FILENAME);
@@ -360,31 +361,32 @@ export class ReplicationLog {
      * active `repl.log` frames to rebuild bounded LSN indexes, and cleans up any torn tail record.
      */
     async open() {
-        await fs.mkdir(this.replDir, { recursive: true });
-        await fs.unlink(`${this.statePath}.tmp`).catch(() => {});
+        await this.env.fs.mkdir(this.replDir, { recursive: true });
+        await fsyncDirectory(this.rootDataDir, this.env);
+        await this.env.fs.unlink(`${this.statePath}.tmp`).catch(() => {});
 
         // Remove interrupted BASE_BACKUP staging directories left behind by a prior crash.
-        const entries = await fs.readdir(this.replDir, { withFileTypes: true }).catch(() => []);
+        const entries = await this.env.fs.readdir(this.replDir, { withFileTypes: true }).catch(() => []);
         for (const entry of entries) {
             if (entry.isDirectory() && entry.name.startsWith('.base_backup_')) {
                 // eslint-disable-next-line no-await-in-loop
-                await fs.rm(path.join(this.replDir, entry.name), { recursive: true, force: true }).catch(() => {});
+                await this.env.fs.rm(path.join(this.replDir, entry.name), { recursive: true, force: true }).catch(() => {});
             }
         }
 
         await this._loadStateFile();
         let logExisted = false;
         try {
-            await fs.stat(this.logPath);
+            await this.env.fs.stat(this.logPath);
             logExisted = true;
         } catch (err) {
             if (err.code !== 'ENOENT') {
                 throw err;
             }
         }
-        this.fd = await fs.open(this.logPath, 'a+');
+        this.fd = await this.env.fs.open(this.logPath, 'a+');
         if (!logExisted) {
-            await fsyncDirectory(this.replDir);
+            await fsyncDirectory(this.replDir, this.env);
         }
         try {
             const st = await this.fd.stat();
@@ -415,7 +417,7 @@ export class ReplicationLog {
      */
     async _loadStateFile() {
         try {
-            const raw = await fs.readFile(this.statePath, 'utf8');
+            const raw = await this.env.fs.readFile(this.statePath, 'utf8');
             const parsed = JSON.parse(raw);
             if (typeof parsed.systemId === 'string' && /^\d+$/.test(parsed.systemId)) {
                 this.systemId = parsed.systemId;
@@ -452,7 +454,7 @@ export class ReplicationLog {
 
         if (!this.systemId) {
             // Positive 63-bit integer formatted as decimal string like PostgreSQL system identifiers
-            const rnd = crypto.randomBytes(8);
+            const rnd = this.env.rng.randomBytes(8);
             const hi = rnd.readUInt32BE(0) & 0x7FFFFFFF;
             const lo = rnd.readUInt32BE(4);
             this.systemId = ((BigInt(hi) << 32n) | BigInt(lo)).toString(10);
@@ -512,7 +514,7 @@ export class ReplicationLog {
      * @private
      */
     async _scanSealedSegment(filePath, seq) {
-        const fh = await fs.open(filePath, 'r');
+        const fh = await this.env.fs.open(filePath, 'r');
         try {
             const st = await fh.stat();
             const sizeBytes = st.size;
@@ -592,7 +594,7 @@ export class ReplicationLog {
         this._segments = [];
         this._lsnOffsets.clear();
 
-        const entries = await fs.readdir(this.replDir, { withFileTypes: true });
+        const entries = await this.env.fs.readdir(this.replDir, { withFileTypes: true });
         const segFiles = [];
         for (const entry of entries) {
             if (!entry.isFile()) continue;
@@ -760,7 +762,7 @@ export class ReplicationLog {
 
         let handle = null;
         try {
-            handle = await fs.open(tmpPath, 'w');
+            handle = await this.env.fs.open(tmpPath, 'w');
             await handle.writeFile(body, 'utf8');
             await handle.sync();
         } finally {
@@ -768,8 +770,8 @@ export class ReplicationLog {
                 await handle.close();
             }
         }
-        await fs.rename(tmpPath, this.statePath);
-        await fsyncDirectory(this.replDir);
+        await this.env.fs.rename(tmpPath, this.statePath);
+        await fsyncDirectory(this.replDir, this.env);
     }
 
     /**
@@ -786,7 +788,7 @@ export class ReplicationLog {
         await this._ioMutex.runExclusive(async () => {
             for (const seg of this._segments) {
                 // eslint-disable-next-line no-await-in-loop
-                await fs.unlink(seg.filePath).catch((err) => {
+                await this.env.fs.unlink(seg.filePath).catch((err) => {
                     if (err.code !== 'ENOENT') throw err;
                 });
             }
@@ -807,7 +809,7 @@ export class ReplicationLog {
             this.earliestLsn = target;
             this.prunedUpToLsn = target;
             this.replayedLsn = target;
-            await fsyncDirectory(this.replDir);
+            await fsyncDirectory(this.replDir, this.env);
             await this.saveState();
         });
     }
@@ -837,7 +839,7 @@ export class ReplicationLog {
         if (this.closed || !this.fd) {
             throw new Error('Cannot append to closed ReplicationLog');
         }
-        const timestampMs = options.timestampMs ?? Date.now();
+        const timestampMs = options.timestampMs ?? this.env.clock.now();
         const lsn = options.explicitLsn !== undefined ? BigInt(options.explicitLsn) : (this.currentLsn + 1n);
         if (lsn > this.currentLsn) {
             this.currentLsn = lsn;
@@ -919,14 +921,14 @@ export class ReplicationLog {
                                 if (done) return;
                                 done = true;
                                 if (this._delayTimer) {
-                                    clearTimeout(this._delayTimer);
+                                    this.env.clock.clearTimeout(this._delayTimer);
                                     this._delayTimer = null;
                                 }
                                 this._wakeDelay = null;
                                 resolve();
                             };
                             this._wakeDelay = finish;
-                            this._delayTimer = setTimeout(finish, this.groupCommitDelayMs);
+                            this._delayTimer = this.env.clock.setTimeout(finish, this.groupCommitDelayMs);
                             this._delayTimer.unref?.();
                         });
                     }
@@ -1004,7 +1006,7 @@ export class ReplicationLog {
             });
         } finally {
             if (this._delayTimer) {
-                clearTimeout(this._delayTimer);
+                this.env.clock.clearTimeout(this._delayTimer);
                 this._delayTimer = null;
             }
             this._wakeDelay = null;
@@ -1050,8 +1052,8 @@ export class ReplicationLog {
         const oldFd = this.fd;
         this.fd = null;
         await oldFd.close();
-        await fs.rename(this.logPath, segPath);
-        await fsyncDirectory(this.replDir);
+        await this.env.fs.rename(this.logPath, segPath);
+        await fsyncDirectory(this.replDir, this.env);
 
         this._segments.push({
             seq: nextSeq,
@@ -1067,8 +1069,8 @@ export class ReplicationLog {
         this._lsnOffsets.clear();
         this.bytesWritten = 0;
 
-        this.fd = await fs.open(this.logPath, 'a+');
-        await fsyncDirectory(this.replDir);
+        this.fd = await this.env.fs.open(this.logPath, 'a+');
+        await fsyncDirectory(this.replDir, this.env);
     }
 
     /**
@@ -1108,7 +1110,7 @@ export class ReplicationLog {
                 this.prunedUpToLsn = oldest.maxLsn;
             }
             // eslint-disable-next-line no-await-in-loop
-            await fs.unlink(oldest.filePath).catch((err) => {
+            await this.env.fs.unlink(oldest.filePath).catch((err) => {
                 if (err.code !== 'ENOENT') throw err;
             });
             pruned += 1;
@@ -1126,7 +1128,7 @@ export class ReplicationLog {
                 }
             }
             this.earliestLsn = nextEarliest ?? this.prunedUpToLsn;
-            await fsyncDirectory(this.replDir);
+            await fsyncDirectory(this.replDir, this.env);
             await this.saveState();
         }
         return pruned;
@@ -1179,7 +1181,7 @@ export class ReplicationLog {
             }
         }
 
-        const fh = await fs.open(seg.filePath, 'r');
+        const fh = await this.env.fs.open(seg.filePath, 'r');
         try {
             let offset = startOffset;
             while (offset + 4 <= seg.sizeBytes) {

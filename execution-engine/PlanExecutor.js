@@ -1797,12 +1797,13 @@ export class PlanExecutor {
 
         node.execute = async function* (ctx) {
             let totalTime = 0;
+            const hrtimeMs = ctx?.session?._env?.clock?.hrtimeMs ?? (() => performance.now());
             const iter = originalExecute(ctx);
             while (true) {
-                const start = performance.now();
+                const start = hrtimeMs();
                 // eslint-disable-next-line no-await-in-loop
                 const { value, done } = await iter.next();
-                totalTime += performance.now() - start;
+                totalTime += hrtimeMs() - start;
                 nodeStat.timeMs = totalTime;
                 if (done) break;
                 nodeStat.rows++;

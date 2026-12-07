@@ -1,0 +1,61 @@
+name: Deterministic Simulation Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  determinism-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 24.11.1
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npm run dst -- --verify-determinism --seeds=3 --steps=120
+
+  regression-corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 24.11.1
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npm run dst -- --regression
+
+  pr-simulation:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 24.11.1
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npm run dst -- --seed-base=${{ github.sha }} --shard=${{ matrix.shard }} --seeds=15 --steps=150 --trace-out=dst-traces
+
+      - name: Upload failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-traces-shard-${{ matrix.shard }}
+          path: dst-traces
+          if-no-files-found: ignore

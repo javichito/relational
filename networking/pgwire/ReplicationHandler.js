@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
 import {
     buildLsmSnapshotManifestBuffer,
     captureDatabaseSnapshot,
@@ -13,6 +12,7 @@ import { computeFileSha256 } from '../../storage/lsm/WalArchive.js';
 import { TX_EPOCH_FILENAME } from '../../execution-engine/TransactionManager.js';
 import { formatLsn, parseLsn, ZERO_LSN } from '../../storage/replication/lsn.js';
 import { getLogger } from '../../utils/Logger.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { MessageBuilder } from './MessageBuilder.js';
 
 const PG_EPOCH_OFFSET_US = 946684800000000n;
@@ -38,8 +38,8 @@ function unquoteIdent(rawIdent) {
  * Returns the current wall-clock time encoded as microseconds since PostgreSQL's 2000-01-01 epoch.
  * @returns {bigint}
  */
-function nowPgMicros() {
-    return (BigInt(Date.now()) * 1000n) + PG_EPOCH_OFFSET_US;
+function nowPgMicros(env = defaultRealEnv) {
+    return (BigInt(env.clock.now()) * 1000n) + PG_EPOCH_OFFSET_US;
 }
 
 /**
@@ -70,6 +70,7 @@ export class ReplicationHandler {
     }) {
         this.socket = socket;
         this.databaseManager = databaseManager;
+        this.env = databaseManager?.env || defaultRealEnv;
         this.writeWithBackpressure = writeWithBackpressure;
         this.backendPid = backendPid;
         this.usename = usename || 'postgres';
@@ -79,7 +80,7 @@ export class ReplicationHandler {
         this.maxCatchupBufferBytes = maxCatchupBufferBytes;
         this.logger = getLogger().child({ component: 'replication' });
 
-        this.standbyId = crypto.randomUUID();
+        this.standbyId = this.env.rng.randomUUID();
         this.slotName = null;
         this.clientPort = socket?.remotePort ?? null;
         this.streaming = false;
@@ -208,7 +209,7 @@ export class ReplicationHandler {
         this.stopped = true;
         this.streaming = false;
         if (this._keepaliveTimer) {
-            clearInterval(this._keepaliveTimer);
+            this.env.clock.clearInterval(this._keepaliveTimer);
             this._keepaliveTimer = null;
         }
         if (this._unsubscribe) {
@@ -297,9 +298,9 @@ export class ReplicationHandler {
     }
 
     async _streamBackupFile(relPath, filePath) {
-        const { sha256, sizeBytes } = await computeFileSha256(filePath);
+        const { sha256, sizeBytes } = await computeFileSha256(filePath, this.env);
         await this._streamBackupHeader(relPath, sizeBytes, sha256);
-        const fh = await fs.open(filePath, 'r');
+        const fh = await this.env.fs.open(filePath, 'r');
         try {
             const readBuf = Buffer.allocUnsafe(BACKUP_CHUNK_BYTES);
             let pos = 0;
@@ -359,7 +360,7 @@ export class ReplicationHandler {
                 timeline = replMgr.getTimeline();
                 dbNames = this.databaseManager.listDatabases();
                 clusterManifestBytes = await this.databaseManager._manifestMutex.runExclusive(async () => {
-                    return await readOptionalFileBuffer(this.databaseManager.manifestPath);
+                    return await readOptionalFileBuffer(this.databaseManager.manifestPath, this.env);
                 });
 
                 for (const dbName of dbNames) {
@@ -550,7 +551,7 @@ export class ReplicationHandler {
             return;
         }
 
-        this._keepaliveTimer = setInterval(() => {
+        this._keepaliveTimer = this.env.clock.setInterval(() => {
             if (this.stopped || !this.streaming || !this.socket || this.socket.destroyed) {
                 return;
             }
@@ -582,7 +583,7 @@ export class ReplicationHandler {
         msg.writeUInt8(0x77, 0); // 'w'
         msg.writeBigUInt64BE(frameMeta.lsn, 1);
         msg.writeBigUInt64BE(frameMeta.lsn, 9);
-        msg.writeBigInt64BE(nowPgMicros(), 17);
+        msg.writeBigInt64BE(nowPgMicros(this.env), 17);
         raw.copy(msg, 25);
 
         await this.writeWithBackpressure(this.socket, MessageBuilder.copyData(msg));
@@ -597,7 +598,7 @@ export class ReplicationHandler {
         const msg = Buffer.allocUnsafe(18);
         msg.writeUInt8(0x6B, 0); // 'k'
         msg.writeBigUInt64BE(walEnd, 1);
-        msg.writeBigInt64BE(nowPgMicros(), 9);
+        msg.writeBigInt64BE(nowPgMicros(this.env), 9);
         msg.writeUInt8(replyRequested ? 1 : 0, 17);
         await this.writeWithBackpressure(this.socket, MessageBuilder.copyData(msg));
     }

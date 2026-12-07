@@ -1,4 +1,5 @@
 import Mutex from '../../utils/Mutex.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { REPL_FRAME_KIND } from './ReplicationLog.js';
 import { ZERO_LSN } from './lsn.js';
 
@@ -12,10 +13,12 @@ export class ReplicaApplier {
      * @param {Object} params
      * @param {import('../../execution-engine/DatabaseManager.js').DatabaseManager} params.databaseManager
      * @param {import('./ReplicationLog.js').ReplicationLog} params.replicationLog
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [params.env]
      */
-    constructor({ databaseManager, replicationLog }) {
+    constructor({ databaseManager, replicationLog, env = null }) {
         this.databaseManager = databaseManager;
         this.replicationLog = replicationLog;
+        this.env = env || databaseManager?.env || replicationLog?.env || defaultRealEnv;
         this._applyMutex = new Mutex();
         this.appliedCount = 0;
         this.lastAppliedAtMs = null;
@@ -44,7 +47,7 @@ export class ReplicaApplier {
 
             this.replicationLog.replayedLsn = decoded.lsn;
             this.appliedCount += 1;
-            this.lastAppliedAtMs = Date.now();
+            this.lastAppliedAtMs = this.env.clock.now();
             if ((this.appliedCount & 31) === 0) {
                 await this.replicationLog.saveState();
             }
@@ -85,7 +88,7 @@ export class ReplicaApplier {
                 await this._applyDecodedFrame(frame);
                 this.replicationLog.replayedLsn = frame.lsn;
                 this.appliedCount += 1;
-                this.lastAppliedAtMs = Date.now();
+                this.lastAppliedAtMs = this.env.clock.now();
                 replayed += 1;
             }
             if (replayed > 0) {

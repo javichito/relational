@@ -1,4 +1,5 @@
 import { LSMTree } from './LSMTree.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 import { encodeVersionedKey, MVCC_TOMBSTONE } from './mvccUtils.js';
 import {
     INDEX_NULL_FIRST_TAG,
@@ -275,9 +276,11 @@ export class SecondaryIndex {
      * @param {number} [options.tombstoneRetentionMs=0] - Compaction tombstone retention window in ms
      * @param {Object|null} [options.writeController=null] - Write stall/backpressure configuration
      * @param {Object|null} [options.rateLimiter=null] - Optional I/O rate limiter instance or configuration
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(baseDir, indexDef, options = {}) {
         this.indexDef = indexDef;
+        this.env = options.env || defaultRealEnv;
         const schemaName = indexDef.schema ?? 'public';
         this.directory = path.join(baseDir, 'indexes', `${schemaName}.${indexDef.name}`);
         this.lsm = new LSMTree(this.directory, {
@@ -290,6 +293,7 @@ export class SecondaryIndex {
             tombstoneRetentionMs: options.tombstoneRetentionMs ?? 0,
             writeController: options.writeController ?? null,
             rateLimiter: options.rateLimiter ?? null,
+            env: this.env,
             ...(options.sstableCompression || {})
         });
     }

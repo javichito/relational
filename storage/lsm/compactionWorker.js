@@ -1,4 +1,3 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import { parentPort } from 'worker_threads';
 import { SSTable } from './SSTable.js';
@@ -9,8 +8,7 @@ import { Merger } from './Merger.js';
 import { DEFAULT_MIN_BLOB_SIZE } from '../../utils/constants.js';
 import { CorruptionError } from './FormatVersion.js';
 import { decodeVersionedKey, isMvccTombstone } from './mvccUtils.js';
-
-if (!parentPort) throw new Error('Must be run as a worker');
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 function isTombstoneValue(value) {
     return (
@@ -45,7 +43,8 @@ async function* prepareEntriesForSplit(mergeIter, opts) {
         gcBlobMap,
         newBlobId,
         newBlobPath,
-        onBlobBuilderCreated
+        onBlobBuilderCreated,
+        env = defaultRealEnv
     } = opts;
 
     let sharedBlobBuilder = null;
@@ -56,7 +55,10 @@ async function* prepareEntriesForSplit(mergeIter, opts) {
         if (newBlobId === null || !newBlobPath) {
             return null;
         }
-        const builder = new BlobFileBuilder(newBlobPath, newBlobId, { enableCompression: enableBlobCompression });
+        const builder = new BlobFileBuilder(newBlobPath, newBlobId, {
+            enableCompression: enableBlobCompression,
+            env
+        });
         await builder.open();
         sharedBlobBuilder = builder;
         onBlobBuilderCreated(builder);
@@ -104,7 +106,14 @@ async function* prepareEntriesForSplit(mergeIter, opts) {
     }
 }
 
-parentPort.on('message', async (task) => {
+/**
+ * Execute an SSTable compaction job against `env` (used both in worker threads and in-process DST).
+ * @param {Object} task - Compaction task payload
+ * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv] - Runtime environment
+ * @returns {Promise<Object>} Compaction output metadata
+ */
+export async function executeCompactionTask(task, env = defaultRealEnv) {
+    const runtime = env || defaultRealEnv;
     const sstables = [];
     const gcBlobMap = new Map();
     const stagedFiles = [];
@@ -122,7 +131,7 @@ parentPort.on('message', async (task) => {
             safeGcTs = null,
             abortedCommitTs = [],
             tombstoneRetentionMs = 0,
-            nowMs = Date.now(),
+            nowMs = runtime.clock.now(),
             enableValueSeparation = true,
             minBlobSize = DEFAULT_MIN_BLOB_SIZE,
             enableBlobCompression = true,
@@ -137,14 +146,14 @@ parentPort.on('message', async (task) => {
         } = task;
 
         for (let i = 0; i < files.length; i++) {
-            const sst = new SSTable(files[i]);
+            const sst = new SSTable(files[i], null, null, null, null, null, null, runtime);
             // eslint-disable-next-line no-await-in-loop
             await sst.open();
             sstables.push(sst);
         }
 
         for (const gcFile of gcBlobFiles) {
-            const blob = new BlobFile(gcFile.filePath, gcFile.id);
+            const blob = new BlobFile(gcFile.filePath, gcFile.id, null, { env: runtime });
             // eslint-disable-next-line no-await-in-loop
             await blob.open();
             gcBlobMap.set(gcFile.id, blob);
@@ -207,7 +216,8 @@ parentPort.on('message', async (task) => {
             compression,
             compressionLevel,
             minCompressionRatio,
-            gcBlobFiles: gcBlobMap
+            gcBlobFiles: gcBlobMap,
+            env: runtime
         };
 
         if (targetFileSizeBytes > 0 && stagingPrefix && outputDir) {
@@ -252,7 +262,8 @@ parentPort.on('message', async (task) => {
                 newBlobPath,
                 onBlobBuilderCreated: (builder) => {
                     sharedBlobBuilder = builder;
-                }
+                },
+                env: runtime
             });
 
             for await (const entry of stream) {
@@ -276,7 +287,7 @@ parentPort.on('message', async (task) => {
                 finishedBlobMeta = await sharedBlobBuilder.finish();
             }
 
-            parentPort.postMessage({
+            return {
                 status: 'done',
                 outputs,
                 blobId: finishedBlobMeta ? finishedBlobMeta.id : null,
@@ -285,8 +296,7 @@ parentPort.on('message', async (task) => {
                 referencedBlobBytes: aggregatedBlobBytes,
                 tombstonesDropped: tombstoneStats.tombstonesDropped,
                 tombstonesPreserved: tombstoneStats.tombstonesPreserved
-            });
-            return;
+            };
         }
 
         const allocateBlobFile = (newBlobId !== null && newBlobPath)
@@ -298,7 +308,7 @@ parentPort.on('message', async (task) => {
             allocateBlobFile
         });
 
-        parentPort.postMessage({
+        return {
             status: 'done',
             output,
             minKey: buildResult.minKey,
@@ -311,34 +321,18 @@ parentPort.on('message', async (task) => {
             referencedBlobBytes: buildResult.referencedBlobBytes,
             tombstonesDropped: tombstoneStats.tombstonesDropped,
             tombstonesPreserved: tombstoneStats.tombstonesPreserved
-        });
+        };
     } catch (err) {
         for (const staged of stagedFiles) {
             // eslint-disable-next-line no-await-in-loop
-            await fs.unlink(staged).catch(() => {});
+            await runtime.fs.unlink(staged).catch(() => {});
         }
         if (finishedBlobMeta) {
-            await fs.unlink(finishedBlobMeta.filePath).catch(() => {});
+            await runtime.fs.unlink(finishedBlobMeta.filePath).catch(() => {});
         } else if (sharedBlobBuilder) {
             await sharedBlobBuilder.abort().catch(() => {});
         }
-
-        if (err instanceof CorruptionError) {
-            parentPort.postMessage({
-                status: 'error',
-                error: err.message,
-                errorName: 'CorruptionError',
-                corruption: {
-                    file: err.file,
-                    blockOffset: err.blockOffset,
-                    expected: err.expected,
-                    actual: err.actual,
-                    section: err.section
-                }
-            });
-        } else {
-            parentPort.postMessage({ status: 'error', error: err.message });
-        }
+        throw err;
     } finally {
         for (const sst of sstables) {
             // eslint-disable-next-line no-await-in-loop
@@ -349,4 +343,30 @@ parentPort.on('message', async (task) => {
             await blob.close().catch(() => {});
         }
     }
-});
+}
+
+if (parentPort) {
+    parentPort.on('message', async (task) => {
+        try {
+            const result = await executeCompactionTask(task, defaultRealEnv);
+            parentPort.postMessage(result);
+        } catch (err) {
+            if (err instanceof CorruptionError) {
+                parentPort.postMessage({
+                    status: 'error',
+                    error: err.message,
+                    errorName: 'CorruptionError',
+                    corruption: {
+                        file: err.file,
+                        blockOffset: err.blockOffset,
+                        expected: err.expected,
+                        actual: err.actual,
+                        section: err.section
+                    }
+                });
+            } else {
+                parentPort.postMessage({ status: 'error', error: err.message });
+            }
+        }
+    });
+}

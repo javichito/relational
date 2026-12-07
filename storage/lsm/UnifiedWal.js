@@ -1,8 +1,8 @@
-import fs from 'node:fs/promises';
 import path from 'path';
 import { Wal } from './Wal.js';
 import { decodeVersionedKey } from './mvccUtils.js';
 import Mutex from '../../utils/Mutex.js';
+import { defaultRealEnv } from '../../utils/env/index.js';
 
 export const UNIFIED_WAL_FILENAME = 'unified.log';
 
@@ -29,13 +29,16 @@ export class UnifiedWal {
      * @param {(() => number[])|null} [options.getAbortedCommitTs=null] - Provider returning currently aborted MVCC commit timestamps
      * @param {((txIds: Set<number>) => void)|null} [options.onStagedRollbackIncomplete=null] - Callback invoked when staged memtable rollback could not purge all entries (e.g., flush already started)
      * @param {(() => Promise<Buffer|null>)|null} [options.getCatalogManifestBytes=null] - Optional catalog MANIFEST reader for segment snapshots
+     * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [options.env] - Runtime environment
      */
     constructor(dataDir, options = {}) {
         this.dataDir = dataDir;
+        this.env = options.env || defaultRealEnv;
         const walGroupCommit = options.walGroupCommit || {};
         this.wal = new Wal(dataDir, UNIFIED_WAL_FILENAME, {
             groupCommitDelayMs: walGroupCommit.delayMs ?? 0,
-            groupCommitMaxBatchSize: walGroupCommit.maxBatchSize ?? 64
+            groupCommitMaxBatchSize: walGroupCommit.maxBatchSize ?? 64,
+            env: this.env
         });
         /** @type {Map<string, import('./LSMTree.js').LSMTree>} */
         this.lsmRegistry = new Map();
@@ -138,20 +141,20 @@ export class UnifiedWal {
         if (this.checkpointIntervalMs <= 0 || this.#state !== 'OPEN') {
             return;
         }
-        this._checkpointTimer = setInterval(() => {
+        this._checkpointTimer = this.env.clock.setInterval(() => {
             if (this.#state === 'OPEN' && this._hasUnflushedData()) {
                 this.triggerBackgroundCheckpoint();
             }
         }, this.checkpointIntervalMs);
         // Unref so idle interval timers never prevent process exit or hang test runners.
-        if (typeof this._checkpointTimer.unref === 'function') {
+        if (typeof this._checkpointTimer?.unref === 'function') {
             this._checkpointTimer.unref();
         }
     }
 
     _stopCheckpointTimer() {
         if (this._checkpointTimer) {
-            clearInterval(this._checkpointTimer);
+            this.env.clock.clearInterval(this._checkpointTimer);
             this._checkpointTimer = null;
         }
     }
@@ -172,8 +175,10 @@ export class UnifiedWal {
 
         this._autoCheckpointPending = false;
         this._autoCheckpointPromise = (async () => {
+            let succeeded = false;
             try {
                 await this.checkpointAll();
+                succeeded = true;
             } catch (err) {
                 if (this.#state === 'OPEN') {
                     console.error('[UnifiedWal] Background checkpoint error:', err);
@@ -183,6 +188,7 @@ export class UnifiedWal {
             }
 
             if (
+                succeeded &&
                 this._autoCheckpointPending &&
                 this.#state === 'OPEN' &&
                 this.maxWalSizeBytes > 0 &&
@@ -224,7 +230,7 @@ export class UnifiedWal {
 
         let stat;
         try {
-            stat = await fs.stat(legacyPath);
+            stat = await this.env.fs.stat(legacyPath);
         } catch (err) {
             if (err.code === 'ENOENT') {
                 return;
@@ -236,14 +242,14 @@ export class UnifiedWal {
             return;
         }
 
-        const legacyWal = new Wal(this.dataDir, 'memtable.log');
+        const legacyWal = new Wal(this.dataDir, 'memtable.log', { env: this.env });
         const replayed = await this._replayWalInstance(legacyWal, replayOptions);
         if (replayed > 0) {
             // Flush migrated entries to SSTables before removing legacy memtable.log so
             // subsequent unified.log replay applies strictly newer mutations on top.
             const targets = [...this.lsmRegistry.entries()];
             await this._flushAllTargets(targets);
-            await fs.unlink(legacyPath).catch((err) => {
+            await this.env.fs.unlink(legacyPath).catch((err) => {
                 if (err.code !== 'ENOENT') {
                     throw err;
                 }
@@ -350,7 +356,7 @@ export class UnifiedWal {
                 await this.wal.truncate();
                 this._txCommitTimes.clear();
                 this.checkpointCount += 1;
-                this.lastCheckpointAt = Date.now();
+                this.lastCheckpointAt = this.env.clock.now();
                 checkpointCompleted = true;
             });
 
@@ -554,7 +560,7 @@ export class UnifiedWal {
             try {
                 localDurabilityPromise = this.wal.appendMultiLSMBatch(lsmBatches);
                 this._writeSeq += 1;
-                const batchTimeMs = Date.now();
+                const batchTimeMs = this.env.clock.now();
                 let maxCommitTs = 0;
 
                 for (const [lsmName, entries] of lsmBatches) {
@@ -631,7 +637,7 @@ export class UnifiedWal {
                 return;
             }
             for (const [lsmName, lsm] of lsmsToCheck) {
-                setImmediate(() => {
+                this.env.clock.setImmediate(() => {
                     lsm.checkFlush().catch(err => {
                         console.error(`[UnifiedWal] Background flush error for '${lsmName}':`, err);
                     });
@@ -639,7 +645,7 @@ export class UnifiedWal {
             }
 
             if (this.maxWalSizeBytes > 0 && this.wal.sizeBytes >= this.maxWalSizeBytes) {
-                setImmediate(() => {
+                this.env.clock.setImmediate(() => {
                     this.triggerBackgroundCheckpoint();
                 });
             }
@@ -728,7 +734,7 @@ export class UnifiedWal {
                     return;
                 }
                 if (!this._txCommitTimes.has(txId)) {
-                    this._txCommitTimes.set(txId, Date.now());
+                    this._txCommitTimes.set(txId, this.env.clock.now());
                 }
             } else if (sawBeyondTarget) {
                 if (onSkipEntry) onSkipEntry(entry);

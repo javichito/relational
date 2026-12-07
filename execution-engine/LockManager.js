@@ -1,4 +1,5 @@
 import ValidationError from './errors/ValidationError.js';
+import { defaultRealEnv } from '../utils/env/index.js';
 
 const VALID_LOCK_MODES = new Set(['SHARE', 'EXCLUSIVE']);
 
@@ -173,7 +174,12 @@ export function parseLockTimeoutMs(raw) {
  * cycle detection (`40P01`).
  */
 export class LockManager {
-    constructor() {
+    /**
+     * @param {Object} [options={}]
+     * @param {import('../utils/env/RealEnv.js').RealEnv|import('../utils/env/SimEnv.js').SimEnv} [options.env=defaultRealEnv]
+     */
+    constructor(options = {}) {
+        this.env = options.env || defaultRealEnv;
         /** @type {Map<string, { isTableLock?: boolean, holders: Map<number, any>, waitQueue: Array<Object> }>} */
         this.locks = new Map();
         /** @type {Map<number, Set<string>>} */
@@ -462,7 +468,7 @@ export class LockManager {
                 if (!waiter.settled) {
                     waiter.settled = true;
                     if (waiter.timer) {
-                        clearTimeout(waiter.timer);
+                        this.env.clock.clearTimeout(waiter.timer);
                         waiter.timer = null;
                     }
                     if (waiter.signal && waiter.onAbort) {
@@ -624,7 +630,7 @@ export class LockManager {
                 if (!waiter.settled) {
                     waiter.settled = true;
                     if (waiter.timer) {
-                        clearTimeout(waiter.timer);
+                        this.env.clock.clearTimeout(waiter.timer);
                         waiter.timer = null;
                     }
                     if (waiter.signal && waiter.onAbort) {
@@ -948,7 +954,7 @@ export class LockManager {
             };
 
             if (timeoutMs > 0) {
-                waiter.timer = setTimeout(() => {
+                waiter.timer = this.env.clock.setTimeout(() => {
                     if (waiter.settled) {
                         return;
                     }
@@ -975,7 +981,7 @@ export class LockManager {
                     }
                     waiter.settled = true;
                     if (waiter.timer) {
-                        clearTimeout(waiter.timer);
+                        this.env.clock.clearTimeout(waiter.timer);
                         waiter.timer = null;
                     }
                     waiter.onAbort = null;
@@ -1044,7 +1050,7 @@ export class LockManager {
      */
     _clearWaiterHandles(waiter) {
         if (waiter.timer) {
-            clearTimeout(waiter.timer);
+            this.env.clock.clearTimeout(waiter.timer);
             waiter.timer = null;
         }
         if (waiter.signal && waiter.onAbort) {
@@ -1688,7 +1694,7 @@ export class LockManager {
             };
 
             if (timeoutMs > 0) {
-                waiter.timer = setTimeout(() => {
+                waiter.timer = this.env.clock.setTimeout(() => {
                     if (waiter.settled) return;
                     waiter.settled = true;
                     this._clearWaiterHandles(waiter);
