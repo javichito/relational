@@ -4,7 +4,7 @@ Guidance for AI coding agents working in `relational`.
 
 ## Overview
 
-`relational` is a PostgreSQL-compatible relational database implemented in Node.js (`>=24.11.1`, native ES modules with `"type": "module"`).
+`relational` is a PostgreSQL-compatible relational database implemented in Node.js (`>=26.0.0`, native ES modules with `"type": "module"`).
 
 ## Repository Layout
 

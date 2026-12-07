@@ -15,7 +15,7 @@
         "relational-restore": "./bin/restore.js"
     },
     "engines": {
-        "node": ">=24.11.1"
+        "node": ">=26.0.0"
     },
     "scripts": {
         "lint": "eslint .",
