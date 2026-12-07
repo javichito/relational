@@ -2123,7 +2123,7 @@ export class LSMTree {
      * @yields {{ key: string, value: any }}
      */
     async *scanRaw(startKey, endKey, options = {}) {
-        const { resolveBlobs = true } = options;
+        const { resolveBlobs = true, reverse = false } = options;
 
         // Snapshot all storage layers and acquire overlapping SSTable/BlobFile refs synchronously before any await
         // so concurrent flushes or compactions cannot cause visibility gaps or EBADF.
@@ -2159,14 +2159,14 @@ export class LSMTree {
 
             iterators.push({
                 id: priority++,
-                iter: activeSnapshot.iterator(startKey, endKey),
+                iter: reverse ? activeSnapshot.reverseIterator(startKey, endKey) : activeSnapshot.iterator(startKey, endKey),
                 next: null
             });
 
             for (let i = immutableSnapshot.length - 1; i >= 0; i--) {
                 iterators.push({
                     id: priority++,
-                    iter: immutableSnapshot[i].iterator(startKey, endKey),
+                    iter: reverse ? immutableSnapshot[i].reverseIterator(startKey, endKey) : immutableSnapshot[i].iterator(startKey, endKey),
                     next: null
                 });
             }
@@ -2174,7 +2174,7 @@ export class LSMTree {
             for (const sst of l0Overlapping) {
                 iterators.push({
                     id: priority++,
-                    iter: sst.iterator(startKey, endKey, { resolveBlobs, blobSnapshot }),
+                    iter: reverse ? sst.reverseIterator(startKey, endKey, { resolveBlobs, blobSnapshot }) : sst.iterator(startKey, endKey, { resolveBlobs, blobSnapshot }),
                     next: null
                 });
             }
@@ -2182,7 +2182,7 @@ export class LSMTree {
             for (const slice of levelSlices) {
                 iterators.push({
                     id: priority++,
-                    iter: LevelIterator.iterate(slice, startKey, endKey, { resolveBlobs, blobSnapshot }),
+                    iter: reverse ? LevelIterator.reverseIterate(slice, startKey, endKey, { resolveBlobs, blobSnapshot }) : LevelIterator.iterate(slice, startKey, endKey, { resolveBlobs, blobSnapshot }),
                     next: null
                 });
             }
@@ -2193,7 +2193,7 @@ export class LSMTree {
                 if (!res.done) it.next = res.value;
             }
 
-            yield* Merger.merge(iterators);
+            yield* (reverse ? Merger.mergeReverse(iterators) : Merger.merge(iterators));
         } finally {
             for (const sst of acquiredSsts) {
                 sst.release();
@@ -2281,13 +2281,17 @@ export class LSMTree {
      * Single-pass MVCC merge-scan over `[startKey, endKey)` visible at `readTs`.
      * Defers BlobRef dereferencing until each key's winning visible version is chosen.
      * Yields `{ key: logicalKey, value, txId }` in strictly ascending `logicalKey` order
-     * for each key whose newest visible version (`txId <= readTs`) is not an MVCC tombstone.
+     * (or descending order when `options.reverse` is true) for each key whose newest visible
+     * version (`txId <= readTs`) is not an MVCC tombstone.
      * @param {string|null} [startKey]
      * @param {string|null} [endKey]
      * @param {number} [readTs=Infinity] - Snapshot read timestamp
+     * @param {Object} [options={}]
+     * @param {boolean} [options.reverse=false] - Scan in reverse key order
      * @yields {{ key: string, value: any, txId: number }}
      */
-    async *scanVersioned(startKey, endKey, readTs = Infinity) {
+    async *scanVersioned(startKey, endKey, readTs = Infinity, options = {}) {
+        const reverse = Boolean(options?.reverse);
         const blobSnapshot = this.blobStore.acquireAll();
         const invisibleCommits = this.isCommitInvisible || this.isCommitAborted;
         let currentLogicalKey = null;
@@ -2304,7 +2308,7 @@ export class LSMTree {
         };
 
         try {
-            for await (const entry of this.scanRaw(startKey, endKey, { resolveBlobs: false })) {
+            for await (const entry of this.scanRaw(startKey, endKey, { resolveBlobs: false, reverse })) {
                 const { logicalKey, txId, isVersioned } = decodeVersionedKey(entry.key);
 
                 if (logicalKey !== currentLogicalKey) {
@@ -2320,6 +2324,11 @@ export class LSMTree {
                 if (!isVersioned) {
                     if (isVersionVisible(0, readTs, invisibleCommits)) {
                         legacyEntry = { value: entry.value, txId: 0 };
+                    }
+                } else if (reverse) {
+                    // Reverse scan visits versions oldest-to-newest, so overwrite with the latest visible version.
+                    if (isVersionVisible(txId, readTs, invisibleCommits)) {
+                        selectedEntry = { value: entry.value, txId };
                     }
                 } else if (selectedEntry === null && isVersionVisible(txId, readTs, invisibleCommits)) {
                     selectedEntry = { value: entry.value, txId };

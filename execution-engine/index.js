@@ -647,7 +647,9 @@ async function appendRewrittenStorageAndIndexSyncBatches({
                     ...origDef,
                     tableName: newTable.name,
                     columns: [...entry.descriptor.columns],
-                    includeColumns: [...(entry.descriptor.includeColumns || [])]
+                    includeColumns: [...(entry.descriptor.includeColumns || [])],
+                    ...(entry.descriptor.columnOptions ? { columnOptions: entry.descriptor.columnOptions.map(o => ({ ...o })) } : {}),
+                    ...(entry.descriptor.encodingVersion ? { encodingVersion: entry.descriptor.encodingVersion } : {})
                 };
                 for (const item of liveRows) {
                     const logicalKey = liveIdx.buildIndexKey(item.row, item.encodedPk, newTable);
@@ -911,6 +913,7 @@ async function validateCatalogOpsForCommit({
                         columns: uq.columns,
                         includeColumns: [],
                         unique: true,
+                        encodingVersion: 2,
                         isUncommitted: true
                     })
                 });
@@ -6251,6 +6254,7 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                         columns: uq.columns,
                         includeColumns: [],
                         unique: true,
+                        encodingVersion: 2,
                         isUncommitted: true
                     })
                 });
@@ -6296,7 +6300,8 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     schema: targetSchema,
                     columns: uq.columns,
                     includeColumns: [],
-                    unique: true
+                    unique: true,
+                    encodingVersion: 2
                 };
                 // eslint-disable-next-line no-await-in-loop
                 await catalog.markIndexPending(indexDef.name, 'CREATE', indexDef, targetSchema);
@@ -7661,11 +7666,16 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                     throw new ValidationError(`Index ${ast.indexName} already exists in schema ${schemaName}`, '42P07');
                 }
 
+                const columnOptions = Array.isArray(ast.columnSpecs)
+                    ? ast.columnSpecs.map(c => ({ direction: c.direction, nullsOrder: c.nullsOrder }))
+                    : ast.columns.map(() => ({ direction: 'ASC', nullsOrder: 'LAST' }));
                 const indexDef = {
                     name: ast.indexName,
                     tableName: table.name,
                     schema: schemaName,
                     columns: ast.columns,
+                    columnOptions,
+                    encodingVersion: 2,
                     includeColumns: ast.includeColumns || [],
                     unique: Boolean(ast.unique)
                 };
@@ -7724,11 +7734,16 @@ async function executeStatement(ast, session, gucs, searchPath, params = null, p
                 }
 
                 // Build index definition from AST
+                const columnOptions = Array.isArray(ast.columnSpecs)
+                    ? ast.columnSpecs.map(c => ({ direction: c.direction, nullsOrder: c.nullsOrder }))
+                    : ast.columns.map(() => ({ direction: 'ASC', nullsOrder: 'LAST' }));
                 const indexDef = {
                     name: ast.indexName,
                     tableName: ast.tableName,
                     schema: schemaName,
                     columns: ast.columns,
+                    columnOptions,
+                    encodingVersion: 2,
                     includeColumns: ast.includeColumns || [],
                     unique: ast.unique || false
                 };

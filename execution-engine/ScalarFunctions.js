@@ -19,6 +19,7 @@ import {
     getSequenceOid
 } from '../catalog/oid.js';
 import { formatDefaultExpr } from '../catalog/ColumnDescriptor.js';
+import { formatCreateIndexDefSql } from '../catalog/IndexDescriptor.js';
 import { getPgTypeMeta, getPgTypeMetaByOid } from '../catalog/VirtualSystemTables.js';
 import { reloadConfig } from '../utils/config.js';
 import { getLogger } from '../utils/Logger.js';
@@ -1848,11 +1849,9 @@ export function evaluateScalarFunction(functionName, args, ctx = {}) {
                 if (colNo > 0) {
                     return { handled: true, value: idx.columns[colNo - 1] ?? null };
                 }
-                const uniqueSql = idx.unique ? 'UNIQUE ' : '';
-                const schemaName = idx.schema ?? 'public';
                 return {
                     handled: true,
-                    value: `CREATE ${uniqueSql}INDEX ${idx.name} ON ${schemaName}.${idx.tableName} USING btree (${idx.columns.join(', ')})`
+                    value: formatCreateIndexDefSql(idx)
                 };
             }
             return { handled: true, value: null };

@@ -133,4 +133,21 @@ export class LevelIterator {
             yield* sst.iterator(startKey, endKey, options);
         }
     }
+
+    /**
+     * Yield entries in `[startKey, endKey)` in reverse key order across non-overlapping `levelFiles`.
+     * @param {Array<import('./SSTable.js').SSTable>} levelFiles - Non-overlapping SSTables sorted ascending by `minKey`
+     * @param {string|null} [startKey=null]
+     * @param {string|null} [endKey=null]
+     * @param {Object} [options={}]
+     * @param {boolean} [options.resolveBlobs=true]
+     * @param {Map<number, import('./BlobFile.js').BlobFile>|null} [options.blobSnapshot=null]
+     * @yields {{ key: string, value: any }}
+     */
+    static async *reverseIterate(levelFiles, startKey = null, endKey = null, options = {}) {
+        const overlapping = findOverlappingFiles(levelFiles, startKey, endKey);
+        for (let i = overlapping.length - 1; i >= 0; i--) {
+            yield* overlapping[i].reverseIterator(startKey, endKey, options);
+        }
+    }
 }

@@ -1,5 +1,6 @@
 import {
     PhysicalSeqScan,
+    PhysicalIndexScan,
     PhysicalVirtualScan,
     PhysicalDerivedScan,
     PhysicalTableFunctionScan,
@@ -22,16 +23,18 @@ import {
 } from '../physical-plan/index.js';
 
 import { LogicalFilter } from '../planner/LogicalPlan.js';
-import { enumerateFilterScanPlans } from './PlanEnumerator.js';
+import { enumerateFilterScanPlans, canUseIndexOnlyScan } from './PlanEnumerator.js';
 import { enumerateJoinOrder } from './JoinEnumerator.js';
 import { estimatePredicateSelectivity } from './SelectivityEstimator.js';
 import {
     annotateCosts,
+    estimateIndexScanCost,
     estimateNLJCost,
     estimateHashJoinCost,
     estimateSortMergeJoinCost,
     estimateInputRows
 } from './CostModel.js';
+import { getIndexColumnOption } from '../../catalog/IndexDescriptor.js';
 import {
     analyzeBoundExpression,
     collectSubtreeTableInfo,
@@ -466,7 +469,7 @@ export class Optimizer {
      * @param {Map<Object, Set<string>|null>|null} [requiredColsByScan=null] - Internal required-column map for Index-Only Scan detection
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    optimize(logicalNode, params = null, ctePhysCache = new Map(), requiredColsByScan = null) {
+    optimize(logicalNode, params = null, ctePhysCache = new Map(), requiredColsByScan = null, desiredOrder = null) {
         if (!logicalNode) return null;
 
         const effectiveReqCols = requiredColsByScan !== null
@@ -493,7 +496,13 @@ export class Optimizer {
                 ];
                 childReqCols = analyzeRequiredColumnsByScan(child, extraExprs);
             }
-            return this.optimize(child, params, ctePhysCache, childReqCols);
+            let childDesiredOrder = null;
+            if (logicalNode.type === 'LogicalSort' && idx === 0) {
+                childDesiredOrder = logicalNode.sortExpressions;
+            } else if (logicalNode.type === 'LogicalProject' && idx === 0) {
+                childDesiredOrder = desiredOrder;
+            }
+            return this.optimize(child, params, ctePhysCache, childReqCols, childDesiredOrder);
         });
 
         switch (logicalNode.type) {
@@ -522,7 +531,7 @@ export class Optimizer {
                     logicalNode.filterPredicate
                 );
             case 'LogicalScan':
-                return this.optimizeScan(logicalNode);
+                return this.optimizeScan(logicalNode, desiredOrder, effectiveReqCols.get(logicalNode) ?? null);
 
             case 'LogicalVirtualScan':
                 return new PhysicalVirtualScan(logicalNode.tableName, logicalNode.alias, logicalNode.tableDescriptor);
@@ -562,7 +571,7 @@ export class Optimizer {
                 const child = logicalNode.children[0];
                 if (child.type === 'LogicalScan') {
                     const reqCols = effectiveReqCols.has(child) ? effectiveReqCols.get(child) : null;
-                    return this._costBasedFilterScan(logicalNode.condition, child, params, reqCols);
+                    return this._costBasedFilterScan(logicalNode.condition, child, params, reqCols, desiredOrder);
                 }
                 if (child.type === 'LogicalVirtualScan') {
                     return this._optimizeVirtualFilterScan(logicalNode.condition, child, params);
@@ -602,6 +611,9 @@ export class Optimizer {
             case 'LogicalSort': {
                 const physicalChild = optimizedChildren[0];
                 if (this.canEliminateSort(physicalChild, logicalNode.sortExpressions)) {
+                    return physicalChild;
+                }
+                if (this._tryEnableReverseIndexScan(physicalChild, logicalNode.sortExpressions)) {
                     return physicalChild;
                 }
                 return new PhysicalSort(physicalChild, logicalNode.sortExpressions);
@@ -652,9 +664,54 @@ export class Optimizer {
 
     /**
      * @param {import('../planner/LogicalPlan.js').LogicalScan} node
-     * @returns {PhysicalSeqScan}
+     * @param {Array<Object>|null} [desiredOrder=null] - Enclosing ORDER BY specification
+     * @param {Set<string>|null} [requiredColumns=null] - Required column names for Index-Only Scan
+     * @returns {PhysicalSeqScan|PhysicalIndexScan}
      */
-    optimizeScan(node) {
+    optimizeScan(node, desiredOrder = null, requiredColumns = null) {
+        if (Array.isArray(desiredOrder) && desiredOrder.length > 0 && this.catalog) {
+            const schemaName = node.tableDescriptor?.schema ?? 'public';
+            const indexes = (this.catalog.getIndexesForTable(node.tableName, schemaName) || [])
+                .filter(idx => !idx.isUncommitted);
+            const rowCount = this.catalog.getRowCount(`${schemaName}.${node.tableName}`);
+            const fullBounds = {
+                startValues: [],
+                endValues: [],
+                startColumnDefs: [],
+                endColumnDefs: [],
+                exactMatch: false,
+                eqCount: 0,
+                startInclusive: true,
+                endInclusive: true,
+                excludeNulls: false,
+                hasIsNull: false
+            };
+
+            let bestCandidate = null;
+            let bestScore = Infinity;
+
+            for (const idx of indexes) {
+                const indexOnly = canUseIndexOnlyScan(idx, node.tableDescriptor, requiredColumns, null);
+                const probeScan = new PhysicalIndexScan(
+                    node.tableName, node.alias, node.tableDescriptor, idx, fullBounds, indexOnly, false
+                );
+                const match = this._matchIndexSortOrder(probeScan, desiredOrder, { allowReverse: true });
+                if (!match.matched) {
+                    continue;
+                }
+                const score = estimateIndexScanCost(rowCount, 1.0, indexOnly) + (match.reverse ? 0.0001 : 0);
+                if (score < bestScore) {
+                    bestScore = score;
+                    probeScan.reverse = match.reverse;
+                    probeScan.estimatedSelectivity = 1.0;
+                    bestCandidate = probeScan;
+                }
+            }
+
+            if (bestCandidate) {
+                return bestCandidate;
+            }
+        }
         return new PhysicalSeqScan(node.tableName, node.alias, node.tableDescriptor);
     }
 
@@ -825,7 +882,29 @@ export class Optimizer {
             if (!keyExprs.every(e => matchesTableTarget(e, currentNode))) return false;
             const indexCols = currentNode.indexDescriptor?.columns || [];
             const eqCount = currentNode.scanBounds?.eqCount ?? 0;
-            return matchOrderedColumns(indexCols, eqCount, currentNode.tableDescriptor);
+            if (!matchOrderedColumns(indexCols, eqCount, currentNode.tableDescriptor)) {
+                return false;
+            }
+            const isReverse = Boolean(currentNode.reverse);
+            const constCols = new Set(indexCols.slice(0, eqCount).map(c => c.toLowerCase()));
+            let nextIdx = eqCount;
+            const seenNonConst = new Set();
+            for (const expr of keyExprs) {
+                const colName = expr.column.toLowerCase();
+                if (constCols.has(colName) || seenNonConst.has(colName)) {
+                    continue;
+                }
+                const colOpt = getIndexColumnOption(currentNode.indexDescriptor, nextIdx);
+                const effectiveDir = isReverse
+                    ? (colOpt.direction === 'ASC' ? 'DESC' : 'ASC')
+                    : colOpt.direction;
+                if (effectiveDir !== 'ASC') {
+                    return false;
+                }
+                seenNonConst.add(colName);
+                nextIdx++;
+            }
+            return true;
         }
 
         if (currentNode.type === 'PhysicalSort') {
@@ -1154,7 +1233,7 @@ export class Optimizer {
      * @param {Array<*>|null} [params=null] - Optional bound query parameters
      * @returns {import('../physical-plan/index.js').PhysicalNode}
      */
-    _costBasedFilterScan(condition, scanNode, params = null, requiredColumns = null) {
+    _costBasedFilterScan(condition, scanNode, params = null, requiredColumns = null, desiredOrder = null) {
         const candidates = enumerateFilterScanPlans(
             condition, scanNode, this.catalog,
             this.matchIndexToPredicates.bind(this),
@@ -1163,11 +1242,217 @@ export class Optimizer {
             this.hasTopLevelOr.bind(this),
             (expr) => this.classifyPredicate(expr, params),
             0,
-            requiredColumns
+            requiredColumns,
+            desiredOrder,
+            (candNode, sortExprs) => this._canSatisfySortForwardOrReverse(candNode, sortExprs)
         );
 
         // First candidate is the lowest cost (array is pre-sorted)
         return candidates[0].node;
+    }
+
+    /**
+     * Build the effective output ordering specification for an index scan descriptor,
+     * accounting for forward vs reverse scan direction, leading constant columns, and
+     * legacy v1 vs v2 null storage ordering.
+     *
+     * @param {Object} indexDescriptor - Catalog IndexDescriptor
+     * @param {Object} [options={}]
+     * @param {boolean} [options.reverse=false] - Whether the index is scanned in reverse
+     * @param {number} [options.eqCount=0] - Number of leading equality-bound columns
+     * @param {number} [options.boundColCount=0] - Number of leading equality/range/IN-bound columns
+     * @param {Object|null} [options.tableDescriptor=null] - Owning TableDescriptor
+     * @returns {{ columns: Array<{ columnName: string, direction: 'ASC'|'DESC', nullsOrder: 'FIRST'|'LAST', isConstant: boolean, nullsGuaranteedAbsent: boolean }> }}
+     */
+    getScanOrderSpec(indexDescriptor, options = {}) {
+        const {
+            reverse = false,
+            eqCount = 0,
+            boundColCount = 0,
+            tableDescriptor = null
+        } = options;
+        const tableCols = tableDescriptor?.columns || [];
+        const indexColumns = indexDescriptor?.columns || [];
+        const columns = indexColumns.map((colName, i) => {
+            const colOpt = getIndexColumnOption(indexDescriptor, i);
+            const direction = reverse
+                ? (colOpt.direction === 'ASC' ? 'DESC' : 'ASC')
+                : colOpt.direction;
+            const nullsOrder = reverse
+                ? (colOpt.effectiveStorageNullsOrder === 'FIRST' ? 'LAST' : 'FIRST')
+                : colOpt.effectiveStorageNullsOrder;
+            const colDef = tableCols.find(c => c.name.toLowerCase() === colName.toLowerCase());
+            return {
+                columnName: colName,
+                direction,
+                nullsOrder,
+                isConstant: i < eqCount,
+                nullsGuaranteedAbsent: i < boundColCount || Boolean(colDef?.notNull || colDef?.primaryKey)
+            };
+        });
+        return { columns };
+    }
+
+    /**
+     * Collect lowercase column names guaranteed to be non-null by top-level AND conjuncts
+     * (e.g. `col IS NOT NULL` or non-null comparison predicates) in `condition`.
+     *
+     * @param {Object|null} condition
+     * @param {Set<string>} outCols
+     */
+    _collectNonNullFilterCols(condition, outCols) {
+        if (!condition) return;
+        for (const conj of splitAndConjuncts(condition)) {
+            if (conj.type === 'BoundIsNullExpression' && conj.isNot && conj.left?.type === 'BoundColumn' && conj.left.column) {
+                outCols.add(conj.left.column.toLowerCase());
+                continue;
+            }
+            const pred = this.classifyPredicate(conj, null);
+            if (pred && pred.operator !== 'IS_NULL' && pred.column) {
+                outCols.add(pred.column.toLowerCase());
+            }
+        }
+    }
+
+    /**
+     * Check whether `physicalIndexScan` matches `sortExpressions` in its current scan direction
+     * or (when `allowReverse` is true) by reversing the index scan.
+     *
+     * @param {PhysicalIndexScan} physicalIndexScan
+     * @param {Array<Object>} sortExpressions
+     * @param {Object} [options={}]
+     * @param {boolean} [options.allowReverse=false]
+     * @param {Set<string>|null} [options.extraNonNullCols=null]
+     * @returns {{ matched: boolean, reverse: boolean }}
+     */
+    _matchIndexSortOrder(physicalIndexScan, sortExpressions, options = {}) {
+        const { allowReverse = false, extraNonNullCols = null } = options;
+        const indexDescriptor = physicalIndexScan?.indexDescriptor;
+        const indexColumns = indexDescriptor?.columns || [];
+        if (!indexDescriptor || !Array.isArray(sortExpressions) || sortExpressions.length === 0) {
+            return { matched: false, reverse: false };
+        }
+
+        const schema = physicalIndexScan.tableDescriptor?.schema ?? 'public';
+        const allowedTables = new Set([
+            physicalIndexScan.tableName?.toLowerCase(),
+            physicalIndexScan.alias?.toLowerCase(),
+            physicalIndexScan.tableName ? `${schema}.${physicalIndexScan.tableName}`.toLowerCase() : null
+        ].filter(Boolean));
+
+        for (const sortExpr of sortExpressions) {
+            if (!sortExpr.expression || sortExpr.expression.type !== 'BoundColumn' || !sortExpr.expression.column) {
+                return { matched: false, reverse: false };
+            }
+            if (sortExpr.expression.table && !allowedTables.has(sortExpr.expression.table.toLowerCase())) {
+                return { matched: false, reverse: false };
+            }
+        }
+
+        const scanBounds = physicalIndexScan.scanBounds || {};
+        const eqCount = scanBounds.eqCount ?? 0;
+        const boundColCount = scanBounds.isInScan
+            ? (eqCount + 1)
+            : Math.max(
+                scanBounds.startValues?.length || 0,
+                scanBounds.endValues?.length || 0
+            );
+
+        const tryDirection = (reverseFlag) => {
+            const spec = this.getScanOrderSpec(indexDescriptor, {
+                reverse: reverseFlag,
+                eqCount,
+                boundColCount,
+                tableDescriptor: physicalIndexScan.tableDescriptor
+            });
+            const constCols = new Set(
+                spec.columns.filter(c => c.isConstant).map(c => c.columnName.toLowerCase())
+            );
+            let nextIdx = eqCount;
+            const seenNonConst = new Set();
+
+            for (const sortExpr of sortExpressions) {
+                const colName = sortExpr.expression.column.toLowerCase();
+                if (constCols.has(colName) || seenNonConst.has(colName)) {
+                    continue;
+                }
+                if (nextIdx >= indexColumns.length || colName !== spec.columns[nextIdx].columnName.toLowerCase()) {
+                    return false;
+                }
+                const reqDir = (sortExpr.direction || sortExpr.order || 'ASC').toUpperCase();
+                const reqNulls = sortExpr.nullsOrder
+                    ? sortExpr.nullsOrder.toUpperCase()
+                    : (reqDir === 'DESC' ? 'FIRST' : 'LAST');
+
+                const specCol = spec.columns[nextIdx];
+                if (specCol.direction !== reqDir) {
+                    return false;
+                }
+                const noNulls = specCol.nullsGuaranteedAbsent || Boolean(extraNonNullCols?.has(colName));
+                if (!noNulls && specCol.nullsOrder !== reqNulls) {
+                    return false;
+                }
+                seenNonConst.add(colName);
+                nextIdx++;
+            }
+            return true;
+        };
+
+        const curReverse = Boolean(physicalIndexScan.reverse);
+        if (tryDirection(curReverse)) {
+            return { matched: true, reverse: curReverse };
+        }
+        if (allowReverse && !curReverse && tryDirection(true)) {
+            return { matched: true, reverse: true };
+        }
+        return { matched: false, reverse: false };
+    }
+
+    _canSatisfySortForwardOrReverse(physicalNode, sortExpressions) {
+        if (this.canEliminateSort(physicalNode, sortExpressions)) {
+            return true;
+        }
+        let currentNode = physicalNode;
+        const extraNonNullCols = new Set();
+        while (currentNode && (currentNode.type === 'PhysicalProject' || currentNode.type === 'PhysicalFilter')) {
+            if (currentNode.type === 'PhysicalFilter') {
+                this._collectNonNullFilterCols(currentNode.condition, extraNonNullCols);
+            }
+            currentNode = currentNode.children[0];
+        }
+        if (currentNode?.type === 'PhysicalIndexScan') {
+            return this._matchIndexSortOrder(currentNode, sortExpressions, {
+                allowReverse: true,
+                extraNonNullCols
+            }).matched;
+        }
+        return false;
+    }
+
+    _tryEnableReverseIndexScan(physicalNode, sortExpressions) {
+        if (!physicalNode || !Array.isArray(sortExpressions) || sortExpressions.length === 0) {
+            return false;
+        }
+        let currentNode = physicalNode;
+        const extraNonNullCols = new Set();
+        // Never flip scan direction across PhysicalLimit or PhysicalDistinctOn, since those depend on the prefix rows.
+        while (currentNode && (currentNode.type === 'PhysicalProject' || currentNode.type === 'PhysicalFilter')) {
+            if (currentNode.type === 'PhysicalFilter') {
+                this._collectNonNullFilterCols(currentNode.condition, extraNonNullCols);
+            }
+            currentNode = currentNode.children[0];
+        }
+        if (currentNode?.type === 'PhysicalIndexScan' && !currentNode.reverse) {
+            const match = this._matchIndexSortOrder(currentNode, sortExpressions, {
+                allowReverse: true,
+                extraNonNullCols
+            });
+            if (match.matched && match.reverse) {
+                currentNode.reverse = true;
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1185,7 +1470,11 @@ export class Optimizer {
 
         // Traverse down through operations that don't change row ordering
         let currentNode = physicalNode;
+        const extraNonNullCols = new Set();
         while (currentNode && ['PhysicalProject', 'PhysicalFilter', 'PhysicalLimit', 'PhysicalDistinctOn'].includes(currentNode.type)) {
+            if (currentNode.type === 'PhysicalFilter') {
+                this._collectNonNullFilterCols(currentNode.condition, extraNonNullCols);
+            }
             currentNode = currentNode.children[0];
         }
 
@@ -1265,47 +1554,10 @@ export class Optimizer {
             return false;
         }
 
-        for (const sortExpr of sortExpressions) {
-            if (sortExpr.order === 'DESC' || sortExpr.direction === 'DESC') {
-                return false;
-            }
-            if (!sortExpr.expression || sortExpr.expression.type !== 'BoundColumn' || !sortExpr.expression.column) {
-                return false;
-            }
-        }
-
-        const indexColumns = currentNode.indexDescriptor.columns;
-        if (sortExpressions.length > indexColumns.length) {
-            return false;
-        }
-
-        const scanBounds = currentNode.scanBounds || {};
-        const boundColCount = scanBounds.isInScan
-            ? ((scanBounds.eqCount ?? 0) + 1)
-            : Math.max(
-                scanBounds.startValues?.length || 0,
-                scanBounds.endValues?.length || 0
-            );
-        const tableCols = currentNode.tableDescriptor?.columns || [];
-
-        for (let i = 0; i < sortExpressions.length; i++) {
-            const sortExpr = sortExpressions[i];
-            const colName = sortExpr.expression.column.toLowerCase();
-            if (colName !== indexColumns[i].toLowerCase()) {
-                return false;
-            }
-
-            // SecondaryIndex places NULL first ('!'), whereas SQL ASC places NULL last;
-            // only eliminate sort when predicates or NOT NULL guarantee no NULLs in this column.
-            if (i >= boundColCount) {
-                const colDef = tableCols.find(c => c.name.toLowerCase() === colName);
-                if (!colDef || (!colDef.notNull && !colDef.primaryKey)) {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        return this._matchIndexSortOrder(currentNode, sortExpressions, {
+            allowReverse: false,
+            extraNonNullCols
+        }).matched;
     }
 
     /**
@@ -1714,6 +1966,7 @@ export class Optimizer {
             );
             if (betweenPred) {
                 exactMatch = false;
+                excludeNulls = true;
                 startValues.push(betweenPred.lowerValue);
                 startColumnDefs.push(colDef);
                 startInclusive = true;
@@ -1730,15 +1983,13 @@ export class Optimizer {
 
             if (gtPred || ltPred) {
                 exactMatch = false;
+                excludeNulls = true;
                 if (gtPred) {
                     startValues.push(gtPred.value);
                     startColumnDefs.push(colDef);
                     startInclusive = gtPred.operator === 'GTE';
                     coveredPredicates.push(gtPred);
                     pkExactPredicates.push(gtPred);
-                } else {
-                    // Upper-only range (< or <=) has no lower bound; skip NULL entries since NULL < x is UNKNOWN.
-                    excludeNulls = true;
                 }
                 if (ltPred) {
                     endValues.push(ltPred.value);
@@ -1756,6 +2007,7 @@ export class Optimizer {
                 const likePred = matching.find(p => p.operator === 'LIKE_PREFIX');
                 if (likePred) {
                     exactMatch = false;
+                    excludeNulls = true;
                     startValues.push(likePred.prefix);
                     startColumnDefs.push(colDef);
                     startInclusive = true;

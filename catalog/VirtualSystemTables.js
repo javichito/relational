@@ -1,4 +1,5 @@
 import { ColumnDescriptor, computeAttTypmod, formatDefaultExpr } from './ColumnDescriptor.js';
+import { formatCreateIndexDefSql, getIndexIndoptionArray } from './IndexDescriptor.js';
 import { TableDescriptor } from './TableDescriptor.js';
 import { SchemaDescriptor } from './SchemaDescriptor.js';
 import { GUC_DEFINITIONS, defaultGucRegistry } from '../execution-engine/GucRegistry.js';
@@ -326,7 +327,8 @@ const VIRTUAL_SCHEMA_DEFS = [
                     { name: 'indisprimary', dataType: 'BOOLEAN', notNull: true },
                     { name: 'indisvalid', dataType: 'BOOLEAN', notNull: true },
                     { name: 'indkey', dataType: 'SMALLINT[]', notNull: true },
-                    { name: 'indisclustered', dataType: 'BOOLEAN', notNull: true }
+                    { name: 'indisclustered', dataType: 'BOOLEAN', notNull: true },
+                    { name: 'indoption', dataType: 'SMALLINT[]', notNull: true }
                 ]
             },
             {
@@ -1330,13 +1332,12 @@ export async function* streamVirtualTableRows(catalog, schemaName, tableName, hi
                     }
                     for (const idx of t.indexes.values()) {
                         if (hints.indexname !== undefined && idx.name !== hints.indexname) continue;
-                        const uniqueSql = idx.unique ? 'UNIQUE ' : '';
                         yield [
                             s.name,
                             t.name,
                             idx.name,
                             null,
-                            `CREATE ${uniqueSql}INDEX ${idx.name} ON ${s.name}.${t.name} USING btree (${idx.columns.join(', ')})`
+                            formatCreateIndexDefSql(idx, s.name)
                         ];
                     }
                 }
@@ -2741,7 +2742,8 @@ function _buildPgIndexRow(index, table) {
         isPrimary,
         true,
         new ArrayValue(indkeyNums, 'SMALLINT'),
-        false
+        false,
+        new ArrayValue(getIndexIndoptionArray(index), 'SMALLINT')
     ];
 }
 
@@ -2759,7 +2761,8 @@ function _buildPgPkIndexRow(table, pkCols) {
         true,
         true,
         new ArrayValue(indkeyNums, 'SMALLINT'),
-        false
+        false,
+        new ArrayValue(pkCols.map(() => 0), 'SMALLINT')
     ];
 }
 

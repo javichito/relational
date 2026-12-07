@@ -711,9 +711,10 @@ export class IntrospectionHandler {
                     if (uniqueOnly && !idx.unique) continue;
                     const nonUnique = !idx.unique ? 't' : 'f';
                     for (let i = 0; i < idx.columns.length; i++) {
+                        const ascOrDesc = idx.columnOptions?.[i]?.direction === 'DESC' ? 'D' : 'A';
                         rows.push([
                             null, schema.name, table.name, nonUnique, null,
-                            idx.name, 3, i + 1, idx.columns[i], 'A', cardinality, 0, null
+                            idx.name, 3, i + 1, idx.columns[i], ascOrDesc, cardinality, 0, null
                         ]);
                     }
                 }

@@ -13,8 +13,9 @@ export class PhysicalIndexScan extends PhysicalNode {
      * @param {Object} indexDescriptor - Catalog index descriptor
      * @param {Object} scanBounds - Index scan bounds (exact, range, IS NULL, or multi-point IN)
      * @param {boolean} [indexOnly=false] - True when query can be served solely from index entries
+     * @param {boolean} [reverse=false] - True when scanning index entries in reverse key order
      */
-    constructor(tableName, alias, tableDescriptor, indexDescriptor, scanBounds, indexOnly = false) {
+    constructor(tableName, alias, tableDescriptor, indexDescriptor, scanBounds, indexOnly = false, reverse = false) {
         super('PhysicalIndexScan', []);
         this.tableName = tableName;
         this.alias = alias;
@@ -22,6 +23,7 @@ export class PhysicalIndexScan extends PhysicalNode {
         this.indexDescriptor = indexDescriptor;
         this.scanBounds = scanBounds;
         this.indexOnly = Boolean(indexOnly);
+        this.reverse = Boolean(reverse);
     }
 
     toString() {
@@ -29,10 +31,11 @@ export class PhysicalIndexScan extends PhysicalNode {
             ? `${this.tableName} AS ${this.alias}`
             : this.tableName;
         const cols = this.indexDescriptor.columns.join(', ');
+        const dirLabel = this.reverse ? ' Backward' : '';
         if (this.indexOnly) {
-            return `Index Only Scan using ${this.indexDescriptor.name} on ${display} (${cols})`;
+            return `Index Only Scan${dirLabel} using ${this.indexDescriptor.name} on ${display} (${cols})`;
         }
-        return `IndexScan [${display} USE INDEX ${this.indexDescriptor.name} (${cols})]`;
+        return `IndexScan${dirLabel} [${display} USE INDEX ${this.indexDescriptor.name} (${cols})]`;
     }
 
     /**
@@ -149,6 +152,10 @@ export class PhysicalIndexScan extends PhysicalNode {
             return;
         }
 
+        const cmpIdxKey = this.reverse
+            ? (a, b) => (a > b ? -1 : (a < b ? 1 : 0))
+            : (a, b) => (a < b ? -1 : (a > b ? 1 : 0));
+
         const overlayIndexEntries = [];
         for (const { rowKey, entry } of overlayPuts) {
             const idxKey = secondaryIndex.buildIndexKey(entry.row, entry.encodedPk, table);
@@ -156,7 +163,7 @@ export class PhysicalIndexScan extends PhysicalNode {
                 overlayIndexEntries.push({ idxKey, rowKey, entry });
             }
         }
-        overlayIndexEntries.sort((a, b) => (a.idxKey < b.idxKey ? -1 : (a.idxKey > b.idxKey ? 1 : 0)));
+        overlayIndexEntries.sort((a, b) => cmpIdxKey(a.idxKey, b.idxKey));
 
         const committedIter = secondaryIndex.scanVersioned(resolvedStartValues, resolvedEndValues, columnDefs, scanOptions);
         let yielded = 0;
@@ -197,7 +204,7 @@ export class PhysicalIndexScan extends PhysicalNode {
                 if (remainingLimit !== null && yielded >= remainingLimit) break;
 
                 const hasOv = ovIdx < overlayIndexEntries.length;
-                if (!hasOv || (comm !== null && comm.idxKey < overlayIndexEntries[ovIdx].idxKey)) {
+                if (!hasOv || (comm !== null && cmpIdxKey(comm.idxKey, overlayIndexEntries[ovIdx].idxKey) < 0)) {
                     const currentComm = comm;
                     // eslint-disable-next-line no-await-in-loop
                     const row = await this._materializeCommittedEntry(
@@ -327,7 +334,9 @@ export class PhysicalIndexScan extends PhysicalNode {
             }
 
             const sortedProbes = [...probeMap.entries()]
-                .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)))
+                .sort((a, b) => (this.reverse
+                    ? (a[0] > b[0] ? -1 : (a[0] < b[0] ? 1 : 0))
+                    : (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0))))
                 .map(entry => entry[1]);
 
             let totalYielded = 0;
@@ -346,7 +355,8 @@ export class PhysicalIndexScan extends PhysicalNode {
                     excludeNulls: false,
                     startColumnDefs: probeColDefs,
                     endColumnDefs: probeColDefs,
-                    readTs
+                    readTs,
+                    reverse: this.reverse
                 };
                 // eslint-disable-next-line no-await-in-loop
                 for await (const row of this._executeSingleProbe({
@@ -397,7 +407,8 @@ export class PhysicalIndexScan extends PhysicalNode {
             excludeNulls,
             startColumnDefs,
             endColumnDefs,
-            readTs
+            readTs,
+            reverse: this.reverse
         };
 
         yield* this._executeSingleProbe({
