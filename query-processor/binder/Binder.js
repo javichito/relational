@@ -370,19 +370,53 @@ export class Binder {
     _bindGroupByExpression(expr, context, selectAliases) {
         if (expr && expr.type === 'IDENTIFIER') {
             try {
-                return this.expressionBinder.bindExpression(expr, context);
+                const bound = this.expressionBinder.bindExpression(expr, context);
+                if (this.expressionBinder.hasWindowFunctions(bound)) {
+                    throw new ValidationError('Window functions are not allowed in GROUP BY', '42803');
+                }
+                return bound;
             } catch (err) {
                 if (err.sqlState === '42703' && selectAliases && selectAliases.has(expr.value.toLowerCase())) {
                     const aliased = selectAliases.get(expr.value.toLowerCase());
                     if (this.expressionBinder.hasAggregates(aliased)) {
                         throw new ValidationError('Aggregate functions are not allowed in GROUP BY', '42803');
                     }
+                    if (this.expressionBinder.hasWindowFunctions(aliased)) {
+                        throw new ValidationError('Window functions are not allowed in GROUP BY', '42803');
+                    }
                     return aliased;
                 }
                 throw err;
             }
         }
-        return this.expressionBinder.bindExpression(expr, context);
+        const bound = this.expressionBinder.bindExpression(expr, context);
+        if (this.expressionBinder.hasWindowFunctions(bound)) {
+            throw new ValidationError('Window functions are not allowed in GROUP BY', '42803');
+        }
+        return bound;
+    }
+
+    /**
+     * Binds SELECT-level `WINDOW w AS (...)` definitions sequentially so later windows
+     * can reference earlier ones, rejecting duplicate window names.
+     * @param {Array<Object>|null|undefined} windowsAst - Parsed WINDOW_DEFINITION nodes
+     * @param {BindingContext} context - FROM binding scope
+     * @returns {Map<string, Object>|null}
+     */
+    _bindWindowDefinitions(windowsAst, context) {
+        if (!windowsAst || windowsAst.length === 0) {
+            return null;
+        }
+        const windowDefs = new Map();
+        for (const win of windowsAst) {
+            const nameKey = String(win.name).toLowerCase();
+            if (windowDefs.has(nameKey)) {
+                throw new ValidationError(`window "${win.name}" is already defined`, '42P20');
+            }
+            const boundSpec = this.expressionBinder.bindWindowSpec(win, context, windowDefs);
+            windowDefs.set(nameKey, boundSpec);
+        }
+        return windowDefs;
     }
 
     /**
@@ -417,7 +451,7 @@ export class Binder {
                 const expr = item.boundExpression || item.expression;
                 if (expr?.type === 'BoundColumn') {
                     name = expr.column;
-                } else if (expr?.type === 'BoundFunction') {
+                } else if (expr?.type === 'BoundFunction' || expr?.type === 'BoundWindowFunction') {
                     name = (expr.name || `col_${idx}`).toLowerCase();
                 } else {
                     name = `?column?`;
@@ -575,63 +609,66 @@ export class Binder {
         const context = new BindingContext(parentContext);
 
         const boundFrom = this.bindFrom(ast.from, context);
+        const windowDefs = this._bindWindowDefinitions(ast.windows, context);
 
         const selectAliases = new Map();
         const boundSelectList = [];
-        for (const col of ast.columns) {
-            const expr = col.expression;
-            if (expr.type === 'ASTERISK') {
-                const expanded = context.getAllColumns();
-                expanded.forEach(c => {
-                    boundSelectList.push({
+        this.expressionBinder.withWindowDefs(windowDefs, () => {
+            for (const col of ast.columns) {
+                const expr = col.expression;
+                if (expr.type === 'ASTERISK') {
+                    const expanded = context.getAllColumns();
+                    expanded.forEach(c => {
+                        boundSelectList.push({
+                            type: 'BoundSelectExpression',
+                            expression: expr,
+                            boundExpression: {
+                                type: 'BoundColumn',
+                                column: c.column,
+                                table: c.table,
+                                schema: c.schema,
+                                dataType: c.dataType,
+                                ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                                ...(c.precision != null ? { precision: c.precision } : {}),
+                                ...(c.scale != null ? { scale: c.scale } : {})
+                            },
+                            alias: null
+                        });
+                    });
+                } else if (expr.type === 'QUALIFIED_ASTERISK') {
+                    const expanded = context.getAllColumns(expr.table, expr.schema || null);
+                    expanded.forEach(c => {
+                        boundSelectList.push({
+                            type: 'BoundSelectExpression',
+                            expression: expr,
+                            boundExpression: {
+                                type: 'BoundColumn',
+                                column: c.column,
+                                table: c.table,
+                                schema: c.schema,
+                                dataType: c.dataType,
+                                ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                                ...(c.precision != null ? { precision: c.precision } : {}),
+                                ...(c.scale != null ? { scale: c.scale } : {})
+                            },
+                            alias: null
+                        });
+                    });
+                } else {
+                    const boundExpr = this.expressionBinder.bindExpression(expr, context);
+                    const result = {
                         type: 'BoundSelectExpression',
                         expression: expr,
-                        boundExpression: {
-                            type: 'BoundColumn',
-                            column: c.column,
-                            table: c.table,
-                            schema: c.schema,
-                            dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
-                            ...(c.precision != null ? { precision: c.precision } : {}),
-                            ...(c.scale != null ? { scale: c.scale } : {})
-                        },
-                        alias: null
-                    });
-                });
-            } else if (expr.type === 'QUALIFIED_ASTERISK') {
-                const expanded = context.getAllColumns(expr.table, expr.schema || null);
-                expanded.forEach(c => {
-                    boundSelectList.push({
-                        type: 'BoundSelectExpression',
-                        expression: expr,
-                        boundExpression: {
-                            type: 'BoundColumn',
-                            column: c.column,
-                            table: c.table,
-                            schema: c.schema,
-                            dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
-                            ...(c.precision != null ? { precision: c.precision } : {}),
-                            ...(c.scale != null ? { scale: c.scale } : {})
-                        },
-                        alias: null
-                    });
-                });
-            } else {
-                const boundExpr = this.expressionBinder.bindExpression(expr, context);
-                const result = {
-                    type: 'BoundSelectExpression',
-                    expression: expr,
-                    boundExpression: boundExpr,
-                    alias: col.alias ? col.alias.value : null
-                };
-                if (result.alias) {
-                    selectAliases.set(result.alias.toLowerCase(), boundExpr);
+                        boundExpression: boundExpr,
+                        alias: col.alias ? col.alias.value : null
+                    };
+                    if (result.alias) {
+                        selectAliases.set(result.alias.toLowerCase(), boundExpr);
+                    }
+                    boundSelectList.push(result);
                 }
-                boundSelectList.push(result);
             }
-        }
+        });
 
         let boundWhere = null;
         if (ast.where) {
@@ -642,6 +679,9 @@ export class Binder {
             }
             if (this.expressionBinder.hasAggregates(boundWhere)) {
                 throw new ValidationError('Aggregate functions are not allowed in WHERE', '42803');
+            }
+            if (this.expressionBinder.hasWindowFunctions(boundWhere)) {
+                throw new ValidationError('Window functions are not allowed in WHERE', '42803');
             }
         }
 
@@ -659,15 +699,22 @@ export class Binder {
             if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`, '42804');
             }
+            if (this.expressionBinder.hasWindowFunctions(boundHaving)) {
+                throw new ValidationError('Window functions are not allowed in HAVING', '42803');
+            }
         }
 
         const isDistinct = Boolean(ast.distinct);
-        const rawBoundDistinctOn = this._bindDistinctOnExpressions(ast.distinctOn, context, selectAliases, boundSelectList);
+        const { rawBoundDistinctOn, boundOrderBy: rawBoundOrderBy } = this.expressionBinder.withWindowDefs(windowDefs, () => {
+            const distinctOnExprs = this._bindDistinctOnExpressions(ast.distinctOn, context, selectAliases, boundSelectList);
+            const hasDon = Boolean(distinctOnExprs && distinctOnExprs.length > 0);
+            this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving, distinctOnExprs);
+            const orderExprs = this._bindSelectOrderBy(ast.orderBy, context, selectAliases, boundSelectList, isDistinct, hasDon);
+            return { rawBoundDistinctOn: distinctOnExprs, boundOrderBy: orderExprs };
+        });
         const hasDistinctOn = Boolean(rawBoundDistinctOn && rawBoundDistinctOn.length > 0);
 
-        this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving, rawBoundDistinctOn);
-
-        let boundOrderBy = this._bindSelectOrderBy(ast.orderBy, context, selectAliases, boundSelectList, isDistinct, hasDistinctOn);
+        let boundOrderBy = rawBoundOrderBy;
         let boundDistinctOn = null;
         if (hasDistinctOn) {
             ({ distinctOn: boundDistinctOn, orderBy: boundOrderBy } =
@@ -679,8 +726,11 @@ export class Binder {
         const hasAggregates = boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
             Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving)) ||
             Boolean(boundDistinctOn && boundDistinctOn.some(d => this.expressionBinder.hasAggregates(d)));
+        const hasWindowFunctions = boundSelectList.some(s => this.expressionBinder.hasWindowFunctions(s.boundExpression)) ||
+            Boolean(boundOrderBy && boundOrderBy.some(o => this.expressionBinder.hasWindowFunctions(o.expression))) ||
+            Boolean(boundDistinctOn && boundDistinctOn.some(d => this.expressionBinder.hasWindowFunctions(d)));
 
-        this._validateForLock(ast.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct || hasDistinctOn);
+        this._validateForLock(ast.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct || hasDistinctOn, hasWindowFunctions);
 
         return {
             type: 'BoundSelect',
@@ -696,7 +746,8 @@ export class Binder {
             offset: boundOffset,
             forLock: ast.forLock || null,
             ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {}),
-            hasAggregates
+            hasAggregates,
+            hasWindowFunctions
         };
     }
 
@@ -708,66 +759,69 @@ export class Binder {
 
         // 1. Bind FROM (populates context)
         const boundFrom = this.bindFrom(node.from, context);
+        const windowDefs = this._bindWindowDefinitions(node.windows, context);
 
         // 2. Map of aliases to bound expressions for ORDER BY/HAVING resolution
         const selectAliases = new Map();
 
         // 3. Bind SELECT list
         const boundSelectList = [];
-        for (const col of node.columns) {
-            const expr = col.expression;
-            if (expr.type === 'ASTERISK') {
-                const expanded = context.getAllColumns();
-                expanded.forEach(c => {
-                    boundSelectList.push({
+        this.expressionBinder.withWindowDefs(windowDefs, () => {
+            for (const col of node.columns) {
+                const expr = col.expression;
+                if (expr.type === 'ASTERISK') {
+                    const expanded = context.getAllColumns();
+                    expanded.forEach(c => {
+                        boundSelectList.push({
+                            type: 'BoundSelectExpression',
+                            expression: expr,
+                            boundExpression: {
+                                type: 'BoundColumn',
+                                column: c.column,
+                                table: c.table,
+                                schema: c.schema,
+                                dataType: c.dataType,
+                                ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                                ...(c.precision != null ? { precision: c.precision } : {}),
+                                ...(c.scale != null ? { scale: c.scale } : {})
+                            },
+                            alias: null
+                        });
+                    });
+                } else if (expr.type === 'QUALIFIED_ASTERISK') {
+                    const expanded = context.getAllColumns(expr.table, expr.schema || null);
+                    expanded.forEach(c => {
+                        boundSelectList.push({
+                            type: 'BoundSelectExpression',
+                            expression: expr,
+                            boundExpression: {
+                                type: 'BoundColumn',
+                                column: c.column,
+                                table: c.table,
+                                schema: c.schema,
+                                dataType: c.dataType,
+                                ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
+                                ...(c.precision != null ? { precision: c.precision } : {}),
+                                ...(c.scale != null ? { scale: c.scale } : {})
+                            },
+                            alias: null
+                        });
+                    });
+                } else {
+                    const boundExpr = this.expressionBinder.bindExpression(expr, context);
+                    const result = {
                         type: 'BoundSelectExpression',
                         expression: expr,
-                        boundExpression: {
-                            type: 'BoundColumn',
-                            column: c.column,
-                            table: c.table,
-                            schema: c.schema,
-                            dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
-                            ...(c.precision != null ? { precision: c.precision } : {}),
-                            ...(c.scale != null ? { scale: c.scale } : {})
-                        },
-                        alias: null
-                    });
-                });
-            } else if (expr.type === 'QUALIFIED_ASTERISK') {
-                const expanded = context.getAllColumns(expr.table, expr.schema || null);
-                expanded.forEach(c => {
-                    boundSelectList.push({
-                        type: 'BoundSelectExpression',
-                        expression: expr,
-                        boundExpression: {
-                            type: 'BoundColumn',
-                            column: c.column,
-                            table: c.table,
-                            schema: c.schema,
-                            dataType: c.dataType,
-                            ...(c.maxLength != null ? { maxLength: c.maxLength } : {}),
-                            ...(c.precision != null ? { precision: c.precision } : {}),
-                            ...(c.scale != null ? { scale: c.scale } : {})
-                        },
-                        alias: null
-                    });
-                });
-            } else {
-                const boundExpr = this.expressionBinder.bindExpression(expr, context);
-                const result = {
-                    type: 'BoundSelectExpression',
-                    expression: expr,
-                    boundExpression: boundExpr,
-                    alias: col.alias ? col.alias.value : null
-                };
-                if (result.alias) {
-                    selectAliases.set(result.alias.toLowerCase(), boundExpr);
+                        boundExpression: boundExpr,
+                        alias: col.alias ? col.alias.value : null
+                    };
+                    if (result.alias) {
+                        selectAliases.set(result.alias.toLowerCase(), boundExpr);
+                    }
+                    boundSelectList.push(result);
                 }
-                boundSelectList.push(result);
             }
-        }
+        });
 
         // 4. Bind WHERE
         let boundWhere = null;
@@ -779,6 +833,9 @@ export class Binder {
             }
             if (this.expressionBinder.hasAggregates(boundWhere)) {
                 throw new ValidationError('Aggregate functions are not allowed in WHERE', '42803');
+            }
+            if (this.expressionBinder.hasWindowFunctions(boundWhere)) {
+                throw new ValidationError('Window functions are not allowed in WHERE', '42803');
             }
         }
 
@@ -798,16 +855,24 @@ export class Binder {
             if (!TypeSystem.isBoolean(boundHaving.dataType) && boundHaving.dataType !== 'NULL' && boundHaving.dataType !== 'UNKNOWN') {
                 throw new ValidationError(`HAVING clause must be a boolean expression, but got ${boundHaving.dataType}`, '42804');
             }
+            if (this.expressionBinder.hasWindowFunctions(boundHaving)) {
+                throw new ValidationError('Window functions are not allowed in HAVING', '42803');
+            }
         }
 
         // 7. Bind DISTINCT ON expressions and validate Group By vs Select list / Having / DISTINCT ON
         const isDistinct = Boolean(node.distinct);
-        const rawBoundDistinctOn = this._bindDistinctOnExpressions(node.distinctOn, context, selectAliases, boundSelectList);
+        const { rawBoundDistinctOn, boundOrderBy: rawBoundOrderBy } = this.expressionBinder.withWindowDefs(windowDefs, () => {
+            const distinctOnExprs = this._bindDistinctOnExpressions(node.distinctOn, context, selectAliases, boundSelectList);
+            const hasDon = Boolean(distinctOnExprs && distinctOnExprs.length > 0);
+            this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving, distinctOnExprs);
+            // 8. Bind ORDER BY (can reference aliases; enforce DISTINCT / DISTINCT ON rules)
+            const orderExprs = this._bindSelectOrderBy(node.orderBy, context, selectAliases, boundSelectList, isDistinct, hasDon);
+            return { rawBoundDistinctOn: distinctOnExprs, boundOrderBy: orderExprs };
+        });
         const hasDistinctOn = Boolean(rawBoundDistinctOn && rawBoundDistinctOn.length > 0);
-        this.validateGroupBy(boundSelectList, boundGroupBy, boundHaving, rawBoundDistinctOn);
 
-        // 8. Bind ORDER BY (can reference aliases; enforce DISTINCT / DISTINCT ON rules)
-        let boundOrderBy = this._bindSelectOrderBy(node.orderBy, context, selectAliases, boundSelectList, isDistinct, hasDistinctOn);
+        let boundOrderBy = rawBoundOrderBy;
         let boundDistinctOn = null;
         if (hasDistinctOn) {
             ({ distinctOn: boundDistinctOn, orderBy: boundOrderBy } =
@@ -820,9 +885,12 @@ export class Binder {
         const hasAggregates = boundSelectList.some(s => this.expressionBinder.hasAggregates(s.boundExpression)) ||
             Boolean(boundHaving && this.expressionBinder.hasAggregates(boundHaving)) ||
             Boolean(boundDistinctOn && boundDistinctOn.some(d => this.expressionBinder.hasAggregates(d)));
+        const hasWindowFunctions = boundSelectList.some(s => this.expressionBinder.hasWindowFunctions(s.boundExpression)) ||
+            Boolean(boundOrderBy && boundOrderBy.some(o => this.expressionBinder.hasWindowFunctions(o.expression))) ||
+            Boolean(boundDistinctOn && boundDistinctOn.some(d => this.expressionBinder.hasWindowFunctions(d)));
 
         // 10. Validate row-level locking clause against disallowed query features
-        this._validateForLock(node.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct || hasDistinctOn);
+        this._validateForLock(node.forLock, boundGroupBy, boundHaving, hasAggregates, isDistinct || hasDistinctOn, hasWindowFunctions);
 
         return {
             type: 'BoundSelect',
@@ -838,7 +906,8 @@ export class Binder {
             offset: boundOffset,
             forLock: node.forLock || null,
             ...(boundOuterModifiers ? { outerModifiers: boundOuterModifiers } : {}),
-            hasAggregates
+            hasAggregates,
+            hasWindowFunctions
         };
     }
 
@@ -1043,7 +1112,7 @@ export class Binder {
      * @param {boolean} hasAggregates
      * @param {boolean} isDistinct
      */
-    _validateForLock(forLock, groupBy, having, hasAggregates, isDistinct) {
+    _validateForLock(forLock, groupBy, having, hasAggregates, isDistinct, hasWindowFunctions = false) {
         if (!forLock) {
             return;
         }
@@ -1059,6 +1128,9 @@ export class Binder {
         }
         if (hasAggregates) {
             throw new ValidationError(`${clause} is not allowed with aggregate functions`, '0A000');
+        }
+        if (hasWindowFunctions) {
+            throw new ValidationError(`${clause} is not allowed with window functions`, '0A000');
         }
     }
 
@@ -1152,6 +1224,9 @@ export class Binder {
                     const boundVal = this.expressionBinder.bindExpression(
                         val, new BindingContext(this.catalog), null, targetColDef.dataType
                     );
+                    if (this.expressionBinder.hasWindowFunctions(boundVal)) {
+                        throw new ValidationError('Window functions are not allowed in VALUES', '42803');
+                    }
 
                     if (!TypeSystem.isAssignable(targetColDef.dataType, boundVal.dataType)) {
                         throw new ValidationError(`Column ${targetColDef.name} expects ${targetColDef.dataType}, but got ${boundVal.dataType}`, '42804');
@@ -1216,10 +1291,14 @@ export class Binder {
                     }
                 } else {
                     const aliasValue = r.alias ? (typeof r.alias === 'string' ? r.alias : r.alias.value) : null;
+                    const boundRet = this.expressionBinder.bindExpression(expr, retContext);
+                    if (this.expressionBinder.hasWindowFunctions(boundRet)) {
+                        throw new ValidationError('Window functions are not allowed in RETURNING', '42803');
+                    }
                     boundReturning.push({
                         type: 'BoundSelectExpression',
                         expression: expr,
-                        boundExpression: this.expressionBinder.bindExpression(expr, retContext),
+                        boundExpression: boundRet,
                         alias: aliasValue
                     });
                 }
@@ -1406,6 +1485,9 @@ export class Binder {
             if (this.expressionBinder.hasAggregates(boundVal)) {
                 throw new ValidationError('Aggregate functions are not allowed in UPDATE', '42803');
             }
+            if (this.expressionBinder.hasWindowFunctions(boundVal)) {
+                throw new ValidationError('Window functions are not allowed in UPDATE', '42803');
+            }
             if (!TypeSystem.isAssignable(colDef.dataType, boundVal.dataType)) {
                 throw new ValidationError(`Column ${colDef.name} expects ${colDef.dataType}, but got ${boundVal.dataType}`, '42804');
             }
@@ -1421,6 +1503,9 @@ export class Binder {
             }
             if (this.expressionBinder.hasAggregates(boundWhere)) {
                 throw new ValidationError('Aggregate functions are not allowed in WHERE', '42803');
+            }
+            if (this.expressionBinder.hasWindowFunctions(boundWhere)) {
+                throw new ValidationError('Window functions are not allowed in WHERE', '42803');
             }
         }
 
@@ -1471,6 +1556,9 @@ export class Binder {
                 return { column: column.name, value: { type: 'DEFAULT', dataType: column.dataType } };
             }
             const value = this.expressionBinder.bindExpression(u.value, context, null, column.dataType);
+            if (this.expressionBinder.hasWindowFunctions(value)) {
+                throw new ValidationError('Window functions are not allowed in UPDATE', '42803');
+            }
 
             if (!TypeSystem.isAssignable(column.dataType, value.dataType)) {
                 throw new ValidationError(`Column ${column.name} expects ${column.dataType}, but got ${value.dataType}`, '42804');
@@ -1483,6 +1571,9 @@ export class Binder {
         if (node.where) {
             const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
             boundWhere = this.expressionBinder.bindExpression(whereExpr, context, null, 'BOOLEAN');
+            if (this.expressionBinder.hasWindowFunctions(boundWhere)) {
+                throw new ValidationError('Window functions are not allowed in WHERE', '42803');
+            }
         }
 
         let boundReturning = null;
@@ -1490,8 +1581,12 @@ export class Binder {
             boundReturning = node.returning.map(r => {
                 const expr = r.type === 'SELECT_EXPRESSION' ? r.expression : r;
                 const aliasValue = r.alias ? (typeof r.alias === 'string' ? r.alias : r.alias.value) : null;
+                const boundRet = this.expressionBinder.bindExpression(expr, context);
+                if (this.expressionBinder.hasWindowFunctions(boundRet)) {
+                    throw new ValidationError('Window functions are not allowed in RETURNING', '42803');
+                }
                 return {
-                    boundExpression: this.expressionBinder.bindExpression(expr, context),
+                    boundExpression: boundRet,
                     alias: aliasValue
                 };
             });
@@ -1545,6 +1640,9 @@ export class Binder {
         if (node.where) {
             const whereExpr = node.where.type === 'WHERE_CLAUSE' ? node.where.expression : node.where;
             boundWhere = this.expressionBinder.bindExpression(whereExpr, context, null, 'BOOLEAN');
+            if (this.expressionBinder.hasWindowFunctions(boundWhere)) {
+                throw new ValidationError('Window functions are not allowed in WHERE', '42803');
+            }
         }
 
         let boundReturning = null;
@@ -1552,8 +1650,12 @@ export class Binder {
             boundReturning = node.returning.map(r => {
                 const expr = r.type === 'SELECT_EXPRESSION' ? r.expression : r;
                 const aliasValue = r.alias ? (typeof r.alias === 'string' ? r.alias : r.alias.value) : null;
+                const boundRet = this.expressionBinder.bindExpression(expr, context);
+                if (this.expressionBinder.hasWindowFunctions(boundRet)) {
+                    throw new ValidationError('Window functions are not allowed in RETURNING', '42803');
+                }
                 return {
-                    boundExpression: this.expressionBinder.bindExpression(expr, context),
+                    boundExpression: boundRet,
                     alias: aliasValue
                 };
             });
@@ -1733,6 +1835,9 @@ export class Binder {
                     if (!TypeSystem.isBoolean(condition.dataType) && condition.dataType !== 'NULL' && condition.dataType !== 'UNKNOWN') {
                         throw new ValidationError(`JOIN condition must be a boolean expression, but got ${condition.dataType}`, '42804');
                     }
+                    if (this.expressionBinder.hasWindowFunctions(condition)) {
+                        throw new ValidationError('Window functions are not allowed in JOIN conditions', '42803');
+                    }
                 } else {
                     condition = node.condition;
                 }
@@ -1797,7 +1902,14 @@ export class Binder {
             return this.isValidGroupByExpression(expr.right, groupExpressions, outerDepth);
         }
         if (expr.type === 'BoundFunction') {
-            return expr.args.every(arg => this.isValidGroupByExpression(arg, groupExpressions, outerDepth));
+            return expr.args.every(arg => this.isValidGroupByExpression(arg, groupExpressions, outerDepth)) &&
+                (!expr.filter || this.isValidGroupByExpression(expr.filter, groupExpressions, outerDepth));
+        }
+        if (expr.type === 'BoundWindowFunction') {
+            return (expr.args || []).every(arg => this.isValidGroupByExpression(arg, groupExpressions, outerDepth)) &&
+                (!expr.filter || this.isValidGroupByExpression(expr.filter, groupExpressions, outerDepth)) &&
+                (expr.partitionBy || []).every(p => this.isValidGroupByExpression(p, groupExpressions, outerDepth)) &&
+                (expr.orderBy || []).every(o => this.isValidGroupByExpression(o.expression, groupExpressions, outerDepth));
         }
         if (expr.type === 'BoundCastExpression') {
             return this.isValidGroupByExpression(expr.expression, groupExpressions, outerDepth);
@@ -2037,6 +2149,9 @@ export class Binder {
         let boundLimit = null;
         if (limitNode) {
             boundLimit = this.expressionBinder.bindExpression(limitNode, context, null, 'INTEGER');
+            if (this.expressionBinder.hasWindowFunctions(boundLimit)) {
+                throw new ValidationError('argument of LIMIT must not contain window functions', '42803');
+            }
             if (!TypeSystem.isNumeric(boundLimit.dataType) && boundLimit.dataType !== 'NULL') {
                 throw new ValidationError(`LIMIT must be an integer, but got ${boundLimit.dataType}`, '42804');
             }
@@ -2048,6 +2163,9 @@ export class Binder {
         let boundOffset = null;
         if (offsetNode) {
             boundOffset = this.expressionBinder.bindExpression(offsetNode, context, null, 'INTEGER');
+            if (this.expressionBinder.hasWindowFunctions(boundOffset)) {
+                throw new ValidationError('argument of OFFSET must not contain window functions', '42803');
+            }
             if (!TypeSystem.isNumeric(boundOffset.dataType) && boundOffset.dataType !== 'NULL') {
                 throw new ValidationError(`OFFSET must be an integer, but got ${boundOffset.dataType}`, '42804');
             }
@@ -2066,12 +2184,20 @@ export class Binder {
      */
     _isNegativeConstant(expr) {
         if (!expr) return false;
-        if (expr.type === 'BoundLiteral' && typeof expr.value === 'number') {
-            return expr.value < 0;
+        if (expr.type === 'BoundLiteral') {
+            if (typeof expr.value === 'number') return expr.value < 0;
+            if (typeof expr.value === 'bigint') return expr.value < 0n;
+            if (typeof expr.value === 'string' && (expr.dataType === 'NUMERIC' || expr.dataType === 'DECIMAL')) {
+                return Number(expr.value) < 0;
+            }
         }
         if (expr.type === 'BoundUnaryExpression' && (expr.operator === '-' || expr.operator === 'MINUS')) {
-            if (expr.right?.type === 'BoundLiteral' && typeof expr.right.value === 'number') {
-                return expr.right.value > 0;
+            if (expr.right?.type === 'BoundLiteral') {
+                if (typeof expr.right.value === 'number') return expr.right.value > 0;
+                if (typeof expr.right.value === 'bigint') return expr.right.value > 0n;
+                if (typeof expr.right.value === 'string' && (expr.right.dataType === 'NUMERIC' || expr.right.dataType === 'DECIMAL')) {
+                    return Number(expr.right.value) > 0;
+                }
             }
         }
         return false;
@@ -2167,7 +2293,7 @@ export class Binder {
         if (expr.type === 'BoundColumn') {
             return expr.column.toLowerCase();
         }
-        if (expr.type === 'BoundFunction') {
+        if (expr.type === 'BoundFunction' || expr.type === 'BoundWindowFunction') {
             return expr.name.toLowerCase();
         }
         return null;

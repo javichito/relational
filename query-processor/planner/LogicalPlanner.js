@@ -14,6 +14,7 @@ import {
     LogicalDistinct,
     LogicalDistinctOn,
     LogicalAggregate,
+    LogicalWindow,
     LogicalLockRows,
     LogicalInsert,
     LogicalUpdate,
@@ -22,6 +23,7 @@ import {
 } from './LogicalPlan.js';
 import { combineConjuncts, containsVolatileFunction } from '../optimizer/PredicatePushdown.js';
 import { areHashKeyTypesCompatible } from '../binder/TypeSystem.js';
+import { collectWindowExpressions, groupWindowStages } from '../../execution-engine/WindowUtils.js';
 
 const EQUALITY_OPS = new Set(['=', 'EQUAL']);
 const INEQUALITY_OPS = new Set(['<>', '!=', 'NOT_EQUAL']);
@@ -495,6 +497,23 @@ export class LogicalPlanner {
         // 3. Aggregate: GROUP BY / HAVING / implicit aggregates
         if (node.hasAggregates || node.groupBy) {
             root = new LogicalAggregate(root, node.groupBy, node.having, node.hasAggregates);
+        }
+
+        // 3b. Window functions: group compatible specs and insert Sort -> LogicalWindow stages
+        if (node.hasWindowFunctions) {
+            const winRoots = [
+                ...(node.selectList || []).map(se => se?.boundExpression ?? se?.expression ?? se),
+                ...(node.distinctOn || []),
+                ...(node.orderBy || []).map(o => o?.expression ?? o)
+            ];
+            const windowSpecs = collectWindowExpressions(winRoots);
+            const stages = groupWindowStages(windowSpecs, node.orderBy);
+            for (const stage of stages) {
+                if (stage.sortExpressions.length > 0 && root) {
+                    root = new LogicalSort(root, stage.sortExpressions);
+                }
+                root = new LogicalWindow(root, stage.windowSpecs, stage.partitionBy, stage.maxOrderBy);
+            }
         }
 
         // DISTINCT ON evaluates Sort and streaming Unique before Project so expressions

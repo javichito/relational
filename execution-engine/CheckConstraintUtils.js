@@ -66,6 +66,12 @@ export function validateCheckConstraints(checkConstraints, tableName, schemaName
                 '42803'
             );
         }
+        if (binder.expressionBinder.hasWindowFunctions(boundExpr)) {
+            throw new ValidationError(
+                `cannot use window function in check constraint "${check.name}"`,
+                '42803'
+            );
+        }
         if (
             !TypeSystem.isBoolean(boundExpr.dataType) &&
             boundExpr.dataType !== 'NULL' &&

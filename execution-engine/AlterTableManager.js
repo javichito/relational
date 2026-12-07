@@ -1875,6 +1875,9 @@ export async function applyAlterTableActionsToOverlay({
                 if (binder.expressionBinder.hasAggregates(boundUsingExpr)) {
                     throw new ValidationError('cannot use aggregate function in ALTER COLUMN USING expression', '42803');
                 }
+                if (binder.expressionBinder.hasWindowFunctions(boundUsingExpr)) {
+                    throw new ValidationError('cannot use window function in ALTER COLUMN USING expression', '42803');
+                }
                 oldEvalColumns = table.columns.map(c => ({
                     ...c,
                     schemaName,

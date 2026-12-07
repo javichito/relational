@@ -89,7 +89,16 @@ export function containsVolatileFunction(expr) {
         case 'BoundFunctionCall': {
             const fnName = (expr.name || expr.functionName || '').toUpperCase();
             if (VOLATILE_FUNCTIONS.has(fnName)) return true;
-            return (expr.args || expr.arguments || []).some(arg => containsVolatileFunction(arg));
+            return (expr.args || expr.arguments || []).some(arg => containsVolatileFunction(arg)) ||
+                Boolean(expr.filter && containsVolatileFunction(expr.filter));
+        }
+        case 'BoundWindowFunction': {
+            const fnName = (expr.name || expr.functionName || '').toUpperCase();
+            if (VOLATILE_FUNCTIONS.has(fnName)) return true;
+            return (expr.args || expr.arguments || []).some(arg => containsVolatileFunction(arg)) ||
+                Boolean(expr.filter && containsVolatileFunction(expr.filter)) ||
+                (expr.partitionBy || []).some(p => containsVolatileFunction(p)) ||
+                (expr.orderBy || []).some(o => containsVolatileFunction(o.expression));
         }
         case 'BoundCastExpression':
             return containsVolatileFunction(expr.expression);
@@ -477,6 +486,24 @@ function collectTablesFromExpr(expr, tableRefMap, subqueryDepth = 0, flags = nul
         case 'BoundFunction':
             for (const arg of expr.args || expr.arguments || []) {
                 collectTablesFromExpr(arg, tableRefMap, subqueryDepth, flags);
+            }
+            if (expr.filter) {
+                collectTablesFromExpr(expr.filter, tableRefMap, subqueryDepth, flags);
+            }
+            return;
+
+        case 'BoundWindowFunction':
+            for (const arg of expr.args || expr.arguments || []) {
+                collectTablesFromExpr(arg, tableRefMap, subqueryDepth, flags);
+            }
+            if (expr.filter) {
+                collectTablesFromExpr(expr.filter, tableRefMap, subqueryDepth, flags);
+            }
+            for (const p of expr.partitionBy || []) {
+                collectTablesFromExpr(p, tableRefMap, subqueryDepth, flags);
+            }
+            for (const o of expr.orderBy || []) {
+                collectTablesFromExpr(o.expression, tableRefMap, subqueryDepth, flags);
             }
             return;
 
@@ -1168,6 +1195,7 @@ export class PredicatePushdown {
             sub.distinct ||
             (Array.isArray(sub.distinctOn) && sub.distinctOn.length > 0) ||
             sub.hasAggregates ||
+            sub.hasWindowFunctions ||
             (Array.isArray(sub.groupBy) && sub.groupBy.length > 0) ||
             sub.having ||
             sub.forLock ||

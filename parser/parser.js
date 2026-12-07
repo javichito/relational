@@ -54,6 +54,42 @@ export default class Parser {
     }
 
     /**
+     * Non-destructively peeks `count` tokens ahead of `this.currentToken`.
+     * @param {number} count
+     * @returns {Array<import('./token.js').Token>}
+     */
+    _peekTokens(count) {
+        const savedPos = this.lexer.position;
+        const savedChar = this.lexer.currentChar;
+        const tokens = [];
+        try {
+            for (let i = 0; i < count; i++) {
+                tokens.push(this.lexer.getNextToken());
+            }
+            return tokens;
+        } finally {
+            this.lexer.position = savedPos;
+            this.lexer.currentChar = savedChar;
+        }
+    }
+
+    /**
+     * Returns true when `this.currentToken` starts a SELECT-level `WINDOW name AS (...)` clause
+     * without reserving `WINDOW` as a keyword for table/column identifiers or unrelated aliases.
+     * @returns {boolean}
+     */
+    _isWindowClauseStart() {
+        if (!this._isContextualWord('WINDOW') || this.currentToken?.quoted) {
+            return false;
+        }
+        const [tok1, tok2] = this._peekTokens(2);
+        return Boolean(
+            tok1 && this.isUnreservedIdentifierToken(tok1) &&
+            tok2 && tok2.type === TOKEN_TYPES.KEYWORD && tok2.value === 'AS'
+        );
+    }
+
+    /**
      * Checks whether a token can be used as an identifier (either a regular/quoted
      * identifier or an unreserved SQL keyword).
      * @param {Object} [token=this.currentToken]
@@ -272,6 +308,11 @@ export default class Parser {
             having = this.parseHavingClause();
         }
 
+        let windows = null;
+        if (this._isWindowClauseStart()) {
+            windows = this.parseWindowClause();
+        }
+
         let orderBy = null;
         let limit = null;
         let offset = null;
@@ -289,6 +330,7 @@ export default class Parser {
             where,
             groupBy,
             having,
+            ...(windows ? { windows } : {}),
             orderBy,
             limit,
             offset,
@@ -881,10 +923,13 @@ export default class Parser {
             this.eat(TOKEN_TYPES.KEYWORD);
             alias = this.consumeAnyIdentifierOrKeyword().value;
         } else if (
-            this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
-            (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
-                UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
-                !CLAUSE_KEYWORDS.has(this.currentToken.value))
+            !this._isWindowClauseStart() &&
+            (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                    UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                    !CLAUSE_KEYWORDS.has(this.currentToken.value))
+            )
         ) {
             alias = this.consumeIdentifier().value;
         }
@@ -928,10 +973,13 @@ export default class Parser {
                 this.eat(TOKEN_TYPES.KEYWORD);
                 alias = this.consumeAnyIdentifierOrKeyword().value;
             } else if (
-                this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
-                (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
-                    UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
-                    !CLAUSE_KEYWORDS.has(this.currentToken.value))
+                !this._isWindowClauseStart() &&
+                (
+                    this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                    (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                        UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                        !CLAUSE_KEYWORDS.has(this.currentToken.value))
+                )
             ) {
                 alias = this.consumeIdentifier().value;
             }
@@ -955,10 +1003,13 @@ export default class Parser {
                     this.eat(TOKEN_TYPES.KEYWORD);
                     alias = this.consumeAnyIdentifierOrKeyword().value;
                 } else if (
-                    this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
-                    (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
-                        UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
-                        !CLAUSE_KEYWORDS.has(this.currentToken.value))
+                    !this._isWindowClauseStart() &&
+                    (
+                        this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                        (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                            UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                            !CLAUSE_KEYWORDS.has(this.currentToken.value))
+                    )
                 ) {
                     alias = this.consumeIdentifier().value;
                 }
@@ -989,10 +1040,12 @@ export default class Parser {
         }
     }
 
-    parseOrderByClause() {
-        this.eat(TOKEN_TYPES.KEYWORD); // EAT ORDER
-        this.eat(TOKEN_TYPES.KEYWORD); // EAT BY
-
+    /**
+     * Parses a comma-separated list of `ORDER BY` items (`expr [ASC|DESC] [NULLS FIRST|LAST]`).
+     * Shared by query-level `ORDER BY` and window `OVER (ORDER BY ...)` clauses.
+     * @returns {Array<{ expression: Object, order: string, nullsOrder?: string }>}
+     */
+    _parseOrderByItemList() {
         const parseOrderByItem = () => {
             if (this.currentToken.type === TOKEN_TYPES.KEYWORD && (this.currentToken.value === 'ASC' || this.currentToken.value === 'DESC')) {
                 throw new Error(`Parser error: expression expected before ${this.currentToken.value}`);
@@ -1020,15 +1073,20 @@ export default class Parser {
         };
 
         const orderByExpressions = [parseOrderByItem()];
-
         while (this.currentToken.type === TOKEN_TYPES.COMMA) {
             this.eat(TOKEN_TYPES.COMMA);
             orderByExpressions.push(parseOrderByItem());
         }
+        return orderByExpressions;
+    }
+
+    parseOrderByClause() {
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT ORDER
+        this.eat(TOKEN_TYPES.KEYWORD); // EAT BY
 
         return {
             type: 'ORDER_BY_CLAUSE',
-            orderByExpressions
+            orderByExpressions: this._parseOrderByItemList()
         };
     }
 
@@ -1086,10 +1144,13 @@ export default class Parser {
                 alias = aliasToken.value;
             }
         } else if (
-            this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
-            (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
-                UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
-                !CLAUSE_KEYWORDS.has(this.currentToken.value))
+            !this._isWindowClauseStart() &&
+            (
+                this.currentToken.type === TOKEN_TYPES.IDENTIFIER ||
+                (this.currentToken.type === TOKEN_TYPES.KEYWORD &&
+                    UNRESERVED_KEYWORDS.has(this.currentToken.value) &&
+                    !CLAUSE_KEYWORDS.has(this.currentToken.value))
+            )
         ) {
             const aliasToken = this.currentToken;
             this.eat(aliasToken.type);
@@ -1681,7 +1742,287 @@ export default class Parser {
         }
     }
 
+    /**
+     * Parses a SELECT-level `WINDOW w AS (...) [, ...]` clause.
+     * @returns {Array<{ type: 'WINDOW_DEFINITION', name: string, windowName: string|null, partitionBy: Array, orderBy: Array, frame: Object|null }>}
+     */
+    parseWindowClause() {
+        this._eatContextualWord('WINDOW');
+        const windows = [];
+
+        while (true) {
+            if (!this.isUnreservedIdentifierToken()) {
+                const err = new Error(
+                    `Parser error: Expected window name in WINDOW clause, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            const name = this.consumeIdentifier().value;
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'AS') {
+                const err = new Error(
+                    `Parser error: Expected AS after window name '${name}', got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            if (this.currentToken.type !== TOKEN_TYPES.PARENTHESIS_OPEN) {
+                const err = new Error(
+                    `Parser error: Expected '(' after AS in WINDOW clause, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            const spec = this._parseParenthesizedWindowSpec();
+            windows.push({
+                type: 'WINDOW_DEFINITION',
+                name,
+                ...spec
+            });
+            if (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                continue;
+            }
+            break;
+        }
+
+        return windows;
+    }
+
+    /**
+     * Checks whether the current contextual token begins a window frame (`ROWS` / `RANGE` / `GROUPS`)
+     * rather than a named window reference.
+     * @returns {boolean}
+     */
+    _isFrameUnitStart() {
+        if (!this.currentToken || this.currentToken.quoted) return false;
+        if (!this._isContextualWord('ROWS') && !this._isContextualWord('RANGE') && !this._isContextualWord('GROUPS')) {
+            return false;
+        }
+        const next = this._peekNextToken();
+        return Boolean(
+            next &&
+            next.type !== TOKEN_TYPES.PARENTHESIS_CLOSE &&
+            next.type !== TOKEN_TYPES.COMMA &&
+            !(next.type === TOKEN_TYPES.KEYWORD && next.value === 'ORDER')
+        );
+    }
+
+    /**
+     * Parses a window specification inside `OVER (...)` or `WINDOW w AS (...)`.
+     * @returns {{ windowName: string|null, partitionBy: Array, orderBy: Array, frame: Object|null }}
+     */
+    _parseParenthesizedWindowSpec() {
+        this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+
+        let windowName = null;
+        if (
+            this.isUnreservedIdentifierToken() &&
+            !(
+                this._isContextualWord('PARTITION') &&
+                !this.currentToken.quoted &&
+                this._peekNextToken()?.type === TOKEN_TYPES.KEYWORD &&
+                this._peekNextToken()?.value === 'BY'
+            ) &&
+            !this._isFrameUnitStart()
+        ) {
+            windowName = this.consumeIdentifier().value;
+        }
+
+        const partitionBy = [];
+        if (this._isContextualWord('PARTITION') && !this.currentToken.quoted) {
+            this.eat(this.currentToken.type);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'BY') {
+                const err = new Error(
+                    `Parser error: Expected BY after PARTITION, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            partitionBy.push(this.parseExpression());
+            while (this.currentToken.type === TOKEN_TYPES.COMMA) {
+                this.eat(TOKEN_TYPES.COMMA);
+                partitionBy.push(this.parseExpression());
+            }
+        }
+
+        let orderBy = [];
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'ORDER') {
+            this.eat(TOKEN_TYPES.KEYWORD); // ORDER
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'BY') {
+                const err = new Error(
+                    `Parser error: Expected BY after ORDER, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // BY
+            orderBy = this._parseOrderByItemList();
+        }
+
+        const frame = this._parseWindowFrame();
+
+        this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        return { windowName, partitionBy, orderBy, frame };
+    }
+
+    /**
+     * Parses `OVER window_name` or `OVER ( ... )`.
+     * @returns {{ windowName: string|null, partitionBy: Array, orderBy: Array, frame: Object|null }}
+     */
+    _parseOverSpec() {
+        if (this.currentToken.type === TOKEN_TYPES.PARENTHESIS_OPEN) {
+            return this._parseParenthesizedWindowSpec();
+        }
+        if (this.isUnreservedIdentifierToken()) {
+            const windowName = this.consumeIdentifier().value;
+            return {
+                windowName,
+                partitionBy: [],
+                orderBy: [],
+                frame: null
+            };
+        }
+        const err = new Error(
+            `Parser error: Expected '(' or window name after OVER, got ${this.currentToken?.value ?? this.currentToken?.type}`
+        );
+        err.sqlState = '42601';
+        throw err;
+    }
+
+    /**
+     * Parses an optional window frame clause: `(ROWS | RANGE) (frame_start | BETWEEN frame_start AND frame_end)`.
+     * @returns {{ mode: 'ROWS'|'RANGE', start: Object, end: Object|null }|null}
+     */
+    _parseWindowFrame() {
+        if (!this.currentToken || this.currentToken.quoted) {
+            return null;
+        }
+        if (this._isContextualWord('GROUPS')) {
+            throw new ValidationError('GROUPS mode in window frame is not supported', '0A000');
+        }
+        if (!this._isContextualWord('ROWS') && !this._isContextualWord('RANGE')) {
+            return null;
+        }
+        const mode = String(this.currentToken.value).toUpperCase();
+        this.eat(this.currentToken.type);
+
+        if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'BETWEEN') {
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const start = this._parseWindowFrameBound();
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'AND') {
+                const err = new Error(
+                    `Parser error: Expected AND in window frame BETWEEN clause, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            this.eat(TOKEN_TYPES.KEYWORD);
+            const end = this._parseWindowFrameBound();
+            return { mode, start, end };
+        }
+
+        const start = this._parseWindowFrameBound();
+        return { mode, start, end: null };
+    }
+
+    /**
+     * Parses a single window frame bound (`UNBOUNDED PRECEDING|FOLLOWING`, `CURRENT ROW`, `<expr> PRECEDING|FOLLOWING`).
+     * @returns {Object} Frame bound descriptor
+     */
+    _parseWindowFrameBound() {
+        if (this._isContextualWord('UNBOUNDED') && !this.currentToken.quoted) {
+            this.eat(this.currentToken.type);
+            if (this._isContextualWord('PRECEDING') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                return { type: 'UNBOUNDED_PRECEDING' };
+            }
+            if (this._isContextualWord('FOLLOWING') && !this.currentToken.quoted) {
+                this.eat(this.currentToken.type);
+                return { type: 'UNBOUNDED_FOLLOWING' };
+            }
+            const err = new Error(
+                `Parser error: Expected PRECEDING or FOLLOWING after UNBOUNDED, got ${this.currentToken?.value ?? this.currentToken?.type}`
+            );
+            err.sqlState = '42601';
+            throw err;
+        }
+
+        if (this._isContextualWord('CURRENT') && !this.currentToken.quoted) {
+            this.eat(this.currentToken.type);
+            if (!this._isContextualWord('ROW') || this.currentToken.quoted) {
+                const err = new Error(
+                    `Parser error: Expected ROW after CURRENT, got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            this.eat(this.currentToken.type);
+            return { type: 'CURRENT_ROW' };
+        }
+
+        const offset = this.parseExpression();
+        if (this._isContextualWord('PRECEDING') && !this.currentToken.quoted) {
+            this.eat(this.currentToken.type);
+            return { type: 'PRECEDING', offset };
+        }
+        if (this._isContextualWord('FOLLOWING') && !this.currentToken.quoted) {
+            this.eat(this.currentToken.type);
+            return { type: 'FOLLOWING', offset };
+        }
+
+        const err = new Error(
+            `Parser error: Expected PRECEDING or FOLLOWING after frame offset, got ${this.currentToken?.value ?? this.currentToken?.type}`
+        );
+        err.sqlState = '42601';
+        throw err;
+    }
+
     parseFunctionCall(functionName) {
+        const baseCall = this._parseFunctionCallBody(functionName);
+
+        let filter = null;
+        if (
+            this._isContextualWord('FILTER') &&
+            !this.currentToken.quoted &&
+            this._peekNextToken()?.type === TOKEN_TYPES.PARENTHESIS_OPEN
+        ) {
+            this.eat(this.currentToken.type); // FILTER
+            this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
+            if (this.currentToken.type !== TOKEN_TYPES.KEYWORD || this.currentToken.value !== 'WHERE') {
+                const err = new Error(
+                    `Parser error: Expected WHERE inside FILTER (...), got ${this.currentToken?.value ?? this.currentToken?.type}`
+                );
+                err.sqlState = '42601';
+                throw err;
+            }
+            this.eat(TOKEN_TYPES.KEYWORD); // WHERE
+            filter = this.parseExpression();
+            this.eat(TOKEN_TYPES.PARENTHESIS_CLOSE);
+        }
+
+        if (this._isContextualWord('OVER') && !this.currentToken.quoted) {
+            this.eat(this.currentToken.type); // OVER
+            const over = this._parseOverSpec();
+            return {
+                type: 'WINDOW_FUNCTION_EXPRESSION',
+                functionName: baseCall.functionName,
+                arguments: baseCall.arguments,
+                ...(baseCall.distinct && { distinct: true }),
+                ...(filter && { filter }),
+                over
+            };
+        }
+
+        if (filter) {
+            return { ...baseCall, filter };
+        }
+        return baseCall;
+    }
+
+    _parseFunctionCallBody(functionName) {
         // functionName is already consumed
         this.eat(TOKEN_TYPES.PARENTHESIS_OPEN);
         const upperName = functionName.toUpperCase();

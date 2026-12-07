@@ -30,6 +30,11 @@ function assertStaticDefaultAst(expr) {
         case 'SUBQUERY_ANY':
         case 'SUBQUERY_ALL':
             throw new ValidationError('cannot use subquery in DEFAULT expression', '0A000');
+        case 'WINDOW_FUNCTION_EXPRESSION':
+            throw new ValidationError(
+                `cannot use window function ${expr.functionName || ''} in DEFAULT expression`.replace(/  +/g, ' '),
+                '42803'
+            );
         case 'FUNCTION_CALL': {
             const upperName = (expr.functionName || '').toUpperCase();
             if (AGGREGATE_FUNCTIONS.has(upperName)) {
@@ -37,6 +42,9 @@ function assertStaticDefaultAst(expr) {
             }
             for (const arg of expr.arguments || []) {
                 assertStaticDefaultAst(arg);
+            }
+            if (expr.filter) {
+                assertStaticDefaultAst(expr.filter);
             }
             return;
         }
@@ -134,6 +142,9 @@ export function validateColumnDefaults(columns, catalog, tables, session = null)
         assertStaticDefaultAst(col.defaultExpr);
 
         const boundDefault = binder.expressionBinder.bindExpression(col.defaultExpr, emptyCtx, null, col.dataType);
+        if (binder.expressionBinder.hasWindowFunctions(boundDefault)) {
+            throw new ValidationError('cannot use window function in DEFAULT expression', '42803');
+        }
         if (!TypeSystem.isAssignable(col.dataType, boundDefault.dataType)) {
             throw new ValidationError(
                 `Column "${col.name}" is of type ${col.dataType} but default expression is of type ${boundDefault.dataType}`,

@@ -101,6 +101,22 @@ async function accumulateRow(aggSpecs, states, evalRow, ctx) {
         const spec = aggSpecs[i];
         const state = states[i];
 
+        if (spec.filter) {
+            const filterVal = (spec.hasSubquery && ctx.subqueryExecutor)
+                // eslint-disable-next-line no-await-in-loop -- sequential evaluation preserves subquery ordering
+                ? await evaluateExpressionAsync(
+                    ctx.tables, spec.filter, evalRow, ctx.columns, ctx.selectExpressions,
+                    ctx.fromClause, ctx.subqueryExecutor, false, ctx.session, ctx.params
+                )
+                : evaluateExpression(
+                    ctx.tables, spec.filter, evalRow, ctx.columns, ctx.selectExpressions,
+                    ctx.fromClause, false, ctx.session, ctx.params
+                );
+            if (filterVal !== true) {
+                continue;
+            }
+        }
+
         if (spec.isStar) {
             state.count += 1;
             continue;

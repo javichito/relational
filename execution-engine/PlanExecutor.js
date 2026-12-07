@@ -49,7 +49,15 @@ function exprHasOuterColumnRefs(expr, depth, memo) {
             return exprHasOuterColumnRefs(expr.right || expr.operand, depth, memo);
         case 'BoundFunction': {
             const args = expr.args || expr.arguments || [];
-            return args.some(arg => exprHasOuterColumnRefs(arg, depth, memo));
+            return args.some(arg => exprHasOuterColumnRefs(arg, depth, memo)) ||
+                Boolean(expr.filter && exprHasOuterColumnRefs(expr.filter, depth, memo));
+        }
+        case 'BoundWindowFunction': {
+            const args = expr.args || expr.arguments || [];
+            return args.some(arg => exprHasOuterColumnRefs(arg, depth, memo)) ||
+                Boolean(expr.filter && exprHasOuterColumnRefs(expr.filter, depth, memo)) ||
+                (expr.partitionBy || []).some(p => exprHasOuterColumnRefs(p, depth, memo)) ||
+                (expr.orderBy || []).some(o => exprHasOuterColumnRefs(o.expression, depth, memo));
         }
         case 'BoundCastExpression':
             return exprHasOuterColumnRefs(expr.expression, depth, memo);
@@ -158,7 +166,17 @@ function isExprCacheable(expr, depth, memo = null) {
             const fnName = (expr.name || expr.functionName || '').toUpperCase();
             if (VOLATILE_SUBQUERY_FUNCTIONS.has(fnName)) return false;
             const args = expr.args || expr.arguments || [];
-            return args.every(arg => isExprCacheable(arg, depth, memo));
+            return args.every(arg => isExprCacheable(arg, depth, memo)) &&
+                (!expr.filter || isExprCacheable(expr.filter, depth, memo));
+        }
+        case 'BoundWindowFunction': {
+            const fnName = (expr.name || expr.functionName || '').toUpperCase();
+            if (VOLATILE_SUBQUERY_FUNCTIONS.has(fnName)) return false;
+            const args = expr.args || expr.arguments || [];
+            return args.every(arg => isExprCacheable(arg, depth, memo)) &&
+                (!expr.filter || isExprCacheable(expr.filter, depth, memo)) &&
+                (expr.partitionBy || []).every(p => isExprCacheable(p, depth, memo)) &&
+                (expr.orderBy || []).every(o => isExprCacheable(o.expression, depth, memo));
         }
         case 'BoundCastExpression':
             return isExprCacheable(expr.expression, depth, memo);
@@ -290,18 +308,53 @@ export function substituteOuterLevelOneRefs(expr, resolveOuterCol) {
         }
         case 'BoundFunction': {
             const rawArgs = expr.args || expr.arguments;
-            if (!Array.isArray(rawArgs)) return expr;
             let changed = false;
-            const nextArgs = rawArgs.map(arg => {
-                const cloned = substituteOuterLevelOneRefs(arg, resolveOuterCol);
-                if (cloned !== arg) changed = true;
-                return cloned;
-            });
+            const nextArgs = Array.isArray(rawArgs)
+                ? rawArgs.map(arg => {
+                    const cloned = substituteOuterLevelOneRefs(arg, resolveOuterCol);
+                    if (cloned !== arg) changed = true;
+                    return cloned;
+                })
+                : rawArgs;
+            const nextFilter = expr.filter ? substituteOuterLevelOneRefs(expr.filter, resolveOuterCol) : expr.filter;
+            if (nextFilter !== expr.filter) changed = true;
             if (!changed) return expr;
             return {
                 ...expr,
                 ...(expr.args ? { args: nextArgs } : {}),
-                ...(expr.arguments ? { arguments: nextArgs } : {})
+                ...(expr.arguments ? { arguments: nextArgs } : {}),
+                ...(expr.filter !== undefined ? { filter: nextFilter } : {})
+            };
+        }
+        case 'BoundWindowFunction': {
+            let changed = false;
+            const nextArgs = (expr.args || []).map(arg => {
+                const cloned = substituteOuterLevelOneRefs(arg, resolveOuterCol);
+                if (cloned !== arg) changed = true;
+                return cloned;
+            });
+            const nextFilter = expr.filter ? substituteOuterLevelOneRefs(expr.filter, resolveOuterCol) : expr.filter;
+            if (nextFilter !== expr.filter) changed = true;
+            const nextPart = (expr.partitionBy || []).map(p => {
+                const cloned = substituteOuterLevelOneRefs(p, resolveOuterCol);
+                if (cloned !== p) changed = true;
+                return cloned;
+            });
+            const nextOrder = (expr.orderBy || []).map(o => {
+                const cloned = substituteOuterLevelOneRefs(o.expression, resolveOuterCol);
+                if (cloned !== o.expression) {
+                    changed = true;
+                    return { ...o, expression: cloned };
+                }
+                return o;
+            });
+            if (!changed) return expr;
+            return {
+                ...expr,
+                args: nextArgs,
+                ...(expr.filter !== undefined ? { filter: nextFilter } : {}),
+                partitionBy: nextPart,
+                orderBy: nextOrder
             };
         }
         case 'BoundCastExpression': {
@@ -427,8 +480,9 @@ export function resolveSelectColumnName(exp, hasFromClause = true) {
     if (inner.type === 'BoundSubqueryExists' || inner.type === 'SUBQUERY_EXISTS') {
         return 'exists';
     }
-    if ((inner.type === 'BoundFunction' || inner.type === 'FUNCTION_CALL') && inner.name) {
-        return String(inner.name).toLowerCase();
+    if ((inner.type === 'BoundFunction' || inner.type === 'FUNCTION_CALL' ||
+        inner.type === 'BoundWindowFunction' || inner.type === 'WINDOW_FUNCTION_EXPRESSION') && (inner.name || inner.functionName)) {
+        return String(inner.name || inner.functionName).toLowerCase();
     }
     if (!hasFromClause) {
         return 'column';
@@ -1012,7 +1066,7 @@ export class PlanExecutor {
             optimizer: effectiveOptimizer
         } = effectiveContext;
 
-        if (!boundSelect.from) {
+        if (!boundSelect.from && !boundSelect.hasWindowFunctions) {
             const values = [];
             for (const se of boundSelect.selectList) {
                 const expr = se.boundExpression || se.expression;
@@ -1036,7 +1090,9 @@ export class PlanExecutor {
             return;
         }
 
-        const { columns } = await processFromClause(boundSelect.from, effectiveTables, effectiveLsm, null, readTs);
+        const { columns } = boundSelect.from
+            ? await processFromClause(boundSelect.from, effectiveTables, effectiveLsm, null, readTs)
+            : { columns: [] };
         const mergedColumns = outerColumns.length > 0 ? [...columns, ...outerColumns] : columns;
         const selectExpressions = boundSelect.selectList;
 
@@ -1144,7 +1200,7 @@ export class PlanExecutor {
             optimizer: effectiveOptimizer
         } = effectiveContext;
 
-        if (!boundSelect.from) {
+        if (!boundSelect.from && !boundSelect.hasWindowFunctions) {
             const values = [];
             for (const se of boundSelect.selectList) {
                 const expr = se.boundExpression || se.expression;
@@ -1164,7 +1220,9 @@ export class PlanExecutor {
             return this._applyModifierList(rows, boundSelect.outerModifiers, session, params);
         }
 
-        const { columns } = await processFromClause(boundSelect.from, effectiveTables, effectiveLsm, null, readTs);
+        const { columns } = boundSelect.from
+            ? await processFromClause(boundSelect.from, effectiveTables, effectiveLsm, null, readTs)
+            : { columns: [] };
         const mergedColumns = outerColumns.length > 0 ? [...columns, ...outerColumns] : columns;
         const selectExpressions = boundSelect.selectList;
 
@@ -1589,7 +1647,9 @@ export class PlanExecutor {
             }
         }
 
-        const { columns } = await processFromClause(effectiveSelect.from, effectiveTables, effectiveLsm, null, readTs);
+        const { columns } = effectiveSelect.from
+            ? await processFromClause(effectiveSelect.from, effectiveTables, effectiveLsm, null, readTs)
+            : { columns: [] };
 
         // Merge outer-scope columns so BoundColumn resolution finds outer references
         const mergedColumns = [...columns, ...outerColumns];
@@ -1658,7 +1718,7 @@ export class PlanExecutor {
     async explainAnalyzeStatement(boundNode, session = null, readTs = Infinity, params = null) {
         const fromClause = boundNode.from;
 
-        if (!fromClause) {
+        if (!fromClause && !boundNode.hasWindowFunctions) {
             // No FROM: nothing meaningful to analyze, just show the plan
             return this.explainStatement(boundNode, params, session);
         }
@@ -1670,7 +1730,9 @@ export class PlanExecutor {
             optimizer: effectiveOptimizer
         } = this._resolveEffectiveContext(session);
 
-        const { columns } = await processFromClause(fromClause, effectiveTables, effectiveLsm, null, readTs);
+        const { columns } = fromClause
+            ? await processFromClause(fromClause, effectiveTables, effectiveLsm, null, readTs)
+            : { columns: [] };
         const selectExpressions = boundNode.selectList;
 
         const logicalPlan = this.logicalPlanner.plan(boundNode);
@@ -1905,6 +1967,39 @@ export class PlanExecutor {
         const effectiveCtx = this._resolveEffectiveContext(session);
         const selectExpressions = boundNode.selectList;
         const subqueryCache = { full: new Map(), exists: new Map(), cte: new Map() };
+
+        if (boundNode.hasWindowFunctions) {
+            const physicalPlan = this._getOrBuildPhysicalPlan(boundNode, effectiveCtx, params);
+            const ctx = {
+                catalog: effectiveCtx.catalog,
+                lsm: effectiveCtx.lsm,
+                tables: effectiveCtx.tables,
+                indexManager: this.indexManager,
+                txManager: this.txManager,
+                lockManager: this.lockManager,
+                ssiManager: this.ssiManager,
+                gucs: GucRegistry.ensureSession(session),
+                readTs,
+                columns: [],
+                selectExpressions,
+                fromClause: boundNode,
+                session,
+                params,
+                subqueryExecutor: (innerBoundSelect, outerRow, outerColumns, opt) =>
+                    this.executeSubquery(innerBoundSelect, outerRow, outerColumns, session, readTs, params, opt, subqueryCache),
+                derivedExecutor: (boundSubquery, cteMeta) =>
+                    this._executeDerived(boundSubquery, cteMeta, session, null, [], readTs, params, subqueryCache)
+            };
+            const resultRows = [];
+            for await (const row of physicalPlan.execute(ctx)) {
+                resultRows.push(row);
+            }
+            return this.formatResult(
+                resultRows, selectExpressions, [], null, session, null, null, params,
+                Boolean(options?.returnObject)
+            );
+        }
+
         const values = [];
         for (const se of selectExpressions) {
             const expr = se.boundExpression || se.expression;
