@@ -354,6 +354,11 @@ export function inspectWalHeader(buf, filePath = '<wal>') {
 
     const version = buf.readUInt8(4);
     const flags = buf.readUInt8(5);
+    if (version === 0 && flags === 0 && buf.readUInt16BE(6) === 0) {
+        // A torn write during the very first append can leave "RWAL" followed by zeroed header bytes;
+        // treat it as an incomplete header so recovery truncates the torn tail back to 0 bytes.
+        return { hasHeader: false, incomplete: true, version: null, flags: 0, headerSize: 0 };
+    }
     if (version < WAL_FORMAT_V2 || version > WAL_MAX_SUPPORTED_VERSION) {
         throw new UnsupportedFormatVersionError(
             'WAL',

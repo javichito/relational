@@ -60,6 +60,12 @@
         "description": "Regression: ENOSPC durability fault during stageMultiLSMBatch must persist abortedCommitTs before crash recovery"
     },
     {
+        "scenario": "storage_lsm",
+        "seed": "0x209d3412ea912cf7",
+        "steps": 150,
+        "description": "Regression: torn zero-tailed WAL header after checkpoint truncate must recover cleanly"
+    },
+    {
         "scenario": "sql_acid",
         "seed": "0x1",
         "steps": 60,
