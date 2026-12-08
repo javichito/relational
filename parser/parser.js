@@ -26,10 +26,29 @@ const CLAUSE_KEYWORDS = new Set([
     'AS', 'CASCADE', 'RESTRICT', 'WHEN', 'THEN', 'ELSE', 'END', 'BY', 'USING'
 ]);
 
+export const MAX_PARSER_DEPTH = 256;
+
 export default class Parser {
     constructor(lexer) {
         this.lexer = lexer;
         this.currentToken = lexer.getNextToken();
+        this._depth = 0;
+    }
+
+    _withDepth(fn) {
+        this._depth += 1;
+        if (this._depth > MAX_PARSER_DEPTH) {
+            this._depth -= 1;
+            throw new ValidationError(
+                `Statement exceeds maximum nesting depth (${MAX_PARSER_DEPTH})`,
+                '54001'
+            );
+        }
+        try {
+            return fn();
+        } finally {
+            this._depth -= 1;
+        }
     }
 
     eat(tokenType) {
@@ -214,7 +233,11 @@ export default class Parser {
      * @param {boolean} [options.includeTrailingClauses=true] - Whether to parse ORDER BY, LIMIT/OFFSET, and FOR locking clauses.
      * @returns {Object} SELECT_STATEMENT AST node.
      */
-    parseSelectStatement({ includeTrailingClauses = true } = {}) {
+    parseSelectStatement(options = {}) {
+        return this._withDepth(() => this._parseSelectStatementInner(options));
+    }
+
+    _parseSelectStatementInner({ includeTrailingClauses = true } = {}) {
         this.eat(TOKEN_TYPES.KEYWORD);
 
         let distinct = false;
@@ -515,7 +538,11 @@ export default class Parser {
      * @param {boolean} [options.consumeSemicolon=true] - Whether to consume a trailing semicolon.
      * @returns {Object} AST node — either SELECT_STATEMENT or SET_OPERATION.
      */
-    parseSelectOrSetOperation({ consumeSemicolon = true } = {}) {
+    parseSelectOrSetOperation(options = {}) {
+        return this._withDepth(() => this._parseSelectOrSetOperationInner(options));
+    }
+
+    _parseSelectOrSetOperationInner({ consumeSemicolon = true } = {}) {
         let ctes = null;
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'WITH') {
             ctes = this.parseWithClause();
@@ -760,6 +787,10 @@ export default class Parser {
      * @returns {Object} TABLE_REFERENCE or JOIN_CLAUSE AST node.
      */
     parseFromItem() {
+        return this._withDepth(() => this._parseFromItemInner());
+    }
+
+    _parseFromItemInner() {
         let item = this.parseFromTable();
 
         while (
@@ -1176,7 +1207,7 @@ export default class Parser {
     }
 
     parseExpression() {
-        return this.parseOr();
+        return this._withDepth(() => this.parseOr());
     }
 
     parseOr() {
@@ -1202,7 +1233,7 @@ export default class Parser {
     parseNot() {
         if (this.currentToken.type === TOKEN_TYPES.KEYWORD && this.currentToken.value === 'NOT') {
             this.eat(TOKEN_TYPES.KEYWORD);
-            return { type: 'UNARY_EXPRESSION', operator: 'NOT', right: this.parseNot() };
+            return this._withDepth(() => ({ type: 'UNARY_EXPRESSION', operator: 'NOT', right: this.parseNot() }));
         }
         return this.parseComparison();
     }
@@ -1486,11 +1517,11 @@ export default class Parser {
 
         if (token.type === TOKEN_TYPES.MINUS || token.type === TOKEN_TYPES.PLUS) {
             this.eat(token.type);
-            return {
+            return this._withDepth(() => ({
                 type: 'UNARY_EXPRESSION',
                 operator: token.type,
                 right: this.parseFactor()
-            };
+            }));
         }
 
         // SQL standard niladic temporal and session expressions (with optional empty ())

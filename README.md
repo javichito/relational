@@ -120,6 +120,7 @@ All server settings are configured via environment variables:
 | `WAL_GROUP_COMMIT_MAX_BATCH` | `64` | Max commits per WAL group-commit batch (`1`–`4096`) |
 | `WAL_ARCHIVE_DIR` | *(unset)* | Directory for archived WAL segments (enables PITR) |
 | `WAL_ARCHIVE_COMMAND` | *(unset)* | Optional shell command executed on WAL archive (requires `WAL_ARCHIVE_DIR`) |
+| `WAL_ARCHIVE_TIMEOUT_MS` | `60000` (1 min) | Max interval in ms before periodic WAL segment archival runs when `WAL_ARCHIVE_DIR` is set (`0` disables) |
 | `BLOCK_CACHE_BYTES` | `67108864` (64 MB) | Shared LRU SSTable block cache budget (`0` disables) |
 | `MAX_OPEN_FILES` | `256` | Bounded LRU open SSTable/BlobFile descriptor limit (`0` disables) |
 | `SSTABLE_COMPRESSION` | `zstd` | Block compression algorithm: `none`, `deflate`, or `zstd` |

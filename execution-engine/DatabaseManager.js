@@ -39,6 +39,7 @@ import {
     parseWalCheckpointIntervalMs,
     parseWalGroupCommitConfig,
     parseWalArchiveConfig,
+    parseWalArchiveTimeoutMs,
     parseReplicationConfig,
     parseBlockCacheSize,
     parseMaxOpenFiles,
@@ -163,6 +164,15 @@ export class DatabaseManager {
         this.walArchiveCommand = options.walArchiveCommand !== undefined ? options.walArchiveCommand : archiveCfg.archiveCommand;
         if (this.walArchiveCommand && !this.walArchiveDir) {
             throw new Error('walArchiveCommand requires walArchiveDir to be configured');
+        }
+        if (options.walArchiveTimeoutMs !== undefined) {
+            this.walArchiveTimeoutMs = parseWalArchiveTimeoutMs(options.walArchiveTimeoutMs, 0);
+        } else if (!this.walArchiveDir) {
+            this.walArchiveTimeoutMs = 0;
+        } else if (options.walCheckpointIntervalMs === 0 && process.env.WAL_ARCHIVE_TIMEOUT_MS === undefined) {
+            this.walArchiveTimeoutMs = 0;
+        } else {
+            this.walArchiveTimeoutMs = parseWalArchiveTimeoutMs(process.env.WAL_ARCHIVE_TIMEOUT_MS);
         }
         this.databases = new Map();
         this.persistedDatabases = new Set([DEFAULT_DATABASE]);
@@ -678,6 +688,7 @@ export class DatabaseManager {
                 env: this.env,
                 maxWalSizeBytes: this.walCheckpointBytes,
                 checkpointIntervalMs: this.walCheckpointIntervalMs,
+                archiveTimeoutMs: this.walArchiveTimeoutMs,
                 walGroupCommit: this.walGroupCommit,
                 walArchive,
                 isCommitAborted,
@@ -688,8 +699,12 @@ export class DatabaseManager {
                         txManager.markAbortedInSstable(ts);
                     }
                 },
-                onAfterCheckpoint: async (abortedBeforeCheckpoint) => {
+                onAfterCheckpoint: async (abortedBeforeCheckpoint, walFullyTruncated = true) => {
                     await catalog.flushStats();
+                    // Only forget dropped-index markers once no concurrent tail survived trimPrefix.
+                    if (walFullyTruncated) {
+                        catalog.clearDroppedIndexLsms();
+                    }
                     if (Array.isArray(abortedBeforeCheckpoint) && abortedBeforeCheckpoint.length > 0) {
                         const prevUnreclaimedSize = txManager.unreclaimedAbortedTs.size;
                         txManager.reclaimWalAbortedCommits(abortedBeforeCheckpoint);
@@ -717,7 +732,8 @@ export class DatabaseManager {
                     edit.type === 'COLUMN_STATS_SNAPSHOT' ||
                     edit.type === 'BEGIN_TX_DDL' ||
                     edit.type === 'END_TX_DDL' ||
-                    edit.type === 'ABORT_TX_DDL'
+                    edit.type === 'ABORT_TX_DDL' ||
+                    edit.type === 'DROPPED_INDEX_LSMS'
                 ) {
                     return;
                 }
@@ -784,6 +800,8 @@ export class DatabaseManager {
                 }
             };
 
+            const droppedIndexLsms = catalog.getDroppedIndexLsms();
+
             // Roll back any unclosed transactional DDL commit before opening UnifiedWal so
             // uncommitted staged MVCC rows become invisible and orphan index dirs are purged.
             for (const incompleteTx of catalog.getIncompleteTxDdls()) {
@@ -796,6 +814,7 @@ export class DatabaseManager {
                     await txManager.persistAbortedCommits();
                 }
                 for (const idx of incompleteTx.createdIndexes || []) {
+                    droppedIndexLsms.add(`idx:${idx.schema ?? 'public'}.${idx.name}`);
                     // eslint-disable-next-line no-await-in-loop
                     await indexManager.cleanupOrphanedIndex(idx.name, idx.schema ?? 'public');
                 }
@@ -811,12 +830,14 @@ export class DatabaseManager {
             for (const pending of catalog.getPendingOps()) {
                 if (pending.type === 'CREATE') {
                     const idxSchema = pending.schema ?? pending.indexDef?.schema ?? 'public';
+                    droppedIndexLsms.add(`idx:${idxSchema}.${pending.name}`);
                     // eslint-disable-next-line no-await-in-loop
                     await indexManager.cleanupOrphanedIndex(pending.name, idxSchema);
                     // eslint-disable-next-line no-await-in-loop
                     await catalog.dropIndex(pending.name, true, idxSchema);
                 } else if (pending.type === 'DROP') {
                     const idxSchema = pending.schema ?? 'public';
+                    droppedIndexLsms.add(`idx:${idxSchema}.${pending.name}`);
                     unifiedWal.unregister(`idx:${idxSchema}.${pending.name}`);
                     // eslint-disable-next-line no-await-in-loop
                     await indexManager.cleanupOrphanedIndex(pending.name, idxSchema);
@@ -826,6 +847,7 @@ export class DatabaseManager {
                     const tblSchema = pending.schema ?? 'public';
                     for (const idxName of pending.indexNames || []) {
                         if (!catalog.resolveIndex(tblSchema, idxName)) {
+                            droppedIndexLsms.add(`idx:${tblSchema}.${idxName}`);
                             unifiedWal.unregister(`idx:${tblSchema}.${idxName}`);
                             // eslint-disable-next-line no-await-in-loop
                             await indexManager.cleanupOrphanedIndex(idxName, tblSchema);
@@ -840,6 +862,7 @@ export class DatabaseManager {
                     const schemaName = pending.schemaName;
                     for (const idxName of pending.indexNames || []) {
                         if (!catalog.resolveIndex(schemaName, idxName)) {
+                            droppedIndexLsms.add(`idx:${schemaName}.${idxName}`);
                             unifiedWal.unregister(`idx:${schemaName}.${idxName}`);
                             // eslint-disable-next-line no-await-in-loop
                             await indexManager.cleanupOrphanedIndex(idxName, schemaName);
@@ -855,13 +878,15 @@ export class DatabaseManager {
                 }
             }
 
-            await unifiedWal.open();
+            await unifiedWal.open({
+                isDroppedLsm: (lsmName) => droppedIndexLsms.has(lsmName)
+            });
 
             // If TX_EPOCH was missing on disk, scan SSTable keys so recovered MVCC timestamps
             // still advance the watermark above any pre-existing persisted version.
             if (!txManager.hadEpochFile) {
                 if (lsm.sstables.length > 0) {
-                    for await (const entry of lsm.scanRaw(null, null)) {
+                    for await (const entry of lsm.scanRaw(null, null, { resolveBlobs: false })) {
                         const { txId, isVersioned } = decodeVersionedKey(entry.key);
                         if (isVersioned) {
                             txManager.observeReplayedTs(txId);
@@ -871,7 +896,7 @@ export class DatabaseManager {
                 for (const index of indexManager.getAllIndexes()) {
                     if (index.lsm.sstables.length > 0) {
                         // eslint-disable-next-line no-await-in-loop
-                        for await (const entry of index.lsm.scanRaw(null, null)) {
+                        for await (const entry of index.lsm.scanRaw(null, null, { resolveBlobs: false })) {
                             const { txId, isVersioned } = decodeVersionedKey(entry.key);
                             if (isVersioned) {
                                 txManager.observeReplayedTs(txId);

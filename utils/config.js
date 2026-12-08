@@ -521,6 +521,19 @@ export function parseWalArchiveConfig(env = process.env) {
     return { archiveDir, archiveCommand };
 }
 
+export const DEFAULT_WAL_ARCHIVE_TIMEOUT_MS = 60_000;
+
+/**
+ * Parses and validates the periodic WAL archival RPO timeout (`WAL_ARCHIVE_TIMEOUT_MS`)
+ * in milliseconds. A value of `0` disables timer-driven WAL segment archiving.
+ * @param {string|number|undefined|null} rawValue - Raw timeout in milliseconds
+ * @param {number} [defaultMs=DEFAULT_WAL_ARCHIVE_TIMEOUT_MS] - Fallback timeout when unset
+ * @returns {number} Non-negative integer milliseconds (`0` disables timer)
+ */
+export function parseWalArchiveTimeoutMs(rawValue, defaultMs = DEFAULT_WAL_ARCHIVE_TIMEOUT_MS) {
+    return parseNonNegativeIntSetting(rawValue, defaultMs, 'WAL_ARCHIVE_TIMEOUT_MS', MAX_SOCKET_TIMEOUT_MS);
+}
+
 export const VALID_REPLICATION_ROLES = new Set(['primary', 'standby']);
 export const VALID_SYNCHRONOUS_COMMIT_MODES = new Set(['off', 'local', 'remote_write', 'on', 'remote_apply']);
 export const DEFAULT_REPL_SEGMENT_BYTES = 16 * 1024 * 1024;
