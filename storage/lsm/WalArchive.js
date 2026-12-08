@@ -191,19 +191,25 @@ export async function computeFileSha256(filePath, env = defaultRealEnv) {
 }
 
 /**
- * Atomically copy a file through a `.tmp` sibling, fsyncing both file data and parent directory
- * while streaming its SHA-256 digest and byte length.
+ * Atomically copy a file (or its leading `maxBytes` prefix) through a `.tmp` sibling,
+ * fsyncing both file data and parent directory while streaming its SHA-256 digest and byte length.
  * @param {string} srcPath - Source file path
  * @param {string} destPath - Final destination file path
  * @param {import('../../utils/env/RealEnv.js').RealEnv|import('../../utils/env/SimEnv.js').SimEnv} [env=defaultRealEnv]
+ * @param {Object} [options={}]
+ * @param {number|null} [options.maxBytes=null] - Optional byte prefix ceiling to copy
  * @returns {Promise<{ sha256: string, sizeBytes: number }>}
  */
-export async function copyFileAtomicWithSha256(srcPath, destPath, env = defaultRealEnv) {
+export async function copyFileAtomicWithSha256(srcPath, destPath, env = defaultRealEnv, options = {}) {
     const runtime = env || defaultRealEnv;
     const tmpPath = `${destPath}.tmp`;
+    const maxBytes = Number.isSafeInteger(options?.maxBytes) && options.maxBytes >= 0
+        ? options.maxBytes
+        : null;
 
     if (runtime.isSimulated) {
-        const buf = await runtime.fs.readFile(srcPath);
+        const rawBuf = await runtime.fs.readFile(srcPath);
+        const buf = maxBytes !== null && maxBytes < rawBuf.length ? rawBuf.subarray(0, maxBytes) : rawBuf;
         let handle = null;
         try {
             handle = await runtime.fs.open(tmpPath, 'w');
@@ -228,6 +234,10 @@ export async function copyFileAtomicWithSha256(srcPath, destPath, env = defaultR
         }
     }
 
+    if (maxBytes === 0) {
+        return await writeFileAtomicWithSha256(destPath, Buffer.alloc(0), runtime);
+    }
+
     const hash = crypto.createHash('sha256');
     let sizeBytes = 0;
 
@@ -239,8 +249,9 @@ export async function copyFileAtomicWithSha256(srcPath, destPath, env = defaultR
         }
     });
 
+    const readOpts = maxBytes !== null ? { start: 0, end: maxBytes - 1 } : undefined;
     try {
-        await pipeline(createReadStream(srcPath), hasher, createWriteStream(tmpPath));
+        await pipeline(createReadStream(srcPath, readOpts), hasher, createWriteStream(tmpPath));
         await fsyncFile(tmpPath, runtime);
         await runtime.fs.rename(tmpPath, destPath);
         await fsyncDirectory(path.dirname(destPath), runtime);
@@ -429,7 +440,10 @@ export class WalArchive {
                 }
                 throw err;
             }
-            if (stat.size === 0) {
+            const maxBytes = Number.isSafeInteger(metadata.maxBytes) && metadata.maxBytes >= 0
+                ? metadata.maxBytes
+                : null;
+            if (stat.size === 0 || maxBytes === 0) {
                 return null;
             }
 
@@ -441,7 +455,7 @@ export class WalArchive {
             const metaPath = path.join(this.dbArchiveDir, metaFilename);
             const manifestPath = path.join(this.dbArchiveDir, manifestFilename);
 
-            const { sha256, sizeBytes } = await copyFileAtomicWithSha256(sourceWalPath, destPath, this.env);
+            const { sha256, sizeBytes } = await copyFileAtomicWithSha256(sourceWalPath, destPath, this.env, { maxBytes });
             const archivedAtMs = this.env.clock.now();
             const archivedAt = new Date(archivedAtMs).toISOString();
 

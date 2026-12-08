@@ -313,6 +313,7 @@ export class Catalog {
         this._editsSinceCompaction = 0;
         this.version = 0;
         this.lastReplicatedLsn = 0n;
+        this._droppedIndexLsms = new Set();
         this._onManifestEdit = null;
         this._onAutoAnalyzeNeeded = null;
         /** @type {Set<(event: { type: string, tableKey: string|null }) => void>} */
@@ -420,6 +421,7 @@ export class Catalog {
         this.oidToObject.clear();
         this.pendingOps.clear();
         this._incompleteTxDdls = [];
+        this._droppedIndexLsms.clear();
         this.nextOid = FIRST_NORMAL_OID;
         this.lastReplicatedLsn = 0n;
 
@@ -446,6 +448,9 @@ export class Catalog {
                 }
                 if (edit.type === 'ABORT_TX_DDL') {
                     if (activeTxDdl && (edit.txId === undefined || activeTxDdl.meta.txId === edit.txId)) {
+                        for (const idx of activeTxDdl.meta?.createdIndexes || []) {
+                            this._droppedIndexLsms.add(`idx:${idx.schema ?? 'public'}.${idx.name}`);
+                        }
                         activeTxDdl = null;
                     }
                     if (edit.txId !== undefined) {
@@ -600,6 +605,7 @@ export class Catalog {
                 if (schema) {
                     for (const table of schema.tables.values()) {
                         for (const [indexName, index] of table.indexes.entries()) {
+                            this._droppedIndexLsms.add(`idx:${edit.name}.${indexName}`);
                             this.indexes.delete(this._indexKey(indexName, edit.name));
                             if (index.oid !== null && index.oid !== undefined) {
                                 this.oidToObject.delete(index.oid);
@@ -1174,6 +1180,7 @@ export class Catalog {
                     const table = schema.tables.get(edit.name);
                     if (table) {
                         for (const [indexName, index] of table.indexes.entries()) {
+                            this._droppedIndexLsms.add(`idx:${schemaName}.${indexName}`);
                             this.indexes.delete(this._indexKey(indexName, schemaName));
                             if (index.oid !== null && index.oid !== undefined) {
                                 this.oidToObject.delete(index.oid);
@@ -1240,11 +1247,13 @@ export class Catalog {
                 }
                 // Clear any pending op for this index
                 this.pendingOps.delete(key);
+                this._droppedIndexLsms.delete(`idx:${schemaName}.${index.name}`);
                 break;
             }
             case 'DROP_INDEX': {
                 const schemaName = edit.schema ?? 'public';
                 const key = this._indexKey(edit.name, schemaName);
+                this._droppedIndexLsms.add(`idx:${schemaName}.${edit.name}`);
                 const index = this.indexes.get(key);
                 droppedIndexTableName = index?.tableName ?? null;
                 if (index) {
@@ -1278,6 +1287,7 @@ export class Catalog {
             case 'BEGIN_DROP_INDEX': {
                 const schemaName = edit.schema ?? 'public';
                 const key = this._indexKey(edit.name, schemaName);
+                this._droppedIndexLsms.add(`idx:${schemaName}.${edit.name}`);
                 this.pendingOps.set(key, {
                     type: 'DROP',
                     name: edit.name,
@@ -1286,6 +1296,9 @@ export class Catalog {
                 break;
             }
             case 'BEGIN_DROP_SCHEMA': {
+                for (const idxName of edit.indexNames || []) {
+                    this._droppedIndexLsms.add(`idx:${edit.name}.${idxName}`);
+                }
                 this.pendingOps.set(`schema:${edit.name}`, {
                     type: 'DROP_SCHEMA',
                     schemaName: edit.name,
@@ -1301,6 +1314,9 @@ export class Catalog {
             }
             case 'BEGIN_DROP_TABLE': {
                 const schemaName = edit.schema ?? 'public';
+                for (const idxName of edit.indexNames || []) {
+                    this._droppedIndexLsms.add(`idx:${schemaName}.${idxName}`);
+                }
                 this.pendingOps.set(`drop_table:${schemaName}.${edit.name}`, {
                     type: 'DROP_TABLE',
                     schema: schemaName,
@@ -1330,6 +1346,12 @@ export class Catalog {
             case 'END_ALTER_PK': {
                 const schemaName = edit.schema ?? 'public';
                 this.pendingOps.delete(`alter_pk:${schemaName}.${edit.name}`);
+                break;
+            }
+            case 'DROPPED_INDEX_LSMS': {
+                for (const name of edit.names || []) {
+                    this._droppedIndexLsms.add(name);
+                }
                 break;
             }
         }
@@ -1448,6 +1470,8 @@ export class Catalog {
         switch (edit.type) {
             case 'REPL_LSN':
                 return edit.lsn !== undefined && BigInt(edit.lsn) <= this.lastReplicatedLsn;
+            case 'DROPPED_INDEX_LSMS':
+                return true;
             case 'NEXT_OID':
                 return typeof edit.nextOid === 'number' && edit.nextOid <= this.nextOid;
             case 'CREATE_SCHEMA':
@@ -1854,6 +1878,10 @@ export class Catalog {
                     constraintName: op.constraintName ?? null
                 });
             }
+        }
+
+        if (this._droppedIndexLsms.size > 0) {
+            edits.push({ type: 'DROPPED_INDEX_LSMS', names: [...this._droppedIndexLsms].sort() });
         }
 
         await writeManifestSnapshotAtomically(
@@ -3326,6 +3354,22 @@ export class Catalog {
         this._incompleteTxDdls = this._incompleteTxDdls.filter(m => m.txId !== txId);
         await this._appendEdit({ type: 'ABORT_TX_DDL', txId }, { skipReplication: true });
         await this._maybeCompactManifest();
+    }
+
+    /**
+     * Return canonical LSM names (`idx:{schema}.{index}`) of indexes dropped since the last WAL checkpoint
+     * so crash recovery can safely ignore lingering WAL records for legitimately dropped indexes.
+     * @returns {Set<string>}
+     */
+    getDroppedIndexLsms() {
+        return new Set(this._droppedIndexLsms);
+    }
+
+    /**
+     * Clear tracked dropped-index LSM names after a WAL checkpoint truncates `unified.log`.
+     */
+    clearDroppedIndexLsms() {
+        this._droppedIndexLsms.clear();
     }
 
     /**

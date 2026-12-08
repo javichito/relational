@@ -1,4 +1,5 @@
 import path from 'path';
+import { crc32, CorruptionError } from '../storage/lsm/FormatVersion.js';
 import { fsyncDirectory } from '../storage/lsm/VersionSet.js';
 import Mutex from '../utils/Mutex.js';
 import { defaultRealEnv } from '../utils/env/index.js';
@@ -69,25 +70,58 @@ export class TransactionManager {
 
         try {
             const raw = await this.env.fs.readFile(this.epochPath, 'utf8');
-            if (raw.trim()) {
-                const parsed = JSON.parse(raw.trim());
-                if (Number.isSafeInteger(parsed.ceiling) && parsed.ceiling >= 0) {
-                    ceiling = parsed.ceiling;
-                    this.hadEpochFile = true;
+            if (!raw.trim()) {
+                throw new CorruptionError(this.epochPath, 0, null, null, 'tx_epoch', `Empty ${TX_EPOCH_FILENAME} file`);
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(raw.trim());
+            } catch (parseErr) {
+                throw new CorruptionError(this.epochPath, 0, null, null, 'tx_epoch', `Invalid JSON in ${TX_EPOCH_FILENAME}: ${parseErr.message}`);
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new CorruptionError(this.epochPath, 0, null, null, 'tx_epoch', `Invalid ${TX_EPOCH_FILENAME} payload`);
+            }
+            if (!Number.isSafeInteger(parsed.ceiling) || parsed.ceiling < 0) {
+                throw new CorruptionError(this.epochPath, 0, null, null, 'tx_epoch', `Invalid ceiling in ${TX_EPOCH_FILENAME}`);
+            }
+            if (parsed.abortedCommitTs !== undefined) {
+                if (
+                    !Array.isArray(parsed.abortedCommitTs) ||
+                    parsed.abortedCommitTs.some((ts) => !Number.isSafeInteger(ts) || ts <= 0)
+                ) {
+                    throw new CorruptionError(this.epochPath, 0, null, null, 'tx_epoch', `Invalid abortedCommitTs in ${TX_EPOCH_FILENAME}`);
                 }
-                if (Array.isArray(parsed.abortedCommitTs)) {
-                    for (const ts of parsed.abortedCommitTs) {
-                        if (Number.isSafeInteger(ts) && ts > 0) {
-                            this.abortedCommitTs.add(ts);
-                            this.unreclaimedAbortedTs.add(ts);
-                            this.sstableAbortedTs.add(ts);
-                        }
-                    }
+            }
+            if (parsed.crc32 !== undefined) {
+                const canonicalState = parsed.abortedCommitTs !== undefined
+                    ? { ceiling: parsed.ceiling, abortedCommitTs: parsed.abortedCommitTs }
+                    : { ceiling: parsed.ceiling };
+                const expectedCrc = crc32(Buffer.from(JSON.stringify(canonicalState), 'utf8'));
+                if (!Number.isSafeInteger(parsed.crc32) || parsed.crc32 !== expectedCrc) {
+                    throw new CorruptionError(
+                        this.epochPath,
+                        0,
+                        Number.isSafeInteger(parsed.crc32) ? parsed.crc32 : null,
+                        expectedCrc,
+                        'tx_epoch',
+                        `${TX_EPOCH_FILENAME} CRC32 mismatch`
+                    );
+                }
+            }
+
+            ceiling = parsed.ceiling;
+            this.hadEpochFile = true;
+            if (Array.isArray(parsed.abortedCommitTs)) {
+                for (const ts of parsed.abortedCommitTs) {
+                    this.abortedCommitTs.add(ts);
+                    this.unreclaimedAbortedTs.add(ts);
+                    this.sstableAbortedTs.add(ts);
                 }
             }
         } catch (err) {
             if (err.code !== 'ENOENT') {
-                console.error(`TransactionManager: ignoring unreadable ${TX_EPOCH_FILENAME}:`, err.message);
+                throw err;
             }
         }
 
@@ -447,7 +481,8 @@ export class TransactionManager {
             const stateObj = persistedAborted.length > 0
                 ? { ceiling: targetCeiling, abortedCommitTs: persistedAborted }
                 : { ceiling: targetCeiling };
-            const payload = `${JSON.stringify(stateObj)}\n`;
+            const crcValue = crc32(Buffer.from(JSON.stringify(stateObj), 'utf8'));
+            const payload = `${JSON.stringify({ ...stateObj, crc32: crcValue })}\n`;
             let handle = null;
             try {
                 handle = await this.env.fs.open(tmpPath, 'w');

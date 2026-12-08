@@ -65,13 +65,23 @@ export class UnifiedWal {
             : null;
         this.maxWalSizeBytes = options.maxWalSizeBytes ?? 0;
         this.checkpointIntervalMs = options.checkpointIntervalMs ?? 0;
+        this.archiveTimeoutMs = options.archiveTimeoutMs ?? 0;
+        this.checkpointBackoffBaseMs = options.checkpointBackoffBaseMs ?? 1000;
+        this.checkpointBackoffMaxMs = options.checkpointBackoffMaxMs ?? 60_000;
+        /** @type {((lsmName: string) => boolean)|null} */
+        this.isDroppedLsm = typeof options.isDroppedLsm === 'function' ? options.isDroppedLsm : null;
         /** @type {((abortedBeforeCheckpoint: number[]) => Promise<void>)|null} */
         this.onAfterCheckpoint = typeof options.onAfterCheckpoint === 'function' ? options.onAfterCheckpoint : null;
         this._checkpointTimer = null;
+        this._archiveTimer = null;
+        this._bgCheckpointRetryTimer = null;
+        this._bgCheckpointConsecutiveFailures = 0;
+        this._bgCheckpointNextRetryAt = 0;
         this._autoCheckpointPromise = null;
         this._autoCheckpointPending = false;
         this.checkpointCount = 0;
         this.lastCheckpointAt = null;
+        this.lastArchiveAt = this.env.clock.now();
         /** @type {((lsmBatches: Map, maxCommitTs: number) => ({ lsn: bigint, flushPromise: Promise<void> }|null))|null} */
         this.onStageBatch = typeof options.onStageBatch === 'function' ? options.onStageBatch : null;
         /** @type {((lsn: bigint, syncCommitMode?: string|null) => Promise<void>)|null} */
@@ -103,7 +113,8 @@ export class UnifiedWal {
         const {
             skipReplay = false,
             maxTxId = Infinity,
-            onSkipEntry = null
+            onSkipEntry = null,
+            isDroppedLsm = null
         } = options;
 
         await this.wal.open();
@@ -111,11 +122,13 @@ export class UnifiedWal {
 
         try {
             if (!skipReplay) {
-                await this._migrateLegacyMemtableLog({ maxTxId, onSkipEntry });
-                await this.replay({ maxTxId, onSkipEntry });
+                await this._migrateLegacyMemtableLog({ maxTxId, onSkipEntry, isDroppedLsm });
+                await this.replay({ maxTxId, onSkipEntry, isDroppedLsm });
             }
             this.#state = 'OPEN';
+            this.lastArchiveAt = this.env.clock.now();
             this._startCheckpointTimer();
+            this._startArchiveTimer();
         } catch (err) {
             this._stopCheckpointTimer();
             await this.wal.close().catch(() => {});
@@ -157,11 +170,70 @@ export class UnifiedWal {
             this.env.clock.clearInterval(this._checkpointTimer);
             this._checkpointTimer = null;
         }
+        if (this._archiveTimer) {
+            this.env.clock.clearInterval(this._archiveTimer);
+            this._archiveTimer = null;
+        }
+        if (this._bgCheckpointRetryTimer) {
+            this.env.clock.clearTimeout(this._bgCheckpointRetryTimer);
+            this._bgCheckpointRetryTimer = null;
+        }
+    }
+
+    _startArchiveTimer() {
+        if (this._archiveTimer) {
+            this.env.clock.clearInterval(this._archiveTimer);
+            this._archiveTimer = null;
+        }
+        if (!this.walArchive || this.archiveTimeoutMs <= 0 || this.#state !== 'OPEN') {
+            return;
+        }
+        this._archiveTimer = this.env.clock.setInterval(() => {
+            if (
+                this.#state === 'OPEN' &&
+                this.wal.sizeBytes > 0 &&
+                (this.env.clock.now() - this.lastArchiveAt) >= this.archiveTimeoutMs
+            ) {
+                this.triggerBackgroundCheckpoint();
+            }
+        }, this.archiveTimeoutMs);
+        if (typeof this._archiveTimer?.unref === 'function') {
+            this._archiveTimer.unref();
+        }
+    }
+
+    _resetBgCheckpointBackoff() {
+        this._bgCheckpointConsecutiveFailures = 0;
+        this._bgCheckpointNextRetryAt = 0;
+        if (this._bgCheckpointRetryTimer) {
+            this.env.clock.clearTimeout(this._bgCheckpointRetryTimer);
+            this._bgCheckpointRetryTimer = null;
+        }
+    }
+
+    _scheduleBgCheckpointRetry(delayMs) {
+        if (this._bgCheckpointRetryTimer) {
+            this.env.clock.clearTimeout(this._bgCheckpointRetryTimer);
+            this._bgCheckpointRetryTimer = null;
+        }
+        if (this.#state !== 'OPEN') {
+            return;
+        }
+        this._bgCheckpointRetryTimer = this.env.clock.setTimeout(() => {
+            this._bgCheckpointRetryTimer = null;
+            if (this.#state === 'OPEN' && this._hasUnflushedData()) {
+                this.triggerBackgroundCheckpoint();
+            }
+        }, delayMs);
+        if (typeof this._bgCheckpointRetryTimer?.unref === 'function') {
+            this._bgCheckpointRetryTimer.unref();
+        }
     }
 
     /**
      * Trigger a non-blocking background checkpoint if the WAL is open, coalescing
      * overlapping requests so at most one background run executes at a time.
+     * Applies exponential backoff on repeated failures (e.g. failing `WAL_ARCHIVE_COMMAND`).
      * @returns {Promise<void>|null}
      */
     triggerBackgroundCheckpoint() {
@@ -172,6 +244,9 @@ export class UnifiedWal {
             this._autoCheckpointPending = true;
             return this._autoCheckpointPromise;
         }
+        if (this._bgCheckpointConsecutiveFailures > 0 && this.env.clock.now() < this._bgCheckpointNextRetryAt) {
+            return null;
+        }
 
         this._autoCheckpointPending = false;
         this._autoCheckpointPromise = (async () => {
@@ -181,6 +256,13 @@ export class UnifiedWal {
                 succeeded = true;
             } catch (err) {
                 if (this.#state === 'OPEN') {
+                    this._bgCheckpointConsecutiveFailures += 1;
+                    const delayMs = Math.min(
+                        this.checkpointBackoffMaxMs,
+                        this.checkpointBackoffBaseMs * (2 ** (this._bgCheckpointConsecutiveFailures - 1))
+                    );
+                    this._bgCheckpointNextRetryAt = this.env.clock.now() + delayMs;
+                    this._scheduleBgCheckpointRetry(delayMs);
                     console.error('[UnifiedWal] Background checkpoint error:', err);
                 }
             } finally {
@@ -266,17 +348,21 @@ export class UnifiedWal {
     }
 
     /**
-     * Archive the current `unified.log` segment before truncation when a `WalArchive` is attached.
+     * Archive the flushed WAL prefix `[0 .. maxBytes)` before truncation when a `WalArchive` is attached.
+     * Invoked outside `_writeMutex` (inside `_checkpointMutex`) so slow `WAL_ARCHIVE_COMMAND`
+     * execution never blocks concurrent commits.
+     * @param {number} maxBytes - Exact flushed WAL prefix byte length to archive
+     * @param {Map<number, number>} txCommitTimesMap - Snapshot of commit timestamps for the prefix
+     * @param {Buffer|null} catalogManifestBytes - Snapshot of catalog MANIFEST bytes
      * @returns {Promise<Object|null>}
      * @private
      */
-    async _archiveCurrentWalUnlocked() {
-        if (!this.walArchive) {
+    async _archiveWalPrefix(maxBytes, txCommitTimesMap, catalogManifestBytes) {
+        if (!this.walArchive || maxBytes <= 0) {
             return null;
         }
-        await this.wal.flushPending();
 
-        const txCommitTimes = [...this._txCommitTimes.entries()].sort((a, b) => a[0] - b[0]);
+        const txCommitTimes = [...txCommitTimesMap.entries()].sort((a, b) => a[0] - b[0]);
         let minTxId = null;
         let maxTxId = null;
         let minCommitTimeMs = null;
@@ -292,11 +378,8 @@ export class UnifiedWal {
             }
         }
 
-        const catalogManifestBytes = this.getCatalogManifestBytes
-            ? await this.getCatalogManifestBytes()
-            : null;
-
         return this.walArchive.archiveWalFile(this.wal.path, {
+            maxBytes,
             minTxId,
             maxTxId,
             minCommitTimeMs,
@@ -307,8 +390,9 @@ export class UnifiedWal {
     }
 
     /**
-     * Flush all registered LSM trees to SSTables and truncate `unified.log` ONLY if
-     * every registered LSM flush succeeds and no concurrent writes remain unflushed.
+     * Flush all registered LSM trees to SSTables, archive the flushed WAL prefix outside
+     * `_writeMutex`, and atomically trim only the archived prefix so concurrent writers
+     * never stall behind slow `WAL_ARCHIVE_COMMAND` executions.
      */
     async checkpointAll() {
         if (this.#state !== 'OPEN') {
@@ -336,14 +420,17 @@ export class UnifiedWal {
                 }
             });
 
-            // Phase 2: Flush all registered LSMs; any rejection aborts before WAL truncation.
+            // Phase 2: Flush all registered LSMs; any rejection aborts before WAL archiving/trimming.
             await this._flushAllTargets(targets);
 
-            // Phase 3: Truncate unified.log under _writeMutex, flushing any delta writes
-            // that landed after Phase 1 so no unflushed record is ever truncated.
-            let checkpointCompleted = false;
+            // Phase 3A: Flush delta writes and capture the exact flushed WAL prefix under _writeMutex.
+            let archiveBytesLen = 0;
+            let txCommitTimesSnapshot = new Map();
+            let catalogManifestBytes = null;
+            let aborted = false;
             await this._writeMutex.runExclusive(async () => {
                 if (this.#state !== 'OPEN') {
+                    aborted = true;
                     return;
                 }
 
@@ -352,17 +439,48 @@ export class UnifiedWal {
                     await this._flushAllTargets(currentTargets);
                 }
 
-                await this._archiveCurrentWalUnlocked();
-                await this.wal.truncate();
-                this._txCommitTimes.clear();
+                await this.wal.flushPending();
+                archiveBytesLen = this.wal.sizeBytes;
+                txCommitTimesSnapshot = new Map(this._txCommitTimes);
+                if (this.walArchive && archiveBytesLen > 0 && this.getCatalogManifestBytes) {
+                    catalogManifestBytes = await this.getCatalogManifestBytes();
+                }
+            });
+
+            if (aborted || this.#state !== 'OPEN') {
+                return;
+            }
+
+            // Phase 3B: Archive the flushed prefix WITHOUT holding _writeMutex so slow shell commands
+            // (e.g. S3 uploads) do not freeze concurrent database writes.
+            if (this.walArchive && archiveBytesLen > 0) {
+                await this._archiveWalPrefix(archiveBytesLen, txCommitTimesSnapshot, catalogManifestBytes);
+            }
+
+            // Phase 3C: Trim only the archived prefix under _writeMutex, keeping any concurrent delta intact.
+            let checkpointCompleted = false;
+            let walFullyTruncated = false;
+            await this._writeMutex.runExclusive(async () => {
+                if (this.#state !== 'OPEN') {
+                    return;
+                }
+
+                await this.wal.trimPrefix(archiveBytesLen);
+                walFullyTruncated = this.wal.sizeBytes === 0;
+                for (const txId of txCommitTimesSnapshot.keys()) {
+                    this._txCommitTimes.delete(txId);
+                }
                 this.checkpointCount += 1;
-                this.lastCheckpointAt = this.env.clock.now();
+                const nowMs = this.env.clock.now();
+                this.lastCheckpointAt = nowMs;
+                this.lastArchiveAt = nowMs;
+                this._resetBgCheckpointBackoff();
                 checkpointCompleted = true;
             });
 
             if (checkpointCompleted && this.onAfterCheckpoint) {
                 try {
-                    await this.onAfterCheckpoint(abortedBeforeCheckpoint);
+                    await this.onAfterCheckpoint(abortedBeforeCheckpoint, walFullyTruncated);
                 } catch (err) {
                     console.error('[UnifiedWal] Post-checkpoint callback error:', err);
                 }
@@ -427,9 +545,16 @@ export class UnifiedWal {
                 const targets = [...this.lsmRegistry.entries()];
                 try {
                     await this._flushAllTargets(targets);
-                    await this._archiveCurrentWalUnlocked();
+                    if (this.walArchive && this.wal.sizeBytes > 0) {
+                        await this.wal.flushPending();
+                        const catalogManifestBytes = this.getCatalogManifestBytes
+                            ? await this.getCatalogManifestBytes()
+                            : null;
+                        await this._archiveWalPrefix(this.wal.sizeBytes, new Map(this._txCommitTimes), catalogManifestBytes);
+                    }
                     await this.wal.truncate();
                     this._txCommitTimes.clear();
+                    this.lastArchiveAt = this.env.clock.now();
                 } catch (err) {
                     // Keep unified.log intact so the next startup recovers unflushed data
                     flushFailure = err;
@@ -722,8 +847,10 @@ export class UnifiedWal {
 
         const maxTxId = replayOptions.maxTxId ?? Infinity;
         const onSkipEntry = typeof replayOptions.onSkipEntry === 'function' ? replayOptions.onSkipEntry : null;
+        const isDroppedLsm = typeof replayOptions.isDroppedLsm === 'function'
+            ? replayOptions.isDroppedLsm
+            : this.isDroppedLsm;
         let sawBeyondTarget = false;
-        const missingLsms = new Set();
 
         const applyEntryToLsm = async (lsm, entry) => {
             const { txId, isVersioned } = decodeVersionedKey(entry.key);
@@ -756,28 +883,23 @@ export class UnifiedWal {
         const count = await walInstance.replay(
             async (entry) => {
                 const primaryLsm = this.lsmRegistry.get('primary');
-                if (primaryLsm) {
-                    await applyEntryToLsm(primaryLsm, entry);
-                } else if (!missingLsms.has('primary')) {
-                    missingLsms.add('primary');
-                    console.warn('[UnifiedWal] Legacy WAL entries found but no primary LSM registered');
+                if (!primaryLsm) {
+                    throw new Error('[UnifiedWal] Recovery failed: WAL contains legacy entries but primary LSM is not registered');
                 }
+                await applyEntryToLsm(primaryLsm, entry);
             },
             async (lsmName, entry) => {
                 const lsm = this.lsmRegistry.get(lsmName);
                 if (lsm) {
                     await applyEntryToLsm(lsm, entry);
-                } else if (!missingLsms.has(lsmName)) {
-                    missingLsms.add(lsmName);
-                    console.error(`[UnifiedWal] CRITICAL: WAL contains entries for unregistered LSM '${lsmName}'`);
+                    return;
                 }
+                if (isDroppedLsm && isDroppedLsm(lsmName)) {
+                    return;
+                }
+                throw new Error(`[UnifiedWal] Recovery failed: WAL contains entries for unregistered LSM '${lsmName}'`);
             }
         );
-
-        if (missingLsms.size > 0) {
-            const missing = [...missingLsms].join(', ');
-            console.error(`[UnifiedWal] Recovery incomplete - entries for these LSMs were skipped: ${missing}`);
-        }
 
         return count;
     }

@@ -3,6 +3,7 @@ import path from 'node:path';
 import ValidationError from '../../execution-engine/errors/ValidationError.js';
 import Mutex from '../../utils/Mutex.js';
 import { defaultRealEnv } from '../../utils/env/index.js';
+import { crc32, CorruptionError } from '../lsm/FormatVersion.js';
 import { fsyncDirectory } from '../lsm/VersionSet.js';
 import { formatLsn, parseLsn, ZERO_LSN } from './lsn.js';
 import { ReplicationLog, REPL_FRAME_KIND } from './ReplicationLog.js';
@@ -95,35 +96,40 @@ export class ReplicationManager extends EventEmitter {
             return;
         }
         await this.replicationLog.open();
-        await this._loadSlots();
+        try {
+            await this._loadSlots();
 
-        // Explicit configuration takes precedence; otherwise honor persisted REPL_STATE role across restarts.
-        if (this.config.role === 'standby' || this.config.role === 'primary') {
-            this.replicationLog.role = this.role;
-        } else if (this.replicationLog.role === 'standby') {
-            this.role = 'standby';
-        }
-        if (this.primaryConnInfo) {
-            this.replicationLog.primaryConnInfo = this.primaryConnInfo;
-        } else if (this.replicationLog.primaryConnInfo && this.role === 'standby') {
-            this.primaryConnInfo = this.replicationLog.primaryConnInfo;
-        }
+            // Explicit configuration takes precedence; otherwise honor persisted REPL_STATE role across restarts.
+            if (this.config.role === 'standby' || this.config.role === 'primary') {
+                this.replicationLog.role = this.role;
+            } else if (this.replicationLog.role === 'standby') {
+                this.role = 'standby';
+            }
+            if (this.primaryConnInfo) {
+                this.replicationLog.primaryConnInfo = this.primaryConnInfo;
+            } else if (this.replicationLog.primaryConnInfo && this.role === 'standby') {
+                this.primaryConnInfo = this.replicationLog.primaryConnInfo;
+            }
 
-        if (this.role === 'standby') {
-            const replayed = await this.applier.replayPendingLocalFrames();
-            if (replayed > 0) {
-                for (const ctx of this.databaseManager.databases.values()) {
-                    // eslint-disable-next-line no-await-in-loop
-                    await ctx.txManager.finalizeRecovery();
+            if (this.role === 'standby') {
+                const replayed = await this.applier.replayPendingLocalFrames();
+                if (replayed > 0) {
+                    for (const ctx of this.databaseManager.databases.values()) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await ctx.txManager.finalizeRecovery();
+                    }
                 }
             }
-        }
 
-        await this.replicationLog.saveState();
+            await this.replicationLog.saveState();
 
-        this.opened = true;
-        if (this.role === 'standby' && this.primaryConnInfo?.host) {
-            this.startStandbyReceiver();
+            this.opened = true;
+            if (this.role === 'standby' && this.primaryConnInfo?.host) {
+                this.startStandbyReceiver();
+            }
+        } catch (err) {
+            await this.replicationLog.close().catch(() => {});
+            throw err;
         }
     }
 
@@ -352,28 +358,69 @@ export class ReplicationManager extends EventEmitter {
         await this.env.fs.unlink(`${this.slotsPath}.tmp`).catch(() => {});
         try {
             const raw = await this.env.fs.readFile(this.slotsPath, 'utf8');
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed.slots)) {
-                for (const entry of parsed.slots) {
-                    if (!entry || typeof entry.slotName !== 'string' || !VALID_SLOT_NAME_RE.test(entry.slotName)) {
-                        continue;
-                    }
-                    const restartLsn = entry.restartLsn !== null && entry.restartLsn !== undefined
-                        ? parseLsn(entry.restartLsn)
-                        : null;
-                    this.slots.set(entry.slotName, {
-                        slotName: entry.slotName,
-                        slotType: 'physical',
-                        restartLsn,
-                        active: false,
-                        activePid: null,
-                        createdAtMs: Number.isSafeInteger(entry.createdAtMs) ? entry.createdAtMs : this.env.clock.now()
-                    });
+            if (!raw.trim()) {
+                throw new CorruptionError(this.slotsPath, 0, null, null, 'repl_slots', `Empty ${REPLICATION_SLOTS_FILENAME} file`);
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(raw);
+            } catch (parseErr) {
+                throw new CorruptionError(
+                    this.slotsPath,
+                    0,
+                    null,
+                    null,
+                    'repl_slots',
+                    `Invalid JSON in ${REPLICATION_SLOTS_FILENAME}: ${parseErr.message}`
+                );
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.slots)) {
+                throw new CorruptionError(this.slotsPath, 0, null, null, 'repl_slots', `Invalid ${REPLICATION_SLOTS_FILENAME} structure`);
+            }
+            if (parsed.crc32 !== undefined) {
+                const expectedCrc = crc32(Buffer.from(JSON.stringify({ slots: parsed.slots }), 'utf8'));
+                if (!Number.isSafeInteger(parsed.crc32) || parsed.crc32 !== expectedCrc) {
+                    throw new CorruptionError(
+                        this.slotsPath,
+                        0,
+                        Number.isSafeInteger(parsed.crc32) ? parsed.crc32 : null,
+                        expectedCrc,
+                        'repl_slots',
+                        `${REPLICATION_SLOTS_FILENAME} CRC32 mismatch`
+                    );
                 }
+            }
+            for (const entry of parsed.slots) {
+                if (!entry || typeof entry !== 'object' || typeof entry.slotName !== 'string' || !VALID_SLOT_NAME_RE.test(entry.slotName)) {
+                    throw new CorruptionError(this.slotsPath, 0, null, null, 'repl_slots', `Invalid slot entry in ${REPLICATION_SLOTS_FILENAME}`);
+                }
+                let restartLsn = null;
+                if (entry.restartLsn !== null && entry.restartLsn !== undefined) {
+                    try {
+                        restartLsn = parseLsn(entry.restartLsn);
+                    } catch (lsnErr) {
+                        throw new CorruptionError(
+                            this.slotsPath,
+                            0,
+                            null,
+                            null,
+                            'repl_slots',
+                            `Invalid restartLsn for slot "${entry.slotName}": ${lsnErr.message}`
+                        );
+                    }
+                }
+                this.slots.set(entry.slotName, {
+                    slotName: entry.slotName,
+                    slotType: 'physical',
+                    restartLsn,
+                    active: false,
+                    activePid: null,
+                    createdAtMs: Number.isSafeInteger(entry.createdAtMs) ? entry.createdAtMs : this.env.clock.now()
+                });
             }
         } catch (err) {
             if (err.code !== 'ENOENT') {
-                console.error('ReplicationManager: ignoring unreadable REPL_SLOTS.json:', err.message);
+                throw err;
             }
         }
     }
@@ -385,14 +432,16 @@ export class ReplicationManager extends EventEmitter {
      */
     async _saveSlotsUnlocked() {
         const tmpPath = `${this.slotsPath}.tmp`;
-        const payload = JSON.stringify({
+        const canonical = {
             slots: [...this.slots.values()].map((slot) => ({
                 slotName: slot.slotName,
                 slotType: slot.slotType,
                 restartLsn: slot.restartLsn !== null ? formatLsn(slot.restartLsn) : null,
                 createdAtMs: slot.createdAtMs
             }))
-        }, null, 2) + '\n';
+        };
+        const crcValue = crc32(Buffer.from(JSON.stringify(canonical), 'utf8'));
+        const payload = JSON.stringify({ ...canonical, crc32: crcValue }, null, 2) + '\n';
 
         let handle = null;
         try {

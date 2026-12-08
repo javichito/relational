@@ -10,6 +10,8 @@ const NAVIGATION_WINDOW_FUNCTIONS = new Set(['LAG', 'LEAD', 'FIRST_VALUE', 'LAST
 const AGGREGATE_WINDOW_FUNCTIONS = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
 const WINDOW_ONLY_FUNCTIONS = new Set([...RANKING_WINDOW_FUNCTIONS, ...NAVIGATION_WINDOW_FUNCTIONS]);
 
+export const MAX_EXPRESSION_DEPTH = 512;
+
 /**
  * ExpressionBinder transforms AST expressions into BoundNodes.
  */
@@ -20,6 +22,7 @@ export class ExpressionBinder {
     constructor(binder) {
         this.binder = binder;
         this._windowDefStack = [];
+        this._depth = 0;
     }
 
     /**
@@ -134,7 +137,7 @@ export class ExpressionBinder {
     }
 
     /**
-     * Bind an AST expression to a bound representation.
+     * Bind an AST expression to a bound representation while enforcing a strict nesting ceiling.
      * @param {Object} expr - AST expression node.
      * @param {import('./BindingContext.js').BindingContext} context - Scope context.
      * @param {Map} [aliases] - Optional select aliases for resolution.
@@ -143,6 +146,22 @@ export class ExpressionBinder {
      */
     bindExpression(expr, context, aliases = null, expectedType = null) {
         if (!expr) return null;
+        this._depth += 1;
+        if (this._depth > MAX_EXPRESSION_DEPTH) {
+            this._depth -= 1;
+            throw new ValidationError(
+                `Expression exceeds maximum nesting depth (${MAX_EXPRESSION_DEPTH})`,
+                '54001'
+            );
+        }
+        try {
+            return this._bindExpressionInner(expr, context, aliases, expectedType);
+        } finally {
+            this._depth -= 1;
+        }
+    }
+
+    _bindExpressionInner(expr, context, aliases = null, expectedType = null) {
 
         if (expr.type === 'ASTERISK' || (expr.type === 'SELECT_EXPRESSION' && expr.expression.type === 'ASTERISK')) {
             return { type: 'BoundStar', dataType: 'NULL' };
